@@ -647,7 +647,7 @@ def recipients(config: Config, here: str | None = None) -> list[QuotaRecipient]:
     identities: set[str] = set()
     for target in names:
         member = send.staff_named(target, membership) if not target.startswith("uds:") else None
-        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
+        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_kind(member.kind)):
             continue
         if isinstance(member, staff.StaffRow):
             if isinstance(excluded, staff.StaffRow) and member.id == excluded.id:
@@ -748,7 +748,7 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
             members = staff.snapshot()
             recipient = duty_alert.recipient(duty, members)
             member = members.by_id(recipient.staff_id)
-            if not test_role or member is not None and development_roles.is_test_role(member.name):
+            if not test_role or member is not None and development_roles.is_test_kind(member.kind):
                 _ = _start_detached(f"no-worker mode FYI to {recipient.address}", _fyi(recipient, active))
     except (OSError, ValueError) as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")

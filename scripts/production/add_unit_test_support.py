@@ -253,15 +253,15 @@ class ObservedUnitLaunch:
                  model: str = "", autocompact_window: str = "") -> herdr.PromptSubmitOutcome:
         self.case.assertEqual(target, "claude2" if isinstance(request.session, add_unit.ResumedSession) else "")
         self.case.assertEqual((model, autocompact_window), ("", ""))
-        owners = [row for row in staff.find(kind="showrunner")
-                  if row.name == request.production.name]
+        owners = [row for row in staff.find(kind=request.production.owner.kind)
+                  if row.id == request.production.owner.id]
         self.case.assertEqual(len(owners), 1)
-        rows = [row for row in staff.find(kind="unit", parent=owners[0].id)
+        rows = [row for row in staff.find(kind=staff.admission_kind("unit", request.identity.session), parent=owners[0].id)
                 if row.name == request.identity.session]
         self.case.assertEqual(len(rows), 1)
         row = rows[0]
         self.case.assertIsNotNone(row)
-        self.case.assertEqual((row.kind, row.name), ("unit", request.identity.session))
+        self.case.assertEqual(row.name, request.identity.session)
         return self.observe(request, prompt)
 
 class AddUnitTestCase(ShutdownTestCase):
@@ -713,6 +713,13 @@ def submit_command(argv):
                 remove_paths=[str(self.root / "proc/202")],
                 write_files={self.env["FAKE_HERDR_RESPONSES"]: json.dumps(after_stop)})
         _ = Path(self.env["FAKE_HERDR_RESPONSES"]).write_text(json.dumps(responses))
+
+    def use_test_production(self) -> None:
+        """Set the fixture production's kind before a test unit starts."""
+        from scripts.production.staff_test_support import use_test_tree
+
+        with patch.dict(os.environ, self.env):
+            _ = use_test_tree(staff.showrunner_owner(self.production_name))
 
     def prepare_herdr_launch(self, *args: str) -> None:
         parser = argparse.ArgumentParser()

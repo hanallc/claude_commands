@@ -875,15 +875,15 @@ def list_destination(item: ReviewItem) -> investigation.ListDestination | invest
 
 def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> ReviewSnapshot:
     """Reload a test card and its owner when the user opens it."""
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     item = snapshot.records.get(key)
-    if item is None or not any(is_test_role(row.name) for row in snapshot.members.rows):
+    if item is None or not any(is_test_kind(row.kind) for row in snapshot.members.rows):
         return snapshot
     recipients = review_action_recipients(item, snapshot.members)
     identities = {item.owner, *(identity for route in recipients.values() for identity in route)}
     test_ids = {identity for identity in identities
-                if (row := snapshot.members.by_id(identity)) is not None and is_test_role(row.name)}
+                if (row := snapshot.members.by_id(identity)) is not None and is_test_kind(row.kind)}
     if not test_ids:
         return snapshot
     members = staff.authority_snapshot()
@@ -2509,8 +2509,10 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             placeholder = ''
         words = (words_field(field, 'feedback', words_rows, placeholder=placeholder) if placeholder
                  else words_field(field, 'feedback', words_rows))
+    showrunner = (names.showrunner_kind(source.assignment.owner.showrunner_recipients)
+                  if names is not None and isinstance(source, review_items.ChangeSource) else "showrunner")
     if linked is not None:
-        heading = (names or staff_names.StaffNames(staff.StaffSnapshot(()))).role_label('showrunner', 'showrunner')
+        heading = (names or staff_names.StaffNames(staff.StaffSnapshot(()))).role_label(showrunner, showrunner)
         groups = '<div class="review-actions">'
         if closes:
             groups += '<div class="review-action-group"><span>Your verdict</span><div>' + ''.join(closes) + '</div></div>'
@@ -2537,7 +2539,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         heading = ''
         if item.type == ReviewType.CHANGE and returns:
             names = names if names is not None else staff_names.StaffNames(staff.StaffSnapshot(()))
-            heading = 'Sends to ' + names.role_label('showrunner', 'showrunner')
+            heading = 'Sends to ' + names.role_label(showrunner, showrunner)
         groups = page_frame.review_action_groups(''.join(closes), ''.join(returns), later, returning_heading_html=heading)
     routes = review_toast_routes(item, names.members, receivers, linked=linked) if names is not None else ''
     return (f'<form method="post" data-review-form data-review-type="{item.type}" data-review-state="{item.state}"'

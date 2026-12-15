@@ -293,6 +293,18 @@ class AccountsConfigurationTests(unittest.TestCase):
         clear_notes_directory_cache()
         self.addCleanup(clear_notes_directory_cache)
 
+    def test_profile_preview_uses_only_the_test_account_for_each_family(self) -> None:
+        routes = role_map.RoleMap({"units": "claude2"}, "codex2", test=role_map.TestAccounts("claude9", "codex9"))
+        self.assertEqual(accounts.profile_preview_account(routes, "claude", "units", test_role=True).label, "claude9")
+        self.assertEqual(accounts.profile_preview_account(routes, "codex", "units", test_role=True).label, "codex9")
+        self.assertEqual(accounts.profile_preview_account(routes, "claude", "units").label, "claude2")
+        self.assertEqual(accounts.profile_preview_account(routes, "codex", "units").label, "codex2")
+        with self.assertRaisesRegex(accounts.AccountsError, "the codex test account is codex9"):
+            _ = accounts.profile_preview_account(routes, "codex", "units", test_role=True, requested="codex2")
+        legacy = role_map.RoleMap(routes.groups, routes.workers)
+        with self.assertRaisesRegex(accounts.AccountsError, "missing codex test account"):
+            _ = accounts.profile_preview_account(legacy, "codex", "units", test_role=True)
+
     def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
         root = Path(__file__).resolve().parents[2]
         row = conf.settings((root / "config/accounts.conf").read_text(encoding="utf-8"))["trust.folders"]
@@ -1618,14 +1630,14 @@ class AccountsTests(unittest.TestCase):
             self.write_note(label, label + "@example.invalid")
             self.codex_login(label + "@example.invalid", self.home / ("." + label))
         machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
-        codex = fixture_member("producer", name="i1716-fixture-codex")
-        paused = replace(fixture_member("producer", name="i1716-fixture-paused"),
+        codex = fixture_member("test_producer", name="i1716-fixture-codex")
+        paused = replace(fixture_member("test_producer", name="i1716-fixture-paused"),
                          paused=staff.Paused("now", "user", "hold"))
-        stopped = replace(fixture_member("producer", name="i1716-fixture-stopped"),
+        stopped = replace(fixture_member("test_producer", name="i1716-fixture-stopped"),
                           home=staff.SessionHome(self.home / ".codex1"))
-        remote_member = replace(fixture_member("producer", name="i1716-fixture-remote"),
+        remote_member = replace(fixture_member("test_producer", name="i1716-fixture-remote"),
                                doc=staff.LiveDoc(remote.other_machine(), self.root / "remote.md"))
-        unmapped = fixture_member("producer", name="i1716-fixture-unmapped")
+        unmapped = fixture_member("test_producer", name="i1716-fixture-unmapped")
         runner = fixture_member("showrunner", name="fixture-runner")
         membership = staff.StaffSnapshot((codex, paused, stopped, remote_member, unmapped, runner))
         registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
@@ -1653,17 +1665,15 @@ class AccountsTests(unittest.TestCase):
             observed = read_sessions({"showrunners": "claude1"})
         self.assertEqual(observed.counts, {
             (self.home / ".claude4", "showrunners"): {runner.current_session: "busy"},
-            (self.home / ".codex2", "producers"): {codex.current_session: "idle", paused.current_session: "paused"},
-            (self.home / ".codex1", "producers"): {stopped.current_session: "exited"}})
+            (self.home / ".codex2", "test_producer"): {codex.current_session: "idle", paused.current_session: "paused"}})
         self.assertEqual({member.session_id for member in observed.members["showrunners"]}, {runner.current_session})
         self.assertEqual(observed.members["producers"], [])
-        self.assertEqual(observed.native_account_problems,
-                         (f"{unmapped.name} ({unmapped.current_session}): native account evidence unavailable",))
+        self.assertEqual(observed.native_account_problems, ())
         publish = cast(Callable[[dict[tuple[Path, str], dict[str, session_state.SessionState]]], accounts.MachineSessionCounts],
                        getattr(accounts, "_session_counts_document"))
         document = publish(observed.counts)
         decoded = decode_session_counts(json.dumps(document), machine)
-        self.assertEqual(decoded["accounts"]["codex2"]["producers"]["total"], 2)
+        self.assertNotIn("codex2", decoded["accounts"])
         self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -11133,11 +11143,14 @@ PANE_WORKER_MOVE_CONFIG = FixtureConfiguration((
 class PaneWorkerMoveTests(unittest.TestCase):
     """Move native workers with isolated staff, accounts, processes, and panes."""
 
-    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration = PANE_WORKER_MOVE_CONFIG) -> None:
+    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration = PANE_WORKER_MOVE_CONFIG,
+                 test_roles: bool = False, replay_test_move: bool = False) -> None:
         from scripts.agents import restart
 
         super().__init__(methodName)
         self.configuration = configuration
+        self.test_roles = test_roles
+        self.replay_test_move = replay_test_move
         self.fixture = StaffTestCase()
         self.root = Path()
         self.world = pane_move_fixture()
@@ -11174,9 +11187,16 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world = pane_move_fixture()
         self.run_dir = self.root / "run"
         self.run_dir.mkdir()
-        runner = fixture_member("showrunner", name="showrunner")
-        self.owner_id = fixture_member("unit", name="director", parent=runner.id,
+        prefix = "i1716-fixture-12-" if self.test_roles else ""
+        runner = fixture_member("test_showrunner" if self.test_roles else "showrunner", name=prefix + "showrunner")
+        self.owner_id = fixture_member("test_unit" if self.test_roles else "unit", name=prefix + "director", parent=runner.id,
                                        worktree=staff.PresentWorktree("natedev", self.root)).id
+        if self.replay_test_move:
+            # Supply the members of a saved batch. Group selection has separate tests.
+            def saved_workers(record: staff.StaffSnapshot, _family: str) -> list[staff.StaffRow]:
+                return record.find(kind="test_worker")
+
+            _ = self.enterContext(patch.object(accounts, "_workers_move_rows", side_effect=saved_workers))
         atomic_file.write_text_atomic(self.run_dir / unit_runs.STATE_FILE,
                                       json.dumps({unit_runs.OWNER_FIELD: self.owner_id}))
         self.world.add(self.owner, "w1:p0")
@@ -12041,28 +12061,33 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
 
 class PaneWorkerMoveLaunchTests(unittest.TestCase):
-    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
+    def test_member_account_move_keeps_saved_document_job_settings(self) -> None:
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
                 name = f"i1716-00e4a339-6-{role}-move"
+                path = role_map.groups_file()
+                selections = cast(dict[str, object], json.loads(path.read_text()))
+                selections["test"] = {"claude": "claude2"}
+                _ = path.write_text(json.dumps(selections))
                 identity = staff.native_id(fixture_runtime_id(name))
                 claim = staff.DesignWorkerClaim(identity, role)
                 row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
                 fixture.world.add(row, "w1:p1", family="claude", live=True)
                 dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
                 fixture.dispatch(row, role=dispatch_role)
+                current = staff.by_id(row.id)
+                assert current is not None
                 _ = write_registry(fixture.root / "conf/models.conf", {
                     "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
                     "design_roles.claude": {role: "opus:high"},
                 }, update=True)
                 source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
                 saved = ["--model", "sonnet", "--effort", "medium"]
-                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
                 with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
                       patch.object(pane_moves, "_continue_pass", return_value=True)):
-                    result = fixture.move("claude2")
-                self.assertEqual(result.returncode, 0, result.stderr)
+                    result = pane_moves.move_worker(current, staff.snapshot(), "claude2", "", fixture.run_dir)
+                self.assertIsInstance(result, stop_results.ClaudeUp, result)
                 (family, arguments, environment), = fixture.world.requests
                 self.assertEqual(family, "claude")
                 self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
@@ -12697,6 +12722,12 @@ class PickerTests(unittest.TestCase):
 
     def test_placement_units_choose_soonest_reset_and_break_ties_by_most_left(self) -> None:
         self.assertEqual(accounts.placement("units", self.now, exclude=frozenset()).label, "claude3")
+        path = self.groups()
+        previous = path.read_text()
+        routes = cast(dict[str, object], json.loads(previous))
+        _ = path.write_text(json.dumps({**routes, "test": {"claude": "claude3"}}))
+        self.assertEqual(accounts.placement("units", self.now).label, "claude1")
+        _ = path.write_text(previous)
         self.reading("Claude", "first@example.invalid", 4, 2)
         self.assertEqual(accounts.placement("units", self.now, exclude=frozenset()).label, "claude1")
 
@@ -13136,11 +13167,14 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "workers@example.invalid", 20, 3)
         self.reading("Codex", "spare@example.invalid", 50, 2)
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
-        worker = staff.StaffRow(identity, "worker", "i1716-fixture-1-worker", staff.STAFF_ROOT,
+        worker = staff.StaffRow(identity, "test_worker", "i1716-fixture-1-worker", staff.STAFF_ROOT,
                                 current_session=identity)
         record = staff.StaffSnapshot((worker,))
         self.assert_picked("codex3", tool="codex", exclude=frozenset({"codex1"}))
         accounts.set_role("workers", "codex2")
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"test":{"codex":"codex2"}}')
         self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3"), "")
         target = accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now)
         assert isinstance(target, accounts.PickedAccount)
@@ -13149,11 +13183,38 @@ class PickerTests(unittest.TestCase):
         self.assertIsInstance(accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now),
                               accounts.NoAccountWithRoom)
 
+    def test_live_worker_recovery_uses_its_legacy_pin_and_current_revision(self) -> None:
+        self.codex("codex2", "workers@example.invalid")
+        self.reading("Codex", "workers@example.invalid", 20, 3)
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        row = staff.StaffRow(identity, "worker", "fixture-worker", staff.STAFF_ROOT, current_session=identity)
+        record = staff.StaffSnapshot((row,))
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture selection.", self.now.isoformat()))
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        revision_line = (path.parent / "roles.jsonl").read_text().splitlines()[-1]
+        pin = {"group": "workers", "selection": {"label": "codex3", "revision": revision_line},
+               "label": "codex2", "profile": True}
+        _ = path.write_text(json.dumps({"test_member_pins": {identity: {"codex": pin}}}))
+        with patch.object(moves, "member_move_revision", wraps=moves.member_move_revision) as revision:
+            selected = accounts.quota_recovery_target(row, record, "codex", "codex1", self.now)
+            assert isinstance(selected, accounts.PickedAccount)
+            self.assertEqual(selected.label, "codex2")
+            revision.assert_called_once_with("workers", member=identity, target="codex2", test_role=False)
+        with patch.object(moves, "member_move_revision", return_value=""):
+            self.assertIsInstance(accounts.quota_recovery_target(row, record, "codex", "codex1", self.now),
+                                  accounts.NoAccountWithRoom)
+        path.unlink()
+        with patch.object(moves, "member_move_revision", return_value="") as revision:
+            self.assertIsInstance(accounts.quota_recovery_target(row, record, "codex", "codex1", self.now),
+                                  accounts.NoAccountWithRoom)
+        revision.assert_called_once_with("workers", member=identity, target="codex3", test_role=False)
+
     def test_quota_stop_checks_the_admitted_claim_for_the_current_session(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.home / "staff.jsonl", {}, private_model_config=True))
         host = remote.local_machine()
-        director = fixture_member("showrunner", name="i1716-fixture-1-showrunner")
-        unit = fixture_member("unit", name="i1716-fixture-1-director", parent=director.id)
+        director = fixture_member("test_showrunner", name="i1716-fixture-1-showrunner")
+        unit = fixture_member("test_unit", name="i1716-fixture-1-director", parent=director.id)
         previous = unit.current_session
         unit = staff.publish_owner(unit, previous, "claude", host, started_at=self.now)
         current = staff.native_id(fixture_runtime_id("quota-stop-current"))
@@ -13202,9 +13263,12 @@ class PickerTests(unittest.TestCase):
     def test_pinned_fable_recovery_requires_fable_capacity(self) -> None:
         _ = write_registry(conf.path("models"), {"production.claude": {"director": "fable:high"}})
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
-        unit = staff.StaffRow(identity, "unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
+        unit = staff.StaffRow(identity, "test_unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
                              current_session=identity)
         record = staff.StaffSnapshot((unit,))
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"test":{"claude":"claude1"}}')
         self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_pin=True))
         self.store_fable("claude1", 0)
         self.assertTrue(accounts.account_quota_available("claude", "claude1", accounts.account_dir("claude1"), self.now))

@@ -3484,6 +3484,18 @@ class PageOwnerReasonTests(unittest.TestCase):
         assert isinstance(route, submissions.PageOwnerRoute)
         self.assertEqual(route.reason, "(why natedev? because natedev owns the Rebuilds page!)")
 
+    def test_new_item_options_name_the_configured_test_kind(self) -> None:
+        owner = replace(self.morty, id=staff.StaffId("test-producer"), name="fixture", kind="test_producer")
+        members = replace(self.members, rows=(*self.members.rows, owner))
+        config = self.root / "console.conf"
+        _ = config.write_text(f"page.accounts.owner={owner.id}\n", encoding="utf-8")
+        options = submissions.new_item_routing("accounts", conf.read(config), members)
+        for choices in (options["recipients"], options["assignees"]):
+            test, = [choice for choice in choices if choice["id"] == owner.id]
+            self.assertEqual(test["name"], owner.name)
+            self.assertEqual(test.get("label"), "fixture (test_producer)")
+            self.assertTrue(all("label" not in choice for choice in choices if choice["id"] != owner.id))
+
     def test_reason_names_the_showrunner_of_a_unit_owner(self) -> None:
         route = self.route("aws_machines", self.aws.id, self.members)
         self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because aws owns the Aws Machines page"

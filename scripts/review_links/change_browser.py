@@ -312,7 +312,9 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
     page, row = change.page, change.row
     shown = change_page.item_number(row) or row.get('Change', '')
     anomaly = f"<p>{html.escape(change.anomaly)}</p>" if change.anomaly else ""
-    question = change_page.question_html(change.question, names=names)
+    showrunner = (names.showrunner_kind(page.owner.showrunner_recipients)
+                  if names is not None and isinstance(page, change_page.AssignedReviewPage) else "showrunner")
+    question = change_page.question_html(change.question, names=names, showrunner=showrunner)
     attributes = (f'hidden data-type="changes" data-key="{html.escape(change.key)}" '
                   + f'data-shown="{html.escape(shown)}" data-tab="{html.escape(change.tab)}" '
                   + f'data-pending="{str(change.waiting).lower()}"')

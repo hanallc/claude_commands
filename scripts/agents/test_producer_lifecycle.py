@@ -199,6 +199,7 @@ class CreateProducerTests(unittest.TestCase):
         for case, model in (("create", "gpt-test"), ("adopt", "gpt-test"), ("adopt", "gpt-wrong")):
             name = f"i1716-launch-5-{case}-{model}"
             with self.subTest(case=case, model=model), producer_first_fixture("codex") as world:
+                world.case.set_test_accounts()
                 world.folder = world.folder.rename(world.folder.with_name(name))
                 registry = world.case.root / "configuration/models.conf"
                 _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},

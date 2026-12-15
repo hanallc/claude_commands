@@ -52,6 +52,7 @@ from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
                          TargetPreparationRefused,
                          TargetAccountUnavailable as TargetAccountUnavailable)
+from scripts.production.development_roles import is_test_kind
 
 if TYPE_CHECKING:
     from scripts.herdr import herdr
@@ -958,6 +959,8 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
         if session_id in retired or not session.get("procStart"):
             continue
         row = membership.by_current_session(session_id)
+        if row is not None and is_test_kind(row.kind):
+            continue
         worker = (row.kind == "worker" if row is not None and row.kind != "session"
                   else observation.details.get("kind") == "bg")
         if not worker:
