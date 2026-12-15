@@ -12764,9 +12764,13 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     if record.by_id(target) is None:
         raise ListError("--target must name a staff id")
     what, why = cast(str, args.what), cast(str, args.why)
-    console_text.require((what, why), "list field", refusal=ListError)
+    key = console_text.draft_key("list-ask", keeper, identity, caller.id, kind, target)
+    context = f"{why}\n\nChoices:\n- Wait: {details.stops}" if isinstance(details, GoRequestDetails) else why
+    console_text.require(context, "question", identity=key, title=what, refusal=ListError,
+                         keep_title=True)
     opened = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
                      requester=caller.id, source=caller.name, details=details)
+    console_text.clear_refusal(key)
     print(f"{identity} {opened.ask_id}")
 
 

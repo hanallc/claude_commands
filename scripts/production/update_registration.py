@@ -1688,8 +1688,7 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
         else:
             owner = refusal_review_owner(current, members)
             path = record_store.default_question_folder(owner.id) / filename
-            with wrap_question_locks(owner.id, wait=False):
-                record = _save_refusal_question(path, owner.id, current, now, draft)
+            record = _save_refusal_question(path, owner.id, current, now, draft)
     file_open_refusal_in_studio(record, members)
     return record
 
@@ -1993,7 +1992,13 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
     title = check_refusal_question(draft.question)
     why = draft.why.strip()
     context = f"{why}{'' if why.endswith(('.', '?', '!')) else '.'} {draft.action}"
-    console_text.require((title, context), "list field")
+    choices = [f"{answer.label}: {answer.effect}" for answer in draft.answers]
+    # Show an inline run instruction to the reader in the Console command form.
+    checked_choices = [re.sub(r"(?i)\b(?:(?:nate|you) )?(?:re)?runs?\s+(?=`)", "Run this command: ", choice)
+                       for choice in choices]
+    words = question_text(QuestionParts(ask="", context=context, items=[], recommend="", choices=checked_choices))
+    key = console_text.draft_key("refusal-question", asker.id, draft.identity)
+    console_text.require(words, "question", identity=key, title=title, keep_title=True)
     card = RefusalCard(context, draft.reason, draft.tool, draft.command, draft.omitted, draft.answers)
     longest = max((len(match[0]) for match in re.finditer(r"`+", draft.command)), default=0)
     fence = "`" * max(3, longest + 1)
@@ -2005,7 +2010,9 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
     item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
                            permission_refusals=[draft.identity], question=body, refusal_card=card.fields())
     record = QuestionRecord(path, owner, asker.id, item, "open")
-    _ = _publish_question(record, wait=False)
+    with wrap_question_locks(owner, wait=False):
+        _ = _publish_question(record, wait=False)
+    console_text.clear_refusal(key)
     return record
 
 
