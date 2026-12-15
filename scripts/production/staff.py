@@ -3066,11 +3066,15 @@ def _retired_test_model_keys(previous: StaffSnapshot, rows: Sequence[StaffRow]) 
     test_keys: set[str] = set()
     live_keys: set[str] = set()
     for row in previous.all_rows:
-        if row.id in enrolled or base_kind(row.kind) != "producer":
+        role = base_kind(row.kind)
+        if row.id in enrolled or role not in ("producer", "unit"):
             continue
         keys = test_keys if is_test_kind(row.kind) else live_keys
-        keys.update(registry_rows.RoleKey("producer", (name,), "model").encoded()
+        keys.update(registry_rows.RoleKey(role, (name,), "model").encoded()
                     for name in row.current_and_former_names)
+        if role == "unit" and (parent := previous.parent_of(row)) is not None:
+            keys.update(registry_rows.RoleKey(role, (parent_name, name), "model").encoded()
+                        for parent_name in parent.current_and_former_names for name in row.current_and_former_names)
     return (previous.retired_test_model_keys | test_keys) - live_keys
 
 

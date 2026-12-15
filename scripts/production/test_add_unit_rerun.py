@@ -832,20 +832,25 @@ class AddUnitRerunTests(AddUnitTestCase):
             return False
 
         with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
+            record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
+            with (patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(staff, "local_snapshot", return_value=record)):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
         self.assertNotIn(key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_prune_removes_an_orphan_unit_profile_when_the_mac_is_offline(self) -> None:
-        key = "unit.i1716-orphan.model"
+        key = "unit.retired-test-pilot.model"
         registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
         identity = staff.native_id(fixture_runtime_id("remote-production"))
         parent = staff.StaffRow(identity, "showrunner", "remote-production", staff.StaffRoot(),
                                 current_session=identity, doc=staff.LiveDoc("mac", self.doc))
+        record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset((key,)))
         with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
               patch.object(sys, "platform", "linux"),
               patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((parent,))),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "local_snapshot", return_value=record),
               patch.object(remote, "run_remote", return_value=(255, "")) as peer):
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
@@ -906,15 +911,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         with patch.dict(os.environ, self.env):
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
-        with self.subTest(operation="prune after the launch intent is gone"):
+        with self.subTest(operation="prune without a staff record or launch intent"):
             saved_intent = intent.read_bytes()
             intent.unlink()
             try:
                 with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}):
                     models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
-                self.assertNotIn(profile_key, models_registry.parse_registry(pilot.registry.read_text())["roles"])
+                self.assertEqual(pilot.registry.read_bytes(), before_prune)
             finally:
-                _ = pilot.registry.write_bytes(before_prune)
                 _ = intent.write_bytes(saved_intent)
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())

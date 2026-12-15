@@ -1084,6 +1084,34 @@ class RetiredTestStateTests(StaffTestCase):
                          dict.fromkeys(preserved, profile))
         self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
 
+    def test_prune_uses_the_retired_unit_kind_for_current_and_former_names(self) -> None:
+        parent = fixture_member("test_showrunner", name="prune-test-parent")
+        test = fixture_member("test_unit", name="fixture-original-pilot", parent=parent.id)
+        live_parent = fixture_member("showrunner", name="prune-live-parent")
+        live = fixture_member("unit", name="fixture-live-director", parent=live_parent.id)
+        registry = write_registry(self.root / "models.conf")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            renamed_test = staff.rename(test.id, "fixture-renamed-pilot")
+            renamed_live = staff.rename(live.id, "i1716-retired-live")
+        self.assertEqual(renamed_live.kind, "unit")
+        with mock.patch.object(staff, "_require_stopped"):
+            staff.retire_unit(renamed_test)
+            staff.retire_unit(renamed_live)
+
+        profile = "claude:opus:high"
+        kept = {f"unit.{renamed_live.name}": profile, "unit.i1716-unknown-pilot": profile}
+        removed = {f"unit.{name}": profile for name in renamed_test.current_and_former_names}
+        removed[f"unit.{parent.name}/{test.name}"] = profile
+        _ = write_registry(registry, {"roles": {**kept, **removed}}, replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+
     def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
         _ = fixture_member("producer", name="live-producer")
         test_id = staff.native_id(fixture_runtime_id("retired-test-worker"))
