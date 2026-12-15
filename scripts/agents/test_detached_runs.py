@@ -598,6 +598,18 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(detached_runs._main_checkout(work), main.resolve())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(detached_runs._main_checkout(main), main)  # pyright: ignore[reportPrivateUsage]
 
+    def test_the_waiter_wakes_the_finisher_from_the_recorded_main_checkout(self) -> None:
+        main = self.root / "main"
+        record = self.root / "run.json"
+        saved = {"kind": "detect", "log": str(self.root / "run.log"), "finish_source_root": str(main)}
+        with (patch.object(detached_runs, "_read_record", return_value=saved),
+              patch.object(detached_runs, "scope_prefix", return_value=[]),
+              patch.object(detached_runs, "command_to_exec", return_value=["true"]),
+              patch.object(detached_runs, "_start_waiter") as start, (self.root / "run.log").open("ab") as log):
+            _ = detached_runs._launch_supervisor(record, log, str(self.root), 1.0)  # pyright: ignore[reportPrivateUsage]
+        wake = cast(list[str], start.call_args.args[5])
+        self.assertEqual(wake[5:7], [str(main / "scripts/lib/py"), str(main / "scripts/agents/detached_runs.py")])
+
     def test_supervisor_keeps_completion_when_the_command_changes_its_module(self) -> None:
         module_name = "_fixture_detached_completion"
         module = self.root / f"{module_name}.py"
