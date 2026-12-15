@@ -1767,8 +1767,8 @@ class StandingTests(unittest.TestCase):
             launched.append(allocated)
             return object()
 
-        def wait(start: Callable[[], subprocess.Popen[str]]) -> int:
-            with mock.patch.object(subprocess, "Popen", side_effect=inspect_child):
+        def wait(start: Callable[[], process_supervisor.ManagedProcess[str]]) -> int:
+            with mock.patch.object(process_supervisor, "launch", side_effect=inspect_child):
                 _ = start()
             return 0
 

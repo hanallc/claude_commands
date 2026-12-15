@@ -113,7 +113,7 @@ def run(arguments: Sequence[str], *, cwd: Path, environment: dict[str, str], chi
         child_loader = files.enter_context(TemporaryFile())
         launch_file = files.enter_context(TemporaryFile())
         supervisor = original.parent.parent / "direct/verify_wait_child.sh"
-        flags = ("--watch-owner", str(os.getpid()), born.start, str(status), "0", str(out), str(err))
+        flags = ("--watch-owner", str(os.getpid()), born.start, str(status), "1", str(out), str(err))
         source = pin / "direct/verify_wait_child.sh"
         loader = child_loader.fileno()
         launch = (sys.executable, "-IB", str(pin / "copies/copy_wait.py"))
@@ -127,7 +127,7 @@ def run(arguments: Sequence[str], *, cwd: Path, environment: dict[str, str], chi
         write_entry(launch_file, json.dumps(launch_state))
         child_env = {**environment, "BASH_ENV": f"/dev/fd/{loader}", LAUNCH_FD: str(launch_fd)}
         child = subprocess.Popen(("bash", "-s", "--", str(supervisor), *flags, *arguments), cwd=cwd,
-                                 env=child_env, stdout=subprocess.PIPE, text=True,
+                                 env=child_env, stdout=subprocess.PIPE, text=True, start_new_session=True,
                                  pass_fds=(*child_fds, start_reader, *gate_fds, out, err, loader, launch_fd))
         ready = cast(TextIO, child.stdout)
         try:
@@ -140,7 +140,7 @@ def run(arguments: Sequence[str], *, cwd: Path, environment: dict[str, str], chi
             start = (f'if [[ -z ${{copy_started:-}} ]]; then {{ printf "\\n" >&{start_writer}; }} 2>/dev/null; '
                      f'exec {start_writer}>&-; copy_started=1; fi')
             stop = (f'exec {start_writer}>&-; copy_started=1; stop_signal="${{WAIT_END#stopped }}"; '
-                    f'[[ "$stop_signal" != INT ]] || stop_signal=KILL; kill -s "$stop_signal" {pid} 2>/dev/null || true')
+                    f'kill -s "$stop_signal" -- -{pid} 2>/dev/null || true')
             finish, state_fd = files.enter_context(resume_command(state, pin, original_args))
             wait_args = ("--pid", str(child.pid), "--step", start, "--on-stop", stop, "--finish", finish)
             wait = (f"source {shlex.quote(str(source))}; source {shlex.quote(str(pin / 'lib/wait.sh'))}"
