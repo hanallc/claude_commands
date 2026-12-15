@@ -2333,6 +2333,15 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(unit.id), unit)
         self.assertEqual(staff.by_id(runner.id), runner)
 
+    def test_local_and_remote_test_producer_retirement_preserves_live_producers(self) -> None:
+        live = fixture_member("producer", name="live-producer")
+        for machine in ("natedev", "mac"):
+            with self.subTest(machine=machine), self.machine(machine):
+                test = fixture_member("test_producer", name="test-agent-" + machine)
+                self.assertEqual(staff.retire(test.id), test)
+                self.assertIsNone(staff.by_id(test.id))
+                self.assertEqual(staff.by_id(live.id), live)
+
     def test_unit_retirement_checks_liveness_under_the_record_and_row_locks(self) -> None:
         _, unit, worker = self.tree()
         before = self.staff_file.read_bytes()

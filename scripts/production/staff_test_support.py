@@ -34,6 +34,7 @@ from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
@@ -204,7 +205,7 @@ def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: s
     """Supply numbered selections for a test with a private home."""
     legacy = worker_names.legacy_accounts_state(home).file
     accounts = worker_names.migrated_accounts_state(home).file
-    groups = accounts.with_name("groups.json")
+    groups = checked_groups_file(accounts.with_name("groups.json"))
     if home.resolve() == _LOGIN_HOME.resolve() or any(
         not path.resolve().is_relative_to(home.resolve()) for path in (legacy, accounts, groups)
     ):

@@ -19,6 +19,7 @@ from subprocess import CompletedProcess
 
 from scripts.production import add_unit
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
@@ -102,7 +103,7 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
 
 
 def write_test_codex_route(workers: Path, label: str) -> None:
-    groups = workers.with_name("groups.json")
+    groups = checked_groups_file(workers.with_name("groups.json"))
     stored = cast(dict[str, object], json.loads(groups.read_text())) if groups.exists() else {}
     stored["test"] = {"codex": label}
     _ = groups.write_text(json.dumps(stored))
@@ -427,7 +428,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_unconfigured_units_refuse_new_standby_and_resume_without_writes(self) -> None:
         """F004: every unit launch mode requires explicit configuration."""
         with patch.dict(os.environ, self.env):
-            accounts.groups_file().unlink()
+            checked_groups_file(accounts.groups_file()).unlink()
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         for mode in (("--plan", "docs/plans/given.md"), ("--standby",),
@@ -455,7 +456,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         caller = self.prepare_unit_account("claude3")
         directory = self.prepare_unit_account("claude1")
         self.env["CLAUDE_CONFIG_DIR"] = str(caller)
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3"}))
         for name, mode in (("alpha", ("--plan", "docs/plans/given.md")), ("beta", ("--standby",))):
             with self.subTest(mode=mode):
@@ -486,7 +487,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_units_and_showrunners_may_share_the_launch_account(self) -> None:
         """F004: sharing one account is valid configuration."""
         directory = self.prepare_unit_account("claude1")
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude1"}))
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
@@ -594,7 +595,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         prompts: list[bool] = []
         native_arguments: list[str] = []
         native_environment: dict[str, str] = {}
-        pane = "w1:p1"
+        pane, terminal, pid = "w1:p1", "term-director", 199100
         running = False
         process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", native_environment)
 
@@ -607,12 +608,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
             self.assertEqual(kind, "codex")
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertNotIn("--remote-control", agent_arguments)
-            self.assertEqual(destination, herdr.ExistingPane(pane, "term-director"))
+            self.assertEqual(destination, herdr.ExistingPane(pane, terminal))
             self.assertEqual(prepared.directory, self.unit_tree(name))
             self.assertEqual(Path(prepared.env[member_launch.UNIT_LAUNCH_INTENT_ENV]), intent_file)
             claim = cast(dict[str, str], json.loads(opening_file.read_text()))
-            self.assertEqual((claim["pane"], claim["terminal"]), (pane, "term-director"))
-            native_arguments[:] = ["codex", *configured.arguments()]
+            self.assertEqual((claim["pane"], claim["terminal"]), (pane, terminal))
+            self.assertIn(claim["launch_marker"], agent_arguments)
+            native_arguments[:] = member_launch.codex_command(agent_arguments, settings=configured).argv
             native_environment.update(accounts.configured_launch_environment(configured),
                                       HERDR_SESSION=host, HERDR_PANE_ID=pane)
             running = True
@@ -629,14 +631,19 @@ class AddUnitAccountsTests(AddUnitTestCase):
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             entry = pane_launch.launch(pane, identity, str(self.unit_tree(name)), native_environment,
                                        native_arguments, kind="codex")
-            entry.update(pid=199100, proc_start="fixture-start")
+            entry.update(pid=pid, proc_start=process.started)
             return entry
 
         def activity(_pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
             return herdr.PaneRunning(("codex",)) if running else herdr.PaneAtShell()
 
         def reach(_session: str, _kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
-            return herdr.LiveConversation("codex", (199100,)) if running else herdr.StoppedConversation()
+            return herdr.LiveConversation("codex", (pid,)) if running else herdr.StoppedConversation()
+
+        def foreground_process(target: str, claimed_terminal: str) -> herdr.AgentProcessIdentity:
+            self.assertEqual((target, claimed_terminal), (pane, terminal))
+            self.assertTrue(running)
+            return herdr.AgentProcessIdentity(pid, len(attempts))
 
         def arguments(_pid: int) -> list[str]:
             return native_arguments
@@ -651,11 +658,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
               patch.object(herdr, "start_server"),
               patch.object(herdr, "launch_prepared_agent", side_effect=start),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
-              patch.object(herdr.Herdr, "command_terminal", return_value="term-director"),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "term-director"}),
+              patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
+              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": terminal}),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
               patch.object(herdr, "read_conversation", side_effect=reach),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
+              patch.object(herdr, "local_process_generation_matches", return_value=True),
+              patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
               patch.object(herdr, "native_process", return_value=process),
               patch.object(pane_record, "process_arguments", side_effect=arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):

@@ -889,10 +889,23 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
             return
         if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
             return
+        if allow_cleanup and _waiter_left_an_empty_slice(record, run_slice):
+            # A restart killed the waiter before its finish step. Run the controller cleanup of that step.
+            process_stop.stop_gate_controllers(run_slice)
+            if process_stop.slice_has_ended(run_slice):
+                _confirm_slice_end(path, run_slice)
+            return
         cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
         if record.get("stop_pass_requested") or cleanup:
             grace, kill_grace = _scope_stop_graces()
             _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
+
+
+def _waiter_left_an_empty_slice(record: RunRecord, run_slice: process_stop.RunSliceIdentity) -> bool:
+    """A shell waiter that died with no stop and no cleanup request leaves only its gate controllers."""
+    return (record.get("shell_waiter") is True and not record.get("stop_pass_requested")
+            and not record.get("slice_cleanup_pending")
+            and process_stop.slice_processes_end_by(run_slice, time.monotonic()))
 
 
 def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float) -> bool:
@@ -1380,7 +1393,7 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
         if (run_slice := raw.get("command_slice")) and (
                 raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
                 or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
-                or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
+                or (not supervisor_alive and (raw.get("slice_cleanup_pending") or raw.get("shell_waiter") is True))):
             try:
                 _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
             except OSError as error:
