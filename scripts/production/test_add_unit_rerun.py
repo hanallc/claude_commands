@@ -28,7 +28,7 @@ from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_laun
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
-from scripts.message import codex_daemon, sessions
+from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
 from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
@@ -563,17 +563,17 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_codex_retry_checks_the_live_staff_session_when_the_claim_names_an_old_session(self) -> None:
         self.assert_codex_stop_then_retry(replacement=True)
 
-    def test_codex_retry_names_only_the_staff_stop_for_a_daemon_session(self) -> None:
+    def test_codex_retry_waits_for_the_daemon_to_release_a_thread_without_a_process(self) -> None:
         native = staff.native_id(fixture_runtime_id("daemon-only-unit"))
         member = staff.StaffRow(native, "test_unit", "fixture-daemon-unit", staff.StaffRoot(), current_session=native)
-        daemon = codex_daemon.CodexDaemon(self.root, self.root / "control.sock")
-        loaded = codex_daemon.DaemonSession(native, str(self.checkout), "idle")
-        with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", ())),
-              patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(daemon, [loaded])]) as reads,
-              self.assertRaisesRegex(add_unit.EnrolledCodexConversationRunning, f"Run agents stop {member.id}") as refusal):
+        with patch.object(herdr, "read_conversation", side_effect=(
+                herdr.LiveConversation("codex", ()), herdr.StoppedConversation())):
+            with self.assertRaisesRegex(add_unit.EnrolledCodexConversationRunning,
+                                        f"the Codex account daemon still holds conversation {native}") as refusal:
+                add_unit.require_stopped_codex_unit(member.name, member)
             add_unit.require_stopped_codex_unit(member.name, member)
-        self.assertNotIn("app-server daemon stop", str(refusal.exception))
-        reads.assert_not_called()
+        self.assertIn("Repeat Add Unit after the daemon releases it.", str(refusal.exception))
+        self.assertNotIn("agents stop", str(refusal.exception))
 
     def test_codex_retry_resumes_the_retained_session_after_agents_stop(self) -> None:
         self.assert_codex_stop_then_retry()

@@ -1852,9 +1852,11 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
         raise EnrolledCodexConversationRunning(f"{detail} More than one process hosts this conversation.")
     if enrolled.kind != "test_unit":
         raise EnrolledCodexConversationRunning(detail)
-    command = shlex.join(["agents", "stop", enrolled.id])
     if not observed.pids:
-        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to request a stop for the enrolled unit.")
+        raise EnrolledCodexConversationRunning(
+            f"{unit}: the Codex account daemon still holds conversation {identity}. "
+            "Repeat Add Unit after the daemon releases it.")
+    command = shlex.join(["agents", "stop", enrolled.id])
     raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
 
 
