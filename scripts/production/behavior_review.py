@@ -24,6 +24,7 @@ from scripts.lib.showrunner_state import state_root
 from scripts.production import behavior_check, behavior_request, staff, update_registration, worker
 from scripts.production.production_doc import Refusal
 from scripts.review_links import reply_proofs, review_events
+from scripts.production.development_roles import base_kind
 
 
 @dataclass(frozen=True)
@@ -531,12 +532,12 @@ def asking_staff(reference: str, identities: update_registration.QuestionStaff) 
     snapshot = identities.record
     session = staff.caller_identity()
     row = snapshot.by_current_session(session) if session else None
-    if row is not None and row.kind == "worker":
+    if row is not None and base_kind(row.kind) == "worker":
         row = snapshot.parent_of(row)
     if row is not None:
-        if row.kind in ("producer", "showrunner"):
+        if base_kind(row.kind) in ("producer", "showrunner"):
             return update_registration.question_scope(row, snapshot), ""
-        if row.kind == "unit" and (showrunner := snapshot.parent_of(row)) is not None:
+        if base_kind(row.kind) == "unit" and (showrunner := snapshot.parent_of(row)) is not None:
             return update_registration.question_scope(showrunner, snapshot), row.id
     raise behavior_check.BehaviorCheckError("Pass --production to name the owner of the Review question.")
 

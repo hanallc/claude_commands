@@ -43,6 +43,7 @@ The first line names the missing duty and gives the `agents duty move` command.
 | `backup-alerts` | `production_backup.conf` `failure_alert_recipient` |
 | `prompt-ledger-alerts` | `prompt_ledger.conf` `alert_to` |
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
+| `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
@@ -424,6 +425,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/bind_staff_test_support.py` | write | operation; LiveDoc and PresentWorktree; fixture_member calls ensure |
 | `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
+| `scripts/production/change_record_alert.py` | read | snapshot gives the name of the duty holder for the Studio line. |
 | `scripts/production/change_review.py` | read | snapshot |
 | `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List keeper |
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |

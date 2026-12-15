@@ -81,7 +81,7 @@ class MacCollectTests(MacCollectorFixture):
         members: list[staff.StaffRow] = []
         for session in (native, replacement):
             member = staff.StaffId(str(uuid4()))
-            members.append(staff.StaffRow(member, "producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
+            members.append(staff.StaffRow(member, "test_producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
                                           current_session=staff.StaffId(session),
                                           ownership=staff.RecordedOwnership(1, "codex", "mac")))
         authority = self.root / "private-staff.json"
@@ -154,7 +154,7 @@ class MacCollectTests(MacCollectorFixture):
         _ = self.write_codex_session(local_rollout, native)
         start = datetime.fromisoformat("2026-10-10T21:34:58+00:00")
         receipt = staff.OwnerReceipt(identity, native, "codex", "mac", start)
-        row = staff.StaffRow(identity, "producer", f"i1716-{identity[:8]}-4-producer", staff.StaffRoot(),
+        row = staff.StaffRow(identity, "test_producer", f"i1716-{identity[:8]}-4-producer", staff.StaffRoot(),
                              current_session=native, owner_receipts=(receipt,),
                              ownership=staff.RecordedOwnership(1, "codex", "mac"))
         authority = self.root / "private-staff.json"

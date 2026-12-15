@@ -8423,6 +8423,19 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertEqual(self.status.slots(self.fixture.page, 'C1').validation,
                          change_page.ValidationRequested('a1b2', 'Check the queued step.'))
 
+    def test_change_action_heading_uses_the_test_showrunner_kind(self) -> None:
+        snapshot = review_page.build_snapshot(self.root)
+        item = snapshot.records["page-owner/C1"]
+        source = item.source
+        assert isinstance(source, review_items.ChangeSource)
+        recipient, = source.assignment.owner.showrunner_recipients
+        members = replace(snapshot.members, rows=tuple(replace(row, kind="test_showrunner") if row.id == recipient else row
+                                                       for row in snapshot.members.rows))
+        names = staff_names.StaffNames(members)
+        markup = review_page.form(item, snapshot.browser, snapshot.words_rows, "test", names=names)
+        self.assertIn("Sends to test_showrunner", markup)
+        self.assertNotIn(">showrunner</span>", markup)
+
     def test_change_feedback_returns_after_a_showrunner_note(self) -> None:
         key = 'page-owner/C1'
         delivery, _ = review_page.submit(self.root, self.body(key, 'feedback', 'Adjust the spacing.\n'), self.status)

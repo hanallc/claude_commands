@@ -19,6 +19,7 @@ from queue import SimpleQueue
 from threading import Lock, Thread
 from typing import NotRequired, TypedDict, cast
 
+from scripts.production.development_roles import base_kind
 from scripts.production import staff
 from scripts.agents import pane_record
 from scripts.agents.launch_names import LaunchNames
@@ -56,7 +57,7 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
             record = staff.snapshot()
             row = record.by_current_session(identity)
             if row is not None:
-                if row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused):
+                if base_kind(row.kind) in ("unit", "showrunner") and isinstance(row.paused, staff.Paused):
                     pause = row.paused
                 else:
                     workers = worker_mode()

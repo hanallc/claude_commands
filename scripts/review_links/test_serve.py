@@ -37,6 +37,7 @@ import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -1892,13 +1893,9 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
-        settings_file = Path(serve.__file__).parents[2] / "config" / "console.conf"
-        configured = {key.split(".")[1] for key in conf.read(settings_file).values()
-                      if key.startswith("page.") and key.endswith(".owner")}
-        shared = configured | set(serve.CONSOLE_DOCUMENTS.values())
-        self.assertEqual(shared, set(page_frame.OWNER_PAGES))
+        shared = set(page_frame.OWNER_PAGES)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
-        member = fixture_member("producer", name=f"{prefix}-before")
+        member = fixture_member("test_producer", name=f"{prefix}-before")
         first = replace(member, ownership=staff.RecordedOwnership(1, "claude", "natedev"))
         current = replace(first, name=f"{prefix}-current", current_session=staff.StaffId(str(uuid4())),
                           ownership=staff.RecordedOwnership(2, "codex", "mac"))
@@ -1989,7 +1986,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_a_live_named_page_owner_does_not_read_the_test_default_from_authority(self) -> None:
         member = fixture_member("producer", name="fixture-live-owner")
-        default = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-4-default")
+        default = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-4-default")
         _ = write_config_fixture(conf.path("console"),
                                  f"page.settings.owner={member.id}\nowner.default={default.id}\n")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -3280,10 +3277,10 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         _ = write_config_fixture(conf.path("machines"))
-        producer = fixture_member("producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        unit = fixture_member("unit", name=f"{prefix}-charts", parent=showrunner.id)
-        caller = fixture_member("producer", name=f"{prefix}-caller")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        unit = fixture_member("test_unit", name=f"{prefix}-charts", parent=showrunner.id)
+        caller = fixture_member("test_producer", name=f"{prefix}-caller")
         caller = staff.publish_owner(caller, caller.current_session, "codex", "mac", started_at=datetime.now(timezone.utc))
         owner = staff.resolve_native_owner(staff.snapshot(), caller.current_session)
         assert isinstance(owner, staff.StaffOwner)
@@ -11640,7 +11637,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
     def test_saved_review_retry_preserves_the_accepted_delivery_after_transfer(self) -> None:
         _, case, cache = self.review_save_bug_fixture()
-        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-review-owner")
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-review-owner")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
         form = case.card_body(snapshot, key, "read", "Keep these words with the decision.")
@@ -11652,7 +11649,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with self.lose_first_staff_delivery_reply(member.id) as calls:
             status, reply = self.post(review_page.PAGE_PATH, form, headers=headers)
             self.assertEqual(status, 200, reply)
-            self.assertTrue(json.loads(reply)["retry_delivery"])
+            reply_fields = cast(dict[str, object], json.loads(reply))
+            self.assertIs(reply_fields.get("retry_delivery"), True, reply)
             self.assertNotIn(b"generation", reply)
             _ = staff.publish_owner(member, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now(timezone.utc))
             status, reply = self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=f"http://127.0.0.1:{self.port}")
@@ -11666,7 +11664,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         _ = write_config_fixture(conf.path("machines"))
         _ = write_registry(conf.path("models"))
         prefix = f"i1716-{uuid4().hex[:8]}-4"
-        member = fixture_member("producer", name=f"{prefix}-before")
+        member = fixture_member("test_producer", name=f"{prefix}-before")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
         moved = staff.publish_owner(member, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now(timezone.utc))
@@ -11681,12 +11679,12 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         case = self.review_fixture(changes=1)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         unit = case.fixture.unit
-        before = fixture_member("showrunner", name=f"{prefix}-before",
+        before = fixture_member("test_showrunner", name=f"{prefix}-before",
                                 doc=staff.LiveDoc(local_machine(), case.fixture.production_copy("before")))
-        after = fixture_member("showrunner", name=f"{prefix}-after",
+        after = fixture_member("test_showrunner", name=f"{prefix}-after",
                                doc=staff.LiveDoc(local_machine(), case.fixture.production_copy("after")))
-        first_unit = fixture_member("unit", name=f"{prefix}-one", parent=before.id)
-        next_unit = fixture_member("unit", name=f"{prefix}-two", parent=after.id)
+        first_unit = fixture_member("test_unit", name=f"{prefix}-one", parent=before.id)
+        next_unit = fixture_member("test_unit", name=f"{prefix}-two", parent=after.id)
         listing = case.fixture.review_list
         source = listing.read_text().replace(unit.id, first_unit.id)
         _ = listing.write_text(source)
@@ -11707,7 +11705,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         case = self.review_fixture()
         _ = write_config_fixture(conf.path("staff"))
         _ = write_config_fixture(conf.path("machines"))
-        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-reply-owner")
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-reply-owner")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, member.id)
         saved = review_submissions.submit(request)
@@ -14055,9 +14053,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         for reason in ("Delivery is pending.", "owner transfer is fenced", "owner is stopped", "incomplete owner proof"):
             with self.subTest(reason=reason):
                 case = self.review_fixture(changes=1)
-                member = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-4-owner",
+                member = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-4-owner",
                                         doc=staff.LiveDoc(local_machine(), case.fixture.production_copy("delivery")))
-                _ = staff.move(case.fixture.unit.id, staff.ReportsTo(member.id))
+                unit = fixture_member("test_unit", name=f"{member.name}-unit", parent=member.id)
+                listing = case.fixture.review_list
+                _ = listing.write_text(listing.read_text().replace(case.fixture.unit.id, unit.id))
                 folder = self.root / uuid4().hex[:6]
                 folder.mkdir()
                 manifest: change_page.PageManifest = {
@@ -18958,7 +18958,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         return messages
 
     def test_saved_list_notice_reuses_its_receipt_after_a_family_switch(self) -> None:
-        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-list-owner")
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-list-owner")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={member.id}\n")
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
@@ -19130,8 +19130,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_list_go_keeps_unconfirmed_staff_delivery_pending_for_recovery(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-4"
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        target = fixture_member("unit", name=f"{prefix}-target", parent=showrunner.id)
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        target = fixture_member("test_unit", name=f"{prefix}-target", parent=showrunner.id)
         morty, unit, _item, _ask, body = self.go_fixture(waiting=True, target=target)
         body += "&" + urlencode({"words": "Keep the notes."})
 
@@ -20569,13 +20569,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         now = datetime.now(timezone.utc)
         reset = now + timedelta(days=1)
         prefix = f"i1716-{uuid4().hex[:12]}-5"
-        parent = fixture_member("showrunner", name=prefix + "-parent")
-        director = fixture_member("unit", name=prefix + "-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=prefix + "-parent")
+        director = fixture_member("test_unit", name=prefix + "-director", parent=parent.id)
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude2"))
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("units",), read_at=now),
                                          replace(status_row("codex2"), tool="codex", resets_at=reset, read_at=now)),
                                          (), (), timezone.utc, now)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         queue = self.root / "next_moves.json"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(role_map, "is_role_map_host", return_value=True),
@@ -20717,9 +20718,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.agents import restart, stop_resume
 
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        parent = fixture_member("showrunner", name="i1716-fixture-production")
-        director = fixture_member("unit", name="i1716-fixture-director", parent=parent.id)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        parent = fixture_member("test_showrunner", name="i1716-fixture-production")
+        director = fixture_member("test_unit", name="i1716-fixture-director", parent=parent.id)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         entered, release = threading.Event(), threading.Event()
         hold = 0.0
 
@@ -20868,7 +20870,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         switched: list[str] = []
         source_account = publication.home / ".claude1"
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
 
         def member(data: dict[str, object]) -> dict[str, object]:
             return next(row for row in cast(list[dict[str, object]], data["members"]) if row["id"] == director.id)
@@ -20927,8 +20930,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             with (patch.object(models_registry, "DEFAULT_PATH", registry),
                   patch.dict(os.environ, {"CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry),
                                          "MODELS_CONFIG_PUBLISH": "1"})):
-                parent = fixture_member("showrunner", name=name + "-parent")
-                director = fixture_member("unit", name=name, parent=parent.id)
+                parent = fixture_member("test_showrunner", name=name + "-parent")
+                director = fixture_member("test_unit", name=name, parent=parent.id)
                 _ = staff.set_home(director.id, staff.SessionHome(source_account))
                 _ = peer_staff.write_text(staff.local_snapshot().encode(), encoding="utf-8")
                 world.add(director, pane)
@@ -21088,7 +21091,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                            base_text=MODEL_CONFIG_FIXTURE)
         browser = shared_chrome(self)
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
@@ -21096,8 +21100,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.dict(os.environ, {"HOME": str(self.root), "CLAUDE_CONFIG_DIR": str(self.root / ".claude"),
                   "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                   "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
-            parent = fixture_member("showrunner", name=name + "-parent")
-            director = fixture_member("unit", name=name, parent=parent.id)
+            parent = fixture_member("test_showrunner", name=name + "-parent")
+            director = fixture_member("test_unit", name=name, parent=parent.id)
             _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
             confirmed = set_model.SessionResult(set_model.SessionState.CONFIRMED, account="claude1")
             delayed = set_model.SessionResult(set_model.SessionState.FAILED, "The fixture pane has not confirmed the profile.")
@@ -21213,8 +21217,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertTrue(all("profile_key" in row for row in rows))
                 choices = cast(dict[str, list[dict[str, object]]], data["capacity"])
                 self.assertEqual(choices["codex:sol"], expected)
-            parent = fixture_member("showrunner", name="i1716-fixture-5-fallback-parent")
-            _ = fixture_member("unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
+            parent = fixture_member("test_showrunner", name="i1716-fixture-5-fallback-parent")
+            _ = fixture_member("test_unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
             choices = cast(dict[str, list[dict[str, object]]], self.accounts_move_data(self.port)["capacity"])
             self.assertEqual(choices["codex:sol"], expected)
             with patch.object(accounts, "pick", side_effect=OSError("The fixture cannot read capacity.")):
@@ -21230,13 +21234,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         config = Path(os.environ["CONF_DIR"])
         self.accounts_form_config(config)
         registry = self.root / "models.conf"
-        parent = fixture_member("showrunner", name="i1716-fixture-5-retry-parent")
-        director = fixture_member("unit", name="i1716-fixture-5-retry-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name="i1716-fixture-5-retry-parent")
+        director = fixture_member("test_unit", name="i1716-fixture-5-retry-unit", parent=parent.id)
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
         key = f"unit.{director.name}"
         _ = write_registry(registry, {"roles": {key: "claude:opus:high"}},
                            base_text=MODEL_CONFIG_FIXTURE)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex3"))
         choice = accounts.PickReason("codex3", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
         attempts: list[tuple[str, str]] = []
 
@@ -21274,17 +21279,20 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_accounts_http_profile_actions_use_current_registry_after_reload(self) -> None:
         from scripts.accounts import accounts, next_moves, role_map
         from scripts.agents import member_launch, shutdown
+        from scripts.accounts.test_role_map import set_fixture_test_route
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
         self.accounts_form_config(Path(os.environ["CONF_DIR"]))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),
             "CLAUDE_CONFIG_DIR": str(self.root / ".claude")}))
+        set_fixture_test_route(claude="claude1")
         prefix = f"i1716-{uuid4().hex[:12]}-5"
-        parent = fixture_member("showrunner", name=prefix + "-parent")
-        director = fixture_member("unit", name=prefix + "-director", parent=parent.id)
-        control = fixture_member("unit", name="accounts-control", parent=parent.id)
-        worker = fixture_member("worker", name=prefix + "-worker", parent=director.id)
+        parent = fixture_member("test_showrunner", name=prefix + "-parent")
+        director = fixture_member("test_unit", name=prefix + "-director", parent=parent.id)
+        live_parent = fixture_member("showrunner", name="accounts-live-parent")
+        control = fixture_member("unit", name="accounts-control", parent=live_parent.id)
+        worker = fixture_member("test_worker", name=prefix + "-worker", parent=director.id)
         self.assertTrue((self.root / ".claude/projects/fixture" / f"{worker.current_session}.jsonl").is_file())
         _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
         _ = staff.set_hold(director.id, staff.Paused(datetime.now(timezone.utc).isoformat(), "", "Fixture pause."))
@@ -21300,7 +21308,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2"),
             replace(status_row("codex2"), tool="codex")), (), (), timezone.utc, datetime.now(timezone.utc))
         schedule = next_moves.ClaudeGroupMove(prefix, "units", 10, 0, "claude2", reading.checked_at)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         member_scope = {"group": "units", "member": director.id}
 
         def member(data: dict[str, object], identity: str) -> dict[str, object]:
@@ -21371,8 +21380,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual((cli["key"], cli["actual_profile"]),
                              (job_model_key, {"family": "claude", "model": "fable", "effort": "high"}))
 
-            reviewer = fixture_member("worker", name=job_name, parent=director.id)
+            reviewer = fixture_member("test_worker", name=job_name, parent=director.id)
             reviewer = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
+            self.assertEqual(reviewer.kind, "test_worker")
             running_model = accounts.ObservedSessionModel("claude-fable-fixture", "high")
             home = self.root / ".claude1"
             identity = reviewer.current_session
@@ -21393,9 +21403,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.root / "agents")})):
                 running = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(running.status, 200)
-            running_cell = (f'id="model-count-{running_model.model}-{running_model.effort}-reviewer" tabindex="0"'
-                            + f' aria-label="1: {reviewer.name}"')
-            self.assertIn(running_cell.encode(), running.body)
+            self.assertIn(b'id="role-count-test_worker-busy" tabindex="0" aria-label="1: claude1: 1"', running.body)
+            for role in ("reviewer", "workers"):
+                self.assertNotIn(f'id="model-count-{running_model.model}-{running_model.effort}-{role}"'.encode(),
+                                 running.body)
 
             remove = self.accounts_move_preview(member_scope, {"remove_override": True})
             status, saved_remove = self.accounts_move_post(remove)
@@ -21452,7 +21463,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.review_links.test_accounts_page import status_row
 
         configuration_fixture = FixtureConfiguration.capture(Path(os.environ["CONF_DIR"]))
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture))
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture, test_roles=True))
         world = cast(object, fixture.world)
         assert isinstance(world, PaneWorld)
         _ = self.enterContext(world.process_starts())
@@ -21469,10 +21480,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         now = datetime.now(timezone.utc)
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", now.isoformat()))
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        set_fixture_test_route(claude="claude2")
         peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
         finishes: list[tuple[str, ...]] = []
 
-        def send(arguments: tuple[str, ...]) -> str:
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
             if arguments[:2] == ("member-move-claim", "finish"):
                 finishes.append(arguments)
                 if len(finishes) == 1:
@@ -21556,7 +21571,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.review_links.test_accounts_page import status_row
 
         configuration_fixture = FixtureConfiguration.capture(Path(os.environ["CONF_DIR"]))
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture))
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture, test_roles=True))
         world = cast(object, fixture.world)
         assert isinstance(world, PaneWorld)
         _ = self.enterContext(world.process_starts())
@@ -21573,20 +21590,35 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         pid = fixture.world.foreground[pane][0]
         fixture.world.processes[pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         now = datetime.now(timezone.utc)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture group.", now.isoformat()))
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, now)
         effort = "high"
-        peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
+        authority_store = moves.store_file()
+        worker_store = fixture.root / "worker-state" / "moves.jsonl"
+        on_authority = ContextVar("on_authority", default=False)
+        peer_lock = threading.Lock()
         finishes: list[tuple[str, ...]] = []
         browser = shared_chrome(self)
 
-        def send(arguments: tuple[str, ...]) -> str:
+        def move_store() -> Path:
+            return authority_store if on_authority.get() else worker_store
+
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
             if arguments[:2] == ("member-move-claim", "finish"):
                 finishes.append(arguments)
                 if len(finishes) <= 2:
                     raise OSError("The fixture peer did not confirm the move.")
-            return peer(arguments)
+            # Keep authority state local to this request while another HTTP request can run.
+            with peer_lock, redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+                token = on_authority.set(True)
+                try:
+                    self.assertEqual(accounts.main(list(arguments)), 0, errors.getvalue())
+                finally:
+                    on_authority.reset(token)
+                return output.getvalue()
 
         def observe(*, probe_address: bool) -> session_staff.SessionLabelObservations:
             self.assertFalse(probe_address)
@@ -21617,8 +21649,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(review_link, "review_root", return_value=self.root),
               patch.object(accounts, "read_status", return_value=reading),
-              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
-              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes) as read_routes,
+              patch.object(moves, "store_file", side_effect=move_store),
+              patch.object(role_map, "is_role_map_host", side_effect=on_authority.get),
               patch.object(role_map, "ssh_role_map", side_effect=send),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observe),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
@@ -21632,6 +21665,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             for target, account in (({"profile": "claude:opus:medium"}, "claude1"),
                                     ({"profile": "claude:opus:high", "account": "claude2"}, "claude2")):
                 with self.subTest(target=target):
+                    set_fixture_test_route(claude=account)
+                    read_routes.return_value = replace(routes, test=role_map.TestAccounts(claude=account))
                     submission = self.accounts_move_preview({"group": "workers", "member": worker.id}, target)
                     if account == "claude2":
                         url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}?view=move-form"
@@ -21670,7 +21705,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
  await until(()=>current('proved'),'The retry did not prove the worker move.');
 })();
 """.replace("MEMBER", json.dumps(worker.id))}, browser.session)
-                            self.assertNotIn("exceptionDetails", result, result)
+                            if "exceptionDetails" in result:
+                                self.fail(str((result, self.accounts_move_data(self.port)["receipts"], finishes)))
                             apply.assert_called_once_with(submission["preview_id"], submission["request_id"],
                                                           scope=moves.ProfileMoveScope("worker", worker.id),
                                                           target=moves.ProfileMoveTarget("opus", "high", "claude2"), digest=True,

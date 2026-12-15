@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
+from scripts.production.development_roles import base_kind
 from scripts.hooks.direct_run import active_run
 from scripts.production import staff
 
@@ -58,7 +59,7 @@ def main() -> None:
         if source != "compact" or (session_dir := active_run(session_id)) is None:
             return
         row = staff.local_by_current_session(session_id)
-        if row is not None and row.kind == "unit":
+        if row is not None and base_kind(row.kind) == "unit":
             emit_context(compact_unit_context(row, session_dir))
         return
     row = staff.local_by_current_session(session_id)
@@ -73,7 +74,7 @@ def main() -> None:
         from scripts.hooks.conversation_pause import DIRECTOR_HOLD_CONTEXT
 
         emit_context(DIRECTOR_HOLD_CONTEXT)
-    elif row.kind == "unit":
+    elif base_kind(row.kind) == "unit":
         emit_context(unit_context(row, source))
     else:
         emit_context(role_context(row, source))
@@ -114,12 +115,12 @@ def unit_context(row: staff.StaffRow, source: str) -> str:
 
 
 def role_context(row: staff.StaffRow, source: str) -> str:
-    if row.kind == "producer":
+    if base_kind(row.kind) == "producer":
         return ("Read ~/.claude/commands/producer/produce.md in full. "
                 f"Use the producer instructions for {row.name}.")
-    if row.kind == "showrunner" and source in ("startup", "clear"):
+    if base_kind(row.kind) == "showrunner" and source in ("startup", "clear"):
         return "Read ~/.claude/commands/showrunner/produce.md in full."
-    if row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole):
+    if base_kind(row.kind) == "worker" and isinstance(row.role, staff.KnownWorkerRole):
         if row.role.value == "astra-designer":
             return design_context("designer")
         if row.role.value == "astra-reviewer":

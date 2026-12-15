@@ -361,6 +361,8 @@ TEST_CONFIG_DEFAULTS = {
         "lists_directory=~/rust/hanadocs/change-review\n"
         "# whole: 1..\n"
         "git_step_timeout_seconds=300\n"
+        "change_record_count_since=\n"
+        "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
         "execution_transport=hana-gpu\n"

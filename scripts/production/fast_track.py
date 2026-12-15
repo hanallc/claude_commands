@@ -789,7 +789,7 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import change_review, checkpoint_gate, merge_records, production_doc
+    from scripts.production import change_record_alert, change_review, checkpoint_gate, merge_records, production_doc
     from scripts.production import promotion as publication
 
     message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
@@ -856,6 +856,8 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                     _ = reconcile(runner, repo, unit, finish=True, paths=tuple(paths), published_commit=commit, settings_read=settings_read)
                 except (Refused, OSError, ValueError, KeyError) as error:
                     raise PublishedFailure(str(error)) from error
+                # List 2607 plan A: the count runs at the end of each push to main, and alerts the duty holder once.
+                change_record_alert.check(repo)
                 return commit
     _ = reconcile(runner, repo, unit, settings_read=settings_read)
     raise Refused("max_push_attempts exceeded; use the normal path")
