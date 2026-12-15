@@ -45,7 +45,7 @@ from scripts.production.staff_sources import ensure_staff_showrunner as ensure_s
 
 from scripts.production import showrunners
 from scripts.production import showrunner_tree
-from scripts.production.production_doc import DefaultShowrunnerLog, LegacyProduction, ProductionDocument, Refusal, read_new_production, read_production
+from scripts.production.production_doc import DefaultShowrunnerLog, LegacyProduction, Production, ProductionDocument, Refusal, read_new_production, read_production
 from scripts.herdr import herdr, pane_launch
 
 if TYPE_CHECKING:
@@ -301,7 +301,10 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
                 "terminal": terminal,
             }) + "\n")
 
-        owner = staff.initial_snapshot().by_doc(local_machine(), child.doc)
+        owner = child.owner if isinstance(child, Production) else retained_owner
+        if owner is None:
+            record = staff.initial_snapshot()
+            owner = record.by_doc(local_machine(), child.doc) or _recorded_showrunner(child.name, record)
         test_role = (development_roles.is_test_kind(owner.kind) if owner is not None
                      else development_roles.is_test_role(child.name))
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
@@ -353,8 +356,16 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             else herdr.PromptNotSubmitted("launcher supplied no submit proof"))
 
 
+def _recorded_showrunner(name: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    try:
+        return staff.showrunner_owner(name, record)
+    except ValueError:
+        return None
+
+
 def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.StaffSnapshot,
                        configuration: models_registry.LaunchModelConfiguration) -> models_registry.ResolvedProfile | None:
+    owner = owner if owner is not None else _recorded_showrunner(name, record)
     profile_name = owner.name if owner is not None else name
     approved = registry_rows.approved_role_form(configuration.text)
     if approved:
@@ -437,7 +448,8 @@ def _main(argv: list[str]) -> int:
             require_new_document(child)
         where = (cwd if cwd is not None and isinstance(child.enrolled_main, LegacyProduction)
                  else session_staff.production_session_directory(child.doc))
-        owner = record.by_doc(local_machine(), child.doc)
+        owner = (child.owner if isinstance(child, Production)
+                 else record.by_doc(local_machine(), child.doc) or _recorded_showrunner(child.name, record))
         test_role = (development_roles.is_test_kind(owner.kind) if owner is not None
                      else development_roles.is_test_role(child.name))
         profile = showrunner_profile(child.name, owner, record, configuration)

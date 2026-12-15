@@ -101,7 +101,7 @@ from scripts.production.production_doc import (
     live_paths_lock_file, optional_field, read_new_production, read_production, remember_document_rename,
 )
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
@@ -982,8 +982,16 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
     if options.command == set_model.COMMAND:
-        extended_account = bool(options.account) and (not options.model or not options.dry_run) and (
-            options.dry_run or bool(options.preview_id and options.request_id)) and set_model.is_test_member_name(options.member)
+        extended_account = False
+        if options.account and options.member and (not options.model or not options.dry_run):
+            try:
+                if options.dry_run:
+                    extended_account = set_model.is_test_member_name(options.member)
+                elif options.preview_id and options.request_id:
+                    extended_account = (moves.profile_submission_for_request(options.request_id) is not None
+                                        or set_model.is_test_member_name(options.member))
+            except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
+                model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
         if options.account is not None and not (options.dry_run or extended_account):
@@ -3504,9 +3512,11 @@ def release_saved_retirement_groups(identity: staff.StaffId, record: staff.Staff
         if base_kind(row.kind) == "showrunner":
             saved = read_showrunner_retirement(row)
             host = showrunner_retirement_machine(row)
+            receipt = record.retirement_cleanup.get(identity)
             if (not isinstance(saved, (PendingShowrunnerCleanup, CompletedShowrunnerCleanup))
                     or not unit_machine_is_local(host)
-                    or record.retirement_cleanup.get(identity) != staff.ShowrunnerRetirementReceipt(saved.members.token, host)):
+                    or not isinstance(receipt, staff.ShowrunnerRetirementReceipt)
+                    or not receipt.matches(saved.members.token, host)):
                 raise ValueError("the staff record does not confirm showrunner retirement")
         else:
             token = cleanup_journal(row).get("cleanup_token")
@@ -4124,9 +4134,10 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     row = members.owner
     authority = staff.authority_snapshot()
     receipt = authority.retirement_cleanup.get(row.id)
-    expected = staff.ShowrunnerRetirementReceipt(members.token, showrunner_retirement_machine(row))
+    confirmed = isinstance(receipt, staff.ShowrunnerRetirementReceipt) and receipt.matches(
+        members.token, showrunner_retirement_machine(row))
     if authority.by_id(row.id) is not None or (
-            receipt != expected and not (isinstance(saved, CompletedShowrunnerCleanup) and receipt is None)):
+            not confirmed and not (isinstance(saved, CompletedShowrunnerCleanup) and receipt is None)):
         raise ValueError("the staff record does not confirm showrunner retirement")
     groups_delivered = receipt is None or release_retirement_groups(row)
     if isinstance(saved, PendingShowrunnerCleanup):
@@ -4816,7 +4827,7 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
             filename = f"{name}-log{source.suffix}"
         target = source.with_name(filename)
         binding = staff.ShowrunnerLog(target.relative_to(folder))
-        move_profile = row.name != name and _test_profile_rename(row, name, record)
+        move_profile = row.name != name and _test_profile_rename(row, record)
         if target == source:
             if move_profile:
                 locks.close()
@@ -4967,8 +4978,8 @@ def _finish_renamed_log(previous: staff.StaffRow, current: staff.StaffRow) -> No
                 print(f"anomaly: {source} and {target} contain separate log files", file=sys.stderr)
 
 
-def _test_profile_rename(row: staff.StaffRow, new: str, record: staff.StaffSnapshot) -> bool:
-    if base_kind(row.kind) not in ("producer", "showrunner", "unit") or not (is_test_kind(row.kind) and is_test_role(new)):
+def _test_profile_rename(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    if row.kind not in ("test_producer", "test_showrunner", "test_unit"):
         return False
     parent = record.parent_of(row)
     return ((parent is None or is_test_kind(parent.kind))
@@ -4988,8 +4999,9 @@ def _finish_test_review_rename(row: staff.StaffRow) -> bool:
         return False
     saved = unit_move.json_object(read_json(receipt))
     old, new = saved.get("old"), saved.get("new")
-    if not isinstance(old, str) or not is_test_role(old) or not isinstance(new, str) or not is_test_role(new):
-        raise RenameRefused(f"{receipt}: expected two test showrunner names")
+    if row.kind != "test_showrunner" or not isinstance(old, str) or not isinstance(new, str):
+        raise RenameRefused(f"{receipt}: expected a test showrunner and a valid new name")
+    staff.validate_name(row.kind, new)
     if row.name == old:
         return False
     if row.name != new:
@@ -5044,19 +5056,15 @@ def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
 def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Rename worker panes before the owner, then repair the other displays."""
     recovered = None
-    move_profile = False
-    if is_test_role(new):
-        record = staff.snapshot()
-        with staff.supplied_snapshot(record):
-            request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
-        row = request.member
-        move_profile = _test_profile_rename(row, request.name, record)
-        if move_profile and (old in (row.id, row.current_session) or all(is_test_role(part) for part in old.split("/"))):
-            recovered = _recover_named_profile_rename(row.id, request.name)
-            if recovered is not None:
-                request = rename_plan(recovered.id, new, to_doc=to_doc, to_branch=to_branch)
-    else:
+    record = staff.snapshot()
+    with staff.supplied_snapshot(record):
         request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
+    row = request.member
+    move_profile = _test_profile_rename(row, record)
+    if move_profile:
+        recovered = _recover_named_profile_rename(row.id, request.name)
+        if recovered is not None:
+            request = rename_plan(recovered.id, new, to_doc=to_doc, to_branch=to_branch)
     if base_kind(request.member.kind) == "unit":
         return rename_apply_unit(request)
     with staff.operation():
@@ -5370,7 +5378,7 @@ def _rename_command(options: CommandLine) -> int:
         raise ValueError("producer rename keeps the document folder and has no branch option")
 
     def repair_producer_displays(row: staff.StaffRow, previous: str) -> bool:
-        if previous != row.name and is_test_role(previous) and is_test_kind(row.kind):
+        if previous != row.name and is_test_kind(row.kind):
             _ = staff.recover_profile_rename(row.id, row.name)
         return rename_repair_displays(row)
 

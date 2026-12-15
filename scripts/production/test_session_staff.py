@@ -48,7 +48,7 @@ class StatusDiscoveryTests(StaffTestCase):
         self.assertEqual(sources.member(labels.UnitMember(showrunner.name, unit.name), test_members),
                          labels.MemberFound(test_unit))
 
-    def test_rename_to_a_live_name_removes_pending_deliveries(self) -> None:
+    def test_rename_to_an_unprefixed_name_preserves_pending_deliveries(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
         _ = staff.publish_owner(producer, producer.current_session, "codex", remote.local_machine(),
@@ -63,11 +63,11 @@ class StatusDiscoveryTests(StaffTestCase):
 
         renamed = staff.rename(producer.id, f"legacy-{prefix}")
 
-        self.assertEqual(renamed, replace(before, name=f"legacy-{prefix}", pending_deliveries={}))
+        self.assertEqual(renamed, replace(before, name=f"legacy-{prefix}"))
         record = staff.snapshot()
         self.assertEqual(record.by_id(producer.id), renamed)
         self.assertIsInstance(staff.resolve_owner(record, producer.id), staff.StaffOwner)
-        self.assertFalse(staff.start_delivery(reservation))
+        self.assertTrue(staff.start_delivery(reservation))
 
     def test_retry_expires_accepted_receipts_and_unproved_starts(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",

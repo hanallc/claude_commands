@@ -809,6 +809,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_roles_shows_the_test_route_without_changing_live_rows.__name__,
+            self.test_roles_shows_a_changed_test_route_before_sessions_move.__name__,
             self.test_codex_pair_keeps_its_test_worker_account.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
@@ -3135,6 +3136,30 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         for role in ("producers", "showrunners", "units", "workers"):
             with self.subTest(role=role):
                 self.assertEqual(role_row(routed, role), role_row(reading, role))
+
+    def test_roles_shows_a_changed_test_route_before_sessions_move(self) -> None:
+        claude = replace(status_row("claude3"), roles=("test_producer",),
+                         named_sessions_by_role={"test_producer": (accounts.NamedSession("claude-producer", "busy"),)})
+        codex = replace(status_row("codex1"), tool="codex", roles=("test_producer", "test_unit"),
+                        role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0), accounts.RoleSessionCounts(1, 0, 0, 0)))
+        reading = accounts.StatusReading((claude, codex), (), (), timezone.utc, AT)
+
+        def row(role: str, route: role_map.TestAccounts) -> str:
+            table = accounts_page.board(replace(reading, test_routes=route)).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        def account_cell(*labels: str) -> str:
+            spans = ", ".join(rf'<span class="default bold"[^>]*>{re.escape(label)}</span>' for label in labels)
+            return f'<td class="left">{spans}</td>'
+
+        self.assertRegex(row("test_producer", role_map.TestAccounts("claude3", "codex1")), account_cell("claude3", "codex1"))
+        changed = role_map.TestAccounts("claude4", "codex2")
+        producer = row("test_producer", changed)
+        self.assertRegex(producer, account_cell("claude4", "codex2"))
+        self.assertNotIn("no account", producer)
+        self.assertRegex(row("test_unit", changed), account_cell("codex2"))
+        self.assertIn('<td class="left"><span class="inactive">no account</span></td>',
+                      row("test_unit", role_map.TestAccounts(claude="claude4")))
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (

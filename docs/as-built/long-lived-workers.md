@@ -822,6 +822,8 @@ A deferred replay keeps a saved push failure.
 `finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
 The finisher uses `result_push_retry_seconds` between delayed attempts and retries outcome 81 at once.
 Outcomes 0, 78, and 80 end the attempt for that record. The finisher continues with other records.
+A delivered result can wait only on the next worker reply. If that worker has no open pane, `finish` returns 0 and keeps `completion_pending`.
+The next worker turn end or a reap then completes the pass. A stopped worker takes no turn, so a retry loop cannot end.
 The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 `finish` sends again only when the previous attempt sent nothing.

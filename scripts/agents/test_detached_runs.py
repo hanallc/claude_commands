@@ -8891,6 +8891,27 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertNotIn("push_retries", saved)
 
+    def test_waiter_ends_when_the_completion_waits_on_a_worker_with_no_open_pane(self) -> None:
+        for open_pane, expected in ((False, 0), (True, detached_runs.FINISH_RETRY)):
+            with self.subTest(open_pane=open_pane):
+                row = self.fixture.worker(family="codex")
+                pane = f"w1:p{int(open_pane)}"
+                if open_pane:
+                    self.fixture.world.add(row, pane, family="codex")
+                record = self.record(row, f"reply-wait-{open_pane}")
+                record.update(status="finished", exit_code=0, completion_pending=True, shell_waiter=True,
+                              delivery=f"sent: worker {row.name} at {pane}")
+                path = Path(record["log"]).with_suffix(".json")
+                write_text_atomic(path, json.dumps(record))
+
+                with (patch.object(turn_end, "run_finished",
+                                   return_value=detached_runs.CompletionReplay.RETRY) as finished,
+                      patch.object(time, "sleep") as delay):
+                    self.assertEqual(waiter_fixture.finish(path, 0), expected)
+                finished.assert_called_once()
+                delay.assert_not_called()
+                self.assertIs(worker_lifecycle.read_json_object(path)["completion_pending"], True)
+
     def test_supervisor_completes_a_stopped_run_with_no_delivery_outcome(self) -> None:
         record = self.record(self.fixture.parent, "stopped-without-outcome")
         record.update(stop_pass_requested=True, stop_reason="fixture stop")

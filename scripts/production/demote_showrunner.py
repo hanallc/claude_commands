@@ -119,7 +119,7 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
     add_unit.require_merge_branch(parent)
     match live_session(row.current_session, record):
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as marked):
-            native = promote_showrunner.proved_director(marked, row, parent.owner, name)
+            native = promote_showrunner.proved_director(marked, row, parent.owner)
         case unit_lookup.UnknownUnit(reason=reason):
             raise Refusal(f"{name}: {reason}")
         case unit_lookup.ProvedAbsentUnit() | unit_lookup.ProvedLiveUnit():
@@ -134,7 +134,7 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
         branch = add_unit.git(child, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         raise Refusal(f"plan {relative_plan} is committed only on {branch}; "
                       + f"commit it on {child.merge_branch} or keep it untracked")
-    retained = promote_showrunner.retained_director_run(row, parent.owner, name, native.session_id)
+    retained = promote_showrunner.retained_director_run(row, parent.owner, native.session_id)
     if isinstance(retained, staff.OpenRun):
         children = tuple(child.id for child in record.rows if child.reports_to(row.id) and base_kind(child.kind) in ("unit", "showrunner"))
         if not staff.test_director_group(record, row, parent.owner.id, children):
@@ -208,7 +208,7 @@ def launch(request: Demotion) -> int:
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
             flag = "--resume" if add_unit.pending_opening(request.parent, request.child.name, session) else "--attach"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex and row is not None:
-            native = promote_showrunner.proved_director(pane, row, request.parent.owner, request.child.name)
+            native = promote_showrunner.proved_director(pane, row, request.parent.owner)
             if not isinstance(native, promote_showrunner.BoundCodexDirector):
                 raise Refusal(f"{request.child.name}: cannot prove the retained Codex pane")
             flag = "--resume"
@@ -275,7 +275,7 @@ def restore(path: Path) -> int:
     paths = (previous.path,) if isinstance(previous, staff.PresentWorktree) else ()
     parent = record.by_id(source.parent.id)
     native = current.current_session if current is not None else source.current_session
-    retained = (promote_showrunner.retained_director_operation(current, parent, source.name, native)
+    retained = (promote_showrunner.retained_director_operation(current, parent, native)
                 if parent is not None else nullcontext())
     with build_folders.hold_checkout_publication(*paths), retained, staff.operation():
         if staff.initial_snapshot().by_id(source.id) != current:
@@ -368,8 +368,7 @@ def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
 def apply(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     current = record.by_id(request.child.owner.id)
     with (build_folders.hold_checkout_publication(request.worktree),
-          promote_showrunner.retained_director_operation(current, request.parent.owner,
-                                                         request.child.name, request.native.session_id)):
+          promote_showrunner.retained_director_operation(current, request.parent.owner, request.native.session_id)):
         return _apply_demotion(request, path, fields, record)
 
 

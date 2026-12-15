@@ -1464,8 +1464,6 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
-    test_accounts = {role_map.reserved_test_label(reading.test_routes, "claude"),
-                     role_map.reserved_test_label(reading.test_routes, "codex")}
     # With no worker capacity, show zero counts for the worker and document roles.
     no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
     counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
@@ -1501,9 +1499,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                 if selected_assignment else "unselected")
         next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
         if role in development_roles.TEST_KINDS:
-            routed = sorted(label for label, _ in assignments if label in test_accounts)
-            name = ", ".join(_spans([labels[label]]) for label in routed) if routed else '<span class="inactive">no account</span>'
-            account_value = ", ".join(routed).casefold() if routed else None
+            families = {facts[label].tool for label, _ in assignments}
+            routed = sorted(label for family in families if (label := role_map.reserved_test_label(reading.test_routes, family)))
+            name = (", ".join(_spans([accounts.account_label_span(label, colors)]) for label in routed)
+                    or '<span class="inactive">no account</span>')
+            account_value = ", ".join(routed).casefold() or None
         elif selected_assignment is None:
             name = '<span class="inactive">no account</span>'
             account_value = None

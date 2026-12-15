@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 
-from scripts.lib import build_folders, conf, conf_fixture
+from scripts.lib import build_folders, conf, conf_fixture, removal_approval
 from scripts.lib.git_test_support import fixture_git_environment
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -155,6 +155,21 @@ class RemovalSandbox:
             {"id": unit, "parent": showrunner, "kind": "unit", "name": "unit", "unit_type": "direct"},
         ]}))
         _ = self.outside.write_text("outside the removal fixture\n")
+        self.approve(*removal_approval.RemovalKind)
+
+    def approve(self, *kinds: removal_approval.RemovalKind) -> None:
+        """Write the sandbox approval record of each kind. In a user namespace the sweep trusts its own user."""
+        folder = self.host_path(self.home / removal_approval.SANDBOX_APPROVALS)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for kind in kinds:
+            _ = (folder / f"{kind.value}.json").write_text(json.dumps(
+                {"kind": kind.value, "words": "bubblewrap proof fixture", "first_run_sha256": "0" * 64}))
+
+    def withdraw(self, *kinds: removal_approval.RemovalKind) -> None:
+        """Remove the sandbox approval record of each kind."""
+        folder = self.host_path(self.home / removal_approval.SANDBOX_APPROVALS)
+        for kind in kinds:
+            (folder / f"{kind.value}.json").unlink(missing_ok=True)
 
     def configure_mac(self, config: Path) -> None:
         for name in ROOT_CONFIGS:

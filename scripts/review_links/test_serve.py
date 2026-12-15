@@ -20690,7 +20690,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 ("https://example.com", body, 403),
                 (origin, body + " " * 4096, 400),
                 (origin, '{"scope":{},"scope":{}}', 400),
-                (origin, json.dumps({**fields, "scope": {"profile_key": "reviewer.layout"}}), 400),
                 (origin, json.dumps({**fields, "scope": {"profile_key": "reviewer.i1716-fixture%09"}}), 400),
                 (origin, json.dumps({**fields, "request_id": "a" * 65}), 400),
                 (origin, json.dumps({**fields, "request_id": "fixture_id"}), 400),
@@ -20767,6 +20766,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.review_links.test_accounts_page import sort_reading
 
         name = f"i1716-{uuid4().hex[:12]}-5-review"
+        parent = fixture_member("test_showrunner", name="accounts-profile-form-parent")
+        _ = fixture_member("test_worker", name=name, parent=parent.id)
         key = f"reviewer.{name}"
         stored_key = "design_reviewer." + key.removeprefix("reviewer.")
         config = Path(os.environ["CONF_DIR"])
@@ -20963,7 +20964,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 saved_publication = cast(dict[str, object], json.loads(record.read_text()))
                 self.assertEqual(saved_publication["operation_id"], pending["operation_id"])
                 subject = publication.git("log", "-1", "--format=%s").stdout.strip()
-                self.assertEqual(subject, f"config(models): update role profile unit.{name}.model")
+                self.assertEqual(subject, f"config(models): update role profile {staff.test_unit_profile_key(director.id)}")
                 published_tip = publication.git("--git-dir", str(publication.remote), "rev-parse", "main").stdout
 
             self.server.shutdown()
@@ -21031,6 +21032,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.review_links.test_accounts_page import sort_reading
 
         key = f"reviewer.i1716-{uuid4().hex[:12]}-5-remove"
+        parent = fixture_member("test_showrunner", name="accounts-removal-parent")
+        _ = fixture_member("test_worker", name=key.removeprefix("reviewer."), parent=parent.id)
         stored_key = "design_reviewer." + key.removeprefix("reviewer.")
         config = Path(os.environ["CONF_DIR"])
         registry = config / "models.conf"
@@ -21237,8 +21240,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         parent = fixture_member("test_showrunner", name="i1716-fixture-5-retry-parent")
         director = fixture_member("test_unit", name="i1716-fixture-5-retry-unit", parent=parent.id)
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
-        key = f"unit.{director.name}"
-        _ = write_registry(registry, {"roles": {key: "claude:opus:high"}},
+        former_key = f"unit.{director.name}"
+        key = staff.test_unit_profile_key(director.id).removesuffix(".model")
+        _ = write_registry(registry, {"roles": {former_key: "claude:opus:high"}},
                            base_text=MODEL_CONFIG_FIXTURE)
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
                                   test=role_map.TestAccounts(claude="claude1", codex="codex3"))
@@ -21267,8 +21271,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                                  {"profile": "codex:sol:medium", "account": "codex3"})
             status, pending = self.accounts_move_post(request)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
-            profiles = models_registry.parse_registry(registry.read_text())["roles"][key]
-            self.assertEqual(profiles, "codex:sol:medium, claude:opus:high")
+            profiles = models_registry.parse_registry(registry.read_text())["roles"]
+            self.assertEqual(profiles[key], "codex:sol:medium, claude:opus:high")
+            self.assertEqual(profiles[former_key], "claude:opus:high")
             status, saved = self.accounts_move_post(request)
             self.assertEqual((status, saved["state"], saved["operation_id"]),
                              (200, "saved", pending["operation_id"]), saved)
@@ -21292,18 +21297,31 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         director = fixture_member("test_unit", name=prefix + "-director", parent=parent.id)
         live_parent = fixture_member("showrunner", name="accounts-live-parent")
         control = fixture_member("unit", name="accounts-control", parent=live_parent.id)
+        control = staff.rename(control.id, director.name)
         worker = fixture_member("test_worker", name=prefix + "-worker", parent=director.id)
         self.assertTrue((self.root / ".claude/projects/fixture" / f"{worker.current_session}.jsonl").is_file())
         _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
         _ = staff.set_hold(director.id, staff.Paused(datetime.now(timezone.utc).isoformat(), "", "Fixture pause."))
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
-        director_key, worker_key = f"unit.{director.name}", f"worker.{worker.id}"
-        job_name = prefix + "-idle"
+        director_key = staff.test_unit_profile_key(director.id).removesuffix(".model")
+        control_key = f"unit.{control.name}"
+        worker_key = f"worker.{worker.id}"
+        reviewer = fixture_member("test_worker", name=prefix + "-idle", parent=director.id)
+        reviewer = staff.rename(reviewer.id, "accounts-idle-reviewer")
+        reviewer = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
+        job_name = reviewer.name
+        live_name = "i1716-accounts-live-reviewer"
+        live_reviewer = fixture_member("worker", name="accounts-live-reviewer", parent=control.id)
+        _ = staff.rename(live_reviewer.id, live_name)
+        missing_name = "i1716-accounts-unlisted-reviewer"
         job_key = f"reviewer.{job_name}"
         job_model_key = f"design_reviewer.{job_name}"
         registry = self.root / "models.conf"
         _ = write_registry(registry, {"roles": {
             "worker": "codex:sol:high", worker_key: "codex:sol:medium", job_model_key: "claude:opus:medium",
+            control_key: "claude:sonnet:medium",
+            f"design_reviewer.{live_name}": "claude:opus:medium",
+            f"design_reviewer.{missing_name}": "claude:opus:medium",
         }}, base_text=MODEL_CONFIG_FIXTURE)
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2"),
             replace(status_row("codex2"), tool="codex")), (), (), timezone.utc, datetime.now(timezone.utc))
@@ -21328,6 +21346,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             next_moves.write_next_moves((schedule,))
             initial = self.accounts_move_data(self.port)
             self.assertEqual(member(initial, job_key)["profile"], "claude:opus:medium")
+            self.assertTrue(member(initial, job_key)["editable"])
+            for name in (live_name, missing_name):
+                key = f"reviewer.{name}"
+                self.assertFalse(member(initial, key)["editable"])
+                status, refused = self.accounts_move_post({"action": "preview", "request_id": uuid4().hex,
+                    "scope": {"profile_key": key}, "target": {"profile": "claude:fable:high"}})
+                self.assertEqual(status, 400, refused)
+                self.assertIn("must belong to a test role", str(refused["reason"]))
             self.assertEqual(member(initial, worker.id)["profile"], "codex:sol:medium")
             self.assertNotIn(control.id, {row["id"] for row in cast(list[dict[str, object]], initial["members"])})
 
@@ -21360,6 +21386,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     self.assertEqual((receipt["member_id"], receipt["desired_profile"]), (director.id, target["profile"]))
                     self.assertEqual(receipt["actual_account"], "claude1")
                     self.assertEqual(roles()[director_key], target["profile"])
+                    owner = models_registry.resolve_profile_owner("unit", control.id, staff.local_snapshot())
+                    live_profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+                    self.assertEqual((live_profile.key, live_profile.triple.value()),
+                                     (f"{control_key}.model", "claude:sonnet:medium"))
 
             next_job = self.accounts_move_preview({"profile_key": job_key}, {"profile": "claude:fable:high"})
             status, saved_job = self.accounts_move_post(next_job)
@@ -21380,8 +21410,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual((cli["key"], cli["actual_profile"]),
                              (job_model_key, {"family": "claude", "model": "fable", "effort": "high"}))
 
-            reviewer = fixture_member("test_worker", name=job_name, parent=director.id)
-            reviewer = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
             self.assertEqual(reviewer.kind, "test_worker")
             running_model = accounts.ObservedSessionModel("claude-fable-fixture", "high")
             home = self.root / ".claude1"

@@ -1104,8 +1104,8 @@ The count tooltip lists counts by account when any observed sessions run outside
 The tooltip also lists accounts outside the selected account when their counts are unknown.
 If the role has no selected account, the tooltip lists the count for each observed account.
 If a role has no selected account, the account cell shows muted `no account` text.
-A test role row shows each test route account that runs a session of that role.
-If no test route account runs one, the cell shows muted `no account` text.
+A test role row shows the saved test route account for each family with sessions of that role.
+If none of those families has a saved route, the cell shows muted `no account` text.
 The next column shows the next move of the selected account as text.
 Only the Accounts table has the control that changes the next move.
 The total row stays last, including when the account list is empty.
@@ -1279,7 +1279,7 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
-An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+An active producer records a dated start from a native hook only when its staff kind is `test_producer`.
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 

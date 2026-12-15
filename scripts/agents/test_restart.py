@@ -1073,31 +1073,26 @@ class MixedRestartTests(ShutdownTestCase):
         pane = "w1:p5"
         late_reads: list[tuple[herdr.PaneIdentity, dict[str, object]]] = []
         signal_process = stop_resume._signal_process  # pyright: ignore[reportPrivateUsage]
-        restore_server = herdr.restore_server
 
         def stop(pid: int, number: int) -> None:
-            if pid == 991105 and number == signal.SIGTERM:
-                client = herdr.Herdr(herdr.shared_session())
-                location = next(row for row in client.panes() if row["pane_id"] == pane)
-                foreground = client.result("pane", "process-info", "--pane", pane)
-                late_reads.append((location, foreground))
+            if pid != 991105 or number != signal.SIGTERM:
+                signal_process(pid, number)
+                return
+            client = herdr.Herdr(herdr.shared_session())
+            location = next(row for row in client.panes() if row["pane_id"] == pane)
+            foreground = client.result("pane", "process-info", "--pane", pane)
             signal_process(pid, number)
-
-        def restore(name: str, timeout_ms: int, *, session_kind: herdr.SecuritySession
-                    ) -> herdr.ServerCreated | herdr.ServerAdopted | herdr.WindowServerCreated:
-            server = restore_server(name, timeout_ms, session_kind=session_kind)
-            client = herdr.Herdr(name)
-            (location, foreground), = late_reads
             # Complete a stop-phase read after its reported process has exited.
-            herdr.forget_pane_evidence(name, pane)
+            herdr.forget_pane_evidence(client.session, pane)
             with patch.object(client, "result", return_value=foreground):
                 scan = client.scan_row_panes(staff.initial_snapshot(), [dict(location)])
             self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [
                 (pane, "agent argv is unavailable: /proc read ENOENT. Foreground programs are codex")])
-            return server
+            late_reads.append((location, foreground))
 
-        with (patch.object(stop_resume, "_signal_process", stop), patch.object(herdr, "restore_server", restore)):
+        with patch.object(stop_resume, "_signal_process", stop):
             self.run_commands(("restart",), frozenset())
+        self.assertEqual(len(late_reads), 1)
 
     def test_count_fixture_selects_linux_readers_on_macos(self) -> None:
         inherited = (sys.platform, herdr._PLATFORM)  # pyright: ignore[reportPrivateUsage]
@@ -2634,41 +2629,41 @@ def configure_collection():
 
     class CollectionPool(ThreadPoolExecutor):
         count = 0
+        pending_futures = []
 
         def __init__(self, **kwargs):
             CollectionPool.count += 1
             self.inject = (step == 'stop' and CollectionPool.count == 1 or
                            step == 'record save' and CollectionPool.count == 2)
-            if self.inject:
+            if self.inject or step == 'record save':
                 kwargs['max_workers'] = 1
             super().__init__(**kwargs)
-            self.futures = []
 
         def submit(self, fn, *args):
             future = super().submit(fn, *args)
             if self.inject:
-                self.futures.append(future)
-                if len(self.futures) == (2 if step == 'stop' else 1):
-                    result = future.result
-
-                    def signal_before_result():
-                        try:
-                            pending.wait()
-                            if future.done():
-                                raise RuntimeError('The selected task did not remain in progress')
-                            if self.futures[-1].running() or self.futures[-1].done():
-                                raise RuntimeError('The last task did not remain queued')
-                            if step == 'stop' and not self.futures[0].done():
-                                raise RuntimeError('The first stop did not finish')
-                            signal.raise_signal(number)
-                            if not shutdown_record.active():
-                                raise RuntimeError('The activity lock released after the signal')
-                        finally:
-                            release.set()
-                        return result()
-
-                    future.result = signal_before_result
+                self.pending_futures.append(future)
             return future
+
+    class CollectionQueue(restart.SimpleQueue):
+        def get(self, *args, **kwargs):
+            futures = CollectionPool.pending_futures
+            if futures and not release.is_set():
+                try:
+                    pending.wait()
+                    selected = futures[1 if step == 'stop' else 0]
+                    if not selected.running():
+                        raise RuntimeError('The selected task did not remain in progress')
+                    if futures[-1] is not selected and (futures[-1].running() or futures[-1].done()):
+                        raise RuntimeError('The last task did not remain queued')
+                    if step == 'stop' and not futures[0].done():
+                        raise RuntimeError('The first stop did not finish')
+                    signal.raise_signal(number)
+                    if not shutdown_record.active():
+                        raise RuntimeError('The activity lock released after the signal')
+                finally:
+                    release.set()
+            return super().get(*args, **kwargs)
 
     if step == 'busy lock':
         flock = fcntl.flock
@@ -2694,6 +2689,7 @@ def configure_collection():
     restart.stop_row = stop_row
     restart.start_row = start_row
     restart.ThreadPoolExecutor = CollectionPool
+    restart.SimpleQueue = CollectionQueue
 
 def on_ready(fd, data):
     # conf_reads keeps its own os.write reference, and its log can reuse the closed ready fd number.
@@ -2775,6 +2771,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         file_io = io.FileIO
         read_bytes = Path.read_bytes
         write = restart._write_log  # pyright: ignore[reportPrivateUsage]
+        resume_failed = Event()
+        record_row_failure = restart.BulkReport.detached_row_failure
 
         def fail_at(check: str, error: BaseException) -> None:
             nonlocal injected
@@ -2819,8 +2817,15 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             fail_at(f"{action} {index}", BaseException(detail))
 
         def stop_row(row: staff.StaffRow, *_args: object, **_options: object) -> bool:
+            if step == "resume 0" and row == rows[1]:
+                self.assertTrue(resume_failed.wait(2), "The first resume must fail while the second stop waits")
             fail_row("stop", row)
             return True
+
+        def record_resume_failure(report: restart.BulkReport, identity: str, error: BaseException) -> None:
+            record_row_failure(report, identity, error)
+            if identity == rows[0].id:
+                resume_failed.set()
 
         def start_row(row: staff.StaffRow, *_args: object, **_options: object) -> str:
             fail_row("resume", row)
@@ -2848,6 +2853,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(io, "FileIO", side_effect=open_log),
               patch.object(stop_resume, "notify_ready", side_effect=ready),
               patch.object(staff, "initial_snapshot", side_effect=snapshot),
+              patch.object(restart.BulkReport, "detached_row_failure", new=record_resume_failure),
               patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows(list(rows))),
               patch.object(restart, "stop_row", side_effect=stop_row) as stop,
               patch.object(restart, "start_row", side_effect=start_row) as start,
@@ -3503,6 +3509,17 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                               parent=staff.ReportsTo(owner.id), role=staff.KnownWorkerRole("impl")) for index in range(7))
         live = [owner, *other_live]
         record = staff.StaffSnapshot((*live, *saved))
+        report_paths: list[Path] = []
+
+        def detach(arguments: list[str], task: str, *, log: Path, log_fd: int, **options: object) -> Path:
+            report_paths.append(log)
+            return self.launch_detached(arguments, task, log=log, log_fd=log_fd, **options)
+
+        def check_progress() -> restart.ResumeCheckState:
+            first = report_paths[0].read_text()
+            self.assertIn("84 of 84 sessions back", first)
+            self.assertIn("The continuation checks are in progress.", first)
+            return restart.ResumeCheckState.RESUMED
 
         def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
                   resume_checks: restart.DirectorResumeChecks,
@@ -3512,6 +3529,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             if row.id == owner.id:
                 result = worker.RestoreReport(restored={item.id for item in saved})
                 resume_checks.worker_restores.attempts[row.id] = row, result
+                cursor = herdr.TranscriptCursor(
+                    herdr.SessionTranscript(self.root, owner.current_session), datetime.now(timezone.utc))
+                resume_checks.checks.append(restart.DirectorResumeCheck(owner.name, "Continue", cursor, owner.id))
             return "w1:p0"
 
         shutdown_record.save([str(row.id) for row in saved])
@@ -3520,17 +3540,69 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(restart, "stop_row", return_value=True) as stop,
               patch.object(restart, "start_row", side_effect=start) as started,
               patch.object(stop_resume, "stop_unit_workers", return_value=[]),
-              patch.object(stop_resume, "detach", side_effect=self.launch_detached) as detach,
+              patch.object(stop_resume, "detach", side_effect=detach) as detached,
+              patch.object(restart.DirectorResumeCheck, "progress", side_effect=check_progress) as progress,
               patch.dict(os.environ, {"CODEX_THREAD_ID": str(owner.current_session)}),
               redirect_stdout(io.StringIO())):
             self.assertEqual(shutdown.main(["restart", "--all"]), 0)
         self.assertCountEqual([call.args[0] for call in stop.call_args_list], live)
         self.assertCountEqual([call.args[0] for call in started.call_args_list], live)
         self.assertEqual(shutdown_record.read(), [])
-        self.assertNotIn("--only", cast(list[str], detach.call_args.args[0]))
-        report = cast(Path, detach.call_args.kwargs["log"]).read_text()
+        progress.assert_called_once()
+        self.assertNotIn("--only", cast(list[str], detached.call_args.args[0]))
+        report = cast(Path, detached.call_args.kwargs["log"]).read_text()
         self.assertIn("Sessions to stop (77).", report)
         self.assertIn("84 of 84 sessions back", report)
+
+    def test_restart_starts_an_owner_while_an_unrelated_stop_waits(self) -> None:
+        early, late = self.rows[:2]
+        record = staff.StaffSnapshot((early, late))
+        early_started = Event()
+        overlapped: list[bool] = []
+        stopped: set[staff.StaffId] = set()
+
+        def stop(row: staff.StaffRow, _client: herdr.Herdr, **_options: object) -> bool:
+            if row == late:
+                overlapped.append(early_started.wait(1))
+            stopped.add(row.id)
+            return True
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, **_options: object) -> str:
+            self.assertIn(row.id, stopped)
+            if row == early:
+                early_started.set()
+            return "w1:p0"
+
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([early, late])),
+              patch.object(restart, "stop_row", side_effect=stop),
+              patch.object(restart, "start_row", side_effect=start)):
+            self.assertEqual(restart.restart(stop_all=True), 0)
+        self.assertEqual(overlapped, [True])
+        self.assertEqual(shutdown_record.read(), [])
+
+    def test_restart_reports_the_worker_cause_and_notice_key_for_bulk_and_here(self) -> None:
+        owner = self.rows[0]
+        child = replace(self.rows[1], kind="worker", name="impl", unit_type=staff.NotUnit(),
+                        parent=staff.ReportsTo(owner.id), role=staff.KnownWorkerRole("impl"))
+        record = staff.StaffSnapshot((owner, child))
+
+        def unresolved(_row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                       resume_checks: restart.DirectorResumeChecks, **_options: object) -> str:
+            resume_checks.worker_restores.attempts[child.id] = (owner, worker.RestoreReport(
+                failures={child.id: (child.name, "worker transcript has incomplete records")}))
+            return ""
+
+        for options in ([], ["--here"]):
+            with (self.subTest(options=options), patch.object(staff, "initial_snapshot", return_value=record),
+                  patch.object(restart, "start_row", side_effect=unresolved), redirect_stdout(io.StringIO()) as output):
+                shutdown_record.save([str(child.id)])
+                self.assertEqual(shutdown.main(["restart", *options]), 0)
+            lines = [line for line in output.getvalue().splitlines() if line.startswith(f"{owner.name} / {child.name}:")]
+            line, = lines
+            self.assertIn("worker transcript has incomplete records. Notice key resume-ended:", line)
+            self.assertNotIn("worker.py restore", output.getvalue())
+            self.assertEqual(shutdown_record.read(), [str(child.id)])
 
     def test_restart_starts_a_selected_director_before_its_selected_worker(self) -> None:
         owner = self.rows[0]

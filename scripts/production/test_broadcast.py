@@ -156,6 +156,9 @@ class BroadcastTests(unittest.TestCase):
             + "os.environ.pop('CODEX_THREAD_ID', None); os.environ.pop('CLAUDE_CODE_SESSION_ID', None)\n"
             + "os.environ['LOG'] = os.environ['PEER_LOG']; os.environ['TOGETHER'] = '1'\n"
             + "from scripts.production import broadcast\nfrom scripts.message import roster\n"
+            + "if os.environ.get('FIXTURE_BROADCAST_RECEIPTS'):\n"
+            + "    selects = broadcast.selects\n"
+            + "    broadcast.selects = lambda group, row, *args, **kw: row.role == 'showrunner' if isinstance(group, broadcast.Showrunners) else selects(group, row, *args, **kw)\n"
             + "from scripts.lib import names\nfrom scripts.lib.test_names import fixture_names\n"
             + "names.load_names = lambda: fixture_names()\n"
             + "broadcast.SEND = Path(os.environ.get('BROADCAST_SEND') or os.environ['SAFE_PEER_SEND'])\n"
@@ -260,7 +263,15 @@ class BroadcastTests(unittest.TestCase):
                                problems=self.refresh_problems)
             return result
 
+        select = broadcast.selects
+
+        def select_fixture(group: broadcast.BroadcastGroup, row: roster.RosterEntry, *args: object, **kwargs: object) -> bool:
+            if isinstance(group, broadcast.Showrunners):
+                return row.role == "showrunner"
+            raise AssertionError((group, args, kwargs))
+
         with (patch.dict(os.environ, environment),
+              patch.object(broadcast, "selects", select_fixture if environment.get("FIXTURE_BROADCAST_RECEIPTS") else select),
               patch.object(staff, "runtime_id", return_value=environment.get(
                   "CLAUDE_CODE_SESSION_ID", self.environment["CLAUDE_CODE_SESSION_ID"])),
               patch.object(roster, "roster", side_effect=read) as read_roster,
@@ -465,6 +476,17 @@ class BroadcastTests(unittest.TestCase):
                               broadcast.UnitDirectors(), broadcast.Workers(), broadcast.TopLevel(), broadcast.Agents()):
                     self.assertFalse(broadcast.selects(group, shown, (identity,), membership=record))
                     self.assertFalse(broadcast.selects(group, received, (identity,)))
+
+    def test_prefixed_live_showrunner_uses_its_native_address(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        live = fixture_member("showrunner", name="fixture-live")
+        live = staff.rename(live.id, "i1716-fixture-live")
+        test = fixture_member("test_showrunner", name="fixture-test")
+        self.rows = [replace(entry(row.name, f"session:{row.current_session}", role="showrunner"),
+                             staff_address=f"staff:{row.id}") for row in (live, test)]
+        result, output, errors = self.run_main("--showrunners", "Finish the work")
+        self.assertEqual((result, errors), (0, ""), output)
+        self.assertEqual(list(self.sent_texts()), [f"session:{live.current_session}"])
 
     def test_delivery_prints_shown_name_beside_unchanged_address(self) -> None:
         worker = replace(self.rows[4], assignment=roster.WorkerAssignment("test", "/fixture/run", "test", "test"))
@@ -875,7 +897,7 @@ class BroadcastTests(unittest.TestCase):
               patch.object(send, "machine", return_value="natedev"),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             args = ("--showrunners", "Finish this work")
-            result, output, errors = self.run_main(*args)
+            result, output, errors = self.run_main(*args, FIXTURE_BROADCAST_RECEIPTS="1")
             self.assertEqual((result, errors), (1, ""), output)
             self.assertEqual(delivered, [ready.current_session])
             ready_id, = attempts[ready_address]
@@ -897,7 +919,7 @@ class BroadcastTests(unittest.TestCase):
             self.rows.append(replace(entry(newcomer.name, f"codex:{newcomer.current_session}", role="showrunner",
                 kind="codex", thread=roster.CodexThread(newcomer.current_session)),
                 staff_address=newcomer_address, daemon=daemon))
-            result, output, errors = self.run_main(*command[7:], BROADCAST_DELIVERY_ID=retry_id)
+            result, output, errors = self.run_main(*command[7:], BROADCAST_DELIVERY_ID=retry_id, FIXTURE_BROADCAST_RECEIPTS="1")
             _ = self.rows.pop()
             self.assertEqual(attempts[newcomer_address], [])
             self.assertEqual((result, errors), (0, ""), output)
@@ -905,11 +927,11 @@ class BroadcastTests(unittest.TestCase):
             self.assertEqual(legacy_attempts, [""])
             for count in (2, 3):
                 with self.subTest(independent_deliveries=count):
-                    result, output, errors = self.run_main(*args)
+                    result, output, errors = self.run_main(*args, FIXTURE_BROADCAST_RECEIPTS="1")
                     self.assertEqual((result, errors), (0, ""), output)
                     self.assertCountEqual(delivered, [row.current_session, ready.current_session] * count)
             refuse_legacy = True
-            result, output, errors = self.run_main(*args)
+            result, output, errors = self.run_main(*args, FIXTURE_BROADCAST_RECEIPTS="1")
             self.assertEqual((result, errors), (1, ""), output)
             self.assertIn("fixture unavailable", output)
             self.assertNotIn(broadcast.RETRY_LINE, output)
@@ -921,7 +943,7 @@ class BroadcastTests(unittest.TestCase):
                     self.assertTrue(staff.delivery_recorded(owner.id, delivery_id))
             _ = staff.rename(row.id, "live-broadcast-recipient")
             before = list(delivered)
-            result, output, errors = self.run_main(*args, BROADCAST_DELIVERY_ID=retry_id)
+            result, output, errors = self.run_main(*args, BROADCAST_DELIVERY_ID=retry_id, FIXTURE_BROADCAST_RECEIPTS="1")
             self.assertEqual((result, errors), (0, ""), output)
             self.assertIn(f"{address} - skipped: the earlier copy has durable acceptance", output)
             self.assertEqual(delivered, before)
@@ -930,30 +952,34 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(legacy_attempts, ["", "", "", ""])
 
     def test_recipient_proof_write_failure_reports_failure_without_a_retry_id(self) -> None:
-        address = f"staff:{uuid4()}"
-        name = f"i1716-{uuid4().hex[:8]}-5a-showrunner"
-        self.rows = [replace(entry(name, f"session:{uuid4()}", role="showrunner"), staff_address=address)]
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        member = fixture_member("test_showrunner", name="fixture-proof-failure")
+        address = f"staff:{member.id}"
+        self.rows = [replace(entry(member.name, f"session:{member.current_session}", role="showrunner"), staff_address=address)]
         for peer in (False, True):
             with self.subTest(peer=peer):
                 with patch.object(atomic_file, "create_text_atomic", side_effect=OSError("fixture proof write failed")):
                     if peer:
                         result, output, errors = self.run_main("--showrunners", "Finish this work", FAILED_FOR=address,
-                            BROADCAST_CLOSING_MACHINES="natedev and mac", BROADCAST_DELIVERY_ID=uuid4().hex)
+                            BROADCAST_CLOSING_MACHINES="natedev and mac", BROADCAST_DELIVERY_ID=uuid4().hex,
+                            FIXTURE_BROADCAST_RECEIPTS="1")
                     else:
-                        result, output, errors = self.run_main("--showrunners", "Finish this work", FAILED_FOR=address)
+                        result, output, errors = self.run_main("--showrunners", "Finish this work", FAILED_FOR=address,
+                                                              FIXTURE_BROADCAST_RECEIPTS="1")
                 self.assertEqual((result, errors), (1, ""), output)
                 self.assertIn("broadcast recipient proof - NOT sent: fixture proof write failed", output)
                 self.assertNotIn(broadcast.RETRY_LINE, output)
                 self.assertNotIn(broadcast.PEER_RETRY_PROOF, errors)
 
     def test_peer_partial_broadcast_prints_the_retry_command(self) -> None:
-        prefix = f"i1716-{uuid4().hex[:8]}-1"
-        accepted, refused = (f"staff:{uuid4()}", f"staff:{uuid4()}")
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        members = [fixture_member("test_showrunner", name=f"fixture-peer-{role}") for role in ("ready", "unreached")]
+        accepted, refused = (f"staff:{row.id}" for row in members)
         self.rows = []
-        self.peer_rows = [replace(entry(f"{prefix}-{role}", f"session:{uuid4()}", role="showrunner"),
-                                  machine="mac", staff_address=address)
-                          for role, address in (("ready", accepted), ("unreached", refused))]
-        result, output, errors = self.run_main("--showrunners", "Finish this work", here=False, FAILED_FOR=refused)
+        self.peer_rows = [replace(entry(row.name, f"session:{row.current_session}", role="showrunner"),
+                                  machine="mac", staff_address=f"staff:{row.id}") for row in members]
+        result, output, errors = self.run_main("--showrunners", "Finish this work", here=False, FAILED_FOR=refused,
+                                               FIXTURE_BROADCAST_RECEIPTS="1")
         self.assertEqual((result, errors), (1, ""), output)
         self.assertIn(" - sent", output)
         self.assertIn(" - NOT sent", output)
@@ -987,7 +1013,8 @@ class BroadcastTests(unittest.TestCase):
         if include_legacy:
             self.peer_rows.append(replace(entry("live-showrunner", legacy, role="showrunner"), machine="mac"))
         if include_unproved:
-            self.peer_rows.append(replace(entry(f"{prefix}-unproved", f"session:{uuid4()}", role="showrunner"), machine="mac"))
+            unproved = fixture_member("test_showrunner", name="fixture-unproved")
+            self.peer_rows.append(replace(entry(unproved.name, f"session:{unproved.current_session}", role="showrunner"), machine="mac"))
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         lost = False
 
@@ -1005,7 +1032,7 @@ class BroadcastTests(unittest.TestCase):
 
         with patch.object(subprocess, "run", side_effect=run):
             result, output, errors = self.run_main("--showrunners", "Finish this work", here=False,
-                                                   FAILED_FOR=refused, TRACK_ACCEPTANCES="1")
+                                                   FAILED_FOR=refused, TRACK_ACCEPTANCES="1", FIXTURE_BROADCAST_RECEIPTS="1")
             self.assertEqual((result, errors), (1, ""), output)
             self.assertTrue(lost)
             self.assertIn("fixture lost the reply", output)
@@ -1024,7 +1051,8 @@ class BroadcastTests(unittest.TestCase):
             self.assertCountEqual([args[1] for args in first], [accepted, refused, *([legacy] if include_legacy else [])])
             self.assertEqual(command[start + 1:start + 3], ["--from", "natedev"])
             with patch.dict(os.environ, variables):
-                result, output, errors = self.run_main(*command[start + 3:], here=False, TRACK_ACCEPTANCES="1")
+                result, output, errors = self.run_main(*command[start + 3:], here=False, TRACK_ACCEPTANCES="1",
+                                                       FIXTURE_BROADCAST_RECEIPTS="1")
             self.assertEqual((result, errors), (0, ""), output)
 
         commands = self.peer_sends()
