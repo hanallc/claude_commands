@@ -3687,9 +3687,10 @@ _clone_start: ContextVar[NativeOwnerStart | UnprovedNativeStart | Literal["probe
     "_clone_start", default="probe")
 
 
-def admission_kind(kind: Kind, name: str) -> Kind:
-    """Choose the kind for a new name."""
-    return staff_kind(base_kind(kind), test=is_test_kind(kind) or is_test_role(name))
+def admission_kind(kind: Kind, name: str, *, parent_kind: Kind | None = None) -> Kind:
+    """Choose the kind for a new member."""
+    test = is_test_kind(parent_kind) if parent_kind is not None else is_test_kind(kind) or is_test_role(name)
+    return staff_kind(base_kind(kind), test=test)
 
 
 def _admission_member(rows: Sequence[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot) -> StaffRow | None:
@@ -3708,8 +3709,13 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 expected_owner: StaffRow | None = None,
                 owner_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
+    if isinstance(parent, ReportsTo) and (owner := _row_by_id(rows, parent.id)) is not None:
+        kind = admission_kind(kind, name, parent_kind=owner.kind)
     existing = _admission_member(rows, kind, name, parent)
-    kind = existing.kind if existing is not None else admission_kind(kind, name)
+    if existing is not None:
+        kind = existing.kind
+    elif isinstance(parent, StaffRoot) and base_kind(kind) == "producer":
+        kind = admission_kind(kind, name)
     if not is_test_kind(kind):
         expected_owner = None
     if kind != "test_producer":

@@ -315,11 +315,7 @@ def _unit_admission_kind(production: Production, name: str, record: staff.StaffS
     member = next((row for row in record.children(production.owner.id, "unit") if row.name == name), None)
     if member is not None:
         return member.kind
-    kinds = ("unit", "test_unit") if development_roles.is_test_kind(production.owner.kind) else ("unit",)
-    for kind in kinds:
-        if any(row.name == name for row in record.find(kind=kind)):
-            return kind
-    return staff.admission_kind("unit", name)
+    return staff.admission_kind("unit", name, parent_kind=production.owner.kind)
 
 
 def launch_request(args: argparse.Namespace, *,

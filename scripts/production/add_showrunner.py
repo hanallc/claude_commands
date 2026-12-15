@@ -307,8 +307,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
         if owner is None:
             record = staff.initial_snapshot()
             owner = record.by_doc(local_machine(), child.doc) or _recorded_showrunner(child.name, record)
-        test_role = (development_roles.is_test_kind(owner.kind) if owner is not None
-                     else development_roles.is_test_role(child.name))
+        if owner is not None:
+            test_role = development_roles.is_test_kind(owner.kind)
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
             f"/showrunner:produce {child.doc}" + (" resume" if resume else ""), selected.home, settings,
             configuration.environment(retained_environment), configured, 90_000, publish,
@@ -366,7 +366,8 @@ def _recorded_showrunner(name: str, record: staff.StaffSnapshot) -> staff.StaffR
 
 
 def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.StaffSnapshot,
-                       configuration: models_registry.LaunchModelConfiguration) -> models_registry.ResolvedProfile | None:
+                       configuration: models_registry.LaunchModelConfiguration, *,
+                       test_role: bool = False) -> models_registry.ResolvedProfile | None:
     owner = owner if owner is not None else _recorded_showrunner(name, record)
     profile_name = owner.name if owner is not None else name
     approved = registry_rows.approved_role_form(configuration.text)
@@ -375,7 +376,8 @@ def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.St
             return models_registry.resolve_profile("showrunner", name, "", "", "", configuration)
         return models_registry.resolve_owned_profile(
             models_registry.resolve_profile_owner("showrunner", owner.id, record), configuration)
-    test_role = development_roles.is_test_kind(owner.kind) if owner is not None else development_roles.is_test_role(name)
+    if owner is not None:
+        test_role = development_roles.is_test_kind(owner.kind)
     if not test_role:
         return None
     setting = models_registry.role_setting(configuration, "showrunner", profile_name, "model")
@@ -452,9 +454,14 @@ def _main(argv: list[str]) -> int:
                  else session_staff.production_session_directory(child.doc))
         owner = (child.owner if isinstance(child, Production)
                  else record.by_doc(local_machine(), child.doc) or _recorded_showrunner(child.name, record))
-        test_role = (development_roles.is_test_kind(owner.kind) if owner is not None
-                     else development_roles.is_test_role(child.name))
-        profile = showrunner_profile(child.name, owner, record, configuration)
+        role_owner = owner
+        if role_owner is None and caller:
+            parent = record.by_current_session(staff.runtime_id())
+            role_owner = (parent if parent is not None and parent.name == caller
+                          and development_roles.base_kind(parent.kind) == "showrunner"
+                          else _recorded_showrunner(caller, record))
+        test_role = role_owner is not None and development_roles.is_test_kind(role_owner.kind)
+        profile = showrunner_profile(child.name, owner, record, configuration, test_role=test_role)
         family = profile.settings.kind if profile is not None else "claude"
         if family == "codex":
             if cast(str, args.config_dir):

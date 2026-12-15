@@ -362,6 +362,8 @@ Without a usable map, the operation refuses.
 No reader invents a replacement account.
 
 `account_for_group_launch()` resolves unit and showrunner launches.
+A new worker, unit, or child showrunner uses its parent's kind to select the live or test route.
+A saved unit launch checks the unit's kind, or its parent's kind before admission.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.

@@ -24,6 +24,7 @@ from scripts.production import showrunners  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.production.production_doc import ProductionDocument  # noqa: E402
 from scripts.production import staff, unit_config, session_staff  # noqa: E402
+from scripts.production.development_roles import base_kind  # noqa: E402
 from scripts.herdr import pane_launch  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.lib import agent_program, unit_runs  # noqa: E402
@@ -60,10 +61,14 @@ def ensure_staff_showrunner(child: ProductionDocument, caller: str = "", *, runt
             return pane_launch.staff_admitted(found.row)
         return pane_launch.staff_admitted(staff.ensure(found.row.kind, name=found.row.name, parent=found.row.parent,
             doc=location, showrunner_log=child.log_binding))
+    kind: staff.Kind = "showrunner"
     if caller:
-        _ = showrunners.owner_for(caller, record)
-    # Admission records the document. Parent attachment records the edge and notices later.
-    return pane_launch.staff_admitted(staff.ensure("showrunner", name=child.name, doc=location,
+        parent = record.by_current_session(staff.runtime_id())
+        if parent is None or parent.name != caller or base_kind(parent.kind) != "showrunner":
+            parent = showrunners.owner_for(caller, record)
+        kind = staff.admission_kind(kind, child.name, parent_kind=parent.kind)
+    # Attachment records the parent and sends notices after admission.
+    return pane_launch.staff_admitted(staff.ensure(kind, name=child.name, doc=location,
         showrunner_log=child.log_binding, runtime_id=runtime_id))
 
 

@@ -124,6 +124,9 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
 
 class AddShowrunnerTests(AddShowrunnerFixture):
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(staff.showrunner_owner("top"))
         cases: tuple[tuple[str, herdr.PromptNotSubmitted | None, list[bool]], ...] = (
             ("ready", None, [True]),
             ("untyped", herdr.PromptNotSubmitted("fixture pane never became ready", state="not_sent"), [True, True]),
@@ -136,7 +139,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def check_named_codex_child(self, case: str, first_outcome: herdr.PromptNotSubmitted | None,
                                 attempts: list[bool]) -> None:
-        name = f"i1716-00e4a339-5-child-{case}"
+        name = f"test-child-{case}"
         native = fixture_runtime_id(name)
         doc = self.doc(name)
         home = Path(self.env["HOME"])
@@ -942,7 +945,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         test_home = self.named_account()
         _ = self.configure_groups()
         set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
-        name = "i1716-launch-showrunner"
+        name = "launch-showrunner"
         session = fixture_runtime_id(name)
         self.starts(session, registers=name)
         result = self.run_command(name)
@@ -951,6 +954,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         owner = staff.initial_snapshot().by_current_session(session)
         assert owner is not None
         self.assertEqual(owner.kind, "test_showrunner")
+        self.assertEqual(owner.parent, staff.ReportsTo(staff.showrunner_owner("top").id))
 
     def test_new_showrunner_reads_stored_showrunners_account_despite_better_unit_reading(self) -> None:
         directory = self.named_account()

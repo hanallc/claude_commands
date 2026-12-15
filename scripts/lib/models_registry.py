@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
 from scripts.lib import autocompact, conf, conf_reads, machines, registry_rows
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role, staff_kind
+from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
@@ -855,9 +855,10 @@ def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
     if not launch_intent:
         raise ValueError("a prospective unit requires a launch intent")
     parent = record.by_id(staff.StaffId(parent_id))
-    if parent is None or parent not in staff.active(record, staff.admission_kind("showrunner", name)):
+    if parent is None or base_kind(parent.kind) != "showrunner" or parent not in staff.active(record, parent.kind):
         raise ValueError(f"no showrunner owns {parent_id!r}")
-    namesakes = [row for row in staff.active(record, staff.admission_kind("unit", name)) if row.name == name]
+    kind = staff.admission_kind("unit", name, parent_kind=parent.kind)
+    namesakes = [row for row in staff.active(record, kind) if row.name == name]
     if any(record.parent_of(row) == parent for row in namesakes):
         raise ValueError(f"unit address {parent.name}/{name} is already claimed")
     keys = _profile_keys("unit", name, parent.name, "", "", not namesakes)
@@ -1223,7 +1224,7 @@ def _require_owned_profile_available(keys: Sequence[str], owner: ProfileOwner) -
     if isinstance(owner, EnrolledProfileOwner):
         _require_available_profile(keys, owner.staff_id, test_member=is_test_kind(owner.kind))
     elif isinstance(owner, ProspectiveUnitOwner):
-        _require_available_profile(keys, test_member=is_test_role(owner.name))
+        _require_available_profile(keys, test_member=is_test_kind(owner.parent_kind))
     elif isinstance(owner, AdHocProfileOwner):
         _require_available_profile(keys)
 
@@ -1303,7 +1304,7 @@ def publish_pilot_profile(registry: Path, owner: ProspectiveUnitOwner, triple: R
                           expected: PilotWritePreconditions,
                           current_owner: Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
     """Apply a pilot intent with the preconditions saved before its first write."""
-    if not (is_test_role(owner.name) and is_test_kind(owner.parent_kind)):
+    if not is_test_kind(owner.parent_kind):
         raise ValueError("pilot publication requires a prospective test unit and test parent")
     pilot = PilotProfilePublication(owner.key, triple, owner.launch_intent)
     path, target = _pilot_repository(registry)
@@ -1333,7 +1334,7 @@ def prepare_pilot_profile_edit(owner: ProspectiveUnitOwner, snapshot: RegistryEd
 def _pilot_profile_edit(edit: ConditionalProfileEdit) -> tuple[ProspectiveUnitOwner, PilotProfilePublication]:
     owner = edit.owner
     if (not isinstance(owner, ProspectiveUnitOwner)
-            or not (is_test_role(owner.name) and is_test_kind(owner.parent_kind))):
+            or not is_test_kind(owner.parent_kind)):
         raise ValueError("pilot publication requires a prospective test unit and test parent")
     pilot = PilotProfilePublication(owner.key, edit.result.triple, owner.launch_intent)
     values = registry_rows.role_values(edit.rows.snapshot.text)

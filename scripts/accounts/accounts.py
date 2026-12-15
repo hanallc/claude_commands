@@ -2646,11 +2646,12 @@ def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
     label = intent.account.label
     if member is None:
         record = staff.initial_snapshot() if record is None else record
+        parent_id = staff.StaffId(intent.parent_id)
         member = next((row for row in record.rows if base_kind(row.kind) == "unit"
-                       and row.parent == staff.ReportsTo(staff.StaffId(intent.parent_id))
-                       and row.name == intent.name), None)
-    kind = member.kind if member is not None else staff.admission_kind("unit", intent.name)
-    test_role = development_roles.is_test_kind(kind)
+                       and row.parent == staff.ReportsTo(parent_id) and row.name == intent.name), None)
+        if member is None:
+            member = record.by_id(parent_id)
+    test_role = member is not None and development_roles.is_test_kind(member.kind)
     if intent.account.tool == "codex":
         selected_codex = select_unit_codex_account(label, test_role=True) if test_role else select_unit_codex_account(label)
         home, login = selected_codex.home, selected_codex.login

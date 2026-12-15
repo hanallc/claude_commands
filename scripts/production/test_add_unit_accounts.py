@@ -304,7 +304,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.select_unit_account("claude2")
         set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
         self.use_test_production()
-        name = f"i1716-launch-{unit_type}"
+        name = f"launch-{unit_type}"
         _ = self.successful(name, "--unit-type", unit_type, "--standby", "--code-mode")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(test_home))
         with patch.dict(os.environ, self.env):
