@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import io
+import shutil
 import sqlite3
 import subprocess
 import traceback
@@ -15,6 +16,7 @@ from typing import cast, final
 from unittest import mock
 
 
+from scripts.direct import phase_reservation
 from scripts.style import style_plan
 from scripts.style import style_proposals
 
@@ -30,6 +32,34 @@ from scripts.style.style_plan_test_support import StylePlanFixture
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_ticket_worker_starts_with_enrollment_and_phase_files(self) -> None:
+        run = self.root / "run"
+        phase = phase_reservation.phase_directory(run, "7")
+        _ = self.plan.write_text("## Phases\n\n### Phase 7 — 7 · status: todo\nEdit the assigned source.\n")
+        authorized = tuple(self.sources[:2])
+
+        def command(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[0] == "bash":
+                self.assertEqual(phase_reservation.read_state(phase).get("kind"),
+                                 phase_reservation.AWAITING_FIRST_TOUCH)
+                self.assertEqual((phase / phase_reservation.FILES_FILE).read_text().splitlines(), list(authorized))
+                self.assertEqual(Path(args[args.index("--paths") + 1]).read_text().splitlines(), list(authorized))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=command) as run_command,
+              mock.patch.object(shutil, "which", return_value="/fixture/bin/cargo-berth"),
+              mock.patch.object(berth_board, "read_board", return_value=self.board()),
+              mock.patch("scripts.whoami.quota_state.no_worker_mode", return_value=False)):
+            style_plan.restore_ticket_worker(run, self.unit, self.plan, "7", authorized)
+        self.assertEqual(run_command.call_args.args[0][:2], ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")])
+
+    def test_ticket_phase_requires_berth_if_the_main_worktree_configures_it(self) -> None:
+        with mock.patch.object(shutil, "which", return_value=None):
+            self.assertEqual(style_plan.ticket_phase_board(self.unit, "7"), "unconfigured")
+            self.write(".claude/config/berth.toml", 'trunk = "main"\n')
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cargo-berth is required"):
+                _ = style_plan.ticket_phase_board(self.unit, "7")
+
     def test_rule_change_replaces_a_held_file_ticket_before_resume(self) -> None:
         read = self.rule("read")
         self.sync()

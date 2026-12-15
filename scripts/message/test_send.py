@@ -4110,6 +4110,92 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertEqual(len(self.relayed), 1)
 
+    def test_a_queued_director_group_preserves_the_authors_native_id(self) -> None:
+        member, _ = self.queue_director_group_for_a_stopped_director()
+        entry, = self.kept_entries(member)
+        self.assertTrue(entry.get("review_batch"))
+
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+
+        message, = self.relayed
+        for text in (send.agent_text(message, via_relay=True), send.delivered_text(message, "fixture")):
+            self.assertIn("\n   Sender native id: session:fixture\n   Original report.", text)
+        self.assertEqual(self.kept_entries(member), [])
+
+    def test_a_rejected_mailbox_replay_clears_its_claim_and_preserves_author_ids(self) -> None:
+        at = send.now()
+        identity = staff.native_id(fixture_runtime_id("kept-director"))
+        native = staff.native_id(fixture_runtime_id("kept-director-session"))
+        member = staff.StaffRow(identity, "test_showrunner", "kept-director", staff.StaffRoot(), current_session=native)
+        self.session(native, member.name)
+        path = self.root / f"{native}.sock"
+        path.unlink()
+        staff_path = self.root / "staff.json"
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        authors = ("linus", "brain")
+        entries = tuple(review_hold.ReviewMessage(name, at.timestamp(), f"Report from {name}.", f"session:{name}")
+                        for name in authors)
+        mailbox = send.StaffClaudeRecipient(identity, send.ConversationRecipient(send.machine(), native))
+        summary = "Grouped messages"
+        message = send.Message(send.staff_queue_key(identity), "send.py", summary, review_hold.director_batch_text(entries),
+                               "producer-batch:fixture", review_batch=True, once_per_key=True)
+        received: list[bytes] = []
+
+        def reject(command: list[str], prompt: str, *_args: object) -> tuple[int, str, str]:
+            target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
+            payload = guarded_payload(command, target, summary)
+            with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
+                client.settimeout(3)
+                peer.settimeout(3)
+                client.connect(target[4:])
+                client.sendall(relay_wire(payload))
+                client.shutdown(socket.SHUT_WR)
+                with peer.makefile("rb") as request:
+                    received.append(request.read())
+                peer.sendall(b"k")
+                self.assertEqual(client.recv(1), b"k")
+            events = stream(INIT, call(STAND_IN, target=target, summary=summary),
+                            answer('{"success":false,"message":"The recipient rejected the group."}'))
+            return 0, events, ""
+
+        with (socket.socket(socket.AF_UNIX) as listener,
+              isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+              mock.patch.object(send, "run", side_effect=reject)):
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(3)
+            write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [member.to_json()]}))
+            _ = staff.publish_owner(member, native, "claude", send.machine(), started_at=at)
+            send.enqueue(message, "Director offline", at, mailbox=mailbox, director_group=True, kept_after_busy=True)
+
+            for _attempt in range(2):
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
+                self.assertIn(f": failed: {send.BEFORE_ACCEPTANCE}The recipient rejected the group.", errors.getvalue())
+                entry, = self.kept_entries(member)
+                receipt = entry.get("kept_receipt", "")
+                self.assertTrue(receipt)
+                state = send.read_key_states().get(receipt, {"last": {}})
+                self.assertEqual(send.pending_deliveries(state), {})
+                self.assertNotIn("batch_submission", state)
+                self.assertFalse(staff.delivery_recorded(identity, receipt))
+
+        self.assertEqual(len(received), 2)
+        for wire in received:
+            self.assertNotIn(b"Batch receipt:", wire)
+            for name in authors:
+                self.assertIn(f"\\n   Sender native id: session:{name}\\n   Report from {name}.".encode(), wire)
+
     def test_a_queued_director_group_waits_while_the_director_is_not_live(self) -> None:
         member, _ = self.queue_director_group_for_a_stopped_director()
         starts: list[staff.StaffId] = []
@@ -6700,6 +6786,58 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("session:reviewer", delivered.text)
         self.assertEqual(delivered.text.count("First report."), 1)
         self.assertEqual(delivered.text.count("Second report."), 1)
+
+    def test_inline_batch_release_keeps_the_relay_account_and_each_author(self) -> None:
+        at = self.director_batch()
+        self.session("producer", "Producer")
+        self.staff_rows["producer"] = replace(self.staff_rows["producer"], kind="producer", unit_type=staff.NotUnit())
+        people = [replace(self.claude_row(f"{name}-session", name), registry_name=roster.RegistryName(name))
+                  for name in ("linus", "brain", "bob")]
+        observed = self.recipient_roster(people, [])
+        notes = self.root / "notes"
+        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+            "AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(self.root / "unnumbered"),
+            "SESSION_TEMP_ROOT": str(self.root / "relay-sessions"),
+        })))
+        _ = write_config_fixture(self.root / "config/accounts.conf", "claude_credit_accounts=none")
+        write_text_atomic(notes / "claude3.md", "---\nlogin: fixture@example.invalid\n---\n")
+        write_text_atomic(self.root / ".claude.json", "{}")
+        self.assertEqual(accounts.setup("claude3"), [])
+        account_dir = accounts.account_dir("claude3")
+        write_text_atomic(account_dir / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
+        write_text_atomic(fixture_groups_file(self.root), json.dumps({"units": "claude3"}))
+
+        def launch(message: send.Message, timeout: float, _command: list[str], env: dict[str, str],
+                   _attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(account_dir))
+            return self.relay(message, timeout)
+
+        for recipient in ("recipient", "producer"):
+            with self.subTest(recipient=recipient), mock.patch.object(roster, "roster", return_value=observed):
+                before = len(self.relayed)
+                for author in ("linus", "brain"):
+                    with mock.patch.object(staff, "runtime_id", return_value=f"{author}-session"):
+                        saved = self.send_director(f"Report from {author}.", "--from", author, recipient=recipient)
+                    self.assertEqual(saved.outcome, "kept", saved.detail)
+                self.assertEqual(len(self.relayed), before)
+
+                with (mock.patch.object(staff, "runtime_id", return_value="bob-session"),
+                      mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+                      mock.patch.object(send, "relay", new=REAL_RELAY),
+                      mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                      mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                      mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+                      mock.patch.object(send, "_bound_relay", new=launch)):
+                    saved = self.send_director("Report from bob.", "--from", "bob", recipient=recipient)
+                self.assertEqual(saved.outcome, "kept", saved.detail)
+
+                group, = self.relayed[before:]
+                self.assertEqual(group.shown_sender, "send.py")
+                self.assertIsInstance(group.stamp, send.UnavailableSender)
+                text = self.batch_text(group)
+                for number, author in enumerate(("linus", "brain"), start=1):
+                    header = rf"(?m)^{number}\. {author}\n   Sent: [^\n]+\n"
+                    self.assertRegex(text, header + rf"   Sender native id: session:{author}-session\n   Report from {author}\.$")
 
     def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
         at = self.producer_batch()
