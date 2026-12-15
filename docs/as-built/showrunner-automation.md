@@ -1588,7 +1588,8 @@ On natedev it then saves one local JSON file per unit ID, phase, and commit in t
 The command reads the unit ID and checkout path from local run data.
 It writes one diagnostic on stderr if the file write fails.
 A failed file write leaves the history event in place and the checkpoint command succeeds.
-When an older event lacks a repository path, the recorder resolves it from the saved worktree.
+When an older event lacks a repository path, the recorder and seed check the saved worktrees for the commit.
+They record the repository that contains the commit.
 On natedev, `void-checkpoint` restores the latest valid event for the same unit, phase, and commit.
 It excludes events at or before the latest phase drop.
 It removes the file when no valid event remains.
@@ -1617,7 +1618,9 @@ A reported file does not cause a fetch.
 Main ancestry proves closure without a queue ancestry check.
 
 The watcher reads the merge line and active bump claims before it fetches main.
-An active land without a verified destination prints a diagnostic and defers checkpoint notices and closures for that tick.
+For a direct land, the watcher reads the repository from the land process's open merge lock.
+The watcher defers checkpoint notices and closures for that repository during the land.
+If the watcher cannot identify the land repository, it prints a diagnostic and defers all checkpoint decisions for that tick.
 The watcher checks exact hashes before it opens destination documents.
 The destination identifies the repository for each merge row.
 The watcher can check ancestry in the destination checkout when the checkpoint repository lacks a tip.
@@ -1632,12 +1635,19 @@ A checkpoint outside main and the merge line can get one notice.
 The watcher groups checkpoints by their unit's current showrunner.
 For a retired unit or a unit without a showrunner, it sends the notice to each showrunner that matches the repository.
 If the watcher finds no match, it prints a diagnostic.
-The board lists local checkpoints without a unit showrunner and shows their report status.
+The board lists overdue local checkpoints without a unit showrunner when the merge line does not carry them.
+It verifies the repository and commit before it shows a pending report.
+It uses the local `origin/main` to hide pending reports for merged commits.
+It uses the Send check timeout for Git reads.
+It names the repository if a Git read times out.
+It shows recorded report times without a fetch.
 It sends one group per showrunner per tick.
 The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
 The existing `director_batch_bytes` limit sets the message size.
 When the full list exceeds the limit, the message names the first checkpoint and counts the rest.
-The watcher saves the report time after Send confirms delivery or durable handoff for each recipient.
+If the limit cannot fit the full hash, the message uses a short hash or the checkpoint count.
+The watcher saves the report time after Send confirms delivery or durable handoff for each owner with a route.
+When the watcher saves the report time, it prints one diagnostic for the owners without a route.
 After a timeout or an unconfirmed result, the next tick checks main and the merge line before retrying.
 The Send key uses the sorted checkpoint file names.
 For a shared checkpoint, the key also uses the recipient's staff ID.
@@ -1649,11 +1659,24 @@ Run the seed command on natedev to recover files from its local histories.
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
 ```
 
-The command reads local run histories and creates missing checkpoint files.
-It excludes voided checkpoints and checkpoints at or before a phase drop.
+The command reads local run histories to find repositories.
+It uses local Git refs for each check and leaves all refs intact.
+It skips a repository if it cannot resolve the local `origin/main` commit.
+It uses the Send check timeout for Git commands.
+The seed selects the newest checkpoint for each unit and phase.
+It creates a missing file only if that commit is the checked-out branch head and is outside `origin/main`.
+The seed checks the verified unit worktree and registered phase worktrees of active units on natedev.
+It reads the histories again outside the checkpoint lock after it creates files.
+It removes files it created for events that the history no longer permits.
+It locks each file operation separately.
 It preserves existing files and their report times.
-The seed prints the number of files it creates.
+It prints one count for checkpoints with missing or removed worktrees.
+It prints the number of files it creates.
+Read errors make the command exit with status 1.
 The watcher closes the files when their commits reach main.
+
+Add `--dry-run` to list the missing files without creating them.
+Each row gives the unit ID, phase, full commit hash, and branch name in tab-separated fields.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.

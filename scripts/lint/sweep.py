@@ -5714,6 +5714,10 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
         return kinds.MAC
+    if row.tool is removal_guard.Tool.DATACLASS:
+        return kinds.DATACLASS_CODE
+    if row.tool is removal_guard.Tool.TEMPORARY:
+        return kinds.SCRATCH
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -5729,6 +5733,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
 
 
 FULL_SWEEP_REPORT = "newest-full-sweep"
+# The tmp sweep publishes its own list (tmp_sweep.run). No removal exists for these kinds yet.
+TEMPORARY_KINDS = frozenset({removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE})
 
 
 @contextmanager
@@ -5739,6 +5745,15 @@ def open_sweep_report(path: Path) -> Generator[BinaryIO]:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError(f"expected a regular file at {path}")
         yield stream
+
+
+def newest_temporary_report() -> Path | None:
+    """Find the newest list that the tmp sweep published."""
+    folder = Path.home() / removal_guard.LIST_DIRECTORY
+    tool = removal_guard.Tool.TEMPORARY.value
+    name = re.compile(rf"{re.escape(tool)}-[0-9a-f]+\.jsonl")
+    lists = [path for path in folder.glob(f"{tool}-*.jsonl") if name.fullmatch(path.name)]
+    return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
 def newest_report() -> Path | None:
@@ -5791,15 +5806,15 @@ def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
         return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
-    report = newest_report()
+    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
     if report is None:
-        return "no full sweep removal list is available"
+        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
     try:
         with open_sweep_report(report) as source:
             lines = source.read().decode("utf-8").splitlines()
         rows = [(line, row) for line in lines if line and row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
     except (OSError, ValueError) as error:
-        return f"cannot read the full sweep removal list: {removal_guard.single_line(error)}"
+        return f"cannot read the removal list: {removal_guard.single_line(error)}"
     digest = hashlib.sha256("".join(f"{line}\n" for line, _ in rows).encode()).hexdigest()
     return FirstRun(report, tuple(row for _, row in rows), digest)
 
@@ -5825,6 +5840,8 @@ def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
         return str(rule.path()), rule.proved()
     if kind is removal_approval.RemovalKind.MAC:
         return str(mac_sweep_proof_path()), mac_sweep_proved()
+    if kind in TEMPORARY_KINDS:
+        return "none: no removal exists for this kind yet", False
     return "none", False
 
 
@@ -6346,7 +6363,7 @@ def sweep_unused_folders_all_machines() -> int:
 
 
 def sweep_scratch_folders() -> int:
-    """List idle scratch once a day and send the list to each scratch-folder-cleaner (List 749)."""
+    """List idle scratch once a day for nate's approval of each kind (List 749, List 2858). Ask nobody."""
     from scripts.lint import tmp_sweep
 
     try:
@@ -6354,7 +6371,7 @@ def sweep_scratch_folders() -> int:
     except conf.Unusable as error:
         print(f"lint sweep: {error}", file=sys.stderr)
         return 2
-    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings, notify_cleaners=True),
+    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings),
                              TemporarySweepFailureScope(), False, settings)
 
 
