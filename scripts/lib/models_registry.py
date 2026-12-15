@@ -678,6 +678,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if pilot_reserved(address, value, authority):
                 return True
         except (OSError, subprocess.SubprocessError):
+            print(f"Kept {address.encoded()} because the pilot intent check failed.", file=sys.stderr)
             return True
         checked_absent.add((address, value))
         return False

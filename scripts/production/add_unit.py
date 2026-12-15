@@ -798,6 +798,7 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
     parents = _pilot_intent_parents(record, address)
     if not parents:
         return False
+    key = address.encoded()
     peer = remote.other_machine()
     for parent in parents:
         doc = parent.doc
@@ -805,8 +806,8 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
                 doc.machine, remote.local_machine()):
             continue
         if not staff.same_worktree_host(doc.machine, peer):
+            print(f"Kept {key} because the pilot intent check has no route to {doc.machine}.", file=sys.stderr)
             return True
-    key = address.encoded()
     status, output = remote.run_remote(["_pilot-intent-active", key, value])
     if status == 255:
         print(f"Kept {key} because {peer} did not answer the pilot intent check.", file=sys.stderr)

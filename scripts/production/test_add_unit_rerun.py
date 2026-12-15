@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 import fcntl
@@ -1099,6 +1099,30 @@ class AddUnitRerunTests(AddUnitTestCase):
                               [f"Kept {key} because mac did not answer the pilot intent check." for key in kept])
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], dict.fromkeys(kept, PILOT_PROFILE))
         self.assertCountEqual([call.args[0][1] for call in peer.call_args_list], kept)
+
+    def test_prune_reports_an_unknown_document_host_or_a_failed_intent_check(self) -> None:
+        key = "unit.retired-pilot.model"
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        identity = staff.native_id(fixture_runtime_id("remote-production"))
+        environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        for host, calls, reason in (
+            ("other-host", 0, "the pilot intent check has no route to other-host"),
+            ("mac", 1, "the pilot intent check failed"),
+        ):
+            parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
+                                    current_session=identity, doc=staff.LiveDoc(host, self.doc))
+            record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset((key,)))
+            stderr = io.StringIO()
+            with (self.subTest(host=host), patch.dict(os.environ, environment),
+                  patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "run_remote", side_effect=OSError("fixture check failed")) as peer,
+                  redirect_stderr(stderr)):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                self.assertEqual(stderr.getvalue(), f"Kept {key} because {reason}.\n")
+                self.assertEqual(peer.call_count, calls)
+                self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], PILOT_PROFILE)
 
     def test_prune_keeps_a_replaced_profile_without_a_checked_reservation(self) -> None:
         key = "unit.replaced.model"
