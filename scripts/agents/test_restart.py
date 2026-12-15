@@ -37,7 +37,7 @@ from enum import Enum
 from functools import cache, partial
 from types import MethodType, SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from scripts.agents import inventory, member_launch
 from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
@@ -3575,6 +3575,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertIn("84 of 84 sessions back", report)
 
     def test_restart_starts_an_owner_while_an_unrelated_stop_waits(self) -> None:
+        config = Path(os.environ["CONF_DIR"]) / "shutdown.conf"
+        _ = write_config_fixture(config, "restart.start_parallel=2\nworker.stop_parallel=3\n")
         early, late = self.rows[:2]
         record = staff.StaffSnapshot((early, late))
         early_started = Event()
@@ -3596,8 +3598,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         with (patch.object(staff, "initial_snapshot", return_value=record),
               patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([early, late])),
               patch.object(restart, "stop_row", side_effect=stop),
-              patch.object(restart, "start_row", side_effect=start)):
+              patch.object(restart, "start_row", side_effect=start),
+              patch.object(herdr, "RestartStartupBatch", wraps=herdr.RestartStartupBatch) as startup_batch):
             self.assertEqual(restart.restart(stop_all=True), 0)
+        startup_batch.assert_called_once_with(2, ANY)
         self.assertEqual(overlapped, [True])
         self.assertEqual(shutdown_record.read(), [])
 

@@ -984,6 +984,9 @@ Worker restore uses the shared run index.
 The stop helpers use the shared Codex snapshot.
 Action checks still prove the target process before a signal.
 Independent rows stop and start in parallel.
+`restart.start_parallel` in `config/shutdown.conf` limits concurrent native history loads during a bulk restart.
+The default is 4. The accepted range is 1 through 64.
+`worker.stop_parallel` limits concurrent worker stops in no-worker mode.
 Each row stop reads the pane list and pane processes once, inside its own `herdr.observation_snapshot()`.
 Each identity check forgets its pane's evidence before it reads that pane again.
 A pane process that exits between the pane read and the process read counts as starting or exiting; the scan prints no notice.
@@ -1258,6 +1261,20 @@ An explicit stop without restart can stop workers with invalid role settings.
 An unconfirmed worker stop needs targeted proof of process absence before restart can launch that worker.
 Live or unknown evidence leaves the worker pending.
 The worker check uses the same function as the Codex row check.
+
+### Restart one idle agent
+
+`agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its current Herdr pane.
+The command reads the active staff row by ID and requires a restart reason.
+It checks that the pane's foreground process belongs to the row's current conversation.
+It checks that the agent is idle before it stops the process.
+It resumes the same conversation in the same pane.
+A confirmed restart removes the row's entry from the restart record.
+The command prints one result line.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
 
 ### Legacy Claude launchers
 

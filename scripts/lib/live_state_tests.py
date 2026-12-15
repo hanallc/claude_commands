@@ -104,6 +104,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
          'return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()'),
     )),
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read the environment of the fixture workload whose PID the run record saved.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'received = Path(f"/proc/{saved.get(\'command_pid\')}/environ").read_bytes().decode()'),
+    )),
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",

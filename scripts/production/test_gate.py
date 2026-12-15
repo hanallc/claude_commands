@@ -68,7 +68,7 @@ from scripts.production.staff_test_support import (
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.gate_test_support import (
-    prepared_gate_main,
+    fixture_type_folders, prepared_gate_main,
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
 from scripts.production.test_gate_default_placement import placed
@@ -1752,8 +1752,8 @@ Path({str(marker)!r}).write_text(merge)
             result = self.run_gate("--types-only")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        reserve.assert_called_once()
-        self.assertEqual(reserve.call_args.args[2], 7424)
+        self.assertEqual([call.args[2] for call in reserve.call_args_list],
+                         [7424] * len(fixture_type_folders(self.suites)))
 
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:

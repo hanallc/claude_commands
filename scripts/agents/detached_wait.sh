@@ -13,8 +13,10 @@ direct=$DETACHED_WAIT_COMMAND
 scoped=$DETACHED_SCOPED_COMMAND
 finish=$DETACHED_FINISH_COMMAND
 signal_note=$DETACHED_WAIT_SIGNAL
+# Python starts this waiter with LC_ALL=C. The finish launcher gets the caller's LC_ALL back.
+locale=$DETACHED_WAIT_LOCALE
 unset DETACHED_WAIT_SIGNAL DETACHED_WAIT_REPORT DETACHED_WAIT_RELEASE DETACHED_WAIT_COMMAND DETACHED_SCOPED_COMMAND DETACHED_FINISH_COMMAND
-unset DETACHED_WAIT_WATCH DETACHED_WAIT_DONE
+unset DETACHED_WAIT_WATCH DETACHED_WAIT_DONE DETACHED_WAIT_LOCALE
 
 child=
 stopped=
@@ -43,6 +45,8 @@ run_command() {
     (
         exec <&"$release" >&"$report"
         eval "exec $release<&- $report>&- $watch<&- $done_fd>&-"
+        DETACHED_WAIT_LOCALE=$locale
+        export DETACHED_WAIT_LOCALE
         if [ -n "$launcher" ]; then
             exec "$launcher" "$@"
         fi
@@ -50,11 +54,12 @@ run_command() {
     ) &
     child=$!
     if [ -n "$stopped" ]; then stop_command "$stopped"; fi
-    wait "$child"
+    # In bash 5.3, wait -n with a pid returns the same status without a 512 KiB table.
+    wait -n "$child"
     status=$?
     if [ -n "$stopped" ]; then
         # A signal can interrupt wait before the command exits.
-        wait "$child"
+        wait -n "$child"
         waited=$?
         if [ "$waited" -ne 127 ]; then status=$waited; fi
     fi
@@ -90,6 +95,10 @@ waiter=$$
         fi
         sleep "$delay"
     done
+    case $locale in
+        unset) unset LC_ALL ;;
+        set:*) LC_ALL=${locale#set:} ;;
+    esac
     eval "exec $finish"
 ) &
 eval "exec $watch<&-"

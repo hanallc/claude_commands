@@ -1607,6 +1607,12 @@ It shows no Mac report time from the checkpoint watcher.
 The child process starts after pane alerts and RCA reminders.
 It has a separate deadline that leaves time before the notifier watchdog.
 It limits the time for each repository check and resumes after the last attempt on the next tick.
+The watcher defers the notice while the unit director or one of the unit's workers runs a gate.
+The watcher uses the saved finish time for each gate that ends.
+If a dead gate has no saved finish time, the watcher uses the modification time of its log.
+If the log is missing, the watcher uses the modification time of the run record.
+When the watcher detects the end of gate activity, it uses the later of the detection time and the latest gate end.
+The stall timer starts at the later of the checkpoint time and the gate end time.
 A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
 The watcher follows the local move journal to resolve the repository path.
 The watcher checks the merge line before it fetches.

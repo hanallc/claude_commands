@@ -1590,6 +1590,19 @@ def checkpoint_rotation(cursor: Path) -> str:
         return ""
 
 
+def checkpoint_gate_observation(record: checkpoint_store.Checkpoint, gate: detached_runs.GateActivity,
+                                now: float) -> checkpoint_store.Checkpoint:
+    since = record.time if record.gate_seen is None else max(record.time, record.gate_seen)
+    if gate.live:
+        return record._replace(gate_seen=max(since, now), gate_active=True, seen_tick=None)
+    finish = gate.finished_at
+    if record.gate_active and (finish is None or finish < now):
+        finish = now
+    if finish is not None and finish > since:
+        return record._replace(gate_seen=finish, gate_active=False, seen_tick=None)
+    return record._replace(gate_active=False)
+
+
 def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) -> list[checkpoint_store.Checkpoint]:
     """Find overdue checkpoints that main and the merge line do not hold."""
     from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
@@ -1601,6 +1614,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
     cursor = STATE_DIR / "checkpoint.cursor"
     work: list[checkpoint_store.Checkpoint] = []
     deliveries: list[checkpoint_store.Checkpoint] = []
+    gates: dict[str, detached_runs.GateActivity | None] = {}
     previous = checkpoint_rotation(cursor)
     first = next((index for index, record in enumerate(records) if checkpoint_cursor(record) > previous), 0)
     for record in records[first:] + records[:first]:
@@ -1609,11 +1623,24 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         try:
             if record.reported is not None:
                 work.append(record)
-            elif stranded_checkpoints.overdue(record, now, stall_minutes) and record.seen_tick != tick:
+                continue
+            if now - record.time <= stall_minutes * 60:
+                continue
+            if record.unit_id not in gates:
+                gates[record.unit_id] = None
+                gates[record.unit_id] = detached_runs.unit_gate_activity(staff.StaffId(record.unit_id))
+            gate = gates[record.unit_id]
+            if gate is None:
+                continue
+            checked = checkpoint_gate_observation(record, gate, now)
+            if checked != record and not checkpoint_store.update(STATE_DIR, record, checked):
+                continue
+            record = checked
+            if stranded_checkpoints.overdue(record, now, stall_minutes) and record.seen_tick != tick:
                 observed = record._replace(seen_tick=tick)
                 if checkpoint_store.update(STATE_DIR, record, observed) and record.seen_tick == tick - 1:
                     work.append(observed)
-        except checkpoint_store.CHECKPOINT_ERRORS as error:
+        except (*checkpoint_store.CHECKPOINT_ERRORS, staff.StaffRefused) as error:
             checkpoint_diagnostic(str(error))
     if not work:
         return []

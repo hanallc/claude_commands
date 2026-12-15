@@ -1,6 +1,7 @@
 """nate's approval record of one removal kind (List 2828)."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 import hashlib
 import io
@@ -10,7 +11,7 @@ from pathlib import Path
 import pwd
 import sys
 import tempfile
-from typing import override
+from typing import cast, override
 import unittest
 from unittest import mock
 
@@ -94,6 +95,11 @@ def row(path: str, reason: str, size: int) -> str:
                                      removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 1).line()
 
 
+def write_full_report(path: Path, rows: Sequence[str]) -> None:
+    _ = path.write_text("\n".join(rows) + "\n")
+    _ = path.with_name(sweep.FULL_SWEEP_REPORT).write_text(f"{path.name}\n")
+
+
 class FirstRunTests(unittest.TestCase):
     lists: Path = Path()
 
@@ -114,7 +120,7 @@ class FirstRunTests(unittest.TestCase):
         old = [row("/build/a/target/debug/deps/x-1", target_leftovers.Kind.OLD_UNIT.value, 2**30),
                row("/build/a/target/debug/deps/y-2", target_leftovers.Kind.OLD_UNIT.value, 0)]
         other = row("/session/s1", session_sweep.ENDED_REASON, 5)
-        _ = (self.lists / "sweep-1a.jsonl").write_text("\n".join([old[0], other, old[1]]) + "\n")
+        write_full_report(self.lists / "sweep-1a.jsonl", [old[0], other, old[1]])
         code, out = self.first_run("old-unit")
         self.assertEqual(code, 0)
         self.assertIn("/build/a/target/debug/deps/x-1\t1.00 GiB\t", out)
@@ -124,12 +130,15 @@ class FirstRunTests(unittest.TestCase):
         digest = hashlib.sha256("".join(f"{line}\n" for line in old).encode()).hexdigest()
         self.assertIn(f"first_run_sha256: {digest}", out)
 
-    def test_the_newest_list_is_read(self) -> None:
+    def test_the_newest_full_list_is_read(self) -> None:
         older, newer = self.lists / "sweep-1.jsonl", self.lists / "sweep-2.jsonl"
-        _ = older.write_text(row("/session/old", session_sweep.ENDED_REASON, 1) + "\n")
-        _ = newer.write_text(row("/session/new", session_sweep.ENDED_REASON, 1) + "\n")
-        os.utime(older, ns=(1, 1))
-        _, out = self.first_run("session")
+        write_full_report(older, [row("/session/old", session_sweep.ENDED_REASON, 1)])
+        status, out = self.first_run("session")
+        self.assertEqual(status, 0)
+        self.assertIn("/session/old", out)
+        write_full_report(newer, [row("/session/new", session_sweep.ENDED_REASON, 1)])
+        status, out = self.first_run("session")
+        self.assertEqual(status, 0)
         self.assertIn("/session/new", out)
         self.assertNotIn("/session/old", out)
 
@@ -167,7 +176,7 @@ class FirstRunTests(unittest.TestCase):
 class ApproveTests(unittest.TestCase):
     home: Path = Path()
     place: ApprovalPlace = ApprovalPlace(Path(), 0, Path())
-    rows: list[str] = []
+    old_unit_row: str = ""
 
     @override
     def setUp(self) -> None:
@@ -176,15 +185,26 @@ class ApproveTests(unittest.TestCase):
         self.place = ApprovalPlace(self.home / "approvals", os.getuid(), self.home)
         lists = self.home / removal_guard.LIST_DIRECTORY
         lists.mkdir(parents=True)
-        self.rows = [row("/build/a/target", finished_output.FINISHED_REASON, 2**30)]
-        _ = (lists / "sweep-1.jsonl").write_text(self.rows[0] + "\n" + row("/session/s", session_sweep.ENDED_REASON, 1) + "\n")
+        self.old_unit_row = row("/build/a/target/debug/deps/x-1", target_leftovers.Kind.OLD_UNIT.value, 2**30)
+        write_full_report(lists / "sweep-1.jsonl", [self.old_unit_row])
+        write_full_report(lists / "sweep-2.jsonl", [self.old_unit_row])
+        write_full_report(lists / "sweep-3.jsonl", [
+            self.old_unit_row,
+            row("/build/a/target", finished_output.FINISHED_REASON, 2**30),
+            row("/session/s", session_sweep.ENDED_REASON, 1),
+        ])
         account = mock.Mock(spec=pwd.struct_passwd)
         account.pw_dir = str(self.home)
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_place", return_value=self.place))
         _ = self.enterContext(mock.patch.object(pwd, "getpwnam", return_value=account))
         _ = self.enterContext(mock.patch.object(os, "geteuid", return_value=0))
         _ = self.enterContext(mock.patch.object(sys.stdin, "isatty", return_value=True))
-        self.enterContext(mock.patch.dict(os.environ, {"SUDO_USER": "nate", "HOME": os.environ.get("HOME", "/")}))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "SUDO_USER": "nate", "HOME": str(self.home), "LINT_SWEEP_STATE_DIR": str(self.home / "sweep-state"),
+        })))
+        proof = target_leftovers.OLD_UNIT_RULE.path()
+        proof.parent.mkdir()
+        _ = proof.write_text(json.dumps({"removal_lists": ["sweep-1.jsonl", "sweep-2.jsonl", "sweep-3.jsonl"]}))
 
     def approve(self, kind: str, *answers: str) -> tuple[int, str]:
         out = io.StringIO()
@@ -193,26 +213,32 @@ class ApproveTests(unittest.TestCase):
         return code, out.getvalue()
 
     def test_yes_and_words_write_a_record_that_names_the_first_run_digest(self) -> None:
-        code, out = self.approve("build-output", "yes", "start old build output")
+        code, out = self.approve("old-unit", "yes", "Start removal of old build parts.")
         self.assertEqual(code, 0, out)
         self.assertIn("total: 1 rows, 1.00 GiB measured", out)
-        record = json.loads((self.place.folder / "build-output.json").read_text())  # pyright: ignore[reportAny]
-        self.assertEqual(record, record | {"kind": "build-output", "words": "start old build output",
-                                           "first_run_sha256": hashlib.sha256(f"{self.rows[0]}\n".encode()).hexdigest()})
-        self.assertEqual(removal_approval.approval_fault(RemovalKind.BUILD_OUTPUT), "")
+        record = cast(dict[str, object], json.loads((self.place.folder / "old-unit.json").read_text()))
+        digest = hashlib.sha256(f"{self.old_unit_row}\n".encode()).hexdigest()
+        self.assertEqual(record, record | {"kind": "old-unit", "words": "Start removal of old build parts.",
+                                           "first_run_sha256": digest})
+        self.assertEqual(removal_approval.approval_fault(RemovalKind.OLD_UNIT), "")
         self.assertNotEqual(removal_approval.approval_fault(RemovalKind.SESSION), "")
 
     def test_any_answer_but_yes_or_no_words_approves_nothing(self) -> None:
-        self.assertEqual(self.approve("build-output", "y")[0], 1)
-        self.assertEqual(self.approve("build-output", "yes", " ")[0], 1)
+        self.assertEqual(self.approve("old-unit", "y")[0], 1)
+        self.assertEqual(self.approve("old-unit", "yes", " ")[0], 1)
         self.assertFalse(self.place.folder.exists())
 
     def test_a_kind_without_its_proof_record_cannot_be_approved(self) -> None:
-        with mock.patch.object(sweep, "proof_state", return_value=("proof.json", False)):
-            self.assertEqual(self.approve("session")[0], 1)
+        self.assertEqual(self.approve("session")[0], 1)
+        self.assertFalse(self.place.folder.exists())
+
+    def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
+        status, out = self.approve("build-output")
+        self.assertEqual(status, 1)
+        self.assertIn("proof record: none (missing)", out)
         self.assertFalse(self.place.folder.exists())
 
     def test_without_sudo_nothing_is_asked_or_written(self) -> None:
         with mock.patch.object(os, "geteuid", return_value=1000):
-            self.assertEqual(self.approve("build-output")[0], 1)
+            self.assertEqual(self.approve("old-unit")[0], 1)
         self.assertFalse(self.place.folder.exists())

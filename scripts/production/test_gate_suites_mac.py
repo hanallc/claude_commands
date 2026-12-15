@@ -40,7 +40,7 @@ from scripts.copies import caller_env
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
-from scripts.production.gate_test_support import gate_suites
+from scripts.production.gate_test_support import fixture_type_folders, gate_suites
 
 
 HOOKS = "scripts/hooks/test_first.py"
@@ -1194,7 +1194,8 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.assert_targeted_cloud_selection(HOOKS, MESSAGE)
         self.assertEqual(self.module_events(), [])
         self.assertEqual(run.jobs[:2], jobs)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
+        self.assertCountEqual([call["args"][-1] for call in self.calls() if call["tool"] == "basedpyright"],
+                              fixture_type_folders(self.suites))
         limit.assert_called_once()
         self.assertTrue(limit.call_args.args[3])
         self.assertEqual(self.pass_records(), passes)

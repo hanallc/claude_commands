@@ -79,6 +79,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 - Before a power-off, run `agents stop --all`. It saves each local live staff row before its stop.
 - After login, run `agents restart`. Stop starts nothing.
 - `agents restart --all` uses the same selection and stop loop, then starts the selected rows.
+- `restart.start_parallel` in `config/shutdown.conf` limits concurrent native history loads during a bulk restart.
 - The selection includes producers. A live session without a staff row prints one line and stays unsaved.
 - `agents restart` starts the missing rows from the saved row ID list.
 - Staff supplies the current session and worktree. Herdr saves tab order by staff row ID.
@@ -104,6 +105,18 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   `CLAUDE_CONFIG_DIR` and the names the entry keeps; every other value, a token included, is
   dropped as it is read. The Mac hides the environment of a system binary such as `/bin/zsh`,
   never of Claude.
+
+## Restart one idle agent
+
+`agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its Herdr pane.
+The command uses the active staff row ID and checks that the pane runs that row's conversation.
+It resumes the same conversation in the same pane.
+A director or showrunner receives a continuation that includes the reason.
+The command prints one result line.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
 
 ## Codex panes
 

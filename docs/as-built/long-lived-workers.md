@@ -790,6 +790,9 @@ The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
+`start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
+The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
+The waiter waits with `wait -n`. In bash 5.3, `wait` with a PID allocates a table of about 512 KiB.
 The command waits for `start` to save its PID, group, and start identity before it can run.
 For Verify, `start` also accepts the script pin before the command can run.
 If the scope fails before admission, the waiter starts the unscoped command once.
@@ -807,6 +810,7 @@ The machine lock lets one `finish-pending` process handle signals and complete t
 The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
 Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
+The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
 `finish` records the command exit before it starts delivery.
 A slice read error keeps the exit file and requests another attempt.
 Worker restore reports a saved exit status and its log path while completion is pending.
