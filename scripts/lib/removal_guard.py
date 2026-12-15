@@ -1335,6 +1335,8 @@ class Removed:
 @dataclass(frozen=True)
 class Kept:
     reason: str
+    # The cause holds for each row of the output, so its other rows are not tried (List 2901).
+    stop: bool = False
 
 
 class _BuildRemoval(Protocol):
@@ -1381,16 +1383,22 @@ def _verified_rows(path: Path, approved_hash: str) -> tuple[ListedEntry, ...] | 
     return rows
 
 
-def _remove_rows(rows: Iterable[ListedEntry], guard: RemovalGuard, report: RowReport) -> None:
+def _remove_rows(rows: Iterable[ListedEntry], guard: RemovalGuard, report: RowReport, *,
+                 stop_requested: Callable[[], bool] = lambda: False, stop_at_fault: bool = False) -> None:
+    """Process each row. Stop before the next row when stop_requested is true, or after a stop result."""
     for row in rows:
+        if stop_requested():
+            return
         try:
             result = _remove_row(row, guard)
         except (OSError, Refused, ChangedEntry, RecursionError, ValueError, conf.Unusable) as error:
             result = Kept(single_line(error))
         report(row, result)
+        if stop_at_fault and isinstance(result, Kept) and result.stop:
+            return
 
 
-def remove_list(path: Path, approved_hash: str) -> int:
+def remove_list(path: Path, approved_hash: str, *, stop_requested: Callable[[], bool] = lambda: False) -> int:
     """Verify the complete list before processing its rows."""
     rows = _verified_rows(path, approved_hash)
     if rows is None:
@@ -1406,20 +1414,22 @@ def remove_list(path: Path, approved_hash: str) -> int:
         for row in rows:
             print(f"kept {str(row.path)!r}: {error}")
         return 0
-    _remove_rows(rows, guard, print_row)
+    _remove_rows(rows, guard, print_row, stop_requested=stop_requested)
     return 0
 
 
 def remove_listed_rows(path: Path, approved_hash: str, selected: Collection[Path], guard: RemovalGuard,
-                       report: RowReport) -> int:
+                       report: RowReport, *, stop_requested: Callable[[], bool] = lambda: False) -> int:
     """Verify the complete list, then process only its selected rows, in list order (List 2901).
 
     The sweep publishes the list with the rows of one output, then removes those rows before it judges the next output.
+    The first stop result ends the rows of the output.
     """
     rows = _verified_rows(path, approved_hash)
     if rows is None:
         return 1
-    _remove_rows((row for row in rows if row.path in selected), guard, report)
+    _remove_rows((row for row in rows if row.path in selected), guard, report, stop_requested=stop_requested,
+                 stop_at_fault=True)
     return 0
 
 

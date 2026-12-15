@@ -7,6 +7,7 @@ import fcntl
 import io
 import json
 import os
+import pwd
 import re
 import select
 import shutil
@@ -1737,6 +1738,52 @@ print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
 """
+# A second process holds the publication name of the output while the sweep runs, as copies.py run does.
+HELD_NAME_PROOF = """
+from pathlib import Path
+import subprocess
+import sys
+
+checkout = sys.argv[1]
+python = str(Path(checkout) / "scripts/lib/py")
+holder = subprocess.Popen([python, "-c", (
+    "import sys\\n"
+    "from pathlib import Path\\n"
+    "sys.path.insert(0, sys.argv[1])\\n"
+    "from scripts.lib import build_folders\\n"
+    "with build_folders.hold_path_changes([Path(sys.argv[2])]):\\n"
+    "    print('held', flush=True)\\n"
+    "    sys.stdin.read()\\n"), checkout, sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+assert holder.stdout is not None and holder.stdin is not None
+assert holder.stdout.readline() == "held\\n"
+result = subprocess.run([python, str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders"],
+                        capture_output=True, text=True)
+holder.stdin.close()
+_ = holder.wait()
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+# A stop signal arrives while the first part is removed; the sweep finishes that part and stops.
+SIGNAL_PROOF = """
+import os
+import signal
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import finished_output
+from scripts.lint import sweep
+
+remove = finished_output.remove_checked_entry
+
+def signaled(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return remove(*args, **kwargs)
+
+with patch.object(finished_output, "remove_checked_entry", side_effect=signaled):
+    raise SystemExit(sweep.main(["--unused-folders"]))
+"""
 LOCAL_CLAIM_PROOF = """
 from functools import partial
 import sys
@@ -1890,6 +1937,21 @@ def unit_profile(profile: Path) -> dict[str, Path]:
 
 
 
+class OutputOwnerTests(unittest.TestCase):
+    def test_an_output_of_another_user_is_not_judged(self) -> None:
+        """List 2901: the sweep can not remove parts of a CI runner output, so it walks none of them."""
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = unit_profile(output / "debug")
+        guard = cast(removal_guard.RemovalGuard, object())
+        with (mock.patch.object(os, "geteuid", return_value=os.getuid() + 1),
+              mock.patch.object(target_leftovers, "leftovers") as judge):
+            parts, status = sweep.sweep_output_parts(output, removal_guard.ListMode.PRINT_ONLY, 0.0, guard,
+                                                     removing=True)
+        judge.assert_not_called()
+        self.assertEqual(status, 0)
+        self.assertEqual(parts.line(), f"sweep parts of {output}: not judged, owned by {pwd.getpwuid(os.getuid()).pw_name}")
+
+
 class ProfileUsesTests(unittest.TestCase):
     def test_a_removal_list_run_scans_each_profile_once(self) -> None:
         known = tmp_sweep.ProcessUsesKnown([])
@@ -2023,6 +2085,78 @@ class OldUnitProofTests(unittest.TestCase):
         # The second output is judged only after each part of the first one is gone.
         self.assertLess(max(removed[row.path] for row in first), min(row.assessed_ns for row in second), printed)
         self.assertEqual(len(re.findall(r"^sweep parts of ", printed, re.M)), 2, printed)
+
+    def run_one_output(self, script: str, *extra: str, prepare: Callable[[dict[str, Path]], None] = lambda _live: None,
+                       ) -> tuple[RemovalSandbox, dict[str, Path], list[str], str]:
+        """Run the sweep in remove mode with the proof record on one output, with no held lease. Give its list rows."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-old-unit-stop-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit/live").mkdir(parents=True)
+        live = unit_profile(sandbox.host_path(Path("/build")) / "proof/unit/live/debug")
+        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        prepare(live)
+        result = sandbox.python("-c", script, str(LINUX_CHECKOUT), *extra)
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        lists = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        rows = [str(row.path) for path in lists for row in map(removal_guard.ListedEntry.parse, path.read_text().splitlines())]
+        self.assertEqual(len(rows), 3, printed)
+        # One line for the output; no line for a row.
+        self.assertEqual(len(re.findall(r"^sweep parts of ", printed, re.M)), 1, printed)
+        self.assertNotIn("(kept ", printed)
+        return sandbox, live, rows, printed
+
+    def removed_parts(self, sandbox: RemovalSandbox) -> list[str]:
+        records = (cast(dict[str, object], json.loads(line))
+                   for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl")
+                   for line in path.read_text().splitlines())
+        return [str(record["folder"]) for record in records if record.get("cause") == "leftover part"]
+
+    def intact(self, live: dict[str, Path]) -> list[str]:
+        """Give the listed parts that still hold their whole content."""
+        files = {"old_crate": live["old_crate"] / "out/output", "old_unit": live["old_unit"] / "out/output",
+                 "session": live["session"] / "output"}
+        return [key for key, path in files.items() if path.is_file()]
+
+    def test_a_held_publication_name_ends_the_output_at_its_first_row(self) -> None:
+        """List 2901: one held name made 800 tries and 800 lines; now the first try ends the output."""
+        sandbox, live, _, printed = self.run_one_output(HELD_NAME_PROOF, str(PRIVATE / "live"))
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
+                r"stopped at row 1 of 3: .*the staff publication name is held; held by pid \d+ \(exclusive\)")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
+        self.assertEqual(sorted(self.intact(live)), ["old_crate", "old_unit", "session"], printed)
+        self.assertEqual(self.removed_parts(sandbox), [], printed)
+
+    def test_a_refused_write_ends_the_output_at_its_first_row(self) -> None:
+        """List 2901: a part that the sweep user can not change ends its output, with one line."""
+        def read_only(live: dict[str, Path]) -> None:
+            for key in ("old_crate", "old_unit", "session"):
+                live[key].chmod(0o555)
+                self.addCleanup(live[key].chmod, 0o755)
+
+        _, live, _, printed = self.run_one_output(LEFTOVER_PROOF, prepare=read_only)
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
+                r"stopped at row 1 of 3: \[Errno 13\] Permission denied")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
+        # The first row can lose the files below its read-only folder; the other two rows are not tried.
+        self.assertGreaterEqual(len(self.intact(live)), 2, printed)
+
+    def test_a_stop_signal_finishes_the_part_in_work_and_stops(self) -> None:
+        """List 2901: SIGTERM ends the sweep after the part in work, with its record, its line and the list."""
+        sandbox, live, rows, printed = self.run_one_output(SIGNAL_PROOF)
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 1 removed \([^)]+\)"
+                r".*; stopped at row 1 of 3: a stop signal$")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
+        self.assertIn("stopped by a signal after 1 outputs", printed)
+        self.assertRegex(printed, r"(?m)^sweep steps: judge \d+\.\d s, .*parts \d+\.\d s$")
+        removed = self.removed_parts(sandbox)
+        self.assertEqual(len(removed), 1, printed)
+        self.assertIn(removed[0], rows)
+        self.assertEqual(len(self.intact(live)), 2, printed)
 
     def test_each_kind_needs_its_own_approval(self) -> None:
         """The old-unit approval removes kind 3 rows; the kind 2 row waits for the build-output approval."""

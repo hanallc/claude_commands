@@ -105,7 +105,7 @@ class SweepArgumentTests(unittest.TestCase):
               redirect_stdout(printed := io.StringIO())):
             self.assertEqual(sweep.assess_unused_folders(False, 1, finished_output.ALL_SWEEP_FOLDERS,
                                                          sweep.SweepNotices()), 0)
-        return Path(printed.getvalue().strip().removeprefix("removal list: "))
+        return Path(printed.getvalue().splitlines()[0].removeprefix("removal list: "))
 
     def publish_partial_report(self) -> Path:
         plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
