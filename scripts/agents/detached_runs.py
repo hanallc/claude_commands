@@ -228,7 +228,9 @@ class PaneResultAttempt(TypedDict):
 
 class RunRecord(CommandRunRecord, TypedDict, total=False):
     shell_waiter: Literal[True]
+    machine_finisher: Literal[True]
     finish_source_root: str
+    waiter_pin: dict[str, str]
     waiter_stop_requested: Literal[True]
     scope_attempted: Literal[True]
     worker_result_attempt: PaneResultAttempt
@@ -265,7 +267,8 @@ def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
             and isinstance(fields.get("push_alert_delivery", ""), str)
             and all(key not in fields or fields[key] is True
                     for key in ("pane_submit_failure_counted", "push_alert_missing_director_reported",
-                                "worker_park_confirmed", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
+                                "worker_park_confirmed", "shell_waiter", "machine_finisher", "scope_attempted",
+                                "waiter_stop_requested"))
             and isinstance(fields.get("finish_source_root", ""), str))
 
 
@@ -373,6 +376,84 @@ def _run_owner(record: RunRecord, membership: staff.StaffSnapshot) -> staff.Staf
 
 def _runs_dir(session_dir: str) -> Path:
     return Path(session_dir) / DETACHED_RUNS_DIR
+
+
+def _finish_queue() -> Path:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state / "detached-runs"
+
+
+def _queue_finish(path: Path) -> None:
+    queue = _finish_queue()
+    queue.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (queue / f"{path.stem}.json").symlink_to(path)
+
+
+# Take the machine lock before loading the completion code. Keep the lock across exec.
+FINISH_LAUNCH = """import fcntl, os, sys
+queue, python, script, record, watch = sys.argv[1:]
+if os.getsid(0) != os.getpid():
+    if os.getpgrp() == os.getpid() and os.fork():
+        sys.exit(0)
+    os.setsid()
+with open(os.path.join(queue, '.finish.lock'), 'a') as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if watch else 0))
+    except BlockingIOError:
+        sys.exit(0)
+    pending = os.path.isfile(record[:-5] + '.exit') if record else any(
+        os.path.isfile(os.path.splitext(os.path.realpath(entry.path))[0] + '.exit')
+        for entry in os.scandir(queue) if entry.name.endswith('.json') and entry.is_symlink())
+    if watch or pending:
+        for name in ('VERIFY_PY_ENTRY', 'VERIFY_SCRIPT_PIN', 'VERIFY_SCRIPT_REPO',
+                     'VERIFY_SCRIPT_COMMIT', 'VERIFY_SCRIPT_PIN_IDENTITY'):
+            os.environ.pop(name, None)
+        os.set_inheritable(lock.fileno(), True)
+        command = [python, script, 'finish-pending', str(lock.fileno())]
+        while True:
+            child = os.posix_spawn(python, command, os.environ)
+            _, status = os.waitpid(child, 0)
+            if not os.WIFSIGNALED(status):
+                sys.exit(os.WEXITSTATUS(status))
+"""
+
+
+def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch: bool = False) -> list[str]:
+    return [sys.executable, "-IS", "-c", FINISH_LAUNCH, str(_finish_queue()), str(source / "scripts/lib/py"),
+            str(source / "scripts/agents/detached_runs.py"), str(record) if record is not None else "",
+            "watch" if watch else ""]
+
+
+def _finish_records() -> list[Path]:
+    pending: list[Path] = []
+    for entry in _finish_queue().glob("*.json"):
+        try:
+            path = entry.readlink()
+        except OSError:
+            continue
+        if not path.is_absolute():
+            continue
+        if path.exists() or path.with_suffix(".exit").is_file():
+            pending.append(path)
+        else:
+            entry.unlink(missing_ok=True)
+    return sorted(pending)
+
+
+def _wake_finisher(source: Path | None = None) -> None:
+    if source is None and not any(path.with_suffix(".exit").is_file() for path in _finish_records()):
+        return
+    environment = dict(os.environ)
+    watch = source is not None
+    if source is None:
+        source = Path(environment.pop("DETACHED_FINISH_SOURCE_ROOT", "") or Path(__file__).resolve().parents[2])
+    for key in (*verify_script_pin.PIN_ENV, "VERIFY_PY_ENTRY"):
+        _ = environment.pop(key, None)
+    try:
+        _ = subprocess.Popen(_finish_launch_arguments(source, watch=watch), env=environment, cwd=source, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        print(f"detached_runs: could not start the finisher: {error}", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -1317,6 +1398,9 @@ def reap_orphan(path: Path) -> None:
     record = worker_lifecycle.read_json_object(path)
     if not _is_run_record(record):
         return
+    if record.get("machine_finisher") and path.with_suffix(".exit").is_file():
+        _wake_finisher()
+        return
     if record["status"] == "finished" and not (_needs_completion(record) or _result_retry_pending(record)):
         return
     if _supervisor_alive(path, record):
@@ -1334,6 +1418,7 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     The start lock serializes orphan scans.
     """
     runs = _runs_dir(session_dir)
+    _wake_finisher()
     result = OrphanReapResult()
     if runs.is_dir():
         with (runs / ".start.lock").open("a") as admission:
@@ -1363,6 +1448,12 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
     for path, raw in records:
         if (only is not None and path != only) or (worker and raw.get("worker") != worker):
             continue
+        if raw.get("machine_finisher"):
+            if path.with_suffix(".exit").is_file():
+                continue
+            if (path.with_suffix(f".exit.{raw['pid']}").is_file()
+                    and isinstance(_saved_process(raw["pid"], raw.get("supervisor_started")), process_start.Started)):
+                continue
         if raw["status"] == "finished" and (_needs_completion(raw) or _result_retry_pending(raw)):
             if not _supervisor_alive(path, raw):
                 result.queue_completion(path)
@@ -3053,24 +3144,113 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
 
 
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: float, *,
-                       ready_fd: int = -1, pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
+                       pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = dict(os.environ)
     _ = environment.pop(PIN_READY_FD, None)
     for key in verify_script_pin.PIN_ENV:
         _ = environment.pop(key, None)
-    if ready_fd >= 0:
-        environment[PIN_READY_FD] = str(ready_fd)
-    if pin is not None:
+    current = _read_record(record)
+    if pin:
         environment.update(pin.environment())
-        environment["DETACHED_FINISH_SOURCE_ROOT"] = str(pin.repository)
-    else:
-        environment["DETACHED_FINISH_SOURCE_ROOT"] = str(script.parents[2])
-    waiter = script.with_name("detached_wait.sh")
-    return subprocess.Popen([str(waiter), str(record), str(retry_delay)],
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                            start_new_session=True, cwd=cwd, env=environment,
-                            pass_fds=(ready_fd,) if ready_fd >= 0 else ())
+    source = pin.repository if pin else script.parents[2]
+    scope = _command_scope_unit(current.get("kind", DetachedRunKind.DETECT), record.stem)
+    prefix = scope_prefix(Path(current["log"]), environment, kind=DetachedRunKind(current.get("kind", "detect")))
+    plain = command_to_exec(current, record, environment, [], pin=pin)
+    scoped = _place_command_in_run_slice(plain)
+    launch_args = [str(script.with_name("detached_wait.sh")), str(record), str(retry_delay)]
+    wake = _finish_launch_arguments(source, record)
+    environment["DETACHED_WAIT_SIGNAL"] = str(_finish_queue() / f"{record.stem}.signaled")
+    # The workload waits for admission before it can exec the requested command.
+    return _start_waiter(record, log, cwd, environment, launch_args, wake, prefix, plain, scoped, scope, pin)
+
+
+WAIT_COMMAND = """printf '%s %s\\n' "$1" "$$"
+IFS= read -r ready && [ "$ready" = go ] || exit 125
+if [ "$1" = scope ]; then export DETACHED_RUN_SLICE=$2; fi
+log=$3
+shift 3
+exec "$@" </dev/null >>"$log"
+"""
+
+
+def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
+                  wake: list[str], prefix: list[str], plain: list[str], scoped: list[str],
+                  scope: process_stop.ScopeUnit, pin: verify_script_pin.VerifyScriptPin | None) -> subprocess.Popen[bytes]:
+    with contextlib.ExitStack() as stack:
+        observed, report = os.pipe()
+        release, admit = os.pipe()
+        watch, done = os.pipe()
+        reader = stack.enter_context(os.fdopen(observed, "rb", buffering=0))
+        writer = stack.enter_context(os.fdopen(admit, "wb", buffering=0))
+        with (os.fdopen(report, "wb") as report_end, os.fdopen(release, "rb") as release_end,
+              os.fdopen(watch, "rb") as watch_end, os.fdopen(done, "wb") as done_end):
+            stub = ["/bin/sh", "-c", WAIT_COMMAND, "detached-command"]
+            direct = [*stub, "plain", "", str(record.with_suffix(".log")), *plain]
+            scoped_args = ([*prefix[:prefix.index("--") + 1], *stub, "scope", scope.slice,
+                            str(record.with_suffix(".log")), *scoped] if prefix else [])
+            environment["DETACHED_WAIT_REPORT"] = str(report)
+            environment["DETACHED_WAIT_RELEASE"] = str(release)
+            environment["DETACHED_WAIT_WATCH"] = str(watch)
+            environment["DETACHED_WAIT_DONE"] = str(done)
+            environment["DETACHED_WAIT_COMMAND"] = shlex.join(direct)
+            environment["DETACHED_SCOPED_COMMAND"] = shlex.join(scoped_args)
+            environment["DETACHED_FINISH_COMMAND"] = shlex.join(wake)
+            process = subprocess.Popen(launch_args, stdin=subprocess.DEVNULL,
+                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                       cwd=cwd, env=environment,
+                                       pass_fds=(report_end.fileno(), release_end.fileno(),
+                                                 watch_end.fileno(), done_end.fileno()))
+        if _admit_waiter(record, process.pid, scope, pin, reader, writer):
+            return process
+        if pin:
+            raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
+        return process
+
+
+def _admit_waiter(record: Path, waiter: int, scope: process_stop.ScopeUnit,
+                  pin: verify_script_pin.VerifyScriptPin | None, reader: IO[bytes], writer: IO[bytes]) -> bool:
+    deadline = time.monotonic() + DETACHED_RUN_START_GRACE_SECS
+    # The scope can fail once before an unscoped command starts.
+    for _ in range(2):
+        if not select.select([reader], [], [], max(0, deadline - time.monotonic()))[0]:
+            return False
+        line = reader.readline(80).split()
+        if len(line) != 2 or not line[1].isdigit() or line[0] not in (b"scope", b"plain"):
+            return False
+        command = int(line[1])
+        scoped = line[0] == b"scope"
+        try:
+            run_slice = process_stop.command_slice(command, scope) if scoped else None
+        except (OSError, ValueError) as error:
+            print(f"detached_runs: command scope did not start: {error}", file=sys.stderr)
+            _ = writer.write(b"retry\n")
+            continue
+        started = process_start.process_start(command)
+        owner = process_start.process_start(waiter)
+        if not isinstance(started, process_start.Started) or not isinstance(owner, process_start.Started):
+            return False
+        group = os.getpgid(command)
+        with record_lock(record):
+            current = _read_record(record)
+            if current["status"] != "running" or current.get("stop_reason"):
+                return False
+            current.update(pid=waiter, supervisor_started=owner.start, completion_after_slice_cleanup=True,
+                           command_pid=command, command_group=group, command_started=started.start)
+            if run_slice is not None:
+                current["command_slice"] = run_slice
+                _ = atomic_file.create_text_atomic(record.with_suffix(process_stop.RUN_SLICE_RECORD_SUFFIX), "")
+            if pin:
+                current["waiter_pin"] = pin.environment()
+            _ = atomic_file.create_text_atomic(record.with_suffix(COMMAND_ACTIVE_SUFFIX), "")
+            atomic_file.write_text_atomic(record, json.dumps(current, indent=2, sort_keys=True))
+            if pin:
+                pin.take_detached_ownership()
+        source = Path(current.get("finish_source_root") or Path(__file__).resolve().parents[2])
+        _wake_finisher(source)
+        _ = writer.write(b"go\n")
+        return True
+    return False
 
 
 class PinnedSupervisorStartFailed(RuntimeError):
@@ -3079,21 +3259,8 @@ class PinnedSupervisorStartFailed(RuntimeError):
 
 def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: float,
                               pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
-    """Wait for the supervisor to accept the script copy before Verify exits."""
-    read_fd, write_fd = os.pipe()
-    try:
-        try:
-            supervisor = _launch_supervisor(record, log, cwd, retry_delay, ready_fd=write_fd, pin=pin)
-        finally:
-            os.close(write_fd)
-        readable, _, _ = select.select([read_fd], [], [], DETACHED_RUN_START_GRACE_SECS)
-        if readable and os.read(read_fd, 1) == b"1":
-            return supervisor
-        with contextlib.suppress(ProcessLookupError):
-            supervisor.terminate()
-        raise PinnedSupervisorStartFailed("the supervisor exited or did not accept the script copy")
-    finally:
-        os.close(read_fd)
+    """Accept the script copy before the workload can start."""
+    return _launch_supervisor(record, log, cwd, retry_delay, pin=pin)
 
 
 def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, run: Path) -> ItemRecord | None:
@@ -3268,7 +3435,7 @@ def command_start(args: argparse.Namespace) -> int:
                 "kind": kind.value,
                 "log": str(log_path), "started_at": time.time(), "pid": 0,
                 "director_dir": director_dir, "done_message_file": done_file, "tree_key": tree_key,
-                "shell_waiter": True, "finish_source_root": str(finish_source),
+                "shell_waiter": True, "machine_finisher": True, "finish_source_root": str(finish_source),
             }
             if item is not None:
                 record["item"] = item.payload()
@@ -3286,6 +3453,7 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
+            _queue_finish(record_path)
             with log_path.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
@@ -4894,13 +5062,17 @@ def command_escalate_stop(args: argparse.Namespace) -> int:
     return 0
 
 
-def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], prefix: list[str]) -> list[str]:
+def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], prefix: list[str], *,
+                    pin: verify_script_pin.VerifyScriptPin | None = None) -> list[str]:
     """Prepare the command and its environment before exec."""
     from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
     command = record["command"]
-    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
-    if isinstance(pin, verify_script_pin.VerifyScriptPin) and (pin.folder / ".detached").is_file():
+    if pin is None:
+        existing = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+        if isinstance(existing, verify_script_pin.VerifyScriptPin) and (existing.folder / ".detached").is_file():
+            pin = existing
+    if pin is not None:
         if command[:2] != ["bash", str(pin.repository / verify_script_pin.VERIFY_ENTRY)]:
             raise ValueError("The detached command does not match its Verify script copy")
         command = [command[0], str(pin.folder / verify_script_pin.VERIFY_ENTRY), *command[2:]]
@@ -5149,6 +5321,102 @@ def command_finish(args: argparse.Namespace) -> int:
     return status
 
 
+def _finish_queued(path: Path, lock: int) -> int:
+    record = _read_record_if_present(path)
+    if record is not None and _supervisor_alive(path, record):
+        return FINISH_RETRY
+    source = Path(record.get("finish_source_root") or Path(__file__).resolve().parents[2]) if record else Path(
+        __file__).resolve().parents[2]
+    environment = dict(os.environ)
+    if record:
+        environment.update(record.get("waiter_pin", {}))
+    if not (source / "scripts/agents/detached_runs.py").is_file():
+        source = Path(__file__).resolve().parents[2]
+    command = [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"), "finish", str(path)]
+    signaled = _finish_queue() / f"{path.stem}.signaled"
+    if signaled.is_file():
+        command.append("--signaled")
+    with path.with_suffix(".log").open("ab") as log:
+        status = subprocess.run(command, env=environment, cwd=source, pass_fds=(lock,), stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+    if not path.with_suffix(".exit").exists():
+        signaled.unlink(missing_ok=True)
+        (_finish_queue() / path.name).unlink(missing_ok=True)
+    return status
+
+
+def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None, now: float) -> float:
+    """Send TERM or finish the grace period for a signal received by the waiter."""
+    group = _recorded_group(record)
+    if group is None:
+        return now
+    if deadline is None:
+        _signal_stopped_command(group, signal.SIGTERM)
+        grace, _ = _scope_stop_graces()
+        return now + grace
+    if deadline > now:
+        return deadline
+    child = record.get("command_pid")
+    if child is not None and command_escalate_stop(argparse.Namespace(record=str(path), child=child)) == FINISH_RETRY:
+        return now + conf.read("detached_runs").number("result_push_retry_seconds")
+    return 0
+
+
+def command_finish_pending(args: argparse.Namespace) -> int:
+    """Complete ready records while the inherited machine lock is held."""
+    lock = cast(int, args.lock)
+    if not os.path.samestat(os.fstat(lock), (_finish_queue() / ".finish.lock").stat()):
+        raise ValueError("the finisher did not inherit the machine lock")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    delay = conf.read("detached_runs").number("result_push_retry_seconds")
+    due: dict[Path, float] = {}
+    stop_due: dict[Path, float] = {}
+    blocked: set[Path] = set()
+    from scripts.lib.release_waiter import local_release_waiter
+
+    queue = _finish_queue()
+    with local_release_waiter(queue, queue) as changes:
+        while True:
+            changes.arm()
+            now = time.monotonic()
+            next_attempt = now + delay
+            active = False
+            for path in _finish_records():
+                if path in blocked:
+                    continue
+                try:
+                    record = _read_record_if_present(path)
+                    signaled = queue / f"{path.stem}.signaled"
+                    if record and signaled.is_file() and stop_due.get(path) != 0:
+                        stopped = _signal_waiter_command(path, record, stop_due.get(path), now)
+                        stop_due[path] = stopped
+                        if stopped > now:
+                            active = True
+                            next_attempt = min(next_attempt, stopped)
+                            continue
+                    if not path.with_suffix(".exit").is_file():
+                        active |= record is not None and _supervisor_alive(path, record)
+                        continue
+                    if (attempt := due.get(path, 0)) > now:
+                        active = True
+                        next_attempt = min(next_attempt, attempt)
+                        continue
+                    status = _finish_queued(path, lock)
+                except (OSError, ValueError, SystemExit) as error:
+                    print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
+                    status = FINISH_RETRY
+                if status in (0, os.EX_CONFIG, FINISH_FAILED):
+                    blocked.add(path)
+                    continue
+                active = True
+                due[path] = now if status == FINISH_RETRY_NOW else now + delay
+                next_attempt = min(next_attempt, due[path])
+            if not active:
+                break
+            changes.wait(max(0.0, next_attempt - time.monotonic()))
+    return 0
+
+
 def command_record_exit(args: argparse.Namespace) -> int:
     """Save the command status before its orphan record is completed."""
     path = Path(str(getattr(args, "record", "")))
@@ -5266,6 +5534,9 @@ def main(argv: list[str] | None = None) -> int:
     _ = finish.add_argument("--first-attempt", action="store_true")
     _ = finish.add_argument("--signaled", action="store_true")
     finish.set_defaults(handler=command_finish)
+    finisher = verbs.add_parser("finish-pending", help="complete exit records with the machine lock held")
+    _ = finisher.add_argument("lock", type=int)
+    finisher.set_defaults(handler=command_finish_pending)
     record_exit = verbs.add_parser("record-exit", help="save a command status without completing its run")
     _ = record_exit.add_argument("--pid", type=int, default=0)
     _ = record_exit.add_argument("record")
@@ -5289,6 +5560,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handler = cast("Callable[[argparse.Namespace], int]", getattr(args, "handler"))
     try:
+        if cast(str, args.verb) in ("start", "stop"):
+            _wake_finisher()
         return handler(args)
     except conf.Unusable as error:
         print(f"detached_runs: {' '.join(str(error).splitlines())}", file=sys.stderr)

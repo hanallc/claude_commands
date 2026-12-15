@@ -50,6 +50,7 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
+from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import (atomic_file, conf, file_lock, module_budget, process_group, process_start, process_stop, session_call,
                          transcripts, unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
@@ -476,13 +477,11 @@ class DetachedRunsTests(unittest.TestCase):
     def test_verify_launcher_exit_before_supervise_leaves_cleanup_with_verify(self) -> None:
         original = self.root / "installed"
         pin = self.root / "verify-scripts.fixture"
-        launcher = pin / "scripts/lib/py"
-        launcher.parent.mkdir(parents=True)
-        _ = launcher.write_text("#!/bin/sh\nexit 91\n")
-        launcher.chmod(0o700)
         agents = pin / "scripts/agents"
-        agents.mkdir()
-        _ = shutil.copy2(Path(__file__).with_name("detached_wait.sh"), agents / "detached_wait.sh")
+        agents.mkdir(parents=True)
+        waiter = agents / "detached_wait.sh"
+        _ = waiter.write_text("#!/bin/sh\nexit 91\n")
+        waiter.chmod(0o700)
         self.stamp_pin(pin, original)
         _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
         command = ["bash", str(original / "scripts/direct/verify.sh"), "check"]
@@ -522,10 +521,11 @@ class DetachedRunsTests(unittest.TestCase):
         launcher.chmod(0o700)
         source_launcher = original / "scripts/lib/py"
         source_launcher.parent.mkdir(parents=True)
-        source_entry = source / "scripts/agents/detached_runs.py"
+        (original / "scripts/agents").mkdir(exist_ok=True)
+        (original / "scripts/agents/detached_runs.py").touch()
         _ = source_launcher.write_text(launcher.read_text().replace(repr(str(pin)), repr(str(source))).replace(
             "from scripts.agents import detached_runs",
-            f"sys.argv[0] = {str(source_entry)!r}\nfrom scripts.agents import detached_runs"))
+            f"sys.argv[0] = {str(source / 'scripts/agents/detached_runs.py')!r}\nfrom scripts.agents import detached_runs"))
         source_launcher.chmod(0o700)
         _ = launcher.write_text(launcher.read_text().replace("from scripts.agents import detached_runs",
             'assert sys.argv[2] != "finish", "the pin ran finish"\nfrom scripts.agents import detached_runs'))
@@ -570,6 +570,7 @@ class DetachedRunsTests(unittest.TestCase):
             self.assertEqual(supervisor.wait(timeout=20), 0, log.read_text())
         except subprocess.TimeoutExpired:
             self.fail(log.read_text())
+        wait_until(lambda: not pin.exists(), record.parent)
         self.assertEqual(runs.read_text().splitlines(), ["detached"])
         self.assertEqual(worker_lifecycle.read_json_object(record)["finish_source_root"], str(original))
         self.assertFalse(pin.exists())
