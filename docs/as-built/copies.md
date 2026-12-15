@@ -27,6 +27,7 @@ A director with no open run keeps its detached records in its staff folder (`uni
 List 1112 gives the source checkout a shared lock during snapshot preparation.
 A unit rename takes the exclusive lock before it moves the checkout.
 The run releases the source claims and leaves the source directory when its snapshot is ready.
+At the end, a removal service deletes the snapshot folder (build-folders.md, Detached stage removal).
 The detached run records this release before it waits for admission or starts the command.
 The rename keeps the run ID, the queue place, and the numbered copy paths.
 A remote Verify step finds the current checkout through the linked Git admin directory.

@@ -316,6 +316,18 @@ A full `cargo clean` for an assigned worktree or linked main checkout empties it
 
 The Cargo seed is absent. The first test build of a new Hana worktree takes about 3.5 minutes more without it. The shared `sccache` stays warm.
 
+## Detached stage removal
+
+`tool_folder(..., detached_removal=True)` hands the delete of a finished tool folder to a removal service (List 2858).
+Only the `copies-source` snapshot of `copies.py` uses it, so the run ends without a wait on a large delete.
+1. Cleanup renames the folder to its `.removing-<pid>-<hex>` stage and keeps the stage record in the lease.
+2. After all locks and names are free, it starts one unit: `systemd-run --user --collect --no-block -- build_folders.py remove-stage <source> <stage> <device> <inode>`.
+3. `remove-stage` removes only the stage with that name, device and inode beside the source. It takes no list and no pattern.
+4. It refuses another inode, a held stage lock and a path outside the build root. It prints `kept <stage>: ...` and exits 1.
+5. If the unit does not start, cleanup prints `build folders: the removal service for <stage> did not start (<detail>); removing it here` and removes the stage itself.
+Off Linux and in a test run, the delete runs in the process.
+`RemoveStageTests` proves the removal and the three refusals in bubblewrap.
+
 ## Numbered copies and removal
 
 Use a numbered copy for tests and proofs that need a source copy.
