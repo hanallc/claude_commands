@@ -2054,6 +2054,47 @@ def report_quota_refusals() -> list[str]:
     return lines
 
 
+def report_ended_turns() -> list[str]:
+    """Tell the director once when the last turn of an open Codex pass ended with no reply (List 2830).
+
+    Codex runs no Stop hook for a turn that ends with an error, so no completion notice follows.
+    The Stop hook already reports a turn that left reply text with no DONE.
+    """
+    record = staff.local_snapshot()
+    lines: list[str] = []
+    for row in record.rows:
+        parent = record.parent_of(row)
+        recorded = progress_history.recorded_dispatch_run(row.id)
+        if (row.kind != "worker" or parent is None or not isinstance(staff.backend(row), staff.CodexBackend)
+                or not isinstance(recorded, progress_history.RecordedDispatchRun)):
+            continue
+        try:
+            passed = worker_panes.worker_pass(row, recorded.directory, record=record)
+            instance = pass_recorder.string(passed.get("instance_id"))
+            delivery = pass_recorder.dispatch_delivery(passed)
+            if passed.get("status") not in ("active", "refused") or not instance or not delivery.line:
+                continue
+            receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=recorded.directory,
+                                              require_transcript=True)
+            if (not isinstance(receipt, worker.DispatchSubmitted) or receipt.reply.strip()
+                    or not isinstance(receipt.turn, worker.TranscriptTurn)):
+                continue
+            reason = " ".join(worker.turn_left(receipt))
+            text = (f"{row.name}: the last turn of pass {instance} ended with no DONE. {send.one_line(reason)}\n"
+                    f"Run worker.py end {row.name} to save this in the reply file and end the pass.")
+            options = send.parse(session_send.send_arguments(
+                "--to", str(parent.id), "--from", "worker-turn-end", "--text", text,
+                "--key", f"worker-turn-ended:{row.id}:{instance}", "--once-per-key",
+                "--recipient-key", f"staff:{parent.id}", urgent=False,
+            ))
+            result = send.send(options)
+            if result.outcome not in ("sent", "queued", "kept", "skipped"):
+                lines.append(f"anomaly: {row.name}: ended turn notice {result.outcome}: {result.detail}")
+        except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
+            lines.append(f"anomaly: {row.name}: ended turn not reported: {' '.join(str(error).splitlines())}")
+    return lines
+
+
 def completion_close_pending(owner: staff.StaffId, run: Path | worker_panes.HolderRun = worker_panes.HolderRun.CURRENT,
                              *, result_pass: str = "") -> bool:
     record = staff.snapshot()

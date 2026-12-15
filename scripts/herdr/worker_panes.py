@@ -1272,6 +1272,33 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
     return False
 
 
+def transcript_tail_torn(path: Path) -> bool:
+    """The last transcript line has no newline yet, so a write is in progress; False for an archive or a read error."""
+    from scripts.lib import transcripts
+
+    try:
+        source = transcripts.transcript_source(path)
+        if source.suffix == ".zst":
+            return False
+        with source.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if not size:
+                return False
+            _ = stream.seek(size - 1)
+            return stream.read(1) != b"\n"
+    except (OSError, ValueError):
+        return False
+
+
+def transcript_turn_error(fields: dict[str, object]) -> str:
+    """Give the error text of a Codex turn end record; "" when the record has no error."""
+    payload = fields.get("payload")
+    failure = cast(dict[str, object], payload).get("error") if isinstance(payload, dict) else None
+    if not isinstance(failure, dict):
+        return ""
+    return str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
+
+
 @dataclass(frozen=True)
 class TranscriptTurnEvent:
     """A Codex turn start (error None) or turn end (error "" when the turn ended without one)."""
@@ -1301,10 +1328,7 @@ def transcript_turn_events(source: Path, identity: str, since: float) -> tuple[T
             if message.get("type") == "task_started":
                 events.append(TranscriptTurnEvent(at.timestamp(), None))
             elif transcript_turn_boundary(fields):
-                failure = message.get("error")
-                events.append(TranscriptTurnEvent(at.timestamp(), (
-                    str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
-                    if isinstance(failure, dict) else "")))
+                events.append(TranscriptTurnEvent(at.timestamp(), transcript_turn_error(fields)))
         return tuple(events) if file_lock.device_key(source) == identity else None
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         return None
