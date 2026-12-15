@@ -5699,7 +5699,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
 
 
 def run_type_check(args: CopyArguments) -> int:
-    """Fetch origin/<branch> and type check it through the queue. A run with no result tells the owner."""
+    """Type check the advertised branch commit through the queue. Tell the owner if the run gives no result."""
     from scripts.production import nightly_run
     from scripts.production.gate_modules import GateRefused
 
@@ -5708,9 +5708,14 @@ def run_type_check(args: CopyArguments) -> int:
 
     source = Path(args.repo or "").expanduser().resolve()
     try:
-        _ = nightly_run.git(source, "check-ref-format", f"refs/heads/{args.branch}")
-        _ = nightly_run.git(source, "fetch", "origin", f"+refs/heads/{args.branch}:refs/remotes/origin/{args.branch}")
-        commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
+        ref = f"refs/heads/{args.branch}"
+        _ = nightly_run.git(source, "check-ref-format", ref)
+        reply = nightly_run.git(source, "ls-remote", "origin", ref, strip_output=False)
+        commit, _, advertised_ref = reply.removesuffix("\n").partition("\t")
+        if advertised_ref != ref or not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            raise GateRefused(f"nightly git ls-remote: expected one full commit ID for origin {ref}")
+        _ = nightly_run.git(source, "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune", "--refmap=",
+                            "--no-recurse-submodules", "origin", commit)
         args.owner = args.owner or fallback_owner("nightly")
         command = list(type_check_command(args.branch, args.production))
         # A timer job says no owner, so the queue refuses its steps; the run names its own owner.
