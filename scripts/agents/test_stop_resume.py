@@ -46,8 +46,9 @@ from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
 from scripts.agents import (code_mode, member_account, member_launch, producer_creation, producer_transfer, restart,
                             restart_support, shutdown_failures, shutdown_record, stop_resume, stop_results)
-from scripts.lib import (agent_program, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
+from scripts.lib import (agent_program, agent_scope, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
+from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS, write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -3617,8 +3618,9 @@ class StopResumeTests(unittest.TestCase):
 
     @staticmethod
     def _typed(arguments: tuple[str, ...]) -> tuple[str, ...]:
-        """What the pane's shell parses from the one line herdr types."""
-        return (*arguments[:3], *shlex.split(arguments[3]))
+        """Read the agent command that follows the scope update."""
+        _, command = split_scope_preamble(arguments[3])
+        return (*arguments[:3], *shlex.split(command))
 
     def add_beta(self) -> None:
         second = pane_record.launch("w1:p4", "sid-beta", str(self.root),
@@ -4556,11 +4558,15 @@ class StopResumeTests(unittest.TestCase):
         atomic_file.write_text_atomic(target, json.dumps({"projects": {}, "unrelated": "keep"}))
         def start_after_trust(*arguments: str) -> str:
             self.assertIsInstance(herdr.claude_trust(self.root, target), herdr.Trusted)
+            run_scope_preamble(arguments[3])
             command = self._typed(arguments)
             self.assertEqual(command[command.index("exec") + 1], "claude4")
             return ""
         self.start.side_effect = start_after_trust
-        results = stop_resume.move_sessions(["alpha"], "claude4", why="usage limit")
+        with fake_current_scope(self.root / "memory", "target.scope", conf_dir=conf.directory()) as updates:
+            results = stop_resume.move_sessions(["alpha"], "claude4", why="usage limit")
+            self.assertEqual(updates.read_text().splitlines(), [" ".join(
+                ["--user", "set-property", "--runtime", "target.scope", *agent_scope.agent_memory_properties(runtime=True)])])
         self.start.assert_called_once()
         result = results[0]
         self.assertIsInstance(result, stop_resume.ClaudeUp)
@@ -7586,15 +7592,26 @@ class StopResumeTests(unittest.TestCase):
 
     def test_empty_resume_message_adds_no_argument_in_the_current_pane(self) -> None:
         tab = herdr.TabSession("w1:p2", "alpha", "w1", self.entry["session_id"])
-        with (patch.object(os, "chdir"), patch.object(os, "execvpe", side_effect=SystemExit) as execute):
+        with (fake_current_scope(self.root / "memory", "target.scope", conf_dir=conf.directory()) as updates,
+              patch.object(os, "chdir"), patch.object(os, "execvpe", side_effect=SystemExit) as execute):
             with self.assertRaises(SystemExit):
                 stop_resume._exec_in_own_pane(tab, self.entry, "claude3", "")  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(updates.read_text().splitlines(), [" ".join(
+                ["--user", "set-property", "--runtime", "target.scope", *agent_scope.agent_memory_properties(runtime=True)])])
         self.assertNotIn("", cast(list[str], execute.call_args.args[1]))
 
     def test_resume_runs_account_exec_in_its_own_pane_with_one_message(self) -> None:
         self.entry["environment"].update(HERDR_PANE_ID="w9:p9", HERDR_WORKSPACE_ID="w9")
         pane_record.write("agents", self.entry)
-        result = stop_resume.resume("alpha", why="maintenance")
+        def run(*arguments: str) -> str:
+            run_scope_preamble(arguments[3])
+            return ""
+
+        self.start.side_effect = run
+        with fake_current_scope(self.root / "memory", "target.scope", conf_dir=conf.directory()) as updates:
+            result = stop_resume.resume("alpha", why="maintenance")
+            self.assertEqual(updates.read_text().splitlines(), [" ".join(
+                ["--user", "set-property", "--runtime", "target.scope", *agent_scope.agent_memory_properties(runtime=True)])])
         self.assertEqual(result, stop_resume.ClaudeUp("019b3a40-4250-7000-8000-000000000102", "w1:p2", "claude3"))
         self.start.assert_called_once()
         command = self._typed(cast(tuple[str, ...], self.start.call_args.args))

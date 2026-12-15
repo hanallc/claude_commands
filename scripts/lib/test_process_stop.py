@@ -174,7 +174,7 @@ class ProcessStopTests(unittest.TestCase):
                            "INVOCATION_ID": invocation}
             with (patch.dict(os.environ, environment),
                   patch.object(process_stop, "CGROUP_ROOT", cgroups),
-                  patch("scripts.lib.process_stop._cgroup_path", return_value=Path(relative) / "step.scope"),
+                  patch("scripts.lib.process_stop.cgroup_path", return_value=Path(relative) / "step.scope"),
                   patch.object(subprocess, "run", side_effect=systemctl)):
                 registry = root / "claude-gate-controllers" / run_slice.name
                 registry.mkdir(parents=True)

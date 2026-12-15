@@ -56,6 +56,7 @@ from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
+from scripts.lib import agent_scope
 from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix, agents_slice
 from scripts.lib import legacy_identity
 from scripts.lib import process_start, process_stat
@@ -1923,6 +1924,10 @@ class ClaudePaneOptions(TypedDict, total=False):
     claude_pane: ClaudePaneLaunch
 
 
+class AgentLaunchCommand(list[str]):
+    """A shell command that prepares or starts an agent."""
+
+
 class Herdr:
     def __init__(self, session: str) -> None:
         self.binary: str = herdr_binary()
@@ -1974,6 +1979,10 @@ class Herdr:
             # Split the marker so the echo of the command cannot match it.
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
+        if isinstance(command, AgentLaunchCommand) and _platform() == "linux":
+            helper = Path(agent_scope.__file__).resolve()
+            apply = shlex.join([str(helper.with_name("py")), str(helper), "apply-current"])
+            line = f"{apply} || :; {line}"
         _ = self.run("pane", "run", pane, line)
 
     def result(self, *arguments: str, deadline: float = math.inf) -> dict[str, object]:
@@ -7973,7 +7982,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         script_file = _launch_script_file(script)
         try:
             # A typed line has a tty length limit; a full environment is longer, so the shell sources a file.
-            client.run_in_pane(pane, [".", str(script_file)], terminal=terminal)
+            client.run_in_pane(pane, AgentLaunchCommand([".", str(script_file)]), terminal=terminal)
         except BaseException:
             script_file.unlink(missing_ok=True)
             raise
