@@ -90,17 +90,18 @@ class SweepArgumentTests(unittest.TestCase):
         build = self.home / "build"
 
         def list_parts(_outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
-                       _cutoff: float) -> int:
+                       _cutoff: float, *, removing: bool) -> tuple[int, int]:
             assert isinstance(plan, removal_guard.RemovalList)
+            assert not removing
             for name in ("full-a", "full-b"):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, build / name, build, 2,
                                     target_leftovers.Kind.OLD_UNIT.value)
-            return 2
+            return 2, 0
 
         with (mock.patch.object(build_folders, "build_root", return_value=build),
               mock.patch.object(sweep, "finished_worktree_rows", return_value=[]),
               mock.patch.object(session_sweep, "session_rows", return_value=session_sweep.SessionRows()),
-              mock.patch.object(sweep, "list_leftover_parts", side_effect=list_parts),
+              mock.patch.object(sweep, "sweep_leftover_parts", side_effect=list_parts),
               redirect_stdout(printed := io.StringIO())):
             self.assertEqual(sweep.assess_unused_folders(False, 1, finished_output.ALL_SWEEP_FOLDERS,
                                                          sweep.SweepNotices()), 0)

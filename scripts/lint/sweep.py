@@ -2024,36 +2024,99 @@ def unused_cutoff(now: float) -> float:
     return now - conf.read_or_repository("build_folders").whole("folders.unused_days") * 86400
 
 
-def list_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
-                        cutoff: float) -> int:
-    """List the target folder parts of each output that stays whole. Give the count of listed parts.
+@dataclass
+class OutputParts:
+    """What the sweep did with the target folder parts of one output. It prints one line for each output (List 2901)."""
 
-    A build that holds a Cargo lock keeps the parts of its output with no notice.
+    output: Path
+    listed: list[Path] = field(default_factory=list)
+    listed_bytes: int = 0
+    removal_ran: bool = False
+    removed: int = 0
+    removed_bytes: int = 0
+    lock_seconds: float = 0.0
+    notes: dict[str, int] = field(default_factory=dict)
+    kept: dict[str, int] = field(default_factory=dict)
+
+    def keep(self, reason: str) -> None:
+        self.kept[reason] = self.kept.get(reason, 0) + 1
+
+    def record(self, row: removal_guard.ListedEntry, result: removal_guard.Removed | removal_guard.Kept) -> None:
+        """Count the result of one listed row."""
+        if isinstance(result, removal_guard.Kept):
+            self.keep(removal_guard.single_line(result.reason))
+            return
+        self.removed += 1
+        self.removed_bytes += row.size
+        self.lock_seconds = max(self.lock_seconds, result.lock_seconds)
+        if result.detail and not result.lock_seconds:
+            detail = removal_guard.single_line(result.detail)
+            self.notes[detail] = self.notes.get(detail, 0) + 1
+
+    def line(self) -> str:
+        text = f"sweep parts of {self.output}: {len(self.listed)} listed ({gib(self.listed_bytes)})"
+        if self.removal_ran:
+            text += f", {self.removed} removed ({gib(self.removed_bytes)})"
+        if self.lock_seconds:
+            text += f", longest Cargo lock hold {self.lock_seconds:.2f} s"
+        text += "".join(f"; removed {count}: {detail}" for detail, count in sorted(self.notes.items()))
+        return text + "".join(f"; kept {count}: {reason}" for reason, count in sorted(self.kept.items()))
+
+
+def sweep_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
+                         cutoff: float, *, removing: bool) -> tuple[int, int]:
+    """Judge, list and remove the target folder parts of each output that stays whole, one output at a time.
+
+    Give the count of listed parts and the removal status. Each output prints one line.
     """
     if not outputs:
-        return 0
+        return 0, 0
     try:
         guard = removal_guard.read()
     except removal_guard.Refused as error:
         print(f"no target folder parts listed: {removal_guard.single_line(error)}")
-        return 0
+        return 0, 0
     listed = 0
+    status = 0
     for output in outputs:
-        parts = target_leftovers.leftovers(output, cutoff)
-        if isinstance(parts, str):
+        parts, result = sweep_output_parts(output, plan, cutoff, guard, removing=removing)
+        if parts.listed or parts.kept:
+            print(parts.line())
+        listed += len(parts.listed)
+        status |= result
+    return listed, status
+
+
+def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float,
+                       guard: removal_guard.RemovalGuard, *, removing: bool) -> tuple[OutputParts, int]:
+    """Judge and list the parts of one output; with removing, remove them before the next output (List 2901).
+
+    The judgment walk of each part gives its size and its fingerprint, so the list needs no second walk.
+    The list is published with the rows of this output before their first removal: a run cut at any point leaves
+    no removal without its list record. A build that holds a Cargo lock keeps the parts of its output with no notice.
+    """
+    parts = OutputParts(output)
+    found = target_leftovers.leftovers(output, cutoff)
+    if isinstance(found, str):
+        return parts, 0
+    for part in found:
+        try:
+            with guard.check_part(output, part.path) as checked:
+                stamp = (removal_guard.accept_survey(part.survey, checked) if part.survey is not None
+                         else removal_guard.fingerprint(part.path, checked))
+                if isinstance(plan, removal_guard.RemovalList):
+                    _ = plan.add_checked_part(checked, output, part.size, part.kind.value, stamp)
+        except (OSError, removal_guard.Refused) as error:
+            parts.keep(removal_guard.single_line(error))
             continue
-        for part in parts:
-            try:
-                with guard.check_part(output, part.path) as checked:
-                    stamp = removal_guard.fingerprint(part.path, checked)
-                    if isinstance(plan, removal_guard.RemovalList):
-                        _ = plan.add_checked_part(checked, output, part.size, part.kind.value, stamp)
-            except (OSError, removal_guard.Refused) as error:
-                print(f"kept {str(part.path)!r}: {removal_guard.single_line(error)}")
-                continue
-            print(f"listed for removal: {part.path} (sweep, {part.kind.value}, {gib(part.size)})")
-            listed += 1
-    return listed
+        parts.listed.append(part.path)
+        parts.listed_bytes += part.size
+    if not removing or not parts.listed or not isinstance(plan, removal_guard.RemovalList):
+        return parts, 0
+    listing = plan.publish()
+    parts.removal_ran = True
+    return parts, removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
+                                                   frozenset(parts.listed), guard, parts.record)
 
 
 PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
@@ -2077,10 +2140,11 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
         if reason := finished_output.form_folder_use(row.anchor, guard):
             return removal_guard.Kept(reason)
         # The rule runs again under the locks, so no build changes the newest unit or session meanwhile.
-        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()))
+        # One walk checks the row and gives the rule its newest time (List 2901).
+        walked = row.surveyed(checked)
+        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
         if isinstance(part, str):
             return removal_guard.Kept(part)
-        row.verify(checked)
         return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
 
 
@@ -2124,13 +2188,15 @@ def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.Removal
         held = time.monotonic()
         checked.recheck()
         # The rule runs again under the locks, so no build makes the part the newest of its name meanwhile.
-        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()))
+        # One walk checks the row and gives the rule its newest time (List 2901).
+        walked = row.surveyed(checked)
+        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
         if isinstance(part, str):
             return removal_guard.Kept(part)
-        row.verify(checked)
         result = remove_checked_part(row, checked, finished_output.LeasedCargoGroup.PROFILE_PART)
     if isinstance(result, removal_guard.Removed) and not result.detail:
-        return removal_guard.Removed(f"Cargo lock held {time.monotonic() - held:.2f} s")
+        seconds = time.monotonic() - held
+        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s", seconds)
     return result
 
 
@@ -6270,29 +6336,39 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     fixed = finished_output.fixed_build_folders(root) if has_root else ()
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
-    outputs = (*finished.kept_outputs, *fixed)
-    parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan, cutoff)
+    outputs = tuple(dict.fromkeys((*finished.kept_outputs, *fixed)))
+    removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
+    status = 0
+    # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
+    # The published list is the record of each removal, and it exists before the first removal.
+    # Whole outputs go first; then each kept output is judged, listed and cleared before the next one (List 2901).
+    scans = PROFILE_USES.set({})
+    walks = target_leftovers.WALKS.set({})
+    try:
+        if isinstance(plan, removal_guard.RemovalList):
+            listing = plan.publish()
+            print(f"removal list: {listing}")
+            if isinstance(scope, finished_output.AllSweepFolders):
+                write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
+                                   mode=0o600)
+            if removing and finished.worktree_outputs:
+                status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
+        parts, removed = sweep_leftover_parts(outputs, plan, cutoff, removing=removing)
+        status |= removed
+    finally:
+        target_leftovers.WALKS.reset(walks)
+        PROFILE_USES.reset(scans)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
-    listing = plan.publish()
-    print(f"removal list: {listing}")
-    if isinstance(scope, finished_output.AllSweepFolders):
-        write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"), mode=0o600)
+    # The list keeps the rows of every judged output, also the ones that no removal followed.
+    _ = plan.publish()
     if not (finished.worktree_outputs or parts or finished.numbered_copies or worktree_rows
             or session_rows.folders or session_rows.targets):
-        return 0
-    if settings.text("removal.mode") != "remove":
+        return status
+    if not removing:
         for copy in finished.numbered_copies:
             finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
         return 0
-    # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
-    # The published list is the record of each removal, and it exists before the first removal.
-    scans = PROFILE_USES.set({})
-    try:
-        status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
-                  if finished.worktree_outputs or parts else 0)
-    finally:
-        PROFILE_USES.reset(scans)
     # A removed worktree makes its build output finished; the next sweep removes that output.
     if worktree_rows and (fault := removal_approval.approval_fault(removal_approval.RemovalKind.FINISHED_WORKTREE)):
         print(f"finished worktree sweep: report only. {fault}.")
