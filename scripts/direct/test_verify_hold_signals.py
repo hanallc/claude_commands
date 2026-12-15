@@ -153,8 +153,8 @@ fi
         starts = [row.split("\t")[0] for row in trace.read_text().splitlines()[before:]]
         self.assertEqual(survivors, set(), output)
         self.assertEqual(code, 128 + signal.SIGTERM, output)
-        # The tree watch ends with the signal. One new helper runs each cleanup step.
-        self.assertEqual(sorted(starts), ["tree_watch.py", "verify_helper.py"], output)
+        # The shell watcher ends with the signal. One new Python helper handles cleanup.
+        self.assertEqual(starts, ["verify_helper.py"], output)
         self.assertLessEqual(elapsed, SIGNAL_EXIT_SECONDS, output)
         self.assertEqual(self.fixture.last_call()["outcome"], "interrupted", output)
 
