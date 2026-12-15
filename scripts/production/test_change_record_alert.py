@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast, override
@@ -20,6 +22,18 @@ def _count(*, missing: int) -> merge_records.Count:
                                               f"List {2608 + 2 * place}: fix a typo")
                        for place in range(missing))
     return merge_records.Count(2, 2 - missing, 0, 0, 0, deliveries, (), ())
+
+
+def _unchecked(_repo: Path, delivery: merge_records.Delivery, _published: object) -> tuple[str, ...]:
+    """A test delivery names its item in its subject; a subject with "none" needs no entry."""
+    if "none" in delivery.subject:
+        return ()
+    return tuple(merge_records.resolve_items("", [], [delivery.subject]))
+
+
+def _record(item: str, merge: str, reviewer: str = "") -> merge_records.DeliveryRecord:
+    return merge_records.DeliveryRecord(merge, item, merge_records.DeliveryKind.MERGE, merge, "main", ((merge, "fix"),), (),
+                                        merge_records.NoVisibleChange("none", reviewer), "2026-12-15T00:00:00+00:00", "")
 
 
 @dataclass(frozen=True)
@@ -60,7 +74,8 @@ class ChangeRecordAlertTests(unittest.TestCase):
         self.addresses.append(address)
 
     def check(self, result: merge_records.Count) -> None:
-        with mock.patch.object(merge_records, "count", return_value=result):
+        with (mock.patch.object(merge_records, "count", return_value=result),
+              mock.patch.object(merge_records, "unchecked", new=_unchecked)):
             change_record_alert.check(Path("."))
 
     def test_one_alert_for_one_problem_set_and_the_studio_line_names_the_holder(self) -> None:
@@ -81,11 +96,28 @@ class ChangeRecordAlertTests(unittest.TestCase):
         self.check(_count(missing=3))
         self.assertEqual(len(self.addresses), 2)
 
-    def test_a_clean_count_clears_the_line(self) -> None:
+    def test_a_clean_count_clears_the_line_and_a_change_that_comes_back_sends_no_second_alert(self) -> None:
         self.check(_count(missing=1))
         self.check(_count(missing=0))
         self.assertEqual(change_record_alert.studio_line(), "")
-        self.assertFalse(change_record_alert.state_path().exists())
+        self.check(_count(missing=1))
+        self.assertEqual(len(self.addresses), 1)
+        self.assertTrue(change_record_alert.studio_line().startswith("A finished change is missing"))
+
+    def test_with_no_duty_holder_nothing_is_sent_and_the_line_names_nobody(self) -> None:
+        nobody = duty_alert.Recipient(staff.StaffId("owner-id"), staff.Duty.CHANGE_RECORD_ALERTS)
+        with mock.patch.object(duty_alert, "configured", return_value=nobody), redirect_stderr(io.StringIO()) as err:
+            self.check(_count(missing=1))
+        self.assertEqual(self.addresses, [])
+        self.assertIn("no staff row holds change-record-alerts", err.getvalue())
+        self.assertEqual(change_record_alert.studio_line(),
+                         "A finished change is missing from its List item (2608), so you cannot check it there.")
+
+    def test_a_value_fault_does_not_stop_the_merge_tool(self) -> None:
+        with mock.patch.object(merge_records, "count", side_effect=ValueError("bad date")), \
+                redirect_stderr(io.StringIO()) as err:
+            change_record_alert.check(Path("."))
+        self.assertIn("change record alert: bad date", err.getvalue())
 
     def test_a_switched_off_alert_sends_nothing_and_shows_no_line(self) -> None:
         with mock.patch.object(switch, "switched_off", return_value=frozenset({change_record_alert.CHANGE_RECORD_ALERT})):
@@ -105,6 +137,20 @@ class ChangeRecordAlertTests(unittest.TestCase):
         self.check(_count(missing=1))
         self.assertEqual(self.addresses, [])
         self.assertFalse(change_record_alert.state_path().exists())
+
+    def test_only_changes_nate_cannot_check_count(self) -> None:
+        """Records that wait for their reviewer, duplicates, changes off main and deliveries with no entry need no box."""
+        quiet = merge_records.Delivery("9" * 40, "9" * 40, merge_records.DeliveryKind.MERGE, "Merge docs: none")
+        waiting = _record("L2700", "8" * 40)
+        self.check(merge_records.Count(3, 0, 0, 0, 0, (quiet,), (waiting,), ("7" * 40,), (), (waiting,)))
+        self.assertEqual(self.addresses, [])
+        self.assertEqual(change_record_alert.studio_line(), "")
+
+    def test_one_change_for_two_items_counts_once(self) -> None:
+        merge = "6" * 40
+        self.check(merge_records.Count(2, 0, 0, 0, 0, (), (), (), (_record("L2701", merge), _record("L2702", merge))))
+        self.assertEqual(change_record_alert.studio_line(),
+                         "A finished change is missing from its List item (2701, 2702), so you cannot check it there. morty is fixing this.")
 
     def test_the_alerts_page_has_one_row_with_this_number(self) -> None:
         rows = [alert for alert in registry.alerts() if alert.number == change_record_alert.CHANGE_RECORD_ALERT]

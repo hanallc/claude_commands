@@ -1,6 +1,7 @@
 """Check the shell waiter's memory, module budgets, and result recovery."""
 
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -314,6 +315,17 @@ wait
                 parent = fixture_member("showrunner", name="waiter-fixture")
                 environment.update(CODEX_THREAD_ID=parent.current_session, CLAUDE_CODE_SESSION_ID="")
                 _ = copy_config_file_fixture(CONFIG, Path(environment["CONF_DIR"]) / CONFIG.name)
+                runs = root / detached_runs.DETACHED_RUNS_DIR
+                runs.mkdir()
+                old_path = runs / "old-result.json"
+                old: detached_runs.RunRecord = {
+                    "run_id": old_path.stem, "status": "finished", "session_dir": directory, "worker": "old-worker",
+                    "staff_id": "old-owner", "label": "old result", "log": str(old_path.with_suffix(".log")),
+                    "command": ["true"], "started_at": 0, "pid": 0, "director_dir": directory,
+                    "done_message_file": "", "exit_code": 1,
+                    "delivery": detached_runs.FAILED_RESULT_PUSH + "fixture failure",
+                }
+                write_text_atomic(old_path, json.dumps(old))
                 done = root / "success-only"
                 with socket.socket(socket.AF_UNIX) as ready:
                     address = root / "module-finish"
@@ -326,14 +338,24 @@ wait
                                + "    peer.connect(sys.argv[1])\n"
                                + "    peer.recv(1)\n"
                                + "raise SystemExit(23)", str(address)]
-                    start_modules = module_budget.loaded_modules(SCRIPT, command, environment)
-                    connection = ready.accept()[0]
-                    connection.close()
+                    with (runs / f".{old_path.stem}.delivery.lock").open("a") as delivery_lock:
+                        fcntl.flock(delivery_lock, fcntl.LOCK_EX)
+                        try:
+                            start_modules = module_budget.loaded_modules(SCRIPT, command, environment)
+                            with ready.accept()[0]:
+                                path = next(path for path in runs.glob("*.json") if path != old_path)
+                                saved = detached_run_record.read_detached_record(path)
+                                self.assertNotIn("exit_code", saved)
+                        finally:
+                            old["delivery"] = "sent: fixture receipt"
+                            write_text_atomic(old_path, json.dumps(old))
                     self.assertEqual(module_budget.extra_modules(start_modules, detached_runs.START_MODULES), [])
                     count = sum(module.startswith("scripts.") for module in start_modules)
                     print(f"start: {count} repo modules")
-                # The waiter writes its record and log after the command ends; wait for it before cleanup.
-                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+                # Keep the fixture until the waiter saves the result.
+                wait_until(lambda: not old_path.exists(), runs)
+                path, = runs.glob("*.json")
                 waiter = _Waiter(detached_run_record.read_detached_record(path)["pid"])
                 wait_until(lambda: not detached_run_process.supervises(waiter.pid, path), path.parent,
                            processes=(waiter,))
+                self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 23)

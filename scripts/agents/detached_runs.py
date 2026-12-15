@@ -889,10 +889,23 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
             return
         if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
             return
+        if allow_cleanup and _waiter_left_an_empty_slice(record, run_slice):
+            # A restart killed the waiter before its finish step. Run the controller cleanup of that step.
+            process_stop.stop_gate_controllers(run_slice)
+            if process_stop.slice_has_ended(run_slice):
+                _confirm_slice_end(path, run_slice)
+            return
         cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
         if record.get("stop_pass_requested") or cleanup:
             grace, kill_grace = _scope_stop_graces()
             _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
+
+
+def _waiter_left_an_empty_slice(record: RunRecord, run_slice: process_stop.RunSliceIdentity) -> bool:
+    """A shell waiter that died with no stop and no cleanup request leaves only its gate controllers."""
+    return (record.get("shell_waiter") is True and not record.get("stop_pass_requested")
+            and not record.get("slice_cleanup_pending")
+            and process_stop.slice_processes_end_by(run_slice, time.monotonic()))
 
 
 def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float) -> bool:
@@ -1380,7 +1393,7 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
         if (run_slice := raw.get("command_slice")) and (
                 raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
                 or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
-                or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
+                or (not supervisor_alive and (raw.get("slice_cleanup_pending") or raw.get("shell_waiter") is True))):
             try:
                 _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
             except OSError as error:
@@ -1742,6 +1755,20 @@ def prune_finished(runs: Path) -> list[str]:
     with (runs / ".start.lock").open("a") as admission:
         fcntl.flock(admission, fcntl.LOCK_EX)
         return _prune_finished_locked(runs)
+
+
+def _finish_start_cleanup(runs: Path, reaped: OrphanReapResult, *, prune: bool) -> None:
+    from scripts.direct import recorder_state
+
+    try:
+        reaped.complete(pane_wait=CompletionPaneWait.READY_NOW)
+    except OSError as error:
+        print(f"detached_runs: could not finish old run results in {runs}: {error}", file=sys.stderr)
+    if prune:
+        try:
+            _ = prune_finished(runs)
+        except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+            print(f"detached_runs: could not prune finished runs in {runs}: {error}", file=sys.stderr)
 
 
 def _keeps_finished_result(record: Mapping[str, object], *, owner_gone: bool) -> bool:
@@ -3096,6 +3123,30 @@ def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str, retry_dela
         os.close(read_fd)
 
 
+def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None, source: Path) -> None:
+    """Release the launcher before old results take locks or contact a pane."""
+    from threading import Thread
+
+    script = source / "scripts/agents/detached_runs.py"
+    command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
+               "--start-cleanup", "prune" if log is not None else "complete"]
+    try:
+        if not reaped.pending_completions:
+            if log is None or not any(path.stem != log.stem for path in runs.glob("*.json")):
+                return
+        output = log if log is not None else reaped.pending_completions[0].with_suffix(".log")
+        for path in reaped.pending_completions:
+            command.extend(("--completion", path.stem))
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
+        with output.open("ab") as stream:
+            cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                       start_new_session=True, env=environment)
+        Thread(target=cleanup.wait, daemon=True).start()
+    except OSError as error:
+        print(f"detached_runs: could not launch old run cleanup in {runs}: {error}", file=sys.stderr)
+
+
 def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, run: Path) -> ItemRecord | None:
     from scripts.lib.build_steps import (
         OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, parse_command_program, verify_command,
@@ -3183,8 +3234,6 @@ def command_start(args: argparse.Namespace) -> int:
     label = str(getattr(args, "label", "") or "") or " ".join(command)
     kind = cast(DetachedRunKind, args.kind)
     from scripts.build_queue.admission_records import CopyError
-    from scripts.direct import recorder_state
-
     try:
         item = _build_item(cast(str | None, getattr(args, "item", None)), command, kind, Path(session_dir))
     except CopyError as error:
@@ -3197,6 +3246,8 @@ def command_start(args: argparse.Namespace) -> int:
     cwd = os.getcwd()
     tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
+    cleanup_log: Path | None = None
+    finish_source = Path(__file__).resolve().parents[2]
     try:
         with contextlib.ExitStack() as locks:
             if isinstance(target, PaneRunSeat):
@@ -3260,8 +3311,8 @@ def command_start(args: argparse.Namespace) -> int:
             record_path = runs / f"{run_id}.json"
             log_path = runs / f"{run_id}.log"
             pin = _verify_command_pin(command)
-            finish_source = (pin.repository if isinstance(pin, verify_script_pin.VerifyScriptPin)
-                             else Path(__file__).resolve().parents[2])
+            if isinstance(pin, verify_script_pin.VerifyScriptPin):
+                finish_source = pin.repository
             record: RunRecord = {
                 "run_id": run_id, "status": "running", "session_dir": session_dir, "worker": name,
                 "staff_id": identity, "label": label, "command": command,
@@ -3314,16 +3365,9 @@ def command_start(args: argparse.Namespace) -> int:
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
+        cleanup_log = log_path
     finally:
-        # List 433: old run results are cleanup; their error must not turn a started run into a failed start.
-        try:
-            reaped.complete(pane_wait=CompletionPaneWait.READY_NOW)
-        except OSError as error:
-            print(f"detached_runs: could not finish old run results in {runs}: {error}", file=sys.stderr)
-    try:
-        _ = prune_finished(runs)
-    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
-        print(f"detached_runs: could not prune finished runs in {runs}: {error}", file=sys.stderr)
+        _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
     return 0
 
 
@@ -5231,7 +5275,18 @@ def command_stop(args: argparse.Namespace) -> int:
 
 
 def command_reap(args: argparse.Namespace) -> int:
-    for run_id in reap_orphans(str(getattr(args, "session_dir", "")), str(getattr(args, "worker", "") or "")):
+    session_dir = str(getattr(args, "session_dir", ""))
+    cleanup = str(getattr(args, "start_cleanup", ""))
+    if cleanup:
+        runs = _runs_dir(session_dir)
+        ids = cast(list[str], args.completion)
+        if any(not run_id or Path(run_id).name != run_id for run_id in ids):
+            print("detached_runs: cleanup needs run IDs", file=sys.stderr)
+            return 2
+        reaped = OrphanReapResult(pending_completions=[runs / f"{run_id}.json" for run_id in ids])
+        _finish_start_cleanup(runs, reaped, prune=cleanup == "prune")
+        return 0
+    for run_id in reap_orphans(session_dir, str(getattr(args, "worker", "") or "")):
         print(f"run {run_id} ended: its supervisor is gone")
     return 0
 
@@ -5285,6 +5340,8 @@ def main(argv: list[str] | None = None) -> int:
     reap = verbs.add_parser("reap", help="end the running records whose supervisor is gone")
     _ = reap.add_argument("--session-dir", required=True)
     _ = reap.add_argument("--worker", default="")
+    _ = reap.add_argument("--start-cleanup", choices=("complete", "prune"), default="", help=argparse.SUPPRESS)
+    _ = reap.add_argument("--completion", action="append", default=[], help=argparse.SUPPRESS)
     reap.set_defaults(handler=command_reap)
     args = parser.parse_args(argv)
     handler = cast("Callable[[argparse.Namespace], int]", getattr(args, "handler"))

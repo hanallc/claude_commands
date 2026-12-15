@@ -29,6 +29,7 @@ from scripts.alerts import switch
 from scripts.build_hold import cargo_folder
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
+from scripts.lib import target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
@@ -1855,6 +1856,116 @@ class LeftoverPartProofTests(unittest.TestCase):
             self.assertFalse(live[key].exists(), key)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 3, records)
+
+
+
+def unit_profile(profile: Path) -> dict[str, Path]:
+    """Write one profile folder with two crate folders and two build units of one name. Give them by name."""
+    parts = {
+        "old_crate": profile / "incremental" / "proof-0aaa",
+        "newest_crate": profile / "incremental" / "proof-1bbb",
+        "old_unit": profile / "build" / "proof" / "0123456789abcdef",
+        "newest_unit": profile / "build" / "proof" / "fedcba9876543210",
+    }
+    for key, part in parts.items():
+        (part / "out").mkdir(parents=True)
+        _ = (part / "out" / "output").write_text(CANARY)
+        at = NEW if key.startswith("newest") else OLD
+        for path in (part / "out" / "output", part / "out", part):
+            os.utime(path, (at, at))
+    # A kind 2 session in the newest crate folder waits for the lease of its output.
+    parts["session"] = parts["newest_crate"] / "s-a-1-svh"
+    for name, at in (("s-a-1-svh", OLD), ("s-b-2-svh", NEW)):
+        session = parts["newest_crate"] / name
+        session.mkdir()
+        _ = (session / "output").write_text(CANARY)
+        for path in (session / "output", session):
+            os.utime(path, (at, at))
+    os.utime(parts["newest_crate"], (NEW, NEW))
+    _ = (profile / ".cargo-lock").write_text("")
+    return parts
+
+
+
+class ProfileUsesTests(unittest.TestCase):
+    def test_a_removal_list_run_scans_each_profile_once(self) -> None:
+        known = tmp_sweep.ProcessUsesKnown([])
+        token = sweep.PROFILE_USES.set({})
+        self.addCleanup(sweep.PROFILE_USES.reset, token)
+        with mock.patch.object(finished_output, "user_process_uses", return_value=known) as scan:
+            for profile in (Path("/build/a/debug"), Path("/build/a/debug"), Path("/build/b/debug")):
+                self.assertIs(sweep.profile_uses(profile), known)
+        self.assertEqual([call.args for call in scan.call_args_list], [("/build/a/debug",), ("/build/b/debug",)])
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class OldUnitProofTests(unittest.TestCase):
+    """List 2828: kind 3 removes an unused crate folder or unit under the Cargo locks; the newest of each name stays."""
+
+    def run_sweep(self, mode: str, *, proved: bool) -> tuple[RemovalSandbox, dict[str, Path], dict[str, Path], str]:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-old-unit-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        for name in ("live", "held"):
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
+        live = unit_profile(build / "proof/unit/live/debug")
+        held = unit_profile(build / "proof/unit/held/debug")
+        if proved:
+            record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
+            record.parent.mkdir(parents=True, exist_ok=True)
+            names = [f"sweep-{index:032x}.jsonl" for index in range(3)]
+            _ = record.write_text(json.dumps({"removal_lists": names}))
+        with ExitStack() as locks:
+            # A merge copy holds the lease of its output for most of each day; kind 3 does not wait for it.
+            lease = locks.enter_context((build / "proof/unit/live.lock").open("w"))
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            # A build in another process namespace holds this Cargo lock.
+            cargo = locks.enter_context((held["old_unit"].parents[2] / ".cargo-lock").open())
+            fcntl.flock(cargo, fcntl.LOCK_EX)
+            result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        unused = {PRIVATE / "live/debug/incremental/proof-0aaa", PRIVATE / "live/debug/build/proof/0123456789abcdef"}
+        for path in unused:
+            self.assertIn(f"listed for removal: {path} (sweep, kind 3: ", printed)
+        self.assertIn(f"listed for removal: {PRIVATE / 'live/debug/incremental/proof-1bbb/s-a-1-svh'} (sweep, kind 2: ",
+                      printed)
+        self.assertEqual(printed.count("listed for removal: "), len(unused) + 1, printed)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        for key in ("newest_crate", "newest_unit"):
+            self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
+        for key, path in held.items():
+            self.assertTrue(path.is_dir(), key)
+        self.assertEqual((live["session"] / "output").read_text(), CANARY)
+        return sandbox, live, held, printed
+
+    def test_report_mode_lists_the_unused_members_and_removes_nothing(self) -> None:
+        _, live, _, printed = self.run_sweep("report", proved=True)
+        self.assertNotIn("removed ", printed)
+        for key in ("old_crate", "old_unit"):
+            self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
+
+    def test_remove_mode_without_the_proof_record_removes_nothing(self) -> None:
+        _, live, _, printed = self.run_sweep("remove", proved=False)
+        self.assertNotIn("removed ", printed)
+        for key in ("old_crate", "old_unit"):
+            self.assertIn(f"kept '{PRIVATE / 'live/debug'}", printed)
+            self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
+        self.assertEqual(printed.count("kind 3 rows wait for the old-unit proof record"), 2, printed)
+
+    def test_remove_mode_with_the_proof_record_removes_the_unused_members_under_a_held_lease(self) -> None:
+        sandbox, live, _, printed = self.run_sweep("remove", proved=True)
+        for key in ("old_crate", "old_unit"):
+            self.assertFalse(live[key].exists(), f"{key}: {printed}")
+        self.assertEqual(len(re.findall(r"^removed '[^']+': Cargo lock held \d+\.\d\d s$", printed, re.M)), 2, printed)
+        # The same held lease keeps the kind 2 session.
+        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
+        self.assertIn(f"kept '{session}': the folder or a child holds a lease", printed)
+        records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
+        self.assertEqual(records.count('"leftover part"'), 2, records)
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")

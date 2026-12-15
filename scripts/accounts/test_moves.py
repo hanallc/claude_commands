@@ -32,6 +32,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import file_lock, machines, models_registry, operation_deadline, process_start as process_probe, unit_runs
 from scripts.lib.fixture_test_support import set_up_fixture
@@ -56,7 +57,7 @@ def set_test_account(label: str) -> None:
     """Change one family route in the scratch role map."""
     account = note_file.parse_account_label(label)
     assert isinstance(account, note_file.NumberedAccountLabel)
-    path = role_map.groups_file()
+    path = checked_groups_file(role_map.groups_file())
     document = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
     routes = cast(dict[str, str], document.setdefault("test", {}))
     routes[account.tool] = account.label
@@ -477,7 +478,7 @@ class GroupMoveLockTests(unittest.TestCase):
         with patch.object(role_map, "is_role_map_host", return_value=True):
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.",
                                                           datetime.now(timezone.utc).isoformat()))
-            path = role_map.groups_file()
+            path = checked_groups_file(role_map.groups_file())
             malformed = '{"member_pins": []}'
             write_text_atomic(path, malformed)
             with (redirect_stderr(io.StringIO()) as errors,
@@ -696,7 +697,7 @@ class GroupMoveLockTests(unittest.TestCase):
     def test_test_pins_use_only_their_family_test_route(self) -> None:
         member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-pin-director"))
         with patch.object(role_map, "is_role_map_host", return_value=True):
-            path = role_map.groups_file()
+            path = checked_groups_file(role_map.groups_file())
             path.parent.mkdir(parents=True, exist_ok=True)
             legacy = {"group": "units", "selection": "claude1", "label": "claude2"}
             write_text_atomic(path, json.dumps({"units": "claude1", "member_pins": {member: legacy}}))
@@ -730,7 +731,7 @@ class GroupMoveLockTests(unittest.TestCase):
         at = datetime.now(timezone.utc).isoformat()
         with patch.object(role_map, "is_role_map_host", return_value=True):
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at))
-            path = role_map.groups_file()
+            path = checked_groups_file(role_map.groups_file())
             path.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(path, '{"test":{"codex":"codex9"}}')
             self.assertEqual(moves.member_move_revision("workers", member=member, target="codex2"), "")
@@ -2066,6 +2067,8 @@ def record_move_files() -> Generator[MoveFileTrace]:
 
     def write(path: Path, content: str, *, new_file_mode: int | None = None,
               before_replace: Callable[[], None] | None = None) -> None:
+        if path.name == "groups.json":
+            _ = checked_groups_file(path)
         write_text_atomic(path, content, new_file_mode=new_file_mode, before_replace=before_replace)
         if path.parent.name == "latest-requests":
             trace.requests.append(cast(dict[str, object], json.loads(content)))

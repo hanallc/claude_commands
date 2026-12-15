@@ -309,7 +309,7 @@ class CloneCommandTests(StaffTestCase):
                                   default: str, override: str, options: tuple[str, ...]) -> None:
         from scripts.agents.test_set_model import set_fixture_test_route
 
-        set_fixture_test_route(claude="claude4", codex="codex1")
+        set_fixture_test_route(self.root / "home", claude="claude4", codex="codex1")
         source_name = f"i1716-fork-5-source-{family}"
         clone_name = f"i1716-fork-5-clone-{family}"
         self.folder = self.clone_scratch / source_name
