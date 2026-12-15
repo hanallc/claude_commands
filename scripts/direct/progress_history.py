@@ -361,10 +361,8 @@ def _recorder_lock_file(session_dir: Path, artifacts: RunArtifactWriter | Ordina
 def _recorder_lock(
     session_dir: Path, *, create_run: bool = False, director: str = "",
     prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
-    local_only: bool = False,
 ) -> Generator[TextIO]:
-    artifacts = (OrdinaryRecorderRun.UNPROTECTED if local_only else
-                 _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner))
+    artifacts = _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner)
     with _recorder_lock_file(session_dir, artifacts, create_run=create_run) as stream:
         if isinstance(artifacts, OrdinaryRecorderRun):
             yield stream
@@ -8798,8 +8796,7 @@ def _run_recorder_command(args: argparse.Namespace) -> None:
     director = (pass_recorder.arg_string(args, "main_session_id") or staff.runtime_id()
                 if pass_recorder.arg_string(args, "command") == "start-run" else "")
     try:
-        with _recorder_lock(session_dir, create_run=not checkpoint_command, director=director,
-                            local_only=checkpoint_command) as lock:
+        with _recorder_lock(session_dir, create_run=not checkpoint_command, director=director) as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 result = handler(args)

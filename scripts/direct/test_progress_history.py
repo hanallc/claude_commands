@@ -2942,11 +2942,10 @@ print('two homes isolated; recorder lock retained; caller restored')
         target = run / "shared-recorder-lock"
         _ = lock.rename(target)
         lock.symlink_to(target)
-        with patch.object(staff, "initial_snapshot", side_effect=AssertionError("read staff")):
-            event_id = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
-                                        "--commit", commit, at=1020)
-            _ = self.run_command("void-checkpoint", "--session-dir", str(run), "--event-id", event_id,
-                                 "--reason", "Correct the checkpoint", at=1030)
+        event_id = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
+                                    "--commit", commit, at=1020)
+        _ = self.run_command("void-checkpoint", "--session-dir", str(run), "--event-id", event_id,
+                             "--reason", "Correct the checkpoint", at=1030)
         void, = self.phase_events(run.name, pass_recorder.CHECKPOINT_VOIDED)
         self.assertEqual(void["voided_event_id"], event_id)
         self.assertEqual(checkpoint_store.read_all(self.root / "stall-watch"), ([], []))
