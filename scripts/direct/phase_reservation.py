@@ -3157,53 +3157,6 @@ def _migrate_work_names(runs: list[str], *, apply: bool, record: staff.StaffSnap
     return 2 if refused else 0
 
 
-def _berth_command_checkout(directory: Path, phase: str, requested: Path, *,
-                            retry: Callable[[Path], str] | None = None) -> Path:
-    root = phase_worktree(directory).root.resolve()
-    if not root.is_dir():
-        _, state = _read_located_phase_state(directory)
-        raise _missing_phase_checkout(directory, root, state)
-    if repository_root(requested) != root:
-        if retry is not None:
-            raise StateRefused(f"Phase {phase} uses {root}. The requested checkout is {requested}. Run `{retry(root)}`.")
-        raise StateRefused(f"Phase {phase} uses {root}. Run the checkpoint in that checkout.")
-    return root
-
-
-def _run_phase_command(args: argparse.Namespace) -> int:
-    run = Path(cast(str, args.session_dir)).resolve()
-    phase = cast(str, args.phase)
-    if not phase_directory_name(phase):
-        raise StateRefused("Choose a phase ID from this run.")
-    directory = phase_directory(run, phase)
-    command = cast(list[str], args.arguments)
-    if command[:1] == ["--"]:
-        command = command[1:]
-    script = Path(__file__).resolve()
-    launcher = [str(script.parents[1] / "lib/py"), str(script)]
-    retry_command = command if command and command[0] else ["git", "status", "--short"]
-
-    def retry(root: Path) -> str:
-        return shlex.join([*launcher, "run", "--session-dir", str(run), "--phase", phase,
-                           "--repo", str(root), "--", *retry_command])
-
-    with phase_lock(directory):
-        root = _berth_command_checkout(directory, phase, Path(cast(str, args.repo)), retry=retry)
-        if not command or not command[0]:
-            raise StateRefused(f"No command follows --. Run `{retry(root)}` for a status check.")
-        caller = staff.caller_identity()
-        record = staff.local_snapshot()
-        owner = _run_unit(run, record)
-        worker = record.by_current_session(caller) if caller else None
-        owns_worker = (base_kind(owner.kind) == "unit" and worker is not None
-                       and base_kind(worker.kind) == "worker" and worker.reports_to(owner.id))
-        if not caller or (caller != owner.current_session and not owns_worker):
-            raise StateRefused(f"Phase {phase} belongs to another session, {owner.current_session}. "
-                               + f"Run `{retry(root)}` from that session.")
-        key = _require_work_name(run, owner.current_session, phase)
-    return subprocess.run(command, cwd=root, env={**os.environ, SESSION_ENVIRONMENT: key}, check=False).returncode
-
-
 def _checkpoint_berth(args: argparse.Namespace, verb: str) -> int:
     run = Path(cast(str, args.session_dir))
     phase = cast(str, args.phase)
@@ -3211,8 +3164,12 @@ def _checkpoint_berth(args: argparse.Namespace, verb: str) -> int:
     requested = Path(cast(str, args.repo))
     reservation = cast(str, args.reservation)
     with phase_lock(directory):
-        root = _berth_command_checkout(directory, phase, requested)
+        root = phase_worktree(directory).root.resolve()
         location, state = _read_located_phase_state(directory)
+        if not root.is_dir():
+            raise _missing_phase_checkout(directory, root, state)
+        if repository_root(requested) != root:
+            raise StateRefused(f"Phase {phase} uses {root}. Run the checkpoint in that checkout.")
         key = _require_work_name(run, staff.caller_identity(), phase)
         if verb == "release":
             _prepare_checkpoint_release(directory, location, state, root, reservation)
@@ -3292,11 +3249,6 @@ def main(argv: list[str]) -> int:
         _ = checkpoint.add_argument("--phase", required=True)
         _ = checkpoint.add_argument("--repo", default=".")
         _ = checkpoint.add_argument("--reservation", required=True)
-    run = commands.add_parser("run", help="run a command under the stored work name")
-    _ = run.add_argument("--session-dir", required=True)
-    _ = run.add_argument("--phase", required=True)
-    _ = run.add_argument("--repo", required=True)
-    _ = run.add_argument("arguments", nargs=argparse.REMAINDER)
     migrate = commands.add_parser("migrate-work-names", help="save the names of open legacy work")
     _ = migrate.add_argument("--session-dir", action="append", required=True)
     _ = migrate.add_argument("--staff-file", type=Path, help="read the owners from this staff record")
@@ -3340,8 +3292,6 @@ def main(argv: list[str]) -> int:
                                            record=record)
         if command in ("drift", "release"):
             return _checkpoint_berth(args, command)
-        if command == "run":
-            return _run_phase_command(args)
         if command == "repair":
             return _repair_command(args)
         return _claim_command(args) if command == "claim" else _record_active_command(args)
