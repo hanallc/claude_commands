@@ -127,9 +127,10 @@ def tool_result(call_id: str = "toolu_1") -> str:
 
 def rejected_tool(path: Path, call_id: str = "toolu_priority") -> None:
     with path.open("a") as transcript:
-        _ = transcript.write(json.dumps({"type": "user", "toolDenialKind": "user-rejected", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": call_id, "is_error": True},
-        ]}}) + "\n")
+        _ = transcript.write(json.dumps({"type": "user", "toolDenialKind": "user-rejected", "toolDenialBeforeRun": True,
+                                         "message": {"content": [
+                                             {"type": "tool_result", "tool_use_id": call_id, "is_error": True},
+                                         ]}}) + "\n")
 
 
 def executable(path: Path, source: str) -> None:
@@ -3031,13 +3032,47 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.tick(at + 61).returncode, 0)
         self.assertEqual(self.priority_messages(), original)
 
+    def test_top_priority_notice_requires_a_before_run_escape_result(self) -> None:
+        cases: tuple[dict[str, object], ...] = (
+            {},
+            {"toolDenialAfterRun": True, "toolDenialBeforeRun": True},
+            {"toolDenialBeforeRun": True, "permissionDecision": {"source": "user_reject", "decision": "reject"}},
+        )
+        for index, fields in enumerate(cases):
+            with self.subTest(fields=fields):
+                tool = f"toolu_priority_{index}"
+                at = START + index * (self.priority_delay() + 3)
+                path = self.stage_priority_prompt(at=at, tool=tool)
+                self.assertEqual(self.tick(at + self.priority_delay()).returncode, 0)
+                block = {"type": "tool_result", "tool_use_id": tool, "is_error": True}
+                with path.open("a") as transcript:
+                    _ = transcript.write(json.dumps({"type": "user", "toolDenialKind": "user-rejected",
+                                                     "message": {"content": [block]}, **fields}) + "\n")
+                self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+                self.assertEqual(self.tick(at + self.priority_delay() + 1).returncode, 0)
+                self.assertEqual(self.priority_messages(), [])
+        self.assertEqual(len(self.priority_escapes()), len(cases))
+
+    def test_top_priority_notice_waits_for_the_dialog_to_close(self) -> None:
+        path = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        self.assertEqual(self.tick(at).returncode, 0)
+        rejected_tool(path)
+        self.assertEqual(self.tick(at + 1).returncode, 0)
+        self.assertEqual(self.priority_messages(), [])
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 2).returncode, 0)
+        self.assertEqual(len(self.priority_messages()), 2)
+        self.assertEqual(len(self.priority_escapes()), 1)
+
     def test_top_priority_prompt_reads_the_result_after_auto_deny(self) -> None:
         cases: tuple[tuple[dict[str, object], str, bool, bool], ...] = (
             ({}, "L1 Priority item", False, False),
             ({"toolDenialUnanswered": True, "toolDenialAfterRun": True}, "L1 Priority item", True, False),
             ({"toolDenialKind": "user-rejected"}, "The user rejected this tool use", True, False),
             ({"toolDenialUnanswered": True}, "", True, True),
-            ({"toolDenialKind": "automode-blocked"}, "", True, True),
+            ({"toolDenialUnanswered": "stream-closed", "toolDenialKind": "permission-rule"}, "", True, True),
+            ({"toolDenialKind": "automode-blocked"}, "", True, False),
             ({}, "<tool_use_error>Permission request timed out.</tool_use_error>", True, True),
         )
         for index, (fields, body, error, notice) in enumerate(cases):
@@ -3060,6 +3095,8 @@ raise SystemExit(stall_watch.main())
                 self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(len(self.priority_messages()), 6)
         self.assertEqual(self.sent(), self.priority_messages())
+        callers = [item["text"] for item in self.priority_messages() if item["to"] != "user"]
+        self.assertTrue(all(text.startswith("Claude Code refused your unanswered") for text in callers))
 
     def test_producer_prompt_watch_ignores_a_finished_call(self) -> None:
         self.states["unit-one"] = "run-finished"
@@ -3093,13 +3130,13 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
         self.assertEqual(len(self.priority_escapes()), 1)
         self.assertEqual(self.priority_messages(), [])
-        self.assertEqual([item["text"] for item in self.permission_refusals()], [stall_watch.PROMPT_REFUSED_TEXT])
+        self.assertEqual(self.permission_refusals(), [])
 
     def permission_refusals(self) -> list[dict[str, str]]:
         return [item for item in self.sent() if item["key"].startswith("stall-watch:refused:")]
 
     def check_permission_refusal(self, name: str) -> None:
-        _ = self.stage_priority_prompt(name, command="git push")
+        path = self.stage_priority_prompt(name, command="git push")
         at = START + self.priority_delay()
         before = self.tick(at - 1)
         self.assertEqual(before.returncode, 0, before.stderr)
@@ -3111,6 +3148,8 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", pane, "Escape"]])
         self.assertEqual(self.tick(at + 1).returncode, 0)
         self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(self.permission_refusals(), [])
+        rejected_tool(path)
         self.panes[name].update(pane=PANE, agent_status="idle")
         self.assertEqual(self.tick(at + 2).returncode, 0)
         notice, = self.permission_refusals()
@@ -3144,14 +3183,16 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.tick(START).returncode, 0)
         _ = self.fail_file.write_text(json.dumps([f"session:{unit_session('unit-one')}"]))
         at = START + self.priority_delay()
-        result = self.tick(at)
-        self.assertIn("permission-refused", result.stderr)
-        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(self.permission_refusals(), [])
         rejected_tool(path)
         self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        result = self.tick(at + 1)
+        self.assertIn("permission-refused", result.stderr)
+        self.assertEqual(len(self.priority_escapes()), 1)
         _ = self.fail_file.write_text("[]")
-        self.assertEqual(self.tick(at + 1).returncode, 0)
         self.assertEqual(self.tick(at + 2).returncode, 0)
+        self.assertEqual(self.tick(at + 3).returncode, 0)
         first, retry = self.permission_refusals()
         self.assertEqual(first, retry)
         self.assertEqual(len(self.priority_escapes()), 1)
@@ -3164,15 +3205,103 @@ raise SystemExit(stall_watch.main())
         self.assertFalse(stall_watch.permission_screen(menu.rsplit("\n", 1)[0], claude=False))
         self.assertFalse(stall_watch.permission_screen(menu + "\nEnter a token", claude=False))
 
+    def test_codex_approval_ids_distinguish_identical_dialogs(self) -> None:
+        session = unit_session("unit-one")
+        home = Path(self.environment["CODEX_HOME"]) / "sessions"
+        home.mkdir(parents=True)
+        transcript = home / f"rollout-fixture-{session}.jsonl"
+        prompt_path = self.root / "codex.prompt.json"
+
+        def observe(approval: str, at: float) -> stall_watch.PromptWait:
+            record = {"type": "event_msg", "timestamp": datetime.fromtimestamp(at, ZoneInfo("UTC")).isoformat(),
+                      "payload": {"type": "exec_approval_request", "call_id": "same-tool", "approval_id": approval}}
+            with transcript.open("a") as file:
+                _ = file.write(json.dumps(record) + "\n")
+            call = stall_watch.codex_pending_tool(session, transcript)
+            assert call is not None
+            self.assertEqual((call.id, call.approval_id), ("same-tool", approval))
+            return stall_watch.read_prompt(prompt_path, at, session, "codex", at, call, screen="same-screen")
+
+        first = observe("approval-1", START)
+        first["escaped"] = True
+        stall_watch.save_prompt(prompt_path, first)
+        second = observe("approval-2", START + 1)
+        self.assertEqual((second["tool"], second["since"]), ("approval-2", START + 1))
+        self.assertFalse(second.get("escaped"))
+
+    def test_codex_refusal_result_matches_the_approval_and_precedes_execution(self) -> None:
+        transcript = self.root / "codex.jsonl"
+        call = {"type": "function_call", "call_id": "call"}
+        first = {"type": "exec_approval_request", "call_id": "call", "approval_id": "first"}
+        second = {**first, "approval_id": "second"}
+        result = {"type": "exec_command_end", "call_id": "call", "status": "declined"}
+        begin = {"type": "exec_command_begin", "call_id": "call"}
+        verdict = stall_watch.TopPriorityResult
+        for events, wanted, expected in (
+            ((call, first, result, second), "second", None),
+            ((call, first, second, result), "first", verdict.OTHER),
+            ((call, first, second, result), "second", verdict.REFUSED),
+            ((call, first, begin, second, result), "second", verdict.OTHER),
+        ):
+            with self.subTest(wanted=wanted, events=events):
+                _ = transcript.write_text("".join(json.dumps({"payload": event}) + "\n" for event in events))
+                self.assertIs(stall_watch.codex_permission_result(transcript, "call", wanted), expected)
+
+    def test_permission_refusal_rejects_a_different_visible_dialog(self) -> None:
+        for index, command in enumerate(("git push", TOP_PRIORITY_COMMAND)):
+            with self.subTest(command=command):
+                at = START + index * (self.priority_delay() + 3)
+                _ = self.stage_priority_prompt(command=command, at=at, tool=f"toolu_{index}")
+                with mock.patch.object(stall_watch, "visible_permission", return_value=BASH_PROMPT):
+                    result = self.tick(at + self.priority_delay())
+                self.assertIn("the permission prompt changed before the key press", result.stderr)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(self.permission_refusals(), [])
+                self.assertEqual(self.priority_messages(), [])
+
+    def test_permission_refusal_refuses_an_edit_to_token_py(self) -> None:
+        path = self.stage_priority_prompt(command="git push")
+        self.panes["unit-one"]["pane"] = EDIT_PROMPT.replace("panes.py", "token.py")
+        _ = path.write_text(tool_call("Edit", {"file_path": "/tmp/token.py"}, START, "toolu_priority"))
+        at = START + self.priority_delay()
+        self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        rejected_tool(path)
+        self.assertEqual(self.tick(at + 1).returncode, 0)
+        self.assertEqual(self.permission_refusals(), [])
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 2).returncode, 0)
+        self.assertEqual(len(self.permission_refusals()), 1)
+
+    def test_producer_priority_credential_skip_saves_the_reason_without_the_field(self) -> None:
+        _ = self.unit("priority-producer")
+        _ = fixture_member("producer", name="priority-producer", runtime_id=unit_session("priority-producer"))
+        _ = self.stage_priority_prompt("priority-producer")
+        self.panes["priority-producer"]["pane"] = "Enter passphrase for key '/tmp/key':"
+        at = START + self.priority_delay()
+        result = self.tick(at)
+        self.assertIn("stall-watch: priority-producer: top priority prompt: pane shows a credential prompt", result.stderr)
+        path, = (self.state / "top-priority").glob("*.json")
+        saved = stall_watch.read_top_priority_attempt(path)
+        self.assertEqual((saved.get("last_skip"), saved.get("last_skip_at")),
+                         ("pane shows a credential prompt", at))
+        self.assertNotIn("last_screen", saved)
+        self.assertEqual(self.priority_escapes(), [])
+
     def test_permission_refusal_sends_no_keys_to_credential_prompts(self) -> None:
         _ = self.stage_priority_prompt(command="git push")
         dialog = str(self.panes["unit-one"]["pane"])
         for index, question in enumerate(("Enter passphrase for key '/tmp/id':", "[sudo] password for agent:",
-                                          "Paste your token:")):
+                                          "Paste your token:", "API token: fixture-input")):
             with self.subTest(question=question):
                 self.panes["unit-one"]["pane"] = dialog + question
                 result = self.tick(START + self.priority_delay() + index)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("pane shows a credential prompt", result.stderr)
+                saved = stall_watch.saved_prompt(self.prompt_state())
+                assert saved is not None
+                self.assertEqual(saved.get("last_skip_at"), START + self.priority_delay() + index)
+                self.assertEqual(saved.get("last_skip"), "pane shows a credential prompt")
                 self.assertEqual(self.priority_escapes(), [])
                 self.assertEqual(self.permission_refusals(), [])
 
