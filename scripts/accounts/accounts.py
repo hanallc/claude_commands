@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import bisect
 import ctypes
 import errno
 import fcntl
@@ -7574,24 +7575,23 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
             by_role.setdefault(selection.role, []).append(selection)
 
     batches = sorted((move for move in history if move.started <= now), key=lambda move: move.started)
+    starts = [move.started for move in batches]
     arrivals: list[run_out.RoleArrival] = []
     for role, role_selections in by_role.items():
-        index = len(role_selections) - 1
-        destination = role_selections[index].account
-        while index > 0 and role_selections[index - 1].account == destination:
-            index -= 1
-        arrival = role_selections[index]
-        window = batches
-        if index + 1 < len(role_selections):
-            end = role_selections[index + 1].at
-            window = [move for move in batches if move.started < end]
-        source = arrival.source
-        if isinstance(source, run_out.UnknownMoveSource):
-            source = _recorded_move_source(arrival, window)
-        if isinstance(source, run_out.UnknownMoveSource):
-            source = (role_selections[index - 1].account if index > 0 else _inherited_move_source(arrival, selections))
-        if source != destination:
-            arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
+        for index, arrival in enumerate(role_selections):
+            destination = arrival.account
+            if index and role_selections[index - 1].account == destination:
+                continue
+            source = arrival.source
+            if isinstance(source, run_out.UnknownMoveSource):
+                first = bisect.bisect_left(starts, arrival.at)
+                end = (bisect.bisect_left(starts, role_selections[index + 1].at)
+                       if index + 1 < len(role_selections) else len(batches))
+                source = _recorded_move_source(arrival, batches[first:end])
+            if isinstance(source, run_out.UnknownMoveSource):
+                source = role_selections[index - 1].account if index else _inherited_move_source(arrival, selections)
+            if source != destination:
+                arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
     return tuple(arrivals)
 
 
@@ -7612,7 +7612,7 @@ def read_role_selections() -> tuple[RecordedRoleSelection, ...]:
 
 
 def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
-    """Read the role selections that explain the current assignments."""
+    """Read all role changes so later moves do not hide earlier departures."""
     try:
         selections = read_role_selections()
     except (OSError, UnicodeError):
@@ -7638,6 +7638,7 @@ class AccountUsageRateInputs:
     rows: Mapping[str, StatusRow]
     history: run_out.AccountReadingHistory
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
+    departures: Mapping[str, datetime]
 
 
 @dataclass(frozen=True)
@@ -7658,8 +7659,15 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                                    role_arrivals: Sequence[run_out.RoleArrival],
                                    history_source: RateHistorySource = RateHistorySource.FULL) -> AccountUsageRateInputs:
     latest: dict[str, run_out.RoleArrival] = {}
+    departures: dict[str, datetime] = {}
     for arrival in role_arrivals:
-        if arrival.at <= now and (arrival.role not in latest or latest[arrival.role].at <= arrival.at):
+        if arrival.at > now:
+            continue
+        if isinstance(arrival.source, note_file.NumberedAccountLabel) and arrival.source != arrival.destination:
+            label = arrival.source.label
+            if label not in departures or departures[label] < arrival.at:
+                departures[label] = arrival.at
+        if arrival.role not in latest or latest[arrival.role].at <= arrival.at:
             latest[arrival.role] = arrival
     arrivals = {
         row.label: tuple(arrival for role in row.selected_roles if (arrival := latest.get(role)) is not None
@@ -7672,7 +7680,7 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
         history = run_out.read_page_history(run_out.READINGS_LOG, run_out.page_history_start(now, lookback, reach))
     else:
         history = run_out.read_account_history(run_out.READINGS_LOG)
-    return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals)
+    return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals, departures)
 
 
 def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
@@ -7710,7 +7718,8 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
         reset = row.stored_weekly_reset
     return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback,
                                    last_rise_reach=inputs.last_rise_reach, histories=inputs.history.weekly,
-                                   current_reset=reset, arrivals=inputs.arrivals[label])
+                                   current_reset=reset, arrivals=inputs.arrivals[label],
+                                   departure=inputs.departures.get(label))
 
 
 class StatusAccountDocument(TypedDict):

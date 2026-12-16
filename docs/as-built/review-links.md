@@ -1854,6 +1854,8 @@ On a phone, the table scrolls inside the card.
 The **empty at** forecast uses the measured weekly quota to select its color.
 **used / hour** and **empty at** show dashes on an idle account.
 The values return when a reading is in or after the start second of the earliest session still running on the account.
+If the latest role change in the lookback is a departure, **used / hour** needs two distinct checks after the departure.
+The page shows a dash until those checks show use.
 Standalone Codex processes count when the page can verify their process and account.
 Loaded Codex daemon threads count as running. If the daemon gives no load time, the page uses the first live observation.
 An unreadable daemon response preserves the recorded start. A successful response removes the start when the thread is absent.

@@ -1097,6 +1097,9 @@ The prior rate also includes valid spans on both sides of a weekly reset.
 The page carries rates only between accounts of the same tool.
 The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
 An otherwise valid span can end at 100% used.
+When the latest role change in the lookback is a departure, the rate uses only readings strictly after that departure.
+The page shows a dash until two distinct checks show use.
+A later arrival can still use the prior rate from the source account.
 The whole-window rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.

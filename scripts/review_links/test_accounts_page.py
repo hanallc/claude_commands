@@ -4133,6 +4133,26 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
 
+    def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
+        departure = now.replace(minute=13, second=34, microsecond=133519)
+        before = now.replace(minute=11, second=55, microsecond=0)
+        stored = [run_out.Reading(before - timedelta(minutes=age), 0) for age in range(60, -1, -10)]
+        history = run_out.AccountReadingHistory({"claude1": stored}, {})
+        row = replace(status_row("claude1"), weekly_left_percent=98, read_at=now,
+                      resets_at=now + timedelta(days=1), running_since=before)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            self.assertIn(">37.7%</td>", accounts_page.board(reading))
+            self._write_rate_role_selections(("units", "claude1", before - timedelta(minutes=1)),
+                                             ("units", "claude2", departure),
+                                             ("units", "claude3", departure + timedelta(minutes=1)))
+            arrivals = accounts.read_role_arrivals((), now)
+            markup = accounts_page.board(reading, role_arrivals=arrivals)
+        self.assertNotIn(">37.7%</td>", markup)
+        self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
+
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
         self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
