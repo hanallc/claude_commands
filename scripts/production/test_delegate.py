@@ -1,0 +1,238 @@
+"""Exercise delegate with local files and a simulated pane."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from datetime import UTC, datetime
+import io
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import cast, final, override
+from unittest import TestCase, mock
+
+from scripts.agents import remote
+from scripts.herdr import herdr
+from scripts.lib import prompt_ledger, script_prompts
+from scripts.message import roster, session_records, sessions
+from scripts.production import delegate, session_pane, staff
+
+
+PRODUCER = staff.StaffId("7df7f833-123f-4142-975b-af95ba141552")
+TARGET = staff.StaffId("08e037e2-5d86-4a36-800e-dc7158336582")
+WORDS = "go check the Mac lane"
+PLACE = herdr.HerdrPlace("agents", "w1:p2")
+PRODUCER_ROW = staff.StaffRow(PRODUCER, "producer", "bob", staff.STAFF_ROOT, current_session=PRODUCER)
+TARGET_ROW = staff.StaffRow(TARGET, "session", "builds", staff.STAFF_ROOT, current_session=TARGET)
+
+
+@final
+class DelegateTests(TestCase):
+    home: Path = Path()
+    config: Path = Path()
+    settings: Path = Path()
+    projects: Path = Path()
+    ledger: Path = Path()
+    use_path: Path = Path()
+    entries: list[roster.RosterEntry] = []
+    members: tuple[staff.StaffRow, ...] = (PRODUCER_ROW, TARGET_ROW)
+    owner: staff.StaffId = TARGET
+    status: herdr.AgentStatus = herdr.AgentStatus.IDLE
+    codex: bool = False
+    draft: str = ""
+    commands: list[tuple[str, ...]] = []
+    sent: list[tuple[str, ...]] = []
+
+    @override
+    def setUp(self) -> None:
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.config = self.home / ".claude"
+        self.config.mkdir()
+        self.settings = self.config / "settings.json"
+        _ = self.settings.write_text(json.dumps({"permissions": {"ask": [delegate.DELEGATE_ASK_RULE]}}))
+        self.projects = self.config / "projects" / "fixture"
+        self.projects.mkdir(parents=True)
+        self.ledger = self.home / "ledger"
+        self.ledger.mkdir()
+        self.use_path = self.home / ".local/state/delegate/uses.jsonl"
+        entry = roster.RosterEntry(
+            machine="natedev", kind="claude", role="freestanding", name="builds", status="idle",
+            reach=roster.Messageable(f"session:{TARGET}"), cwd=str(self.home), showrunner=roster.NoShowrunner(),
+            director=roster.NoDirector(), assignment=roster.NotAWorker(), session=roster.ClaudeSession(TARGET),
+        )
+        self.entries = [entry]
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", new=lambda: staff.StaffSnapshot(self.members)))
+        _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster(self.entries, [])))
+        _ = self.enterContext(mock.patch.object(remote, "local_machine", return_value="natedev"))
+        _ = self.enterContext(mock.patch.object(Path, "home", return_value=self.home))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CLAUDE_CODE_SESSION_ID": PRODUCER, "CLAUDE_CONFIG_DIR": str(self.config), "CODEX_THREAD_ID": "",
+            "CONVERSATION_PAUSE_STATE_DIR": str(self.home / "pause"),
+        })))
+        _ = self.enterContext(mock.patch.object(prompt_ledger, "directory", return_value=self.ledger))
+        _ = self.enterContext(mock.patch.object(prompt_ledger, "match_seconds", return_value=10))
+        self.prompt(f"Tell builds: {WORDS}.")
+
+        record: session_records.SessionRecord = {
+            "sessionId": TARGET, "pid": 123, "name": "builds", "messagingSocketPath": "/fixture.sock",
+            "updatedAt": 1, "tmux": "", "formerNames": [],
+        }
+        registry = session_records.RegistryRead((session_records.RegistryObservation(record, {}),), ())
+        _ = self.enterContext(mock.patch.object(sessions, "read_registry", return_value=registry))
+        _ = self.enterContext(mock.patch.object(sessions, "live_session", return_value=True))
+        _ = self.enterContext(mock.patch.object(herdr, "process_placement", return_value=PLACE))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {}}))
+        _ = self.enterContext(mock.patch.object(
+            herdr, "foreground_pane_owner", return_value=herdr.ProvedClaudeForeground(123, [], str(self.home))))
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(TARGET), "start", {"HOME": str(self.home)})
+
+        def pane_owner(*_: object) -> herdr.NativeAgentProcess:
+            return replace(process, identity=herdr.PaneSessionReport(self.owner))
+
+        def readiness(*_: object) -> herdr.WorkerReadiness:
+            return {"interactive_ready": self.status.idle, "agent_status": self.status}
+
+        def run(_: herdr.Herdr, *args: str) -> str:
+            return self.transport(*args)
+
+        _ = self.enterContext(mock.patch.object(herdr, "read_foreground_pane_owner", new=pane_owner))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "native_pane_process", return_value=process))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "native_session", return_value=TARGET))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "command_terminal", return_value="terminal"))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "readiness", new=readiness))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "run", new=run))
+        self.commands = []
+        self.sent = []
+
+    def prompt(self, text: str, *, typed: bool = True, session: str = PRODUCER) -> None:
+        stamp = datetime.now(UTC)
+        fields = {"type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
+                  "timestamp": stamp.isoformat(), "message": {"role": "user", "content": text}}
+        with (self.projects / f"{session}.jsonl").open("a") as stream:
+            _ = stream.write(json.dumps(fields) + "\n")
+        if typed:
+            prompt_ledger.append(session, text, stamp, self.ledger)
+
+    def transport(self, *args: str) -> str:
+        self.commands.append(args)
+        if args[:2] == ("pane", "read"):
+            if self.codex:
+                return "Output\n  › \n\n  gpt-6.1-sol medium"
+            return f"Output\n────────────────────\n❯ {self.draft}\n────────────────────\n"
+        self.assertEqual(args[:3], ("agent", "prompt", PLACE.pane))
+        self.sent.append(args)
+        self.assertTrue(script_prompts.typed_by_script(PLACE.pane, args[3]))
+        if self.codex:
+            row = {"timestamp": datetime.now(UTC).isoformat(), "type": "event_msg",
+                   "payload": {"type": "user_message", "message": args[3]}}
+            transcript = self.home / ".codex/sessions" / f"fixture-{TARGET}.jsonl"
+            transcript.parent.mkdir(parents=True)
+            _ = transcript.write_text(json.dumps(row) + "\n")
+        else:
+            self.prompt(args[3], typed=False, session=TARGET)
+        return ""
+
+    def invoke(self, *, to: str = "builds", words: str = WORDS) -> tuple[int, str, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            result = delegate.main(["--to", to, "--words", words])
+        return result, output.getvalue(), errors.getvalue()
+
+    def use(self) -> dict[str, object]:
+        row, = self.use_path.read_text().splitlines()
+        return cast(dict[str, object], json.loads(row))
+
+    def assert_refused(self, reason: str, *, to: str = "builds", words: str = WORDS) -> None:
+        code, output, error = self.invoke(to=to, words=words)
+        self.assertEqual((code, output, self.sent), (1, "", []), error)
+        self.assertIn(reason, error)
+
+    def test_refuses_non_producer_and_records_the_use(self) -> None:
+        self.members = (replace(PRODUCER_ROW, kind="unit"), TARGET_ROW)
+        self.assert_refused("requires a Claude producer")
+        self.assertEqual(self.use()["outcome"], "refused: delegate requires a Claude producer")
+        self.assertEqual(self.use()["words"], WORDS)
+
+    def test_refuses_codex_caller(self) -> None:
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": str(PRODUCER)}):
+            self.assert_refused("Codex callers cannot use delegate")
+        self.assertEqual(self.commands, [])
+
+    def test_refuses_words_from_an_older_prompt(self) -> None:
+        self.prompt("Tell builds: hold for me.")
+        self.assert_refused("newest typed prompt")
+
+    def test_refuses_words_from_a_peer_or_script_prompt(self) -> None:
+        self.prompt("Check status.")
+        self.prompt(f'<cross-session-message from="tester">{WORDS}</cross-session-message>', typed=False)
+        self.prompt(WORDS, typed=False)
+        self.assert_refused("newest typed prompt")
+
+    def test_refuses_missing_or_ambiguous_live_names(self) -> None:
+        self.assert_refused("matches 0 live staff rows. Live names: builds", to="release")
+        other_id = staff.StaffId("a7835c58-7be4-4d46-9bbf-91587e36264b")
+        other = replace(TARGET_ROW, id=other_id, current_session=other_id)
+        self.members = (PRODUCER_ROW, TARGET_ROW, other)
+        self.entries.append(replace(self.entries[0], session=roster.ClaudeSession(other_id)))
+        self.assert_refused("matches 2 live staff rows. Live names: builds, builds")
+
+    def test_refuses_blocked_target(self) -> None:
+        self.status = herdr.AgentStatus.BLOCKED
+        self.assert_refused("the pane is not idle")
+        self.assertEqual(self.commands, [])
+
+    def test_refuses_unsent_composer_text(self) -> None:
+        self.draft = "unfinished user input"
+        self.assert_refused("has unsent text")
+
+    def test_refuses_different_pane_owner(self) -> None:
+        self.owner = PRODUCER
+        self.assert_refused("the foreground Claude owner has a different session")
+        self.assertEqual(self.commands, [])
+
+    def test_types_exact_words_and_records_transcript_receipt(self) -> None:
+        self.prompt(WORDS, typed=False, session=TARGET)
+        self.prompt("This is an old target turn.", typed=False, session=TARGET)
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
+        row = self.use()
+        self.assertEqual(row["outcome"], "delivered")
+        self.assertEqual(row["producer"], {"name": "bob", "session": PRODUCER, "pane": ""})
+        self.assertEqual(row["target"], {"name": "builds", "session": TARGET, "pane": session_pane.where_place(PLACE)})
+        self.assertEqual(row["words"], WORDS)
+
+    def test_confirms_a_codex_target_with_a_new_user_message(self) -> None:
+        self.entries[0] = replace(self.entries[0], kind="codex", thread=roster.CodexThread(TARGET),
+                                  session=roster.NoClaudeSession(), pane=PLACE)
+        self.codex = True
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
+        self.assertEqual(self.use()["outcome"], "delivered")
+
+    def test_refuses_newlines(self) -> None:
+        self.assert_refused("one nonempty line", words="go\nstop")
+
+    def test_records_an_invalid_call_without_typing(self) -> None:
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(delegate.main(["--to", "builds"]), 1)
+        self.assertIn("--words", errors.getvalue())
+        self.assertEqual(self.commands, [])
+        self.assertTrue(str(self.use()["outcome"]).startswith("refused: "))
+
+    def test_refuses_missing_or_invalid_ask_rule(self) -> None:
+        for settings in (None, "{", "{}", '{"permissions":{"ask":"Bash(*scripts/production/delegate.py*)"}}',
+                         '{"permissions":{"ask":["Bash(*)"]}}'):
+            with self.subTest(settings=settings):
+                if settings is None:
+                    self.settings.unlink()
+                else:
+                    _ = self.settings.write_text(settings)
+                self.assert_refused(delegate.MISSING_RULE)
+        self.assertEqual(self.commands, [])
+
+    def test_refuses_target_on_other_machine(self) -> None:
+        self.entries[0] = replace(self.entries[0], machine="mac")
+        self.assert_refused("builds runs on mac; delegate types only on this machine")
+        self.assertEqual(self.commands, [])

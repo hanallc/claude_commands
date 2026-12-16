@@ -3048,6 +3048,48 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
         self.assertEqual([item["to"] for item in self.sent()], [f"session:{unit_session('priority-producer')}", "user"])
 
+    def test_producer_delegate_prompt_refuses_once_and_leaves_other_prompts(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        for name in ("delegate-producer", "other-producer"):
+            _ = self.unit(name)
+            _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        command = "~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py --to builds --words 'go check Mac'"
+        _ = self.stage_priority_prompt("delegate-producer", command=command, tool="toolu_delegate")
+        _ = self.stage_priority_prompt("other-producer", command=f'echo "{command}"')
+        due = START + self.priority_delay()
+        self.assertEqual(self.tick(due - 1).returncode, 0)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+        result = self.tick(due)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
+        caller, push = self.sent()
+        self.assertEqual((caller["to"], push["to"]), (f"session:{unit_session('delegate-producer')}", "user"))
+        self.assertEqual(caller["key"], push["key"])
+        self.assertIn(f"stall-watch refused your delegate call to builds ({command}).", caller["text"])
+        self.assertEqual((push["text-id"], push["need"]), ("stall_watch.delegate_refused", "note"))
+        self.assertEqual(self.tick(due + 1).returncode, 0)
+        self.assertEqual(self.sent(), [caller, push])
+        self.assertEqual(len(self.priority_escapes()), 1)
+
+    def test_producer_delegate_auto_denial_sends_no_notice(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "delegate-producer"
+        _ = self.unit(name)
+        _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        command = "scripts/lib/py scripts/production/delegate.py --to builds --words 'go check Mac'"
+        path = self.stage_priority_prompt(name, command=command, tool="toolu_delegate", auto=True)
+        self.assertEqual(self.tick(START).returncode, 0)
+        with path.open("a") as transcript:
+            _ = transcript.write(json.dumps({
+                "type": "user", "toolDenialUnanswered": True,
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_delegate", "is_error": True}]},
+            }) + "\n")
+        self.panes[name].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
         command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]
         _ = self.stage_priority_prompt(command=command)

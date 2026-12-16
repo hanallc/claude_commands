@@ -1386,6 +1386,14 @@
       "time": "2026-11-24T04:55:59.792617-05:00"
     }
   },
+  "stall_watch.delegate_refused": {
+    "typical": {
+      "objections": [],
+      "reviewer": "user-spec: List 2932 design point 5b. Bob gave GO with the working title.",
+      "sha256": "d31058be1588703a5230b60b420e1f3ed7c3082697cba2bc07a14524f6ad4022",
+      "time": "2026-12-16T10:57:00+07:00"
+    }
+  },
   "stall_watch.permission_prompt": {
     "edit": {
       "objections": [
