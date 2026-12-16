@@ -10,7 +10,7 @@ from random import choice
 
 from scripts.lib import conf
 from scripts.production import staff, the_list
-from scripts.review_links import change_page, page_frame, record_table
+from scripts.review_links import change_page, page_frame, pause_actions, record_table, setting_controls
 
 PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
@@ -93,7 +93,7 @@ def tabs(chips: Iterable[record_table.Chip], selected: str) -> str:
     return '<div class="studio-tabs">' + row + '</div>'
 
 
-STYLE = '''<style>
+STYLE = '<style>' + setting_controls.SWITCH_STYLE + '''
 [data-list]{--studio-tab-size:88px;--studio-tab-bottom:12px;--studio-search-width:300px;--studio-search-gap:12px}
 [data-page-top-controls]{display:flow-root;margin-top:20px}
 @media(max-width:640px){[data-page-top-controls]{margin-top:0}}
@@ -161,7 +161,7 @@ body[data-studio-active-view=org-chart] :is([data-list]>:not(.page-top),[data-pa
 .org-failure{color:var(--ink-2)}
 /* Each column takes the room its names need; a narrow page puts the columns on more lines. */
 .org-chart{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
-.org-col{flex:1 1 auto;min-width:max-content;padding:14px 4px 16px;box-shadow:-1px 0 0 var(--line)}
+.org-col{flex:1 1 320px;min-width:min(100%,320px);padding:14px 4px 16px;box-shadow:-1px 0 0 var(--line)}
 @media(max-width:900px){.org-chart{flex-wrap:wrap}.org-col{min-width:200px;box-shadow:-1px -1px 0 var(--line)}}
 /* The page buttons are 44 px high; the chart and the queue use the small quiet buttons of the approved picture. */
 [data-org-view] button{min-height:0}
@@ -176,6 +176,16 @@ box-shadow:0 0 0 1px var(--line);background:var(--hover);font-size:22px;font-wei
 .org-tree{list-style:none;margin:0;padding:0 0 0 12px}
 .org-col>.org-tree{margin:6px 0 0 14px;padding-left:12px}
 .org-node+.org-tree{margin-left:17px}
+.org-pause-person+.org-tree{margin-left:17px}
+.org-pause-person{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding-right:12px}
+.org-pause-person[data-paused] :is(.org-node,.org-producer){filter:grayscale(1);opacity:.55}
+.org-pause-progress{display:flex;align-items:center;gap:10px;margin:0 12px 4px 4px;
+color:var(--ink-2);font-size:12px;font-variant-numeric:tabular-nums}
+.org-pause-progress[hidden]{display:none}
+.org-pause-progress progress{flex:1;min-width:0;height:4px;border:0;border-radius:4px;background:var(--line)}
+.org-pause-progress progress::-moz-progress-bar{background:var(--accent);border-radius:4px}
+.org-pause-progress progress::-webkit-progress-bar{background:var(--line);border-radius:4px}
+.org-pause-progress progress::-webkit-progress-value{background:var(--accent);border-radius:4px}
 .org-tree>li{position:relative}
 .org-tree>li::before{content:"";position:absolute;left:-12px;top:0;width:10px;height:18px;border:solid var(--line);
 border-width:0 0 1px 1px;border-bottom-left-radius:7px}
@@ -276,14 +286,14 @@ def view_switch() -> str:
 # The org chart lives outside the List, so a List refresh does not replace it.
 ORG_VIEW = '<section data-org-view aria-label="Org chart" hidden></section>'
 
-ORG_SCRIPT = f'''
+ORG_SCRIPT = pause_actions.SCRIPT + f'''
 /* List 1103: the org chart view and the queue of one person. */
 const orgSwitch=document.querySelector('[data-studio-view]');
 const orgView=document.querySelector('[data-org-view]');
 if(orgSwitch && orgView){{
  let orgPerson='';
  try{{orgPerson=localStorage.getItem('studio-org-person') || '';}}catch(_){{}}
- let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='';
+ let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=false,pauseFailure='';
  const orgShown=()=>document.body.dataset.studioActiveView==='org-chart';
  const orgSeconds=()=>Number(content.dataset.refreshSeconds) || 30;
  function showStudioView(view){{
@@ -300,6 +310,7 @@ if(orgSwitch && orgView){{
   const row=node.closest('[data-org-row]');
   if(row && node.matches('[data-org-grip]')) return '[data-org-row="'+CSS.escape(row.dataset.orgRow)+'"] [data-org-grip]';
   if(node.matches('[data-org-person]')) return '[data-org-person="'+CSS.escape(node.dataset.orgPerson)+'"]';
+  if(node.matches('[data-pause-member]')) return '[data-pause-member="'+CSS.escape(node.dataset.pauseMember)+'"]';
   return node.matches('[data-org-fold]') ? '[data-org-fold]' : '';
  }}
  function applyOrgChart(markup){{
@@ -311,6 +322,7 @@ if(orgSwitch && orgView){{
   }}
   orgView.replaceChildren(template.content);
   orgError(orgFailure);
+  showPauseError();
   if(focus) orgView.querySelector(focus)?.focus();
  }}
  async function loadOrgChart(){{
@@ -322,7 +334,7 @@ if(orgSwitch && orgView){{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
    if(!response.ok) throw new Error('HTTP '+response.status);
    const markup=await readCompleteDetail(response);
-   if(read===orgRead && !orgDrag && !orgSaves && orgShown()) applyOrgChart(markup);
+   if(read===orgRead && !orgDrag && !orgSaves && !orgPausing && orgShown()) applyOrgChart(markup);
   }}catch(_){{
    if(read===orgRead && !orgView.firstElementChild)
     orgView.innerHTML='<p class="org-failure" role="status">The org chart could not be read. It tries again.</p>';
@@ -351,6 +363,39 @@ if(orgSwitch && orgView){{
   if(!line) return;
   line.textContent=message;line.hidden=!message;
  }}
+ function showPauseError(){{
+  const line=orgView.querySelector('[data-org-pause-error]');
+  if(line){{line.textContent=pauseFailure;line.hidden=!pauseFailure;}}
+ }}
+ async function changePause(button){{
+  if(orgPausing || button.disabled) return;
+  orgPausing=true;pauseFailure='';showPauseError();
+  const active=button.getAttribute('aria-checked')==='true';
+  const verb=active?'pause':'resume', action=active?'Pausing':'Resuming';
+  const progress=button.closest('.org-col').querySelector('[data-pause-progress]');
+  const bar=progress.querySelector('progress'),status=progress.querySelector('[role=status]');
+  const name=button.closest('[data-staff-id]').querySelector('.org-name').textContent;
+  bar.removeAttribute('value');status.textContent=action+' '+name+"'s tree";progress.hidden=false;
+  const switches=orgView.querySelectorAll('[data-pause-member]');
+  for(const control of switches) control.disabled=true;
+  try{{
+   await pauseAction({{verb,target:button.dataset.pauseMember}},result=>{{
+    for(const control of switches){{
+     const running=result.members?.[control.dataset.pauseMember];
+     if(typeof running!=='boolean') continue;
+     control.setAttribute('aria-checked',String(running));
+     control.closest('[data-staff-id]').toggleAttribute('data-paused',!running);
+    }}
+    if(!result.progress) return;
+    const {{name,done,total}}=result.progress;
+    bar.max=Math.max(1,total);bar.value=done;
+    status.textContent=action+' '+name+"'s tree: "+done+' of '+total;
+   }});
+  }}catch(error){{pauseFailure=error.message;}}
+  finally{{
+   progress.hidden=true;orgPausing=false;showPauseError();void loadOrgChart();
+  }}
+ }}
  async function saveQueue(row,action,words=''){{
   const {{key,request,token}}=row.dataset;
   if(!key) return;
@@ -368,6 +413,8 @@ if(orgSwitch && orgView){{
   if(button) showStudioView(button.dataset.studioViewButton);
  }});
  orgView.addEventListener('click',event=>{{
+  const pause=event.target.closest('[data-pause-member]');
+  if(pause){{void changePause(pause);return;}}
   const person=event.target.closest('[data-org-person]');
   if(person){{openOrgPerson(person.getAttribute('aria-expanded')==='true' ? '' : person.dataset.orgPerson);return;}}
   if(event.target.closest('[data-org-fold]')){{openOrgPerson('');return;}}

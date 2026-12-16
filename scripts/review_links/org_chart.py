@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 from scripts.lib.user_zone import user_zone
-from scripts.production import producer_map, staff, the_list
-from scripts.review_links import change_page, list_page, page_frame, review_actions, staff_names, studio_page
+from scripts.production import pause_tree, producer_map, staff, the_list
+from scripts.review_links import change_page, list_page, page_frame, review_actions, setting_controls, staff_names, studio_page
 
 QUEUE_ACTIONS = frozenset(("queue-bottom", "queue-top", "queue-move", "queue-start"))
 _ITEM_ID = re.compile(r"L[1-9]\d*")
@@ -170,14 +170,43 @@ def _node_html(person: Person, names: staff_names.StaffNames, open_id: str) -> s
 
 def chart_html(columns: Iterable[Column], names: staff_names.StaffNames, open_id: str, pictures: Path) -> str:
     """Render one card with one column for each producer and its tree of people."""
-    body = ''.join(
-        '<div class="org-col">' + _head_html(column, names, open_id, pictures)
-        + ('<ul class="org-tree">' + ''.join(
-            '<li>' + _node_html(team.lead, names, open_id)
-            + ('<ul class="org-tree">' + ''.join(f'<li>{_node_html(unit, names, open_id)}</li>' for unit in team.units)
-               + '</ul>' if team.units else '') + '</li>' for team in column.teams) + '</ul>' if column.teams else '')
-        + '</div>' for column in columns)
-    return f'<div class="org-chart">{body}</div>'
+    covered = pause_tree.paused_descendants(names.members, producer_map.read_rows())
+
+    def member(person: Person, body: str) -> str:
+        row = person.row
+        running = pause_tree.can_run(row)
+        checked = setting_controls.switch(f"Run {row.name}", on=running, disabled=row.id in covered,
+            binding=setting_controls.SwitchData(setting_controls.SwitchHook.PAUSE_MEMBER, row.id))
+        return (f'<div class="org-pause-person" data-staff-id="{html.escape(row.id)}"'
+                + ('' if running else ' data-paused') + f'>{body}{checked}</div>')
+
+    def branch(nodes: str) -> str:
+        return f'<ul class="org-tree">{nodes}</ul>' if nodes else ''
+
+    def column_html(column: Column) -> str:
+        head = _head_html(column, names, open_id, pictures)
+        if isinstance(column.head, Person):
+            head = member(column.head, head)
+        shown = {team.lead.row.id for team in column.teams}
+        children: dict[str, list[Team]] = {}
+        for team in column.teams:
+            parent = team.lead.row.parent
+            owner = parent.id if isinstance(parent, staff.ReportsTo) and parent.id in shown else ""
+            children.setdefault(owner, []).append(team)
+
+        def team_html(team: Team, parents: frozenset[str]) -> str:
+            identity = team.lead.row.id
+            nodes = ''.join(f'<li>{member(unit, _node_html(unit, names, open_id))}</li>' for unit in team.units)
+            nodes += ''.join(team_html(child, parents | {identity}) for child in children.get(identity, ())
+                             if child.lead.row.id not in parents | {identity})
+            return f'<li>{member(team.lead, _node_html(team.lead, names, open_id))}{branch(nodes)}</li>'
+
+        tree = branch(''.join(team_html(team, frozenset()) for team in children.get("", ())))
+        return ('<div class="org-col">' + head + '<div class="org-pause-progress" data-pause-progress hidden>'
+                + '<progress aria-label="Sessions processed"></progress><span role="status"></span></div>' + tree + '</div>')
+
+    body = ''.join(column_html(column) for column in columns)
+    return f'<p class="org-failure" data-org-pause-error role="alert" hidden></p><div class="org-chart">{body}</div>'
 
 
 @dataclass(frozen=True)

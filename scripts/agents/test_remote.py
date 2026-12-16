@@ -164,6 +164,16 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
         self.assertEqual(linked_status, 7)
         self.assertEqual(limited_status, 255)
 
+    def test_pause_progress_uses_the_callback_and_preserves_the_final_status(self) -> None:
+        step = 'pause-progress {"done": 1, "total": 3}'
+        received: list[str] = []
+        with patch.dict(os.environ, {"SHUTDOWN_TEST_OUTPUT": step + "\nfixture refused",
+                                     "SHUTDOWN_TEST_REMOTE_STATUS": "2"}):
+            result = remote.run_remote(["pause", "--all", "units", "--why", "fixture", "--progress"],
+                                       limit=remote.WhileLinkAlive(kind="while link alive"), progress=received.append)
+        self.assertEqual(received, [step])
+        self.assertEqual(result, (2, "fixture refused"))
+
 
 if __name__ == "__main__":
     _ = unittest.main()
