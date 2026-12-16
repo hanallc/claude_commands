@@ -29,7 +29,7 @@ import warnings
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
-from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
+from scripts.build_queue import admission_records, admission_service, first_step, named_machines, placement, queue_place
 from scripts.buildlog import repository, treekey
 from scripts.build_queue.admission_test_support import AdmissionFixture, private_caller_provider
 from scripts.build_targets import target_config
@@ -1911,8 +1911,7 @@ placement_once
             (("check", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             # List 2602: the fixture's producer pin stands in for each old machine flag; a Mac pin is a Mac-only run.
             (("build", "sample", "--target", "mac"), placement.MacOnlyHost(), target_config.MAC_ONLY),
-            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(),
-                target_config.LocalRequired("producer fixture producer: requires Linux eventfd")),
+            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(), target_config.LOCAL_CALLER),
             (("test", "sample", "--mac", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("lint", "sample"), placement.ConfiguredOrder(), target_config.WRITES_TREE),
             (("doc", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
@@ -1940,7 +1939,9 @@ placement_once
                 self.assertEqual(request.constraints.repository, str(tools.root))
                 self.assertEqual(request.constraints.source_key, execution_identity.SourceKeyKnown(source_key))
                 self.assertEqual(request.constraints.selection, selection)
-                self.assertEqual(request.route, route)
+                # The request sends no route; the queue makes the route from the request's fields (L2918).
+                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(named_machines.field_route(request), route)
                 self.assertIsInstance(request.local, wire.LocalAdmissionContext)
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 self.assertEqual(request.local.argv, request.constraints.command)

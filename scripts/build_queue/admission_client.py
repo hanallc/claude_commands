@@ -2860,16 +2860,13 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         if args.token in TOKEN_REQUIRED_CHOICES and args.once and not already_queued else
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
-        asked_route = target_config.step_route(local=args.local_only, mac_only=mac_only, target=args.target,
-            writes_tree=args.writes_tree, local_reason=local_reason)
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
                 local.test_width, local.fresh_test, local.token_back_at,
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
-                if args.parent_episode else placement.NormalStep(),
-            route=placement.constrained_step_route(asked_route, constraints))
+                if args.parent_episode else placement.NormalStep())
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0

@@ -17,7 +17,6 @@ from uuid import uuid4
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
-from scripts.build_targets import target_config
 from scripts.buildlog import store, treekey
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
@@ -539,10 +538,9 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         facts.append("no-handoff")
     identity = replace(local.identity, gate_targets=targets, asked=asked_machines(targets), facts=tuple(facts),
                        reservation=parent_reservation(arguments))
-    # The candidates hold the targets; the route names no machine (List 2760).
-    route = target_config.ANY_ELIGIBLE_TARGET
+    # The request sends no route: the queue makes the route from the facts field (L2918).
     return wire.PlacementRequest(position.episode, placement.SubmittingOwner(store.host_name(), owner.pid, owner.start_time),
-        position.since, local.profile, constraints, identity=identity, run=local.run, route=route,
+        position.since, local.profile, constraints, identity=identity, run=local.run,
         local=queue_place.local_context(local))
 
 
