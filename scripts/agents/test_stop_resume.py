@@ -561,8 +561,6 @@ move_alert_repeat_minutes=1440
 start_seconds=20
 # range: 0..300
 opening_prompt_seconds=30
-# whole: 1..
-resume_message_tries=2
 # range: 0..300
 stay_seconds=10
 # range: 0..300
@@ -11031,7 +11029,7 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(account_read.call_args_list, [
             call(row.current_session, pane, kind="claude", capture_generation=True) for pane in ("before", "after")])
 
-    def test_move_records_sent_when_the_transcript_confirms_the_resend(self) -> None:
+    def test_move_records_sent_when_the_relay_confirms_an_unknown_submission(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT)
 
     def test_move_records_unconfirmed_after_two_sends_without_a_receipt(self) -> None:
@@ -11046,10 +11044,10 @@ class MoveNowTests(unittest.TestCase):
     def test_move_sends_the_message_on_the_observed_account(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="wrong")
 
-    def test_one_configured_try_keeps_the_hand_command(self) -> None:
-        self._check_move_resend(moves.MoveResumeMessage.UNCONFIRMED, tries=1)
+    def test_live_move_records_queued_after_an_unknown_submission(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.QUEUED)
 
-    def _check_move_resend(self, expected: moves.MoveResumeMessage, *, proof: str = "target", tries: int = 2) -> None:
+    def _check_move_resend(self, expected: moves.MoveResumeMessage, *, proof: str = "target") -> None:
         identity = str(uuid4())
         tab = herdr.TabSession("w1:p1", "alpha", "w1", identity)
         folder = self.root / ".claude3"
@@ -11058,7 +11056,7 @@ class MoveNowTests(unittest.TestCase):
         live = sessions.LiveSessionProcess(900, "generation")
         _ = write_config_fixture(self.root / "config" / "shutdown.conf",
             "move_stop_margin_seconds=3\nmove.stuck_seconds=75\nstart_seconds=20\nstay_seconds=10\n"
-            + f"opening_prompt_seconds=90\n# whole: 1..\nresume_message_tries={tries}\n")
+            + "opening_prompt_seconds=90\n")
         attempts: list[herdr.OpeningPrompt] = []
 
         def resume(session: str, **_options: object) -> stop_resume.ClaudeUp:
@@ -11071,14 +11069,12 @@ class MoveNowTests(unittest.TestCase):
         def run(client: herdr.Herdr, pane: str, command: herdr.AgentLaunchCommand) -> None:
             _ = client.run("pane", "run", pane, *command)
 
-        def submit(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt, since: datetime,
+        def submit(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt, _since: datetime,
                    timeout_ms: int) -> herdr.PromptSubmitOutcome:
             self.assertIsInstance(client, stop_resume.MoveLaunchClient)
             self.assertEqual(pane, tab.pane_id)
             self.assertGreater(timeout_ms, 0)
             attempts.append(opening)
-            if opening.resend_once and expected is moves.MoveResumeMessage.SENT:
-                return herdr.PromptSubmitted(since)
             return herdr.PromptNotSubmitted("no receipt", state="unknown")
 
         with ExitStack() as stack:
@@ -11102,8 +11098,8 @@ class MoveNowTests(unittest.TestCase):
             watch = stack.enter_context(patch.object(stop_resume, "_watch_resume"))
             _ = stack.enter_context(patch.object(stop_resume, "wait_for_native_session", return_value=identity,
                                                  side_effect=OSError("gone") if proof == "gone" else None))
-            relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt",
-                                                     return_value=moves.MoveResumeMessage.QUEUED))
+            relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt", return_value=expected))
+            errors = stack.enter_context(redirect_stderr(io.StringIO()))
             result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
         watch.assert_called_once()
         progress, = moves.read_move_progress(recover=False)
@@ -11111,7 +11107,9 @@ class MoveNowTests(unittest.TestCase):
         self.assertIs(member.resume_message, expected)
         if proof == "target":
             self.assertEqual(result, self.up(identity))
-            self.assertIsInstance(member.state, moves.MemberMoved)
+            self.assertEqual(progress.moved_count, 1)
+            assert isinstance(member.state, moves.MemberMoved)
+            self.assertEqual(member.state, moves.MemberMoved(member.state.ended, member.state.elapsed, target="claude3"))
             for step in (moves.MoveStep.PROMPT_RETIRE, moves.MoveStep.PANE_PROOF, moves.MoveStep.COMMAND_SUBMIT,
                          moves.MoveStep.NATIVE_PROOF, moves.MoveStep.NATIVE_START, moves.MoveStep.COUNT):
                 self.assertGreaterEqual(member.step_times[step], 0)
@@ -11125,19 +11123,13 @@ class MoveNowTests(unittest.TestCase):
                 self.assertIsInstance(member.state, moves.MemberRetainedOnAccount)
             if proof == "unreadable":
                 self.assertIn("live", member.state.reason)
-        if expected is moves.MoveResumeMessage.QUEUED:
-            relay.assert_called_once_with(identity, message)
-            self.assertEqual(attempts, [])
-        else:
-            relay.assert_not_called()
-            self.assertEqual([item.resend_once for item in attempts], [False, True][:tries])
-            for opening in attempts:
-                self.assertIs(opening.cursor, attempts[0].cursor)
-                self.assertEqual(opening.text, message)
+        relay.assert_called_once_with(identity, message)
+        self.assertEqual([opening.text for opening in attempts], [] if proof == "gone" else [message])
         if expected is moves.MoveResumeMessage.UNCONFIRMED:
             self.assertIn("send.py", member.resume_command)
             self.assertIn(identity, member.resume_command)
             self.assertIn(message, member.resume_command)
+            self.assertIn(f"{identity}: resume message unconfirmed. Run {member.resume_command}", errors.getvalue())
         else:
             self.assertEqual(member.resume_command, "")
 

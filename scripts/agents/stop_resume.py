@@ -3038,22 +3038,8 @@ def _send_opening_message(client: herdr.Herdr, tab: herdr.TabSession, expected: 
     if isinstance(outcome, herdr.PromptNotSubmitted):
         limit_stops.record_spent(limit_stops.ConfigLimit("shutdown", prompt_limit), prompt_seconds, budget,
                                  monotonic() - began, f"resume message to session {identity}: not confirmed")
-        if move_prompt and outcome.state == "not_sent":
-            return _deliver_move_prompt(identity, message)
         if move_prompt:
-            retry = replace(opening, resend_once=True)
-            for _ in range(1, conf.read("shutdown").whole("resume_message_tries")):
-                if not isinstance(cursor, herdr.TranscriptCursor) or not cursor.allows_resend():
-                    break
-                remaining = worker_lifecycle.effective_deadline(monotonic() + prompt_seconds) - monotonic()
-                if remaining <= 0:
-                    break
-                outcome = client.submit_opening_prompt(tab.pane_id, retry, launched_at, int(remaining * 1000))
-                if isinstance(outcome, herdr.PromptSubmitted):
-                    return moves.MoveResumeMessage.SENT
-                if outcome.state == "not_sent":
-                    break
-            print(f"{identity}: resume message unconfirmed. Run {_resume_send_command(identity, message)}", file=sys.stderr)
+            return _deliver_move_prompt(identity, message)
         print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
         return moves.MoveResumeMessage.UNCONFIRMED
     return moves.MoveResumeMessage.SENT
@@ -6408,6 +6394,9 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 except Exception as error:
                     print(f"{identity}: {error}. Run {attempt.resume_command}", file=sys.stderr)
                     message = moves.MoveResumeMessage.UNCONFIRMED
+                else:
+                    if message is moves.MoveResumeMessage.UNCONFIRMED:
+                        print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
                 _record_resume_message(batch, session, message)
         elif session in units and isinstance(outcome, ResumePending) and not prompt_refused:
             with batch.progress_lock:

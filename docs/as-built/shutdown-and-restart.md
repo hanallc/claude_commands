@@ -360,11 +360,11 @@ A separate stay check watches the process and records an early exit for watchdog
 A failed account check does not prove that the process stopped.
 
 The member row records the resume message separately from the move count.
-If the transcript does not confirm a pane submission, Herdr checks the same transcript again before it resends.
-Herdr requires a readable transcript, the correct recipient and an idle pane with empty input.
-The `resume_message_tries` setting permits two submissions by default.
-Each attempt has an `opening_prompt_seconds` limit within the operation deadline.
-If Herdr cannot send the first message, the relay can queue it for the recovered session.
+Herdr has up to `opening_prompt_seconds` within the operation deadline for the first submission.
+If Herdr reports `not_sent` or `unknown`, the move sends the message once through `_deliver_move_prompt`.
+The move does not read the transcript again.
+The row records whether the relay sent or queued the message or could not confirm delivery.
+If delivery remains unconfirmed, the move prints the manual `send.py` command to stderr.
 The row keeps the manual `send.py` command in `resume_command` while delivery is pending or unconfirmed.
 After an interruption, check the transcript before you use that command.
 A confirmed or queued delivery clears the command.
