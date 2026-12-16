@@ -776,6 +776,8 @@ New requests require a saved SIGKILL result for the leader. Cleanup keeps the fi
 Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
+Any unread pane on the herdr server keeps the request open, also a pane of another session.
+The notice and the fault alert name such a pane apart from the worker: it is not proved to hold the worker.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
 After the worker check, cleanup queues a report for the saved director. It includes canceled passes and paths for continuing detached runs.
