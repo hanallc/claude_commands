@@ -3041,7 +3041,7 @@ def probe_start_ns(target: str = "mac") -> int:
 def record_reachable(target: str, *, probe_started_ns: int) -> None:
     """Save the start time of the latest probe that answered after the last failure."""
     backoff = eligibility.backoff_path(target)
-    mark = backoff.parent / "failed_probe"
+    mark = eligibility.failed_probe_path(backoff.parent)
     answer = backoff.with_name("last_probe_answer")
     started_at = probe_started_ns / 1_000_000_000
     try:
@@ -3105,12 +3105,14 @@ def save_mac_watch_origin(controller: ProcessController, host: str, root: MacMir
         controller.mac_attempt_boot = boot
 
 
-def _record_probe_failure(target: str, reason: str) -> UnavailableProbe:
-    mark = eligibility.state_directory(target) / "failed_probe"
+def _record_probe_failure(target: str, reason: str, backoff_s: float) -> UnavailableProbe:
+    directory = eligibility.state_directory(target)
+    mark = eligibility.failed_probe_path(directory)
     try:
         with claim_state.locked(mark.parent / PROBE_RESULT_LOCK_NAME, wait=False):
-            changed = not mark.exists()
-            write_text_atomic(mark, "failed\n")
+            now = time.time()
+            changed = isinstance(eligibility.read_failed_probe(directory, now), eligibility.NoFailedProbe)
+            write_text_atomic(mark, f"{now + backoff_s:.6f}\n")
     except BlockingIOError:
         return UNAVAILABLE_PROBE
     if changed:
@@ -3224,7 +3226,7 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
             return MacHostProbeSnapshot(disk, scans)
-    return _record_probe_failure(target, _probe_failure_reason(result, timeout))
+    return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
 
 
 def probe_mac(
@@ -3270,7 +3272,7 @@ def probe_mac(
                 with suppress(OSError, claim_state.StateReadError):
                     save_mac_watch_origin(controller, config.host, watch_root, result.stdout)
             return succeeded(probe)
-    return _record_probe_failure(target, _probe_failure_reason(result, timeout_s))
+    return _record_probe_failure(target, _probe_failure_reason(result, timeout_s), config.unreachable_backoff_s)
 
 
 @dataclass(frozen=True)

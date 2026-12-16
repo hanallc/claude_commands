@@ -898,6 +898,32 @@ class StatusTests(IsolatedBuildTargetTest):
                         code = build_targets.main()
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, FIXTURE_STATUS, ""))
 
+    def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
+        from scripts.build_queue import limits_view
+
+        registry = self.root / "build_targets.conf"
+        mark = self.mac_state / "failed_probe"
+        _ = mark.write_text("failed\n")
+        now = NOW.timestamp()
+        for enabled, until, state, status in (
+                ("on", now + 1, "Unreachable", "unreachable — failed probe"),
+                ("off", now + 1, "off", "off"),
+                ("off", now, "off", "off"),
+                ("on", now, "On", "free")):
+            with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
+                _ = write_config_fixture(registry, f"enabled.mac={enabled}\n")
+                _ = (self.mac_state / "unreachable_until").write_text(str(until))
+                expected = (0, f"mac: {status}\nnatedev: free\n", "")
+                self.assertEqual(self.capture_status(), expected)
+                if enabled == "off":
+                    with mock.patch.object(offload, "probe_reachability", side_effect=AssertionError("Mac is off")):
+                        self.assertEqual(self.capture_status(probe=True), expected)
+                self.assertEqual(limits_view.mac_state(targets.target_snapshots(), timezone.utc), state)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
+                self.assertEqual(output.getvalue(), status.replace(" — ", ": ") + "\n")
+        self.assertEqual(mark.read_text(), "failed\n")
+
     def test_failed_mac_probe_becomes_unreachable_status(self) -> None:
         calls: list[str] = []
 
