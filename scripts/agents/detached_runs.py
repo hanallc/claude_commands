@@ -85,7 +85,7 @@ _ENTRY_MODULES: Final = frozenset({
     "json.scanner", "keyword", "linecache", "locale", "logging", "lzma", "marshal", "math", "mmap", "msvcrt", "nt",
     "ntpath", "numbers", "opcode", "operator", "os", "pathlib", "pathlib._abc", "pathlib._local", "pkgutil", "platform",
     "posix", "posixpath", "pwd", "queue", "random", "re", "re._casefix", "re._compiler", "re._constants",
-    "re._parser", "reprlib", "scripts", "scripts.accounts", "scripts.accounts.account_faults",
+    "re._parser", "reprlib", "scripts", "scripts.accounts", "scripts.accounts.account_colors", "scripts.accounts.account_faults",
     "scripts.accounts.accounts", "scripts.accounts.claude_login", "scripts.accounts.moves",
     "scripts.accounts.next_moves", "scripts.accounts.refusals", "scripts.accounts.role_map",
     "scripts.accounts.session_state", "scripts.accounts.status_note", "scripts.accounts.worker_names",
