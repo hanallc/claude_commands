@@ -2495,6 +2495,28 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.studio_wait(f'{next_step}?.includes({json.dumps(new_step)})')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_keeps_the_pressed_chip(self) -> None:
+        item = self.add("Check the menu", number=3, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+        chip = 'document.getElementById("filter-show-needs-me")'
+        row = 'document.querySelector(\'[data-list-item][data-number="3"]\')'
+        redraw = "const facts=pageRefreshFacts(page);"
+        self.assertIn(redraw, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(redraw, "window.studioRefreshReady=true;\n " + redraw, 1)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.assertIs(self.studio_evaluate(f"{row}.hidden"), True)
+            _ = self.studio_evaluate(f"void (window.pressedStudioChip={chip})")
+
+            def before_release() -> None:
+                _ = the_list.update(MORTY.id, item.id, {"next_step": "Review the current menu."}, source="morty")
+                _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-created'))")
+                self.studio_wait("window.studioRefreshReady===true")
+
+            self.studio_click(chip, before_release=before_release)
+            self.studio_wait(f"{chip}!==window.pressedStudioChip")
+            self.assertIs(self.studio_evaluate(f'{chip}.getAttribute("aria-pressed")==="true" && !{row}.hidden'), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
         root = self.root / "reviews"
         words = "The menu shows the choice again."

@@ -6941,7 +6941,7 @@ function clearStudioRowPress(press){
 document.addEventListener('pointerdown',event=>{
  if(!event.isPrimary || event.button!==0) return;
  clearStudioRowPress(studioRowPress);
- if(event.target instanceof Element && event.target.closest('[data-list-item]'))
+ if(event.target instanceof Element && event.target.closest('[data-list-item], [data-list] [data-filter-row] button[data-filter-value]'))
   studioRowPress={id:event.pointerId,...Promise.withResolvers()};
 },true);
 function finishStudioRowPress(event){
