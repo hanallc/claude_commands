@@ -34,6 +34,8 @@ from typing import IO, Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
+from scripts.production import list_destination
+from scripts.review_links import console_paths
 from scripts.console_text import check as console_text
 
 from scripts.agents import remote
@@ -372,7 +374,7 @@ class AssignedReviewPage(ReviewPage):
 
 
 type ChangeWorkFiling = Callable[[ReviewPage, dict[str, str], change_routing.ChangeAssignment, str, str],
-                                 investigation.ListDestination | investigation.NoListDestination]
+                                 list_destination.ListDestination | investigation.NoListDestination]
 
 
 _change_work_filing: ContextVar[ChangeWorkFiling] = ContextVar(
@@ -2930,13 +2932,13 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     filing = _change_work_filing.get()
     linked = _linked_change.get()
 
-    def file_work(current: dict[str, str]) -> investigation.ListDestination | investigation.NoListDestination:
+    def file_work(current: dict[str, str]) -> list_destination.ListDestination | investigation.NoListDestination:
         if outcome != "validate" and (linked is not None or outcome not in ("feedback", "not works")):
             return investigation.NoListDestination.ABSENT
         return filing(page, current, assignment, outcome, feedback)
 
-    def mark_moved(destination: investigation.ListDestination | investigation.NoListDestination) -> None:
-        if isinstance(destination, investigation.ListDestination):
+    def mark_moved(destination: list_destination.ListDestination | investigation.NoListDestination) -> None:
+        if isinstance(destination, list_destination.ListDestination):
             change_review.record_review_log(page.review_list, row_id, f"moved to List item {destination.number}",
                                             message_page.production)
 
@@ -3582,12 +3584,12 @@ class ReportAwaitingList(OSError):
 
 
 def require_report_list_item(record: investigation.Investigation
-                             ) -> investigation.ListDestination | investigation.NoListDestination:
+                             ) -> list_destination.ListDestination | investigation.NoListDestination:
     """Require the List row for a native report."""
     destination = record.list_destination
     if not record.belongs_on_list:
         return destination
-    if not isinstance(destination, investigation.ListDestination):
+    if not isinstance(destination, list_destination.ListDestination):
         raise ReportAwaitingList("The report still needs a List item.")
     try:
         matches = investigation.list_destination_has_submission(destination, record.submission_scope)
@@ -3601,7 +3603,7 @@ def require_report_list_item(record: investigation.Investigation
 def list_report_delivery_prefix(record: investigation.Investigation, prefix: str) -> str:
     """Open the report evidence on the List."""
     destination = require_report_list_item(record)
-    if not isinstance(destination, investigation.ListDestination):
+    if not isinstance(destination, list_destination.ListDestination):
         return prefix
     text, studio, evidence = prefix.rpartition("\n\nEvidence in Studio\n")
     if not studio:
@@ -3627,7 +3629,7 @@ def list_report_delivery_prefix(record: investigation.Investigation, prefix: str
             or re.fullmatch(r"investigation/[^/]+/" + re.escape(record.id), item_key[0]) is None):
         return prefix
     place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
-    target = urlsplit(new_item_dialog.console_place_url("studio", place) if studio else place)
+    target = urlsplit(console_paths.console_place_url("studio", place) if studio else place)
     url = route._replace(path=target.path, query=target.query, fragment=target.fragment)
     return text + "\n\nEvidence on the List\n" + url.geturl()
 

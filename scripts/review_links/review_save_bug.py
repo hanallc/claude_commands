@@ -8,6 +8,7 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 
+from scripts.production import list_records
 from scripts.lib import atomic_file
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.review_links import list_draft, new_item_dialog, review_actions, review_submissions
@@ -19,29 +20,29 @@ class ReviewSaveBugListState(Enum):
     CLOSED = "closed"
 
 
-def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
+def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> list_records.ListItem | ReviewSaveBugListState:
     destination = the_list.review_reservation(reservation)
     if destination is the_list.NextNumber.AVAILABLE:
         return ReviewSaveBugListState.AWAITING_PUBLICATION
     keeper, number = destination.keeper, destination.number
-    path = the_list.folder(keeper) / f"L{number}.md"
+    path = list_records.folder(keeper) / f"L{number}.md"
     try:
         _ = path.stat()
     except FileNotFoundError:
         return ReviewSaveBugListState.AWAITING_PUBLICATION
-    item = the_list.load(keeper, f"L{number}")
-    if item.state is the_list.ItemState.CLOSED:
+    item = list_records.load(keeper, f"L{number}")
+    if item.state is list_records.ItemState.CLOSED:
         return ReviewSaveBugListState.CLOSED
     return item
 
 
 def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
-                      reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
+                      reservation: Path) -> list_records.ListItem | ReviewSaveBugListState:
     key = investigation_record_key(bug)
     evidence = review_actions.studio_card_place(key)
     _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
                                  evidence=evidence, review_key=key, source="nate via Review", reservation=reservation,
-                                 item_type=the_list.ItemType.BUG)
+                                 item_type=list_records.ItemType.BUG)
     return _save_bug_list_item(keeper, reservation)
 
 
@@ -59,7 +60,7 @@ def _log_bug_store_error(source: str, error: str) -> None:
 
 
 def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: staff.StaffId,
-                         members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
+                         members: staff.StaffSnapshot) -> list_records.ListItem | ReviewSaveBugListState:
     """Use an open Bug with an open List item or file a new Bug."""
     request_id = f"r1-{failure.attempt}-bug-{keeper}"
     attempt_log = f"Save {failure.attempt}: "
@@ -92,8 +93,8 @@ def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: 
             with list_draft.list_records(keeper).locked():
                 for bug, reservation in matching:
                     item = _save_bug_list_item(keeper, reservation)
-                    if isinstance(item, the_list.ListItem):
-                        atomic_file.sync_folder(the_list.folder(keeper))
+                    if isinstance(item, list_records.ListItem):
+                        atomic_file.sync_folder(list_records.folder(keeper))
                         investigation.record_review_log(keeper, bug.id, failure.repeat_line())
                         return item
         # Keep the full draft even when it exceeds the New item length limit.

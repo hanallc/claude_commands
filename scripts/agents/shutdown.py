@@ -66,6 +66,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
+from scripts.production import list_records
 from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
@@ -3431,7 +3432,7 @@ def retirement_list_ownership(previous: staff.StaffId, owner: staff.StaffId, *, 
         return
     from scripts.production import change_review, the_list
 
-    entries = the_list.scan_list_records()
+    entries = list_records.scan_list_records()
     try:
         _ = change_review.move_producer(previous, owner, write=write)
     except (change_review.ChangeReviewError, OSError, ValueError) as error:

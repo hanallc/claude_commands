@@ -1,5 +1,6 @@
 """The console Accounts page draws the accounts board table."""
 from __future__ import annotations
+from scripts.accounts import account_colors
 from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
@@ -1504,7 +1505,7 @@ window.fetch=(url,options)=>{{
 
     def test_login_card_uses_account_label_fallback_for_missing_and_invalid_colors(self) -> None:
         reading = self.login_card_reading()
-        with patch.object(accounts, "role_colors", return_value={"account.claude2": "invalid"}):
+        with patch.object(account_colors, "role_colors", return_value={"account.claude2": "invalid"}):
             card = accounts_page.logins_board(reading)
         self.assertIn('<span class="default bold">claude1</span>', card)
         self.assertIn('<span class="default bold">claude2</span>', card)
@@ -2303,7 +2304,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         _ = config.write_text("".join(f"{key}={value}\n" for key, value in colors.items()))
         reading = sort_reading()
         markup = accounts_page.models_board(reading)
-        for role, key in accounts.ROLE_COLOR_KEYS.items():
+        for role, key in account_colors.ROLE_COLOR_KEYS.items():
             with self.subTest(role=role):
                 heading = markup.split(f'data-model-sort="{role}"', 1)[1].split("</th>", 1)[0]
                 self.assertIn(f'style="color:{colors[key]}" data-color-text="{key}">{role}</span>', heading)
@@ -5189,7 +5190,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual('aria-label="Change claude1 color"' in markup, bool(expected))
                     if value == "#af875f":
                         self.assertEqual(conf.read("statusline").values()["account.claude1"], value)
-                        self.assertEqual(accounts.account_color(value), accounts.AccountColor("\x1b[38;2;175;135;95m", value))
+                        self.assertEqual(account_colors.account_color(value), account_colors.AccountColor("\x1b[38;2;175;135;95m", value))
                         shell = subprocess.run(["bash", "-c", 'source "$1"; conf_value statusline account.claude1',
                             "hex-reader", str(Path(__file__).resolve().parents[1] / "lib/conf.sh")],
                             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)

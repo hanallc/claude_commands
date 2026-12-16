@@ -19,6 +19,7 @@ from time import monotonic
 import unittest
 from unittest import mock
 from collections.abc import Sequence
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.mac_test import offload, mac_test, claim_state
 from scripts.mac_test.offload_test_support import (
@@ -48,7 +49,7 @@ class PendingDispatchTests(OffloadHangBudgetFixture):
                            "PYTHONDONTWRITEBYTECODE": "1", "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1"}
             _ = write_config_fixture(root / "build_admission.conf", "# whole: 0..\nnested_tokens=0\n")
             identity = claim_state.ClaimIdentity("child-claim", "child-episode", "child-attempt")
-            mirror = copies.RemoteMirror("verify", copies.SelectedRepository("hana"), "private-host",
+            mirror = remote_copy_records.RemoteMirror("verify", copies.SelectedRepository("hana"), "private-host",
                                         str(root / "mirrors/hana"), "fixture-session")
             fence = root / offload.start_fence_relative(identity, "mac").with_suffix(".lock")
             prepared = self.run_fence_command(offload.prepare_start_fence_command(identity, "mac"),
