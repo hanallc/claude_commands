@@ -2061,7 +2061,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         def listed(number: int) -> account_faults.ListedBug | None:
             return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
 
-        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed, "renamed")
+        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
         self.assertIn('<dialog id="accounts-faults-dialog"', markup)
         self.assertIn('<table aria-label="Active faults">', markup)
         self.assertIn("read warning: &lt;pane&gt;", markup)
@@ -2071,10 +2071,10 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
         self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
         self.assertIn("<td class=\"left\">#902</td>", markup)
-        self.assertIn("A fault that stays 10 minutes makes one List bug for renamed.", markup)
+        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
 
     def test_faults_dialog_without_a_fault_says_so(self) -> None:
-        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None, "renamed")
+        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
         self.assertIn("<p>No active faults.</p>", markup)
         self.assertNotIn("<table", markup)
         self.assertIn("A fault that stays 7 minutes", markup)

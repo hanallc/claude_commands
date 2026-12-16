@@ -23,7 +23,7 @@ from scripts.accounts import account_faults, accounts, login_sittings, moves, ne
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
-from scripts.production import development_roles, staff, the_list
+from scripts.production import development_roles, staff
 from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
@@ -2250,11 +2250,10 @@ def _fault_bug(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo,
 
 
 def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta,
-                  listed: Callable[[int], account_faults.ListedBug | None], producer: str) -> str:
+                  listed: Callable[[int], account_faults.ListedBug | None]) -> str:
     """Show each active fault and the List bug filed from it, in the dialog of the Active faults page action."""
     minutes = round(hold.total_seconds() / 60)
-    owner = f" for {html.escape(producer)}" if producer else ""
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug{owner}. '
+    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for brain. '
             'A repeat updates the count on that bug.</p>')
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
@@ -2274,12 +2273,8 @@ def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, z
 def active_faults(reading: accounts.StatusReading) -> str:
     """Render the faults that the last fault watch pass saw, with their List bugs."""
     hold = account_faults.hold_time()
-    bugs = account_faults.BrainList()
-    try:
-        producer = bugs.producer_name()
-    except (the_list.ListError, staff.StaffUnreadable):
-        producer = ""
-    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold, bugs.listed, producer)
+    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold,
+                         account_faults.BrainList().listed)
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
