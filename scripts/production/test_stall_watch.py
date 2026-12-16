@@ -3061,13 +3061,13 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(len(self.priority_messages()), 6)
         self.assertEqual(self.sent(), self.priority_messages())
 
-    def test_producer_prompt_watch_checks_only_top_priority_changes(self) -> None:
+    def test_producer_prompt_watch_ignores_a_finished_call(self) -> None:
         self.states["unit-one"] = "run-finished"
         for name in ("priority-producer", "other-producer"):
             _ = self.unit(name)
             _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
         path = self.stage_priority_prompt("priority-producer")
-        _ = self.stage_priority_prompt("other-producer", command="git push")
+        self.panes["other-producer"].update(pane=PANE, agent_status="idle")
         result = self.tick(START + self.priority_delay())
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
@@ -3079,20 +3079,117 @@ raise SystemExit(stall_watch.main())
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
         command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]
         _ = self.stage_priority_prompt(command=command)
+        self.panes["unit-one"]["proved_input"] = 0
         result = self.tick(START + self.priority_delay())
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(self.priority_messages(), [])
         self.assertEqual(len(self.prompt_notices()), 1)
         self.assertEqual([item["text-id"] for item in self.prompt_followups()], ["stall_watch.permission_prompt"])
 
-    def test_top_priority_words_on_the_screen_cannot_cause_a_deny(self) -> None:
+    def test_top_priority_words_on_the_screen_cannot_cause_a_priority_notice(self) -> None:
         _ = self.stage_priority_prompt(transcript=False)
         self.assertEqual(self.tick(START).returncode, 0)
         self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
-        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(len(self.priority_escapes()), 1)
         self.assertEqual(self.priority_messages(), [])
-        self.assertEqual([item["text-id"] for item in self.prompt_followups()], ["stall_watch.permission_prompt"])
+        self.assertEqual([item["text"] for item in self.permission_refusals()], [stall_watch.PROMPT_REFUSED_TEXT])
+
+    def permission_refusals(self) -> list[dict[str, str]]:
+        return [item for item in self.sent() if item["key"].startswith("stall-watch:refused:")]
+
+    def check_permission_refusal(self, name: str) -> None:
+        _ = self.stage_priority_prompt(name, command="git push")
+        at = START + self.priority_delay()
+        before = self.tick(at - 1)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.permission_refusals(), [])
+        first = self.tick(at)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        pane = f"w{self.panes[name]['id']}:p1"
+        self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", pane, "Escape"]])
+        self.assertEqual(self.tick(at + 1).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.panes[name].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 2).returncode, 0)
+        notice, = self.permission_refusals()
+        self.assertEqual((notice["to"], notice["text"]), (f"session:{unit_session(name)}", stall_watch.PROMPT_REFUSED_TEXT))
+        self.assertEqual(self.priority_messages(), [])
+
+    def test_unanswered_producer_permission_prompt_is_refused(self) -> None:
+        _ = self.unit("producer-one")
+        _ = fixture_member("producer", name="producer-one", runtime_id=unit_session("producer-one"))
+        self.check_permission_refusal("producer-one")
+
+    def test_unanswered_showrunner_permission_prompt_is_refused(self) -> None:
+        row = self.showrunner_pane("builds", parent="showrunner")
+        self.check_permission_refusal(row.name)
+
+    def test_unanswered_unit_permission_prompt_is_refused(self) -> None:
+        self.check_permission_refusal("unit-one")
+
+    def test_unanswered_unit_permission_prompt_without_a_run_is_refused(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        self.check_permission_refusal("unit-one")
+
+    def test_unanswered_worker_permission_prompt_is_refused(self) -> None:
+        _ = self.unit("worker-one")
+        parent = unit_membership("showrunner", "unit-one")
+        _ = fixture_member("worker", name="worker-one", parent=parent.id, runtime_id=unit_session("worker-one"))
+        self.check_permission_refusal("worker-one")
+
+    def test_permission_refusal_retries_the_notice_after_the_prompt_closes(self) -> None:
+        path = self.stage_priority_prompt(command="git push")
+        self.assertEqual(self.tick(START).returncode, 0)
+        _ = self.fail_file.write_text(json.dumps([f"session:{unit_session('unit-one')}"]))
+        at = START + self.priority_delay()
+        result = self.tick(at)
+        self.assertIn("permission-refused", result.stderr)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        rejected_tool(path)
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        _ = self.fail_file.write_text("[]")
+        self.assertEqual(self.tick(at + 1).returncode, 0)
+        self.assertEqual(self.tick(at + 2).returncode, 0)
+        first, retry = self.permission_refusals()
+        self.assertEqual(first, retry)
+        self.assertEqual(len(self.priority_escapes()), 1)
+
+    def test_codex_permission_menu_requires_approval_and_refusal_choices(self) -> None:
+        question = "Would you like to run the following command?"
+        menu = f"{question}\n  git push\n› 1. Yes, just this once\n  2. No, continue without running it"
+        self.assertTrue(stall_watch.permission_screen(menu, claude=False))
+        self.assertFalse(stall_watch.permission_screen(menu, claude=True))
+        self.assertFalse(stall_watch.permission_screen(menu.rsplit("\n", 1)[0], claude=False))
+        self.assertFalse(stall_watch.permission_screen(menu + "\nEnter a token", claude=False))
+
+    def test_permission_refusal_sends_no_keys_to_credential_prompts(self) -> None:
+        _ = self.stage_priority_prompt(command="git push")
+        dialog = str(self.panes["unit-one"]["pane"])
+        for index, question in enumerate(("Enter passphrase for key '/tmp/id':", "[sudo] password for agent:",
+                                          "Paste your token:")):
+            with self.subTest(question=question):
+                self.panes["unit-one"]["pane"] = dialog + question
+                result = self.tick(START + self.priority_delay() + index)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(self.permission_refusals(), [])
+
+    def test_permission_refusal_rechecks_for_a_credential_prompt(self) -> None:
+        _ = self.stage_priority_prompt(command="git push")
+        dialog = str(self.panes["unit-one"]["pane"])
+
+        def read(place: unit_lookup.Place, lines: int, *, joined: bool, ansi: bool = False, deadline: float) -> str:
+            if lines == stall_watch.PROMPT_LINES:
+                return dialog + "Password:"
+            return read_place(place, lines, joined=joined, ansi=ansi, deadline=deadline)
+
+        with mock.patch.object(stall_watch, "read_place", side_effect=read):
+            result = self.tick(START + self.priority_delay())
+        self.assertIn("the permission prompt changed before the key press", result.stderr)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.permission_refusals(), [])
 
     def test_top_priority_attempt_keeps_only_the_latest_skip_and_screen(self) -> None:
         self.states["unit-one"] = "run-finished"
