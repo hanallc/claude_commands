@@ -65,37 +65,27 @@ A nested gate reuses its parent's placement and runs one job at a time.
 On natedev, the gate checks the live parent reservation.
 In a guest, it checks the parent gate process proof.
 Promotion without tests uses natedev.
-A hand test or type check uses the configured targets even when `BUILDLOG_GATE_TARGETS` is set.
-For a copy command that accepts named targets, explicit targets take precedence over `BUILDLOG_GATE_TARGETS`.
-The queue grants named machines to a producer or to a run with the producer's permission (List 2760).
-A request carries the machines of the caller's own word in one field, `asked` (List 2760): a `--targets` list, `BUILDLOG_GATE_TARGETS`, a `place-step --target`, `--local-only` (natedev) or `--mac-only` (the Mac). A route never names a machine. `verify.sh` has no flag that names a machine.
-A request carries what the step needs in the `facts` field: `macos` and `linux-only` (`--needs`), `tree-write` (`--writes-tree`), `gpu` (`--gpu-targets`) and `local-only` (the `gate.py` flags that keep a gate on the local machine).
-The queue builds the route from `asked` and `facts` and keeps no route that the caller sent. A gate's route is any eligible target; its candidates hold its targets.
+A hand test or type check uses the configured targets.
+No build or test command has a word that names a machine (L2602 part a). A gate takes its targets from the configuration only.
+A request carries what the step needs in the `facts` field: `macos` and `linux-only` (`--needs`; `verify.sh build --linux-only`), `tree-write` (`--writes-tree`), `gpu` (`--gpu-targets`) and `local-only` (the `gate.py` flags that keep a gate on the local machine).
+The queue builds the route from `facts` and keeps no route that the caller sent. A gate's route is any eligible target; its candidates hold its targets.
 When the configuration excludes every machine but the local one, the route shows the local machine with the exclusion reasons (`placement.constrained_step_route`).
 Each placement request sends its command kind. A request with no command kind is refused for every caller with one line.
 A gate request sends the `gate.py --box-type` and `--region` pin (List 931) in `aws_only`, and a named module under its parent's reservation sends that reservation in `reservation`. The queue reads no argv for either.
-The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
-The staff record of that session must have the kind `producer`.
+`linux-only` names any Linux machine: natedev, mac-linux and the AWS scaler. The queue keeps only those candidates. It needs no proof.
+`macos` needs proof: a Mac job of the code (the nightly run or the folder sweep), an earlier lint step of the run that failed on the Mac, or a lint step under a natedev hold. A Mac permission is also proof. A request without proof gets one refusal line.
+The admission service reads the peer process from the socket and walks its parent chain to the first Claude session. The staff row of that session holds the permission.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
 The record must be in the `detached_runs` folder of that staff row's open run. A record path in another folder proves nothing.
-A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
-The refusal starts with "You may not ask for a machine; only a producer can authorize a named machine." and then names the machines and the caller.
-A placement request from a caller with a staff row gets no refusal: the run waits for the producer of that row (List 2760).
-- The client and the service log show the wait line "<member> asks for a machine: <machine>. Waits for producer <name>.".
-- The producer gets one `--urgent` message with the member, the machines, the command, the run and two answers.
-- `allow-machine` gives the permission. The next send of the waiting run takes it.
-- `admission_client.py refuse-machine <member> "<reason>"` ends each waiting run of that member with the producer's reason.
-- One ask covers all the machines of the run. A resend of the run sends no second message.
-- A run that ends takes its ask away. The asks and the refusals stay in the service state across a restart.
-- A caller with no staff row, or with no producer, keeps the refusal. The second refusal adds "The queue finds no producer to ask.".
-- The wait has no time limit.
+A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
+The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
 The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker uses the permission of its unit.
 A second permission for the same holder is refused while a live run holds the first.
-The next request of that holder that the rule lets through takes the permission. A refused request does not take it.
+The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.
 Later steps of the same run keep the permission until the run ends.
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 An unused permission ends at its `--until` time.
@@ -111,14 +101,14 @@ A pin to another machine pins the movable steps to that machine.
 The configured default needs no proof.
 The queue builds the candidates and the selection of each step from the request fields and its own configuration (List 2760).
 The client's candidates, its selection and its settings files name no machine and are not read. A caller's `CONF_DIR` changes nothing.
-The `asked` field alone names a machine: one asked machine that is not natedev becomes the pin, and more asked machines keep only those candidates.
-The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection and no pin, and a `LocalRequired` fact keeps the step on natedev. `--mac-only` sends the `macos` fact with its asked machine.
+No request field names a machine. A producer permission or a proved Mac copy makes the pin.
+The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection and no pin, and `linux-only` keeps the Linux candidates.
 A step whose candidates are only Hana GPU targets (`--gpu-targets`) keeps the configured `gpu_test_targets`.
 A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration. The command kind is required.
 A read error of the queue's configuration files refuses the step with one line: "The queue cannot read its configuration for this step".
 A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a live `cargo nextest` step of the caller's own run. The parent's profile words are left out.
 The queue pins that copy to the Mac and drops its local candidates. Any other copy of a caller that is not a producer is refused: "The queue cannot prove this copy".
-`offload.py --target` and a direct `offload.py` run send the machine in `asked`.
+A direct `offload.py` run sends the `macos` fact. `offload.py` has no `--target`; an assigned run reads its machine from the assignment.
 The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
 It keeps the route and candidates that the rule gave the first send, and it takes no permission again. The service saves the digest of the first send, so a reload keeps the check.
 A later configuration change cannot refuse a waiting step. A send with changed bytes is a new ask.
@@ -152,7 +142,7 @@ A held natedev sends the lint judgment to the Mac. The Mac fix pass judges the f
 `--gpu-targets` keeps the configured `gpu_test_targets`; a caller cannot name the GPU targets.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
-The queue makes the gate's targets (`gate_targets.queue_gate_request`). `asked` gives the caller's targets; with none, the queue reads the enabled targets.
+The queue makes the gate's targets (`gate_targets.queue_gate_request`). The queue reads the enabled targets.
 The `aws_only` pin keeps only AWS. A `local-only` gate keeps natedev. A gate under its parent's reservation keeps no target.
 `GateTargets` records candidate names in registry order and reasons for excluded machines.
 The Builds page shows these reasons in the Because field.
@@ -348,7 +338,7 @@ It saves no pass because a saved pass describes this machine.
 - The hold and routing messages repeat only when their text or decline reason changes. `verify.sh: running on natedev` marks local execution.
 - After routing, every command checks the hold before taking the cargo token. A test gives this wait the same Mac retry hook, so a hold that starts just after routing still permits a Mac run. Per step, `scripts/lint/invoke.sh` checks it again after memory admission. A new hold returns the memory reservation, waits, then repeats memory admission. Mac runs answer to Mac claims, not natedev holds.
 - `verify.sh` and `invoke.sh` create a missing, nonempty `$TMPDIR` before they make temp files. The lint CLI sources `invoke.sh` before it runs a command, so it uses the same setup.
-- `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. Three minutes without a natedev build or test on the Mac gives `MAC IDLE` when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or a failed probe mark shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`.
+- `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. After three minutes without natedev work, `MAC IDLE` appears when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or an unexpired failed probe shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`. The page and status show `off` while the Mac switch is off.
 - Every pass atomically saves `~/.local/state/mac-idle/alert.json`. The views read that file and shared timing config without subprocesses or locks. Before a view shows a Mac condition line, it checks the local block, claim, backoff and failed probe files. The line shows only when the saved condition agrees with the live state. The watch message uses the reading from the current pass. After three minutes by default, the watch sends one message to the `build-queue-alerts` duty holder. The machine watch sends the phone push. The idle interval and its send keys reset after an active job. The idle line requires waiting steps.
 - The machine watch, `scripts/buildlog/machine_watch.py`, is the one watch for every registered and pinned target: natedev, mac, mac-linux and hana-gpu. `buildlog sample` runs it each pass on natedev. It runs the Mac idle watch first, then one rule for each machine. A machine whose switch `enabled.<machine>` is on sends one notice when, for longer than its notice time, it is unusable or steps wait for it and it runs none.
 - The notice time is `excluded_notice_seconds.<machine>` in `config/build_targets.conf`, else `excluded_notice_seconds`. The Mac uses 600 seconds; every other machine uses 3600 seconds.
@@ -1026,6 +1016,7 @@ Token wait timestamps read `scripts/lib/user_zone.py` directly and need no `USER
 The helper imports each Python program once and calls its existing `main` on the main thread.
 Each request carries the arguments, environment, working directory, and input text.
 The helper restores this state after each call.
+Between calls the helper waits in `/`, so a call can remove the folder where verify.sh started the helper.
 Each call runs in a copy of the helper's context, so a `ContextVar` value lasts for one call, as in its own process.
 It returns the exit status and captured output to the caller.
 The helper replays stderr when each call ends.
@@ -1042,6 +1033,10 @@ Shell fixtures and scripts with no line that starts `def main(` use their origin
 The helper finds that line with a text search, not a parse.
 The helper changes only the environment names that differ between calls.
 A failed helper request also uses that path. A `SystemExit` while the helper loads a program is a failed request.
+Only a call that the helper did not start uses that path: the helper is gone before the request, or the helper replies `fallback`.
+When the helper gets a request and then stops with no status, `verify.sh` does not run the call again.
+It prints `the Python helper stopped during <program> <command>; the call was not run again` and the helper's traceback, and returns 2.
+The helper closes its request pipe before it sends that traceback, so each later call uses its own process.
 The change does not wrap or re-execute `verify.sh`.
 
 `VERIFY_PY_TRACE` retains one timing row for each helper call.

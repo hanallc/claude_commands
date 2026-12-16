@@ -20,7 +20,6 @@ LOCAL_GATE_REASON_LABEL = "natedev"
 GUEST_GATE_REASON_LABEL = "mac-linux"
 SCALER_GATE_REASON_LABEL = "aws"
 GATE_REASON_LABELS = (LOCAL_GATE_REASON_LABEL, GUEST_GATE_REASON_LABEL, SCALER_GATE_REASON_LABEL)
-GATE_CALLER_EXCLUSION = "the run asks for it"
 HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
@@ -31,13 +30,12 @@ class GateTargets:
 
     names: tuple[str, ...]
     exclusions: tuple[tuple[str, str], ...]
-    caller_supplied: bool = False
 
     def restrict(self, names: tuple[str, ...], reason: str, *, retained_labels: frozenset[str]) -> GateTargets:
         """Keep prior reasons and record the reason for each new exclusion."""
         previous = dict(self.exclusions)
         return GateTargets(names, tuple((label, previous.get(label, reason))
-            for label in GATE_REASON_LABELS if label not in retained_labels), self.caller_supplied)
+            for label in GATE_REASON_LABELS if label not in retained_labels))
 
 
 @dataclass(frozen=True)
@@ -535,6 +533,7 @@ class HostEvidenceKey:
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
     mac_switch_check: MacSwitchCheck = MacSwitchCheck.BEFORE_CLAIM
     aws_only: GatePin = NO_PIN
+    mac_berth_installer: bool = False
 
 
 @dataclass(frozen=True)

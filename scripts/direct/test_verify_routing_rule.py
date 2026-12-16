@@ -243,7 +243,8 @@ class RemoteCommandTests(VerifySshTargetsFixture):
         result = self.verify("build", "sample", "--target", "mac", extra={"BUILDLOG_RUN": "123:456"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         words, = self.received_arguments()
-        self.assertEqual(words[words.index("--target") + 1], "mac")
+        # The queue's assignment names the machine; the runner gets no --target (L2602 part a).
+        self.assertNotIn("--target", words)
         self.assertEqual(words[words.index("--run-id") + 1], "123:456")
         self.assertIn("binary: mac:/remote/cargo output/debug/sample-cli", result.stdout)
         self.assertEqual([event for event in self.cargo_events() if event["args"][:1] == ["build"]], [])
@@ -291,9 +292,11 @@ raise SystemExit(75)
             assert isinstance(repository, eligibility.KnownRepository), repository
             _ = write_config_fixture(settings, "host=fake-peer\n", template="mac_test")
             args = offload.parser().parse_args(["run", "--repo-root", str(self.root),
-                "--package", "sample", "--settings", str(settings), "--target", "peer",
+                "--package", "sample", "--settings", str(settings),
                 "--verb", "check", "--kind", "check", "--call-id", f"fixture-{os.getpid()}-hana",
                 "--result", str(assigned.with_suffix(".result"))], namespace=offload.CliArguments())
+            # No caller word names a machine (L2602 part a); the fixture sets the machine of its assignment.
+            args.target = "peer"
             request = offload.submit_direct_placement(offload.request_from_arguments(args), 1.0,
                                                        eligibility.read_config(settings, target="peer"))
             assert isinstance(request.placement, offload.AssignedOffloadRequest)

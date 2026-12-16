@@ -898,6 +898,34 @@ class StatusTests(IsolatedBuildTargetTest):
                         code = build_targets.main()
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, FIXTURE_STATUS, ""))
 
+    def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
+        from scripts.build_queue import limits_view
+
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+        mark = self.mac_state / "failed_probe"
+        _ = mark.write_text("failed\n")
+        now = NOW.timestamp()
+        for enabled, until, state, status in (
+                ("on", now + 1, "Unreachable", "unreachable — failed probe"),
+                ("off", now + 1, "off", "off"),
+                ("off", now, "off", "off"),
+                ("on", now, "On", "free")):
+            with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
+                _ = self.write_config(
+                    "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + f"enabled.mac={enabled}\nkind.natedev=local\nplatform.natedev=linux\n")
+                _ = (self.mac_state / "unreachable_until").write_text(str(until))
+                expected = (0, f"mac: {status}\nnatedev: free\n", "")
+                self.assertEqual(self.capture_status(), expected)
+                if enabled == "off":
+                    with mock.patch.object(offload, "probe_reachability", side_effect=AssertionError("Mac is off")):
+                        self.assertEqual(self.capture_status(probe=True), expected)
+                self.assertEqual(limits_view.mac_state(targets.target_snapshots(), timezone.utc), state)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
+                self.assertEqual(output.getvalue(), status.replace(" — ", ": ") + "\n")
+        self.assertEqual(mark.read_text(), "failed\n")
+
     def test_failed_mac_probe_becomes_unreachable_status(self) -> None:
         calls: list[str] = []
 
@@ -1327,13 +1355,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                          placement.AllowedHost())
         self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
                                                                  target_config.ANY_ELIGIBLE_TARGET), {})
-        # The queue builds the route from the fields (List 2760): a local route is an ask, a step fact or a tree write,
-        # so the Mac stays excluded, even when the reasons read the same as a configuration reason.
+        # The queue builds the route from the fields (List 2760): a local route is a step fact or a tree write,
+        # so the Mac stays excluded, even when the reason reads the same as a configuration reason.
         configured_local = target_config.LocalRequired("offload_exclude")
-        for route in (target_config.LOCAL_CALLER, configured_local):
-            with self.subTest(route=route):
-                self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],
-                                 placement.FixedExclusion(route.reason))
+        self.assertEqual(build_targets.current_fixed_eligibility(constraints, configured_local)["mac"],
+                         placement.FixedExclusion(configured_local.reason))
 
     def test_copy_folder_names_keep_the_repository_linux_only_policy(self) -> None:
         # A prepared or merged copy is a shared clone in a folder that is not named for the repository.

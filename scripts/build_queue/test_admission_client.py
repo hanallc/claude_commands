@@ -42,7 +42,6 @@ from typing import cast, override
 from scripts.lib import conf, limit_stops
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import queue_place as shell_place
-from scripts.build_queue.admission_wire import PRODUCER_RESOURCE
 from scripts.build_targets import target_config
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test import mac_test, claim_state
@@ -95,6 +94,15 @@ def setUpModule() -> None:
     forbid_real_sender()
 
 
+def pin_caller_to_mac(fixture: AdmissionFixture) -> None:
+    """A producer pins the caller's run to the Mac; no caller word names a machine (L2602 part a)."""
+    from scripts.build_queue import named_machines
+
+    fixture.caller_role = lambda pid: named_machines.NotProducer("a unit", member_id="pinned-unit")
+    fixture.server.machine_permissions["pinned-unit"] = wire.MachinePermission(
+        "pinned-unit", "pinned unit", "fixture producer", "mac", "the step needs the Mac", fixture.clock.now() + 3600)
+
+
 def placement_process_environment(root: Path) -> dict[str, str]:
     """Write a place-step fixture under root and return the environment of its process."""
     write_memory_config(root / "build_admission.conf")
@@ -135,15 +143,6 @@ class ClientTests(unittest.TestCase):
             "waiting for natedev: blocked; AWS claude_commands: 9 of 8",
             "waiting for natedev: blocked",
         ])
-
-    def test_a_machine_ask_shows_its_line(self) -> None:
-        # List 2760: the run waits for its producer and shows who it waits for.
-        line = "verify asks for a machine: mac. Waits for producer bob."
-        with redirect_stderr(io.StringIO()) as terminal, mock.patch.object(terminal, "isatty", return_value=False):
-            output = client.WaitOutput(local_reason="")
-            output.resource_wait(wire.PlacementResourceWait(PRODUCER_RESOURCE, line))
-            output.resource_wait(wire.PlacementResourceWait(PRODUCER_RESOURCE, line))
-        self.assertEqual(terminal.getvalue(), line + "\n")
 
     def test_a_finished_mac_busy_wait_closes_its_terminal_line(self) -> None:
         for left in (False, True):
@@ -1038,7 +1037,7 @@ print("placement image", flush=True)
 
                 fixture.server.host_probe = provider
                 assignment_file = fixture.root / "assignment.json"
-                arguments = ["place-step", "--once", "--wait-events", *(["--local-only"] if execution_target == "local" else []),
+                arguments = ["place-step", "--once", "--wait-events", *(["--needs", "linux-only"] if execution_target == "local" else []),
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root),
                     "--assignment-file", str(assignment_file), "--", "cargo", "check"]
@@ -1213,20 +1212,19 @@ print("placement image", flush=True)
                         finish_probe.set()
 
         cases = (
-            (("--mac-only",), placement.TemporaryExclusion("busy"), 78),
-            (("--mac-only",), placement.TemporaryExclusion("blocked"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("disk"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("unreachable"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("backoff"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("off"), 2),
-            (("--mac-only",), placement.FixedExclusion("repo"), 2),
-            (("--mac-only",), placement.FixedExclusion("linux_only"), 2),
-            # List 2602: the step fact "needs macOS" places like --mac-only, with no machine name.
+            # The step fact "needs macOS" names no machine; the queue picks the macOS target (L2602 part a).
             (("--needs", "macos"), placement.TemporaryExclusion("busy"), 78),
+            (("--needs", "macos"), placement.TemporaryExclusion("blocked"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("disk"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("unreachable"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("backoff"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("off"), 2),
             (("--needs", "macos"), placement.FixedExclusion("repo"), 2),
-            (("--target", "mac"), placement.TemporaryExclusion("busy"), 78),
-            (("--target", "mac"), placement.TemporaryExclusion("blocked"), 78),
-            (("--target", "mac"), placement.TemporaryExclusion("unreachable"), 78),
+            (("--needs", "macos"), placement.FixedExclusion("linux_only"), 2),
+            # A producer's Mac permission pins the run; the caller sends no machine word.
+            ((), placement.TemporaryExclusion("busy"), 78),
+            ((), placement.TemporaryExclusion("blocked"), 78),
+            ((), placement.TemporaryExclusion("unreachable"), 78),
         )
         for selection, exclusion, expected in cases:
             with self.subTest(selection=selection, reason=exclusion.reason), \
@@ -1252,6 +1250,8 @@ print("placement image", flush=True)
                         key, fixture.clock.now(), "the test has not published provider evidence")
 
                 fixture.server.host_probe = provider
+                if not selection:
+                    pin_caller_to_mac(fixture)
                 arguments = ["place-step", "--once", "--wait-events", *selection,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -1273,7 +1273,7 @@ print("placement image", flush=True)
                     self.assertEqual(client.main(arguments), expected, errors.getvalue())
                     if expected == 2:
                         self.assertEqual(output.getvalue(), f"refused\t{exclusion.reason}\n")
-                    if selection == ("--target", "mac") and exclusion.reason in ("busy", "blocked"):
+                    if not selection and exclusion.reason in ("busy", "blocked"):
                         reply = client.request_placement(submitted)
                         self.assertIsInstance(reply, wire.PlacementWait)
                         assert isinstance(reply, wire.PlacementWait)
@@ -1308,7 +1308,8 @@ print("placement image", flush=True)
             command = ["cargo", "nextest", "run"] if from_runner else ["cargo", "check"]
             request = fixture.request(step=command[1])
             saved = fixture.root / "assignment.json"
-            arguments = ["place-step", "--once", "--wait-events", "--pinned-refusals", "--target", "mac",
+            pin_caller_to_mac(fixture)
+            arguments = ["place-step", "--once", "--wait-events", "--pinned-refusals",
                 "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
                 "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(saved),
                 "--", *command]
@@ -1445,7 +1446,7 @@ print("placement image", flush=True)
                 expected = (target_config.LocalRequired(eligibility.reason)
                     if isinstance(eligibility, placement.FixedExclusion) else target_config.ANY_ELIGIBLE_TARGET)
                 self.assertEqual(placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
-                for pinned in (target_config.MAC_ONLY, target_config.PinnedTarget("mac"), target_config.LOCAL_CALLER):
+                for pinned in (target_config.MAC_ONLY, target_config.PinnedTarget("mac")):
                     self.assertEqual(placement.constrained_step_route(pinned, constraints), pinned)
 
     def test_final_waiter_records_its_fixed_local_route(self) -> None:
@@ -1480,7 +1481,7 @@ print("placement image", flush=True)
             self.assertEqual(mac.eligibility, placement.FixedExclusion("full gate runs on natedev"))
             routes = target_availability.MacRoutes((), {}, UTC)
             shown = memory_feed.step_runs_on(submitted.route, routes, "check", str(fixture.root), "sample")
-            self.assertEqual(shown.text(), "natedev only")
+            self.assertEqual(shown.text(), "natedev")
             self.assertEqual(shown.reason, "full gate runs on natedev")
             waiter = records.WaitingStep(request.owner.pid, "", "", "check", str(fixture.root),
                 request.since, GIB, records.NeedsMemory(), route=submitted.route)
@@ -1503,7 +1504,7 @@ print("placement image", flush=True)
             request = fixture.request(step="check")
             fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                 key, fixture.clock.now(), "the test has not published provider evidence")
-            arguments = ["place-step", "--once", "--wait-events", "--mac-only", "--kind", "build",
+            arguments = ["place-step", "--once", "--wait-events", "--needs", "macos", "--kind", "build",
                 "--pid", str(request.owner.pid), "--episode", request.episode,
                 "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
                 "--assignment-file", str(fixture.root / "assignment.json"), "--", "cargo", "build"]
@@ -1535,7 +1536,8 @@ print("placement image", flush=True)
                 request = fixture.request(step="check")
                 fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                     key, fixture.clock.now(), "the test has not published provider evidence")
-                arguments = ["place-step", "--once", "--wait-events", "--target", "mac", "--kind", kind,
+                pin_caller_to_mac(fixture)
+                arguments = ["place-step", "--once", "--wait-events", "--kind", kind,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
                     "--assignment-file", str(fixture.root / "assignment.json"), "--", "/bin/zsh", "-c", "true"]
@@ -1616,7 +1618,8 @@ print("placement image", flush=True)
         def run(place_step: Callable[[list[str]], tuple[int, str, str]]) -> None:
             assignment = fixture.root / "assignment.json"
             _ = assignment.write_text(json.dumps({"episode": "no-what", "pid": os.getpid()}))
-            code, _output, errors = place_step(["place-step", "--once", "--wait-events", "--target", "mac",
+            pin_caller_to_mac(fixture)
+            code, _output, errors = place_step(["place-step", "--once", "--wait-events",
                 "--kind", "run", "--pid", str(os.getpid()), "--episode", "no-what", "--since", str(time.time()),
                 "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(assignment),
                 "--", "/bin/zsh", "-c", "true"])

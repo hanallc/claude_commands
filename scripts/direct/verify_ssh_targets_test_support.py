@@ -14,7 +14,7 @@ import time
 from unittest import mock
 from typing import Callable, TypedDict, cast, override
 
-from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, caller_provider_controls
+from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, caller_provider_controls, fixture_candidates
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, GIT_STUB, install_fixed_cargo
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, fake_memory_readings, write_config_fixture
@@ -363,6 +363,7 @@ raise SystemExit(status)
 '''
 
 
+
 class VerifySshTargetsFixture(VerifyMacOffloadFixture):
     admission: AdmissionFixture  # pyright: ignore[reportUninitializedInstanceVariable]
     memory_events_enabled: bool = False
@@ -399,12 +400,19 @@ source() {
         self.configure("mac,natedev,linux")
         install_fixed_cargo(self.bin_directory / "cargo")
 
+    def queue_candidates(self, request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+        with mock.patch.dict(os.environ, self.environment):
+            return fixture_candidates(request, pin)
+
     @override
     def setUp(self) -> None:
         super().setUp()
         self.admission = caller_admission(self, self.root, self.environment)
         # The interval also bounds admission socket reads. Keep room for scheduling delay at high load.
         self.admission.configure(waiting_pass_seconds=1, running_pass_seconds=0.25)
+        # No caller names a machine, so the queue builds a pinned step's candidates (L2602 part a). It reads them in
+        # the caller's environment: the Git stub, the configuration and the target state of the test.
+        self.admission.step_candidates = self.queue_candidates
         self.memory_events_enabled = False
         self.memory_hook_observer = RELEASE_MEMORY_AT_WAIT
         previous = self.admission.server.handle_request

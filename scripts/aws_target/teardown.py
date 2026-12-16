@@ -420,7 +420,7 @@ class TargetRemoval:
                 changed = True
         book = ledger.CostLedger(self.directory)
         if book.path.exists():
-            snapshot = book.read_snapshot()
+            snapshot = book.read_account_evidence()
             if snapshot.observations and snapshot.observations[-1].state != 'terminated' or book.pending_compute_requests():
                 now = int(self.clock())
                 book.observe(ledger.InstanceObservation(now, 'terminated', 'confirmed target removal'), confirms_transition=True)
@@ -916,7 +916,7 @@ def record_gate_shared_cost(directory: Path, clock: Callable[[], float], monthly
     """Save the shared cost while the snapshot costs cannot change."""
     book = ledger.CostLedger(directory)
     with ledger_writer(directory), exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
-        inventories = book.read_snapshot().inventories
+        inventories = book.read_account_evidence().inventories
         previous = inventories[-1] if inventories else None
         resources = {item.name: item.usd_per_month for item in previous.resources} if previous is not None else {}
         resources['gate-shared'] = monthly
@@ -930,7 +930,7 @@ def record_cpu_snapshot_costs(directory: Path, clock: Callable[[], float], confi
     if not book.path.exists():
         return
     with ledger_writer(directory), exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
-        inventories = book.read_snapshot().inventories
+        inventories = book.read_account_evidence().inventories
         if not inventories:
             return
         previous = inventories[-1]

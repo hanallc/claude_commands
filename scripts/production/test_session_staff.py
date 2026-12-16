@@ -63,7 +63,7 @@ class StatusDiscoveryTests(StaffTestCase):
 
         renamed = staff.rename(producer.id, f"legacy-{prefix}")
 
-        self.assertEqual(renamed, replace(before, name=f"legacy-{prefix}"))
+        self.assertEqual(renamed, replace(before, former_names=(*before.former_names, before.name), name=f"legacy-{prefix}"))
         record = staff.snapshot()
         self.assertEqual(record.by_id(producer.id), renamed)
         self.assertIsInstance(staff.resolve_owner(record, producer.id), staff.StaffOwner)

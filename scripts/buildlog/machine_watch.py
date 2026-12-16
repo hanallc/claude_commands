@@ -354,11 +354,11 @@ def refused_credential() -> Outage | Usable:
 
 
 def _guest_failure_pending() -> bool:
-    """Keep a failed probe visible after its retry window expires."""
+    """Keep a guest outage open until a probe answers."""
     from scripts.mac_test import eligibility
 
     backoff = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET)
-    for path in (backoff, backoff.with_name("failed_probe")):
+    for path in (backoff, eligibility.failed_probe_path(backoff.parent)):
         try:
             _ = path.lstat()
         except FileNotFoundError:

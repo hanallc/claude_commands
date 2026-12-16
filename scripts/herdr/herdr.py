@@ -648,10 +648,13 @@ class TranscriptCursor:
         self.current_paths = tuple(paths)
         return [turn for turns in self.turns.values() for turn in turns]
 
-    def submitted_prompt(self, text: str) -> PromptSubmitOutcome:
+    def submitted_prompt(self, text: str, *, exact: bool = False) -> PromptSubmitOutcome:
         for at, row in self.read_turns():
-            if row.get("type") == "user" and not row.get("isMeta", False) and _prompt_matches(text, _turn_text(row)):
-                return PromptSubmitted(at)
+            if row.get("type") == "user" and not row.get("isMeta", False):
+                recorded = _turn_text(row)
+                matches = text == recorded if exact else _prompt_matches(text, recorded)
+                if matches:
+                    return PromptSubmitted(at)
         return PromptNotSubmitted("no matching non-meta user turn after launch")
 
     def allows_resend(self) -> bool:
@@ -805,7 +808,7 @@ _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def _prompt_screen(screen: str) -> str:
+def plain_screen(screen: str) -> str:
     return _ESCAPE.sub("", screen)
 
 
@@ -825,8 +828,8 @@ def _faint_after(parameters: str, faint: bool) -> bool:
     return faint
 
 
-def _typed_text(screen: str) -> str:
-    """The screen without escapes and without faint text, which is Claude's placeholder hint, never input."""
+def screen_without_faint(screen: str) -> str:
+    """Remove escape codes and faint text. Keep the line breaks."""
     kept: list[str] = []
     faint, position = False, 0
     for match in _SGR.finditer(screen):
@@ -845,8 +848,8 @@ def _composer_region(screen: str, *, codex: bool = False,
 
     An ANSI screen (`--format ansi`) lets faint placeholder text such as `Try "fix lint errors"` read as empty.
     """
-    lines = _prompt_screen(screen).splitlines()
-    typed = _typed_text(screen).splitlines()
+    lines = plain_screen(screen).splitlines()
+    typed = screen_without_faint(screen).splitlines()
     if codex:
         prompt = re.compile(r"^ {0,2}[›»](?:[ \xa0]|$)")
         for index in range(len(lines) - 1, -1, -1):
@@ -2126,6 +2129,13 @@ class AgentLaunchCommand(list[str]):
     """A shell command that prepares or starts an agent."""
 
 
+def _pane_end_command(session: str, pane: str, terminal: str) -> list[str]:
+    """The command that closes a worker pane after its agent process ends (List 2966)."""
+    python = Path(agent_scope.__file__).resolve().with_name("py")
+    return [str(python), str(Path(__file__).resolve().with_name("pane_end.py")),
+            "--session", session, "--pane", pane, "--terminal", terminal]
+
+
 def _agent_scope_helper(*arguments: str) -> list[str]:
     helper = Path(agent_scope.__file__).resolve()
     return [str(helper.with_name("py")), str(helper), *arguments]
@@ -2161,7 +2171,11 @@ class Herdr:
 
     @_target_check_retries()
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
-        """Run a command only when the selected pane contains its empty shell."""
+        """Run a command only when the selected pane contains its empty shell.
+
+        An agent start (one with an exit marker) also starts the pane close check when the agent ends.
+        The check runs in the background, so the pane shell stays in the foreground.
+        """
         deadline = time.monotonic() + operation_deadline.remaining(PROGRAM_TIMEOUT_SECONDS)
         while True:
             try:
@@ -2182,6 +2196,8 @@ class Herdr:
             # Split the marker so the echo of the command cannot match it.
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
+            ended = shlex.join(_pane_end_command(self.session, pane, terminal))
+            line += f"; ({ended} >/dev/null 2>&1 </dev/null &)"
         if isinstance(command, AgentLaunchCommand) and _platform() == "linux":
             apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
@@ -3770,7 +3786,7 @@ class Herdr:
             return PromptInputNotReady("destination session is still loading")
         codex = codex or observation.get("codex", False)
         raw = self._visible_screen(pane)
-        screen = _prompt_screen(raw)
+        screen = plain_screen(raw)
         composer = _composer_input(_pane_composer_region(self, pane, raw, codex=codex))
         if isinstance(composer, ComposerInput):
             if composer.text.strip():
@@ -4119,7 +4135,7 @@ class Herdr:
                     return failure(f"Claude answered Unknown command: {_slash_command(text)}")
                 with operation_deadline.within(deadline):
                     raw = self._visible_screen(pane)
-                screen = _prompt_screen(raw)
+                screen = plain_screen(raw)
                 composer = _composer_input(_pane_composer_region(self, pane, raw, codex=codex))
                 if isinstance(composer, ComposerInput) and not composer.text.strip():
                     draft_pending = False
@@ -4227,13 +4243,16 @@ class Herdr:
             arguments.extend(["--format", "ansi"])
         return self.run(*arguments, deadline=deadline)
 
-    def send_keys(self, pane: str, *keys: str, target: str, expected_text: str = "") -> None:
+    def send_keys(self, pane: str, *keys: str, target: str, expected_text: str = "",
+                  confirm: Callable[[], bool] | None = None) -> None:
         if not target:
             raise HerdrFailure(f"{pane}: would send keys without a named target session")
         row = self.pane_row(pane)
         if not check_target(target, action="keys", place=HerdrPlace(self.session, pane),
                             pane_info=row, client=self, text=expected_text):
             raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
+        if confirm is not None and not confirm():
+            raise HerdrFailure(f"{pane}: the permission prompt changed before the key press")
         characters = tuple(_printable_key(key) for key in keys)
         text = ""
         for char in characters:

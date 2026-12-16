@@ -1177,24 +1177,6 @@ class CostEvidenceUnavailable:
 
 
 @dataclass(frozen=True)
-class AccruedDay:
-    day: date
-    cost: Decimal
-    state: Literal['estimate', 'billed_not_final', 'billed_final']
-    aws_amount_so_far: Decimal | None
-    query_fees: Decimal
-    rounding_adjustment: Decimal = Decimal(0)
-
-
-@dataclass(frozen=True)
-class AccruedCost:
-    cost: Decimal
-    limit_count: Decimal | CostEvidenceUnavailable
-    reserves: Decimal
-    days: tuple[AccruedDay, ...]
-
-
-@dataclass(frozen=True)
 class SpendingPolicyUnavailable:
     reason: str
 
@@ -1269,12 +1251,14 @@ class NoChargeReadNotice:
 @dataclass(frozen=True)
 class ChargeReadNoticePending:
     at: int
+    consecutive_failures: int = 0
 
 
 @dataclass(frozen=True)
 class ChargeReadNoticeDelivered:
     at: int
     sent_to: str = ''
+    consecutive_failures: int = 0
 
 
 ChargeReadNotice = NoChargeReadNotice | ChargeReadNoticePending | ChargeReadNoticeDelivered
@@ -1798,14 +1782,15 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             delivery = text(notice, 'delivery')
             if delivery == 'delivered':
                 sent_to = text(notice, 'sent_to') if 'sent_to' in notice else ''
-                evidence.charge_read_notice = ChargeReadNoticeDelivered(at, sent_to)
+                count = instant(notice, 'consecutive_failures') if 'consecutive_failures' in notice else 2
+                evidence.charge_read_notice = ChargeReadNoticeDelivered(at, sent_to, count)
             elif delivery in ('pending', 'expired'):
-                # Retry an expired legacy notice with its original key.
-                evidence.charge_read_notice = ChargeReadNoticePending(at)
+                count = instant(notice, 'consecutive_failures') if 'consecutive_failures' in notice else 0
+                evidence.charge_read_notice = ChargeReadNoticePending(at, count)
             else:
                 raise LedgerUnavailable('invalid charge read notice delivery state')
     else:
-        # Older ledgers have no delivery state. Retry with the original sender key.
+        # Keep the original key. Count the next scheduled failures.
         first = min((failure.at for failure in evidence.charge_read_failures
                      if failure.at > evidence.charge_refresh_at), default=None)
         if first is not None:
@@ -1998,6 +1983,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
            if state.cost_explorer_request_fees else {}),
         **({'charge_read_notice': None if isinstance(notice, NoChargeReadNotice) else {
             'at': notice.at, 'delivery': 'pending' if isinstance(notice, ChargeReadNoticePending) else 'delivered',
+            'consecutive_failures': notice.consecutive_failures,
             **({'sent_to': notice.sent_to} if isinstance(notice, ChargeReadNoticeDelivered) and notice.sent_to else {})}}
            if state.charge_read_failures else {}),
         **({'charge_read_limit_notices': [
@@ -2375,15 +2361,11 @@ def _decode_charge(record: object) -> ChargeRead:
     return reading
 
 
-class _DuplicateChargeField(LedgerUnavailable):
-    pass
-
-
 def unique_charge_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields: dict[str, object] = {}
     for key, value in pairs:
         if key in fields:
-            raise _DuplicateChargeField('duplicate charge field')
+            raise LedgerUnavailable('duplicate charge field')
         fields[key] = value
     return fields
 
@@ -2651,43 +2633,46 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                              resolve_recipient=lambda: duty_alert.recipient(settings.cost_explorer_change_recipient))
 
 
-CostNoticeReceipt = Literal['sent', 'skipped']
+_COST_READ_FAILURE_TEXT = ('Two consecutive AWS cost reads failed. Switch AWS off now. '
+                           'Check the aws-target.service journal.')
 
 
-def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: str,
-                             last_good: ChargeRead | MeasurementUnavailable, *,
-                             settings_path: Path | None = None,
-                             on_sent: Callable[[str, CostNoticeReceipt], None] | None = None,
-                             still_due: Callable[[], bool] | None = None) -> bool:
-    """Send one notice for the failure streak (List 947).
-
-    A switched-off alert counts as sent."""
-    from scripts.alerts import switch
-    from scripts.aws_target.admin_secrets import redact
-    from scripts.lib import user_zone
+def send_read_failure_notice(settings_path: Path, failed_at: int) -> str:
+    """Return the recipient only when the urgent sender exits successfully."""
+    from scripts.message import session_send
     from scripts.production import duty_alert
 
-    if not switch.allowed(COST_READ_FAILED_ALERT):
-        return True
-    zone = user_zone.user_zone()
-    reason = ' '.join(redact(error).split()).rstrip('.') or 'no error text'
-    message = f'AWS costs cannot be read since {datetime.fromtimestamp(failed_at, zone):%H:%M %Z}: {reason}.'
-    if isinstance(last_good, ChargeRead):
-        message += f' Gate starts use the costs read at {datetime.fromtimestamp(last_good.at, zone):%H:%M %Z}.'
-    message += ' The hourly refresh tries again.'
+    try:
+        settings = conf.read(settings_path)
+        recipient = duty_alert.configured(settings, 'notification_recipient')
+        argv = session_send.send_argv('--to', recipient.address, '--from', 'aws-paid-calls',
+            '--key', f'aws-cost-read-failed:{failed_at}', '--text', recipient.message(_COST_READ_FAILURE_TEXT),
+            urgent=True)
+        result = subprocess.run(argv, capture_output=True, text=True,
+                                timeout=settings.whole('notification_timeout_s'), check=False)
+    except (conf.Unusable, OSError, subprocess.SubprocessError):
+        return ''
+    return recipient.address if result.returncode == 0 else ''
 
-    def resolve_recipient() -> duty_alert.Recipient:
-        if settings_path is None:
-            return duty_alert.recipient(settings.notification_recipient)
-        return duty_alert.configured(conf.read(settings_path), 'notification_recipient')
 
-    return _send_cost_notice(settings, f'aws-cost-read-failed:{failed_at}', message,
-                             resolve_recipient=resolve_recipient, on_sent=on_sent, still_due=still_due)
+def _record_cost_read_alert(notice: ChargeReadNotice) -> None:
+    from scripts.alerts import active, switch
+
+    try:
+        if isinstance(notice, NoChargeReadNotice):
+            active.clear(COST_READ_FAILED_ALERT)
+        elif isinstance(notice, ChargeReadNoticeDelivered) or notice.consecutive_failures >= 2:
+            delivery = (notice.sent_to if isinstance(notice, ChargeReadNoticeDelivered)
+                        else 'Pending' if switch.allowed(COST_READ_FAILED_ALERT) else 'Off')
+            active.record(COST_READ_FAILED_ALERT, active.ActiveAlert(
+                happened='Two consecutive AWS cost reads failed.', since=notice.at, action='Switch AWS off now.',
+                notice=_COST_READ_FAILURE_TEXT, sent_to=delivery, clears='The next good scheduled read clears the alert.'))
+    except OSError as error:
+        print(f'ledger: cannot update the cost read alert ({type(error).__name__})', file=sys.stderr)
 
 
 def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
                       resolve_recipient: Callable[[], duty_alert.Recipient],
-                      on_sent: Callable[[str, CostNoticeReceipt], None] | None = None,
                       still_due: Callable[[], bool] | None = None) -> bool:
     """Send the notice if it is due. Count a canceled notice as handled."""
     from scripts.message import send_result, session_send
@@ -2710,8 +2695,6 @@ def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
         return False
     receipt = outcome.header.outcome
     if receipt in ('sent', 'kept', 'skipped'):
-        if on_sent is not None and receipt in ('sent', 'skipped'):
-            on_sent(recipient.address, receipt)
         return True
     if receipt == 'queued':
         from scripts.message.send import once_accepted
@@ -3348,7 +3331,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                      reserve: bool, memory: _GatePricing | None = None,
                      estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
                      complete_days: Sequence[CompleteDayAmount] = (),
-                     gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None) -> tuple[DailySpend, ...]:
+                     gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None,
+                     only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -3430,6 +3414,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for kind, region in {(r.instance_type, r.region) for r in state.hana_compute if r.instance_type}}
     if hana:
         last = max(last, datetime.fromtimestamp(max(r.end for r in hana) - 1, zone).date())
+    if isinstance(only_day, date):
+        first, last = max(first, only_day), min(last, only_day)
     days: list[DailySpend] = []
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
@@ -3963,15 +3949,12 @@ class _GateBookingHistory:
             with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings '
                                     + 'WHERE epoch = ? AND booking_number <= ? ORDER BY booking_number',
                                     (record.epoch, record.last_booking_number))) as cursor:
-                values = cast(list[tuple[int, str, str]], cursor.fetchall())
-        ended: list[_GateStartBooking] = []
-        for number, attempt, body in values:
-            if number in open_numbers:
-                continue
-            ended.append(self._booking(number, attempt, body, allowances.get(number)))
+                ended = tuple(self._booking(number, attempt, body, allowances.get(number))
+                              for number, attempt, body in cast(Iterator[tuple[int, str, str]], cursor)
+                              if number not in open_numbers)
         if len(ended) + len(open_numbers) != record.last_booking_number:
             raise LedgerUnavailable('the gate start record has missing ended bookings')
-        return tuple(ended)
+        return ended
 
     def closed_booking(self, epoch: str, booking: _GateStartBooking) -> _GateStartBooking | None:
         """Read the first confirmed outcome for the given booking."""
@@ -4064,9 +4047,18 @@ class _GateBookingHistory:
         with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings '
                                 + 'WHERE epoch = ? AND booking_number BETWEEN 1 AND ? AND ' + condition,
                                 (record.epoch, record.last_booking_number, *values))) as cursor:
-            rows = cast(list[tuple[int, str, str]], cursor.fetchall())
-        return {number: self._booking(number, attempt, body) for number, attempt, body in rows
-                if number not in open_numbers}
+            return {number: self._booking(number, attempt, body)
+                    for number, attempt, body in cast(Iterator[tuple[int, str, str]], cursor)
+                    if number not in open_numbers}
+
+    def trial_bookings(self, record: _GateStartRecord, trial_id: str) -> tuple[_GateStartBooking, ...]:
+        """Read the ended bookings of one trial in booking order."""
+        open_numbers = frozenset(row.number for row in record.bookings)
+        with self._reader() as db:
+            allowances = self._archive_allowances(db, record)
+            selected = self._spending_bookings(db, record, open_numbers,
+                "json_extract(reservation, '$.trial.trial_id') = ?", (trial_id,))
+        return tuple(self._archive_allowance(selected[number], allowances.get(number)) for number in sorted(selected))
 
     def ended_attempt(self, record: _GateStartRecord, attempt: str) -> GateReservation | None:
         """Find one ended attempt in the epoch and range of the start record."""
@@ -4272,41 +4264,6 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
                 daily_fixed += charge.usd
     return (for_window(costs.daily.usd - outside_usage, daily_fixed - outside_future, day_bounds),
             for_window(costs.monthly.usd, monthly_fixed, _month_bounds(day, zone)))
-
-
-def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate,
-                  aws_amounts_so_far: Mapping[date, Decimal], final_days: set[date]) -> tuple[AccruedDay, ...]:
-    utc = ZoneInfo('UTC')
-    start, end = accrual.bounds
-    amounts = {datetime.fromtimestamp(left, utc).date(): Decimal(0)
-               for left, _ in _days(start, min(end, estimates.at + 1), utc)}
-    fees: dict[date, Decimal] = {}
-    for row in estimates.intervals:
-        if not start <= row.start < end:
-            continue
-        spans = ((row.start, row.end),) if row.start == row.end else _days(row.start, row.end, utc)
-        for left, right in spans:
-            day = datetime.fromtimestamp(left, utc).date()
-            usd = row.usd if (left, right) == (row.start, row.end) else _overlap(row, left, right)
-            amounts[day] = amounts.get(day, Decimal(0)) + usd
-            if row.kind == 'explorer':
-                fees[day] = fees.get(day, Decimal(0)) + usd
-
-    billed_days = {datetime.fromtimestamp(at, utc).date(): usd for at, usd in accrual.day_adjustments}
-    for day, adjustment in billed_days.items():
-        amounts[day] = amounts.get(day, Decimal(0)) + adjustment
-    days: list[AccruedDay] = []
-    for day, usd in sorted(amounts.items()):
-        state: Literal['estimate', 'billed_not_final', 'billed_final'] = 'estimate'
-        if day in billed_days:
-            state = 'billed_final' if day in final_days else 'billed_not_final'
-        days.append(AccruedDay(day, usd, state, aws_amounts_so_far.get(day), fees.get(day, Decimal(0))))
-    if days:
-        # Assign the Decimal rounding difference from grouping to the last day.
-        last = days[-1]
-        last_cost = cost - sum((day.cost for day in days[:-1]), Decimal(0))
-        days[-1] = replace(last, cost=last_cost, rounding_adjustment=last_cost - last.cost)
-    return tuple(days)
 
 
 # Spending limit rows on the Alerts page.
@@ -4746,6 +4703,22 @@ class CostLedger:
                 open_row = next((row.reservation for row in record.bookings if row.reservation.attempt == attempt), None)
                 return open_row if open_row is not None else _GateBookingHistory(self.directory).ended_attempt(record, attempt)
             return next((row for row in _decode(document).gate_reservations if row.attempt == attempt), None)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
+
+    def read_trial_bookings(self, trial_id: str) -> tuple[GateReservation, ...]:
+        """Read the bookings of one trial, open or ended, in booking order, without the other ended bookings."""
+        def of_trial(row: GateReservation) -> bool:
+            return isinstance(row.trial, GateTrialBudget) and row.trial.trial_id == trial_id
+
+        try:
+            document = mapping(cast(object, json.loads(self.path.read_text())))
+            if document.get('version') != _GATE_START_VERSION:
+                return tuple(row for row in _decode(document).gate_reservations if of_trial(row))
+            record = _GateStartRecord.decode(document)
+            ended = _GateBookingHistory(self.directory).trial_bookings(record, trial_id)
+            rows = sorted((*record.bookings, *ended), key=lambda row: row.number)
+            return tuple(row.reservation for row in rows if of_trial(row.reservation))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
 
@@ -5565,6 +5538,34 @@ class CostLedger:
         with path.open('rb') as stream:
             return tuple(_journal_row(line) for line in stream)
 
+    def report_launch_rows(self, since: float) -> tuple[dict[str, object], ...]:
+        """Read the journal rows that a cost report uses, one line at a time, with only the fields it reads.
+
+        The result has the first timed launch and the last timed finish of each attempt, and each row with a
+        reason that is newer than since. A row that cannot be read fails the read, as in launches().
+        """
+        path = self.launch_history_path
+        if not path.exists():
+            return ()
+        launched: dict[str, dict[str, object]] = {}
+        finished: dict[str, dict[str, object]] = {}
+        reasons: list[dict[str, object]] = []
+        with path.open('rb') as stream:
+            for line in stream:
+                row = _journal_row(line)
+                at = _report_row_time(row)
+                if at is None:
+                    continue
+                attempt, result = row.get('attempt'), row.get('result')
+                if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
+                    if result == 'launched' and attempt not in launched:
+                        launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
+                    elif result == 'finished':
+                        finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
+                if 'reason' in row and at > since:
+                    reasons.append({'time': row['time'], 'reason': row['reason']})
+        return (*launched.values(), *finished.values(), *reasons)
+
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
                     publish_index: bool = False, keep_closed_spot: bool = False,
@@ -5678,7 +5679,8 @@ class CostLedger:
         return state
 
     def spend_days(self, settings: SpendingSettings, now: int, *,
-                   journal: GateLaunchHistory | None = None) -> tuple[DailySpend, ...]:
+                   journal: GateLaunchHistory | None = None,
+                   only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
         readings = self.read_bills()
         if journal is None:
             journal = GateSpendingReader(self.directory).read_report_launch_history()
@@ -5699,7 +5701,7 @@ class CostLedger:
                          settled_spend_days=_settled_utc_days(bills, estimate_days), known_launches=launches)
         gate_charges: dict[str, tuple[ChargedInterval, ...]] = {}
         raw_days = _gate_spend_days(state, settings, readings, now, reserve=False, estimate_days=estimate_days,
-                                   gate_charges=gate_charges)
+                                   gate_charges=gate_charges, only_day=only_day)
         days = _spend_parts(state, settings, readings, now, raw_days, estimate_days, gate_charges)
         runs = Counter(launch_index.counts)
         runs.update(datetime.fromtimestamp(at, utc).date().isoformat() for at in journal.anonymous_relaunch_times(since))
@@ -5707,66 +5709,6 @@ class CostLedger:
         runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
                     if row.attempt not in launches and isinstance(row.state, (GateRunning, GateTerminated)))
         return tuple(replace(day, runs=runs[day.day]) for day in days)
-
-    def accrued_cost(self, settings_path: Path, now: int, *,
-                     window: Literal['day', 'month']) -> AccruedCost:
-        """Return the admission guard's limit_count, equal to cost plus reserves."""
-        state = self._reconciled_snapshot(now)
-        settings = read_settings(settings_path)
-        pricing_reads: list[ChargeRead] = []
-        strict_reads: list[tuple[str, _ChargeReadHistory]] = []
-        final_bill_names: set[str] = set()
-        unavailable: CostEvidenceUnavailable | None = None
-        for path in self.bill_paths():
-            try:
-                document = path.read_text()
-                try:
-                    record = _strict_charge_record(document)
-                    read = _decode_charge(record)
-                except _DuplicateChargeField:
-                    read = _decode_charge(cast(object, json.loads(document)))
-                else:
-                    try:
-                        history = _decode_charge_history(record, read)
-                    except (ValueError, ArithmeticError):
-                        pass
-                    else:
-                        strict_reads.append((path.name, history))
-                        if record.get('provisional') is False:
-                            final_bill_names.add(path.name)
-                pricing_reads.append(read)
-            except (OSError, ValueError, ArithmeticError) as error:
-                unavailable = unavailable or CostEvidenceUnavailable(str(error))
-
-        complete_days: list[CompleteDayAmount] = []
-        aws_amounts_so_far: dict[date, Decimal] = {}
-        final_days: set[date] = set()
-        for history in _bill_day_reads(strict_reads, now):
-            read = history.latest
-            day = date.fromisoformat(read.day)
-            if _bill_is_complete(history, settings, now):
-                complete_days.append(_complete_day_amount(read))
-                if read.day + '.json' in final_bill_names:
-                    final_days.add(day)
-            else:
-                aws_amounts_so_far[day] = read.actual_usd
-
-        try:
-            estimates = self._guard_estimate(state, settings, now, pricing_reads)
-        except (OSError, ValueError, ArithmeticError) as error:
-            unavailable = unavailable or CostEvidenceUnavailable(str(error))
-            estimates = costs_from_evidence(state, settings, now)
-        try:
-            _require_instance_observation(state)
-        except LedgerUnavailable as error:
-            unavailable = unavailable or CostEvidenceUnavailable(str(error))
-        daily, monthly = _guard_limit_amounts(state, settings, estimates, pricing_reads, complete_days)
-        accrual = daily if window == 'day' else monthly
-        amount = accrual.amount
-        cost = amount.adjusted_usage
-        limit_count = amount.limit_count if unavailable is None else unavailable
-        days = _accrued_days(cost, accrual, estimates, aws_amounts_so_far, final_days)
-        return AccruedCost(cost, limit_count, amount.reserves, days)
 
     def reserve_gate(self, settings_path: Path, request: GateReservation,
                      notify: Callable[[LimitEvent], bool] | None = None
@@ -6446,7 +6388,7 @@ class CostLedger:
     def pending_compute_requests(self) -> tuple[ComputeRequest, ...]:
         if not self.path.exists():
             return ()
-        return tuple(r for r in self.read_snapshot().compute_requests if isinstance(r.resolution, ComputeUnconfirmed))
+        return tuple(r for r in self.read_account_evidence().compute_requests if isinstance(r.resolution, ComputeUnconfirmed))
 
     def record_compute_request(self, request: ComputeRequest) -> None:
         with self._locked() as state:
@@ -6659,7 +6601,7 @@ class CostLedger:
                 with self._read_cost_explorer(settings, now, request_clock, last_good, pending_limits,
                                              lambda: fetch(start, end, now, settings.cost_explorer_read_usd),
                                              first_request=first_request, seconds_left=seconds_left,
-                                             prioritize_notices=prioritize_notices, settings_path=settings_path,
+                                             prioritize_notices=prioritize_notices,
                                              request_retries=request_retries) as result:
                     if result is None:
                         return last_good
@@ -6710,7 +6652,7 @@ class CostLedger:
                 raise CostExplorerDailyLimit(settings.cost_explorer_daily_limit, today + 86400)
             with self._read_cost_explorer(settings, now, clock, last_good, pending_limits,
                                          lambda: fetch(today - 86400, today, now, settings.cost_explorer_read_usd),
-                                         first_request=FirstCostExplorerRequest.FEE_RESERVED, settings_path=settings_path,
+                                         first_request=FirstCostExplorerRequest.FEE_RESERVED,
                                          request_retries=request_retries):
                 pass
 
@@ -6721,10 +6663,8 @@ class CostLedger:
                             fetch: Callable[[], Sequence[ChargeRead] | None], *,
                             first_request: FirstCostExplorerRequest, request_retries: int,
                             seconds_left: Callable[[], float] = lambda: inf,
-                            prioritize_notices: bool = False, settings_path: Path | None = None,
+                            prioritize_notices: bool = False,
                             ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]] | None]:
-        from scripts.alerts import active
-
         """Reserve each request before sending it. Hold the ledger lock while saving the result."""
         attempt_at = now
         first_reserved = first_request is not FirstCostExplorerRequest.RESERVE_AT_SEND
@@ -6785,7 +6725,7 @@ class CostLedger:
                                            if isinstance(cap, ChargeReadLimitPending))
 
         deferred = False
-        clear_alert = False
+        scheduled = first_request is not FirstCostExplorerRequest.FEE_RESERVED
         try:
             with paid_calls.count_cost_explorer_attempts(reserve_attempt, request_retries) as attempts:
                 try:
@@ -6799,8 +6739,10 @@ class CostLedger:
                                 reserved_attempts or first_reserved and not isinstance(error, CostExplorerDailyLimit)):
                             paid_requests = attempts.count if reserved_attempts else int(first_fee_saved)
                             request_fees_usd = settings.cost_explorer_read_usd * paid_requests
-                            self._record_read_failure(settings, now, last_good, error, seconds_left,
-                                                      request_fees_usd=request_fees_usd, settings_path=settings_path)
+                            capped = isinstance(error, CostExplorerDailyLimit) or isinstance(
+                                error.__cause__, CostExplorerDailyLimit)
+                            self._record_read_failure(now, error, request_fees_usd=request_fees_usd,
+                                                      counts_for_alert=scheduled and attempts.count > 0 and not capped)
                     except Exception as record_error:
                         print(f'aws_target: Cost Explorer failure accounting failed ({type(record_error).__name__})',
                               file=sys.stderr)
@@ -6814,17 +6756,13 @@ class CostLedger:
                 fee = settings.cost_explorer_read_usd * attempts.count
                 readings = (*readings[:-1], replace(readings[-1], query_usd=fee, request_fees_usd=fee))
             with self._locked() as state:
-                if not isinstance(state.charge_read_notice, NoChargeReadNotice):
-                    state.charge_read_notice = NoChargeReadNotice()
-                    self._save_cost_read_state(state)
-                clear_alert = True
+                if scheduled and attempts.count and readings:
+                    if not isinstance(state.charge_read_notice, NoChargeReadNotice):
+                        state.charge_read_notice = NoChargeReadNotice()
+                        self._save_cost_read_state(state)
+                    _record_cost_read_alert(state.charge_read_notice)
                 yield state, readings
         finally:
-            if clear_alert:
-                try:
-                    active.clear(COST_READ_FAILED_ALERT)
-                except OSError as error:
-                    print(f'ledger: cannot clear the cost read alert: {error}', file=sys.stderr)
             if not deferred:
                 self._retry_read_limit_notices(settings, attempt_at, last_good, pending_limits, seconds_left)
 
@@ -6850,71 +6788,44 @@ class CostLedger:
                 pass
             print('aws_target: the Cost Explorer read limit notice remains pending', file=sys.stderr)
 
-    def _record_read_failure(self, settings: SpendingSettings, now: int,
-                             last_good: ChargeRead | MeasurementUnavailable, error: Exception,
-                             seconds_left: Callable[[], float], *,
-                             request_fees_usd: Decimal, settings_path: Path | None) -> None:
-        from scripts.alerts import active
-
+    def _record_read_failure(self, now: int, error: Exception, *, request_fees_usd: Decimal,
+                             counts_for_alert: bool) -> None:
         query_usd = request_fees_usd or (error.query_usd if isinstance(error, ChargeReadError) else Decimal(0))
         reason = str(error) or type(error).__name__
         with self._locked() as state:
             state.charge_read_failures.append(ChargeReadFailure(now, reason, query_usd, request_fees_usd))
-            notice = state.charge_read_notice
-            new_streak = False
-            if isinstance(notice, NoChargeReadNotice):
-                new_streak = True
-                notice = ChargeReadNoticePending(now)
-                state.charge_read_notice = notice
+            if counts_for_alert:
+                notice = state.charge_read_notice
+                state.charge_read_notice = (ChargeReadNoticePending(now, 1) if isinstance(notice, NoChargeReadNotice)
+                    else replace(notice, consecutive_failures=notice.consecutive_failures + 1))
             self._save_cost_read_state(state)
-        sent_to = notice.sent_to if isinstance(notice, ChargeReadNoticeDelivered) else ''
-        if isinstance(notice, ChargeReadNoticePending) and not new_streak:
-            # The active row keeps the recipient if the ledger write after delivery fails.
-            previous = active.active().get(COST_READ_FAILED_ALERT)
-            if previous is not None and previous.since == notice.at:
-                sent_to = previous.sent_to
+            if counts_for_alert:
+                _record_cost_read_alert(state.charge_read_notice)
 
-        def mark_sent(recipient: str, receipt: CostNoticeReceipt) -> None:
-            nonlocal sent_to
-            if receipt == 'sent' or not sent_to:
-                sent_to = recipient
+    def deliver_cost_read_notice(self, settings_path: Path) -> None:
+        """Send the pending streak outside the ledger lock."""
+        from scripts.alerts import switch
 
-        def record_alert(recipient: str) -> None:
-            try:
-                active.record(COST_READ_FAILED_ALERT, active.ActiveAlert(
-                    happened='A paid Cost Explorer read failed.', since=notice.at,
-                    action='Wait for the next hourly refresh.',
-                    notice='AWS costs cannot be read. The hourly refresh tries again.',
-                    sent_to=recipient, clears='The next Cost Explorer read succeeds.'))
-            except OSError as write_error:
-                print(f'ledger: cannot record the cost read alert: {write_error}', file=sys.stderr)
-
-        previous_recipient = sent_to
-        record_alert(previous_recipient)
-        if isinstance(notice, ChargeReadNoticeDelivered):
-            return
-        timeout = _notice_timeout(settings.notification_timeout_s, seconds_left)
-        if timeout == 0:
-            return
-        try:
-            first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
-            try:
-                accepted = send_read_failure_notice(
-                    replace(settings, notification_timeout_s=timeout), notice.at, first.reason, last_good,
-                    settings_path=settings_path, on_sent=mark_sent,
-                    still_due=lambda: self._read().charge_read_notice == notice)
-            except Exception:
-                accepted = False
-            if accepted:
-                with self._locked() as state:
-                    if state.charge_read_notice == notice:
-                        state.charge_read_notice = ChargeReadNoticeDelivered(notice.at, sent_to)
-                        self._save(state)
-            else:
+        with exclusive(self.directory / 'cost-read-notice.send.lock', wait=False) as access:
+            if access is LockResult.BUSY:
+                return
+            with self._locked() as state:
+                notice = state.charge_read_notice
+                if not isinstance(notice, ChargeReadNoticePending) or notice.consecutive_failures < 2:
+                    return
+                if not switch.allowed(COST_READ_FAILED_ALERT):
+                    _record_cost_read_alert(notice)
+                    return
+            recipient = send_read_failure_notice(settings_path, notice.at)
+            if not recipient:
                 print('aws_target: the Cost Explorer read failure notice remains pending', file=sys.stderr)
-        finally:
-            if sent_to != previous_recipient:
-                record_alert(sent_to)
+                return
+            with self._locked() as state:
+                current = state.charge_read_notice
+                if isinstance(current, ChargeReadNoticePending) and current.at == notice.at:
+                    state.charge_read_notice = ChargeReadNoticeDelivered(current.at, recipient, current.consecutive_failures)
+                    self._save(state)
+                    _record_cost_read_alert(state.charge_read_notice)
 
     def _count_read(self, state: LedgerEvidence, settings: SpendingSettings, now: int, *,
                     charge_request: bool = False, replaces_reservation: bool = False) -> bool:
@@ -7140,7 +7051,7 @@ class CostLedger:
         def pending_ids() -> list[str]:
             if not self.path.exists():
                 return []
-            return [event.event_id for event in self.read_snapshot().events
+            return [event.event_id for event in self.read_account_evidence().events
                     if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
 
         try:
@@ -7572,6 +7483,19 @@ def _journal_lines(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int
         pending = data[first:]
     if pending:
         yield offset, pending
+
+
+# The fields of a launch row that the cost report reads (aws_costs.runs_by_day).
+_REPORT_RUN_FIELDS = ('attempt', 'result', 'time', 'instance_type', 'availability_zone', 'region', 'mode', 'gate_job',
+                      'unit')
+
+
+def _report_row_time(row: Mapping[str, object]) -> float | None:
+    """The row time as the cost report reads it, or None when the row has no readable time."""
+    try:
+        return float(str(row['time']))
+    except (KeyError, ValueError):
+        return None
 
 
 def _journal_row(line: bytes) -> dict[str, object]:

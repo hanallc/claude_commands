@@ -61,19 +61,36 @@ class MacReturnTests(OffloadCommandFixture):
 
         installer = home / ".claude/scripts/berth/install/install.sh"
         installer.parent.mkdir(parents=True, exist_ok=True)
-        write_shell(installer, 'cat "$1/source" > "$HOME/installed-berth-source"\n')
+        write_shell(installer, '''set -eu
+test "$PWD" = "$1"
+test "${PWD##*/}" = cargo-liner
+test "$MAC_PLACEMENT" = fixture/attempt
+test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+cat source > "$HOME/installed-berth-source"
+''')
+        socket = home / "admission.sock"
+        temporary = self.root / "berth-tmp"
+        temporary.mkdir()
 
-        def capture(arguments: Sequence[str], **_options: object) -> offload.CommandOutput:
-            self.assertEqual(arguments[0], "ssh")
-            result = subprocess.run(["/bin/sh", "-c", arguments[-1]], env=self.environment, capture_output=True,
+        def capture(arguments: Sequence[str], *, stdin: int, environment: Mapping[str, str]) -> offload.CommandOutput:
+            self.assertEqual(Path(arguments[1]).name, "mac_queue_run.py")
+            self.assertIn("install", arguments)
+            self.assertIn(str(checkout), arguments)
+            self.assertEqual(environment["CLAUDE_SESSION_NAME"], "cargo-liner")
+            self.assertEqual(environment["ADMISSION_SOCKET"], str(socket))
+            command = arguments[arguments.index("--") + 1:]
+            result = subprocess.run(command, cwd=checkout, stdin=stdin,
+                                    env={**self.environment, "MAC_PLACEMENT": "fixture/attempt", "TMPDIR": str(temporary)},
+                                    capture_output=True,
                                     text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
 
-        with mock.patch.object(offload.ProcessController, "capture", side_effect=capture):
-            settings = eligibility.probe_settings(eligibility.read_target_settings(self.config_path))
-            self.assertEqual(offload.refresh_cargo_berth(offload.ProcessController(), settings), "")
+        with (mock.patch.object(offload.ProcessController, "capture", side_effect=capture),
+              mock.patch.dict(os.environ, {"HOME": str(home)})):
+            self.assertEqual(offload.refresh_cargo_berth(offload.ProcessController(), socket), "")
         self.assertEqual((home / "installed-berth-source").read_text(), "new main\n")
         self.assertEqual((checkout / "source").read_text(), "old main\n")
+        self.assertEqual(list(temporary.iterdir()), [])
 
     def set_fixture_boot(self, session_uuid: str) -> None:
         _ = (self.stub_directory / "boot-uuid").write_text(session_uuid + "\n")

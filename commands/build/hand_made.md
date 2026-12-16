@@ -4,10 +4,10 @@ description: Check a hand command with a model, then run it through the queue.
 
 Use this command for a long build or test command that you run by hand, and for a trial of a new feature. Do not start such a command directly.
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why '<why>' --machine <natedev|mac|mac-linux> [--machine ...] [--repo <checkout>] -- <command...>`.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why '<why>' [--repo <checkout>] -- <command...>`.
 
 - `--why` is required. It goes into the record.
-- `--machine` is required. Give it once for each machine that can take the run. This phase accepts `natedev`, `mac` and `mac-linux` (the Mac Linux guest); another name is refused.
+- No word names a machine. The run can go to `natedev`, `mac` or `mac-linux` (the Mac Linux guest). The queue picks the machine. A unit that needs one machine asks its producer, and the producer runs `allow-machine`.
 - `--repo` is the checkout that runs the command. It must be the top folder of a git work tree. The default is the current folder.
 
 The command does four steps:
@@ -34,14 +34,14 @@ The command does four steps:
      - Name a checkout file, a tracked folder, a folder in `/nix/store` or a new entry in a tracked folder, or leave out the option so the tool uses its default.
    - An empty entry, a relative entry or an entry in the checkout in `PATH`, `LD_LIBRARY_PATH`, `PKG_CONFIG_PATH` or `LIBCLANG_PATH`: tools then load files from the checkout that the check does not read. Remove the entry.
    - A `PATH` folder, a start file that the first word finds on `PATH`, a start file named with a slash that is not a checkout file, or a `PATH` match of a later word, whose real path is in a path that the run writes on natedev: the checkout, `CARGO_HOME/registry`, `CARGO_HOME/git` or the cargo build output folder. A run can put a compiled file there, and a later run starts it with no check. The refusal says: "the real path of <path> is in <bind>, which the run writes, so a run can change a program that a later run starts; use a program and a PATH folder outside the checkout, the build output folder, and the cargo registry and git folders".
-2. A yes sends one placement request with a place in the line of each named machine. The first free machine takes the whole run. A held natedev, a Mac that is off or full, or a busy guest takes no run, and the run waits in its line. The Builds page shows the run as `hand made`.
+2. A yes sends one placement request with a place in the line of each machine. The first free machine takes the whole run. A held natedev, a Mac that is off or full, or a busy guest takes no run, and the run waits in its line. The Builds page shows the run as `hand made`.
 3. At run start, the command reads each checked file again on natedev, finds the program files and the start file again with the same rule and checks the `__main__` and folder words again, also for a run that goes to the Mac or the guest. A changed start file, a changed, removed or new program file, or a folder word that the check now refuses, ends the attempt with no run. The start file refusal says: "the start file changed after the check: <old> -> <new or none>".
-4. Each attempt writes one `hand_made` row in the build log, also for a no or a refusal. The row names the machine that took the run and each machine that you named.
+4. Each attempt writes one `hand_made` row in the build log, also for a no or a refusal. The row names the machine that took the run and each machine that could take it.
 
 On each machine:
 
-- Before the model call, the command finds each named machine that cannot take the run. The parts below give the causes. That machine stays out of the model call and the placement. With no machine left, the attempt ends with no run.
-- When a machine fails before the program starts, the run goes back to the lines of the other named machines. The row names each failed machine in `failed_machines`. With no other named machine, the attempt ends with no run.
+- Before the model call, the command finds each machine that cannot take the run. The parts below give the causes. That machine stays out of the model call and the placement. With no machine left, the attempt ends with no run.
+- When a machine fails before the program starts, the run goes back to the lines of the other machines. The row names each failed machine in `failed_machines`. With no other machine, the attempt ends with no run.
 - A command word that the Mac or the guest refuses at the start ends the attempt with no run, and the refusal names the word. The run does not go to another machine.
 
 On natedev (Read limit):
@@ -101,7 +101,7 @@ On the Mac Linux guest:
 
 - The run comes to the guest through the `mac-linux` queue line, the line of a gate run on the guest. The guest takes one run at a time.
 - A guest that is off (`enabled.mac-linux=off` in `build_targets.conf`) cannot take the run.
-- A guest in retry backoff can take the run. Its line waits for the backoff end, and another named machine can take the run in that time.
+- A guest in retry backoff can take the run. Its line waits for the backoff end, and another machine can take the run in that time.
 - The guest also cannot take the run when:
   - the checkout is of a repository other than claude, or the run has no owner unit;
   - a command word is an absolute path: on the guest, it names a guest file. Give a path in the checkout or a program name;
@@ -130,7 +130,7 @@ On the Mac Linux guest:
 - The run holds the guest run lock. After the run, after a failed start and after a start unknown, natedev waits for the guest to prove that the run ended. A guest that took no run lock started nothing and needs no proof. If the guest gives no proof within `unreachable_wait_seconds`, the run does not go to another machine, and the queue keeps the guest place until the attempt process ends. After the program status, the attempt keeps the status and stderr names the guest. After a failed start, the refusal names the first cause and the missing proof. After a start unknown, the refusal names the cause, and stderr names the missing proof.
 - The row names `mac-linux` as the machine. It has no memory peak.
 
-The program gets no input: its standard input is `/dev/null`. On natedev, the program gets only these variables: `HOME`, `USER`, `LOGNAME`, `PATH`, `LANG`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `SHELL`, `NIX_PATH`, `LOCALE_ARCHIVE`, `SSL_CERT_FILE` and `NIX_SSL_CERT_FILE`. It also gets each of these variables that is set, and when natedev is a named machine, the model sees each one with its value: `PKG_CONFIG_PATH`, `LIBCLANG_PATH`, `LD_LIBRARY_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`, `CARGO_TARGET_DIR`, `CC`, `CXX`, `NIX_CFLAGS_COMPILE` and `NIX_LDFLAGS`. The run removes every other variable, because a variable can make the program load code that the check does not read. The queue place then adds its own reservation variable. The read limit sets `TMPDIR` to `/tmp`. `bwrap` sets `PWD`.
+The program gets no input: its standard input is `/dev/null`. On natedev, the program gets only these variables: `HOME`, `USER`, `LOGNAME`, `PATH`, `LANG`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `SHELL`, `NIX_PATH`, `LOCALE_ARCHIVE`, `SSL_CERT_FILE` and `NIX_SSL_CERT_FILE`. It also gets each of these variables that is set, and the model sees each one with its value: `PKG_CONFIG_PATH`, `LIBCLANG_PATH`, `LD_LIBRARY_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`, `CARGO_TARGET_DIR`, `CC`, `CXX`, `NIX_CFLAGS_COMPILE` and `NIX_LDFLAGS`. The run removes every other variable, because a variable can make the program load code that the check does not read. The queue place then adds its own reservation variable. The read limit sets `TMPDIR` to `/tmp`. `bwrap` sets `PWD`.
 
 Before the verdict, the command runs no program that the checkout names. Its git calls turn off the fsmonitor hook and each filter driver, do not read submodule work trees and fetch no missing object. It does not run `rustc`, so a `rust-toolchain.toml` in the checkout starts nothing.
 

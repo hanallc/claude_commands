@@ -2042,7 +2042,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         self.paths.directory.mkdir()
         self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout, mac_kind=mac_test.MacClaimKind.GUEST),
                          "free")
-        (self.paths.directory / "failed_probe").touch()
+        _ = (self.paths.directory / "failed_probe").write_text(str(time.time() + 300))
         self.assertEqual(mac_test.free_now(self.paths, settings, self.checkout, mac_kind=mac_test.MacClaimKind.GUEST),
                          "bad")
 

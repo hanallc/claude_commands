@@ -200,7 +200,8 @@ class AlertsPageTests(unittest.TestCase):
                          42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
                          44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
                          69: staff.Duty.AWS_NOTICES, 70: staff.Duty.AWS_NOTICES,
-                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES}
+                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES,
+                         77: staff.Duty.AWS_NOTICES}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
         configs = registry.Configs()
@@ -284,7 +285,7 @@ class AlertsPageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_filter_sort_fold_and_refresh_keep_what_the_user_chose(self) -> None:
-        active.record(21, SPEND)
+        active.record(21, replace(SPEND, happened="First <reading>\nSecond reading", notice="First notice\nSecond notice"))
         page = alerts_page.render(5_000.0).decode()
         probe = """<script>
 (async()=>{
@@ -316,6 +317,9 @@ class AlertsPageTests(unittest.TestCase):
   q('[data-open="21"]').click();
   const detail=q('[data-detail="21"]');
   check(!detail.hidden && detail.previousElementSibling.id==='alert-21','open the detail under its row');
+  check(detail.querySelector('dd.happened').innerText==='First <reading>\\nSecond reading' &&
+        detail.querySelector('dd.quote').innerText==='First notice\\nSecond notice',
+   'show each line in What happened and Notice');
   q('[data-filter="red"]').click();
   await refresh();
   check(q('[data-filter="red"]').getAttribute('aria-pressed')==='true' && shownRows().length===1,'keep the filter after a refresh');
