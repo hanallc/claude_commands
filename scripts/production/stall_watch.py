@@ -122,6 +122,9 @@ BASH_PROMPT_TITLE = "Bash command"
 # Claude Code's auto-mode banner on a prompt it denies by itself when a countdown ends, so no one has to answer:
 # "⚠ Claude Code will automatically deny this request in 0:41, to avoid blocking progress on an unattended session."
 AUTO_DENY_BANNER = re.compile(r"^⚠ Claude Code will automatically deny this request in \d+:\d{2}\b")
+AUTO_DENY_BANNER_TAIL = ", to avoid blocking progress on an unattended session."
+# Keep the raw quotes until the shell operator check is complete.
+BASH_COMMAND_PART = re.compile(r"""(?P<operator>[;&|<>()\n])|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^'"\\;&|<>()\n]+""")
 # A permission prompt fits in the pane's bottom 40 lines.
 PROMPT_LINES = 40
 # A request that reads "{unit} asks to go on with its work" when neither the transcript nor the screen names one.
@@ -1313,6 +1316,24 @@ def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
+def first_bash_command_words(command: str) -> list[str]:
+    """Read words up to the first unquoted shell operator."""
+    parts: list[str] = []
+    end = 0
+    for part in BASH_COMMAND_PART.finditer(command):
+        if part.start() != end:
+            return []
+        if part["operator"] is not None:
+            break
+        if part[0] != "\\\n":
+            parts.append(part[0])
+        end = part.end()
+    else:
+        if end != len(command):
+            return []
+    return shlex.split("".join(parts), comments=True)
+
+
 def top_priority_command(call: PendingTool | None) -> str | None:
     """Identify a Bash call to change top priority."""
     if call is None or call.name != "Bash":
@@ -1321,12 +1342,8 @@ def top_priority_command(call: PendingTool | None) -> str | None:
     glob = TOP_PRIORITY_ASK_RULE.removeprefix("Bash(").removesuffix(")")
     if not isinstance(command, str) or not fnmatchcase(command, glob):
         return None
-    separators = ";&|<>\n"
-    lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=separators)
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
     try:
-        words = list(lexer)
+        words = first_bash_command_words(command)
     except ValueError:
         return None
     if len(words) >= 3 and file_name(words[0]) == "env" and words[1] == "-C":
@@ -1336,37 +1353,48 @@ def top_priority_command(call: PendingTool | None) -> str | None:
     if len(words) < 2 or file_name(words[0]) != "the_list.py" or words[1] != "top-priority":
         return None
     for word in words[2:]:
-        if word == "--" or (word and all(char in separators for char in word)):
+        if word == "--":
             break
         if word == "--id" or word.startswith("--id="):
             return command
     return None
 
 
-def top_priority_screen(pane: str, call: PendingTool, command: str) -> str | None:
-    """Compare the Bash prompt with the command and its optional description."""
-    lines = [line.strip("│┃") for line in pane.splitlines()[-PROMPT_LINES:]]
-    labels = [line.strip() for line in lines]
-    shown_command = command.strip("\n")
-    description = call.input.get("description")
-    layouts = {shown_command}
-    if isinstance(description, str) and description.strip():
-        shown_description = description.strip("\n")
-        for gap in ("\n", "\n\n"):
-            layouts.update((shown_command + gap + shown_description, shown_description + gap + shown_command))
-    for index in reversed(range(len(labels))):
-        if question := PROMPT_QUESTION.fullmatch(labels[index]):
-            above = labels[:index]
-            if (question["ask"] != "proceed" or BASH_PROMPT_TITLE not in above
-                    or not any(PROMPT_OPTION.match(line) for line in labels[index + 1:])):
-                return None
-            body = lines[len(above) - above[::-1].index(BASH_PROMPT_TITLE):index]
-            while body and not body[-1].strip():
-                _ = body.pop()
-            if body and AUTO_DENY_BANNER.match(body[-1].strip()):
-                _ = body.pop()
-            return question.group(0) if dedent("\n".join(body)).strip("\n") in layouts else None
-    return None
+def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bool:
+    """Compare the Bash command field with the pending call."""
+    lines = herdr.plain_screen(pane).split("\n")[-PROMPT_LINES:]
+    labels = [line.strip(FRAME) for line in lines]
+    index = next((i for i in reversed(range(len(labels))) if PROMPT_QUESTION.fullmatch(labels[i])), -1)
+    above = labels[:index]
+    if (index < 0 or labels[index] != "Do you want to proceed?" or BASH_PROMPT_TITLE not in above
+            or not any(PROMPT_OPTION.match(line) for line in labels[index + 1:])):
+        return False
+    start = len(above) - above[::-1].index(BASH_PROMPT_TITLE)
+    end = index
+    for i in reversed(range(start, index)):
+        if banner := AUTO_DENY_BANNER.match(labels[i]):
+            tail = " ".join([labels[i][banner.end():], *labels[i + 1:index]]).strip()
+            if tail == AUTO_DENY_BANNER_TAIL:
+                end = i
+            break
+
+    # Claude displays the description in faint text and the command in normal text.
+    normal = herdr.screen_without_faint(pane).split("\n")[-PROMPT_LINES:]
+    body: list[str | None] = []
+    for full, visible in zip(lines[start:end], normal[start:end], strict=True):
+        full = re.sub(r"^\s*[│┃] ", "", full)
+        visible = re.sub(r"^\s*[│┃] ", "", visible)
+        if full.strip() and not visible.strip():
+            body.append(None)
+            continue
+        if full != visible:
+            return False
+        body.append(visible)
+    command_rows = [i for i, line in enumerate(body) if line and line.strip()]
+    if not command_rows or (has_description and None not in body):
+        return False
+    field = body[command_rows[0]:command_rows[-1] + 1]
+    return None not in field and dedent("\n".join(line or "" for line in field)) == command.strip("\n")
 
 
 def read_top_priority_attempt(path: Path) -> TopPriorityAttempt:
@@ -1404,29 +1432,25 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         save_top_priority_attempt(path, attempt)
     if attempt["refused"] or now - call.started < delay:
         return
-    screen = top_priority_screen(pane, call, command)
-    if screen is None or not pane_budget_left(agent, deadline):
+    question = "Do you want to proceed?"
+    if question not in pane or not pane_budget_left(agent, deadline):
         return
 
     def confirm() -> bool:
         if pending_tool(session) != call:
             return False
-        fresh = read_place(place, PROMPT_LINES, joined=True, deadline=deadline)
-        if top_priority_screen(fresh, call, command) != screen:
-            return False
-        save_top_priority_attempt(path, {**attempt, "refused": True})
-        attempt["refused"] = True
-        return True
+        fresh = read_place(place, PROMPT_LINES, joined=True, ansi=True, deadline=deadline)
+        description = call.input.get("description")
+        return top_priority_screen(fresh, command, has_description=isinstance(description, str) and bool(description.strip()))
 
     try:
         with operation_deadline.within(deadline):
-            herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=screen,
+            herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=question,
                                                  confirm=confirm)
     except (OSError, HerdrFailure, subprocess.TimeoutExpired) as error:
         print(f"stall-watch: {agent}: top priority prompt: {error}", file=sys.stderr)
-        if attempt["refused"]:
-            attempt["refused"] = False
-            save_top_priority_attempt(path, attempt)
+        return
+    save_top_priority_attempt(path, {**attempt, "refused": True})
 
 
 def top_priority_result(attempt: TopPriorityAttempt) -> bool | None:

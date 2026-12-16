@@ -805,7 +805,7 @@ _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def _prompt_screen(screen: str) -> str:
+def plain_screen(screen: str) -> str:
     return _ESCAPE.sub("", screen)
 
 
@@ -825,8 +825,8 @@ def _faint_after(parameters: str, faint: bool) -> bool:
     return faint
 
 
-def _typed_text(screen: str) -> str:
-    """The screen without escapes and without faint text, which is Claude's placeholder hint, never input."""
+def screen_without_faint(screen: str) -> str:
+    """Remove escape codes and faint text. Keep the line breaks."""
     kept: list[str] = []
     faint, position = False, 0
     for match in _SGR.finditer(screen):
@@ -845,8 +845,8 @@ def _composer_region(screen: str, *, codex: bool = False,
 
     An ANSI screen (`--format ansi`) lets faint placeholder text such as `Try "fix lint errors"` read as empty.
     """
-    lines = _prompt_screen(screen).splitlines()
-    typed = _typed_text(screen).splitlines()
+    lines = plain_screen(screen).splitlines()
+    typed = screen_without_faint(screen).splitlines()
     if codex:
         prompt = re.compile(r"^ {0,2}[›»](?:[ \xa0]|$)")
         for index in range(len(lines) - 1, -1, -1):
@@ -3770,7 +3770,7 @@ class Herdr:
             return PromptInputNotReady("destination session is still loading")
         codex = codex or observation.get("codex", False)
         raw = self._visible_screen(pane)
-        screen = _prompt_screen(raw)
+        screen = plain_screen(raw)
         composer = _composer_input(_pane_composer_region(self, pane, raw, codex=codex))
         if isinstance(composer, ComposerInput):
             if composer.text.strip():
@@ -4119,7 +4119,7 @@ class Herdr:
                     return failure(f"Claude answered Unknown command: {_slash_command(text)}")
                 with operation_deadline.within(deadline):
                     raw = self._visible_screen(pane)
-                screen = _prompt_screen(raw)
+                screen = plain_screen(raw)
                 composer = _composer_input(_pane_composer_region(self, pane, raw, codex=codex))
                 if isinstance(composer, ComposerInput) and not composer.text.strip():
                     draft_pending = False

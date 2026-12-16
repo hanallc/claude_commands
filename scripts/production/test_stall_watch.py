@@ -704,8 +704,11 @@ with socket.socket(socket.AF_UNIX) as sock:
             if (unit.session, unit.pane) in proved:
                 prefix = f"--session {unit.session} pane read {unit.pane}"
                 responses[f"{prefix} --source visible --format ansi"] = {"code": 0, "stdout": unit.screen}
-                responses[f"{prefix} --source recent-unwrapped --lines {stall_watch.PROMPT_LINES}"] = {
-                    "code": 0, "stdout": unit.screen}
+                recent = f"{prefix} --source recent-unwrapped --lines"
+                plain = herdr.plain_screen(unit.screen)
+                responses[f"{recent} 400"] = {"code": 0, "stdout": plain}
+                responses[f"{recent} {stall_watch.PROMPT_LINES}"] = {"code": 0, "stdout": plain}
+                responses[f"{recent} {stall_watch.PROMPT_LINES} --format ansi"] = {"code": 0, "stdout": unit.screen}
         _ = responses_path.write_text(json.dumps(responses))
         for unit, pid in hosted:
             fake_unit_host.place_process(self.environment, pid, unit.pane, session=unit.session,
@@ -3065,10 +3068,10 @@ raise SystemExit(stall_watch.main())
 
     def test_top_priority_refusal_rechecks_the_prompt_before_pressing_escape(self) -> None:
         _ = self.stage_priority_prompt()
-        def read(place: unit_lookup.Place, lines: int, *, joined: bool, deadline: float) -> str:
+        def read(place: unit_lookup.Place, lines: int, *, joined: bool, ansi: bool = False, deadline: float) -> str:
             if lines == stall_watch.PROMPT_LINES:
                 return BASH_PROMPT
-            return read_place(place, lines, joined=joined, deadline=deadline)
+            return read_place(place, lines, joined=joined, ansi=ansi, deadline=deadline)
 
         with mock.patch.object(stall_watch, "read_place", side_effect=read):
             result = self.tick(START + self.priority_delay())
@@ -3091,8 +3094,36 @@ raise SystemExit(stall_watch.main())
                 self.assertEqual(self.tick(at).returncode, 0)
                 self.assertEqual(self.priority_escapes(), [])
                 self.assertEqual(self.sent(), [])
-        self.panes["unit-one"].update(pane=f" Bash command\n\n   {description}\n   {TOP_PRIORITY_COMMAND}\n{question}")
+        self.panes["unit-one"].update(
+            pane=f" Bash command\n\n   \x1b[2m{description}\x1b[22m\n   {TOP_PRIORITY_COMMAND}\n{question}")
         self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_refusal_rejects_the_command_in_the_description(self) -> None:
+        transcript = self.stage_priority_prompt()
+        description = "git status"
+        _ = transcript.write_text(tool_call("Bash", {"command": TOP_PRIORITY_COMMAND, "description": description},
+                                           START, "toolu_priority"))
+        question = "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        at = START + self.priority_delay()
+        faint = f"\x1b[2m{TOP_PRIORITY_COMMAND}\x1b[22m"
+        for first, second in ((faint, description), (description, faint)):
+            with self.subTest(first=first):
+                self.panes["unit-one"].update(pane=f" Bash command\n\n   {first}\n   {second}\n{question}")
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(self.priority_messages(), [])
+        self.panes["unit-one"].update(
+            pane=f" Bash command\n\n   \x1b[2m{description}\x1b[22m\n   {TOP_PRIORITY_COMMAND}\n{question}")
+        self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+
+    def test_top_priority_refusal_ignores_both_lines_of_the_auto_deny_banner(self) -> None:
+        _ = self.stage_priority_prompt(auto=True)
+        pane = self.panes["unit-one"]
+        pane["pane"] = str(pane["pane"]).replace("an unattended session.\n", "an\n   unattended session.\n")
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
         self.assertEqual(len(self.priority_escapes()), 1)
         self.assertEqual(len(self.priority_messages()), 2)
 
@@ -3112,7 +3143,7 @@ raise SystemExit(stall_watch.main())
         def check_record(client: herdr.Herdr, pane: str, *keys: str) -> None:
             record, = (self.state / "top-priority").glob("*.json")
             saved = stall_watch.read_top_priority_attempt(record)
-            self.assertTrue(saved["refused"])
+            self.assertFalse(saved["refused"])
             self.assertEqual((saved["session"], saved["tool"], saved["command"]),
                              (session, "toolu_priority", TOP_PRIORITY_COMMAND))
             send_keys(client, pane, *keys)
@@ -3120,6 +3151,8 @@ raise SystemExit(stall_watch.main())
         _ = self.fail_file.write_text(json.dumps([f"session:{session}", "user"]))
         with mock.patch.object(herdr.Herdr, "_send_keys", autospec=True, side_effect=check_record):
             self.assertEqual(self.tick(at).returncode, 0)
+        record, = (self.state / "top-priority").glob("*.json")
+        self.assertTrue(stall_watch.read_top_priority_attempt(record)["refused"])
         original = self.priority_messages()
         self.assertEqual(len(original), 2)
         self.panes["unit-one"].update(pane=PANE, agent_status="idle")
@@ -3129,6 +3162,26 @@ raise SystemExit(stall_watch.main())
             read.assert_not_called()
         self.assertEqual(self.priority_messages(), original + original)
         self.assertEqual(len(self.priority_escapes()), 1)
+
+    def test_top_priority_attempt_needs_refusal_proof_after_a_crash(self) -> None:
+        transcript = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        with (mock.patch.object(herdr.Herdr, "_send_keys", side_effect=RuntimeError("watcher stopped")),
+              self.assertRaisesRegex(RuntimeError, "watcher stopped")):
+            _ = self.tick(at)
+        record, = (self.state / "top-priority").glob("*.json")
+        self.assertFalse(stall_watch.read_top_priority_attempt(record)["refused"])
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 1).returncode, 0)
+        self.assertEqual(self.priority_messages(), [])
+        result = {"type": "user", "toolDenialKind": "user-rejected", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_priority", "is_error": True}]}}
+        with transcript.open("a") as saved:
+            _ = saved.write(json.dumps(result) + "\n")
+        self.assertEqual(self.tick(at + 2).returncode, 0)
+        self.assertTrue(stall_watch.read_top_priority_attempt(record)["refused"])
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(len(self.priority_messages()), 2)
 
     def test_top_priority_escape_precedes_the_urgent_caller_delivery(self) -> None:
         from scripts.message import send

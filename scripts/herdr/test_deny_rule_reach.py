@@ -139,6 +139,21 @@ class DenyRuleReachTests(TestCase):
                 call = PendingTool("toolu_1", "Bash", {"command": shell}, 0)
                 self.assertIsNone(top_priority_command(call))
 
+    def test_top_priority_watcher_preserves_quoted_shell_operators(self) -> None:
+        from scripts.production.stall_watch import PendingTool, top_priority_command
+
+        prefix = "the_list.py top-priority"
+        for words in ("--user-words ';'", '--user-words "||"', r"--user-words \;", "--user-words='a; b'"):
+            command = f"{prefix} {words} --id L1"
+            with self.subTest(command=command):
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                self.assertEqual(top_priority_command(call), command)
+        for operator in (";", "&&", "|", "\n"):
+            command = f"{prefix} {operator} echo --id L1"
+            with self.subTest(command=command):
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                self.assertIsNone(top_priority_command(call))
+
     def test_only_herdr_client_runs_pane_text_and_key_commands(self) -> None:
         self.assertEqual(command_sites(PANE_COMMAND), {HERDR})
         client = python_source(HERDR)
