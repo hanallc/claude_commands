@@ -98,6 +98,11 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
+        "scripts/statusline/codex_footer.py", ("statusline.conf",),
+        "Read codex.render_timeout with the standard library: the Codex footer server loads no conf module.",
+        ExceptionLifetime.PERMANENT,
+    ),
+    ReaderException(
         "scripts/statusline/statusline.sh", ("statusline.conf", "user_zone.conf"),
         "Read the zone in POSIX sh and pass the full color file to jq for color lookups.",
         ExceptionLifetime.PERMANENT,

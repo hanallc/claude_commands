@@ -134,9 +134,41 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 ### Phase 6b — Quota under manual family selection  · status: done
 
-**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Live use of spec 1 waits for nate's go.
+**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Phase 6e (`6519a31b9a`, List 2399) removed the automatic Codex to Claude move for all roles, so spec 1 has no live part left.
 
 **Open note (spec 15, brain 2026-12-07 17:54):** the workers-stay notice never names a destination. A staff delivery receipt records the delivery ID and `accepted_at` but not the native account, so a receipt is no proof of acceptance on an account (a unit moved from codex2 to codex3 keeps its old receipt). brain kept "no destination without proof" and added no runtime record. A test covers the codex2 to codex3 case. To name a destination later, the receipt must record the Codex account.
+
+### Phase 6c — Config key for the Codex workers move, off path  · status: done
+
+**As built:** on branch `pugsley-qk` (`d754c44efd`), nate's order (List 2399, 07:31-07:42 PST Dec 8). Phase 6e removed its key and readers.
+
+### Phase 6d — Key off: quota refresh and the return to Codex  · status: stopped
+
+Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
+
+### Phase 6e — Remove the automatic move from Codex to Claude  · status: done
+
+**As built:** on branch `pugsley-qk` (`6519a31b9a`) on top of `d754c44efd`, nate's order (List 2399, 08:49 PST Dec 8). Codex workers never move to Claude by themselves. The fallback state, `switch_back`, the restore and `codex_workers.move_to_claude` are gone. An empty Codex pool keeps the family, starts no-worker mode and sends nate's push. `move_workers_now(target, initiator)` in `scripts/whoami/quota_alert.py` is the one entry for direct and scheduled worker moves to a Codex or a Claude account; it records the move as nate's, sets no hold and makes no return at the weekly reset. Moves between Codex accounts and test-role isolation stay. `/quota_refresh` ends no-worker mode at once.
+
+### Phase 6f — Repair of Phase 6e: failed moves and the refusal handler  · status: done
+
+**As built:** on branch `pugsley-qk` (`028a4057c9`), brain's repair round 1 on `6519a31b9a`. A failed Claude pane move is recorded, clears the pending move and never stops the quota pass. A new move of nate replaces an unfinished one. The refusal handler uses `readings.workers` and checks the role map under the lock. Queued Codex moves keep cause `auto`. A queued move from Claude may return to the selected Codex account. A test role runs queued Claude moves only with a private registry and a private queue. `append_routing` is gone; old journal rows stay readable. `move_workers_now(target, initiator)` is unchanged.
+
+### Phase 7a — Showrunner astra review route  · status: done
+
+**As built:** on branch `pugsley-ar` (`b277b48752`) from main `0605562efd`. `astra_review.run_review` sends an enrolled showrunner to the read-only consultation pane, so a showrunner with `run=NoRun` gets its review. Units and other callers keep their route.
+
+### Phase 6g — Follow-up to Phase 6f: every move error and the notices  · status: done
+
+**As built:** on branch `pugsley-qk` (`2df2be9bde`), brain's follow-up on `028a4057c9`. Any pane mover error is a failed move, and later queue entries run. The blocked notice says the worker family changed to Claude and names the workers that did not move. A failure found at a later pass start sends that notice once. The refusal handler acts only for the current role owner. A replayed pending move keeps cause `auto`.
+
+### Phase 7b — An interrupted pass frees its worker  · status: done
+
+**As built:** on branch `pugsley-ip` (`cbf269d2d2`) from main `3a76760255`, familyplan's go. An ended pass with status `interrupted` frees its idle pane the same way as a canceled pass; a pane that is not idle stays kept. This replaces the panedone2 rule that held the pane for a late stage DONE. `worker.py list` shows `worker DONE` while a pass waits for the worker's DONE line.
+
+### Phase 7c — A document job keeps its own launch profile  · status: done
+
+**As built:** on branch `pugsley-dj` (`e6dca56831`) from main `e6d6428293`, familyplan's order (List 2450). `member_launch.launch_member` returns `LaunchWithoutStaff` for a launch with no staff row whose environment carries `DOCUMENT_JOB`, so a document job keeps its own model and effort. A plain launch from a unit checkout still resolves to the unit. The key has one definition, `member_launch.DOCUMENT_JOB_ENV`; `astra_work.JOB_ENV` reads it.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
@@ -395,7 +427,14 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **Depends on:** Phase 5a, and nate's authorized live cutover.
 
-Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: matching receipts from both hosts, the owner's live guide receipt, and zero active callers of retired entries.
+Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: the natedev receipt, the owner's live guide receipt, and zero active callers of retired entries.
+
+**natedev alone (brain, 2026-12-16).** The cutover never waits for the Mac. This replaces each "both hosts" step in specs 10–15:
+1. natedev closes new legacy admissions, lets admitted jobs finish, retires its own old rows and turns on the new jobs. Its receipt alone activates the replacement.
+2. The change goes to main. The Mac gets it at its next update.
+3. At its next start, the Mac refuses new work for its old rows. It then drains and retires its own old rows and records its own receipt.
+4. Until then, the Mac's old rows stay as they are and take no new work from natedev.
+5. Specs 13 and 15 (module removal and the live guide update) run after the natedev receipt.
 
 Also before the cutover (brain, 5a review):
 1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.

@@ -554,13 +554,15 @@ def read_saved_costs(instant: int) -> AwsCosts:
     except SPEND_READ_ERRORS:
         readings, estimate_days = (), ledger.NO_ESTIMATE_DAYS
     try:
-        launches = book.launches()
-    except SPEND_READ_ERRORS:
-        launches = ()
-    try:
-        state = book.read_snapshot()
+        # The account facts only; the bookings come with the priced read below.
+        state = book.read_account_evidence()
     except SPEND_READ_ERRORS:
         state = ledger.LedgerEvidence()
+    try:
+        # Only the rows that the run days and the read error use, so the whole journal is never held.
+        launches = book.report_launch_rows(state.charge_refresh_at)
+    except SPEND_READ_ERRORS:
+        launches = ()
     result["read_at"] = state.charge_refresh_at or None
     if state.charge_refresh_at and settings is not None:
         result["next_read_at"] = state.charge_refresh_at + settings.cost_explorer_interval_seconds
@@ -576,12 +578,19 @@ def read_saved_costs(instant: int) -> AwsCosts:
         home = ""
 
     days: tuple[ledger.DailySpend, ...] = ()
+    priced = False
     if settings is not None and state.inventories:
         try:
             state = book.priced_snapshot(instant)
+            priced = True
             days = ledger.gate_spend_days(state, settings, readings, instant, estimate_days=estimate_days)
         except SPEND_READ_ERRORS:
             pass
+    if not priced:
+        try:
+            state = book.read_snapshot()
+        except SPEND_READ_ERRORS:
+            state = ledger.LedgerEvidence()
     result["days"] = day_rows(state, days, readings, launches, settings, names, home, instant,
                               estimate_days=estimate_days)
     result["records_start"] = result["days"][-1]["day"] if result["days"] else None

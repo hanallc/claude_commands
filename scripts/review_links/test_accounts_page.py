@@ -1391,7 +1391,9 @@ window.fetch=(path,options)=>{
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
         self.assertEqual(re.findall(r'<th class="left" scope="col">(.*?)</th>', card),
-                         ["account", "login ends", "action"])
+                         ["account", "machine", "login ends", "action"])
+        self.assertEqual(re.findall(r'</span></td><td class="left">([^<]+)</td><td class="left"><time ', card),
+                         ["natedev", "natedev", "natedev"])
         self.assertEqual(re.findall(r'/login in a [^<]+', card), [
             "/login in a claude2 session",
             "/login in a claude1 session",
@@ -1399,7 +1401,6 @@ window.fetch=(path,options)=>{
         ])
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
         self.assertIn('Next request: claude3, Fri 11-20', card)
-        self.assertNotIn("natedev", card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="30000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,

@@ -370,6 +370,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
      A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     Only the first Verify command receives the prepared assignment. Later commands and reruns request their own placement.
      When the first group needs another folder, Verify requests admission from that folder.
      Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
@@ -1250,9 +1251,14 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library, about 14 MB (List 2924).
-  For each read it runs `statusline.sh`, the path of the Claude footer, with the Codex payload.
-  `statusline.sh` reuses the saved session rows while their watched files and deadline hold; else `assignment.py` reads and saves them.
+  The provider holds only the standard library and `render_cache.py`, about 14 MB (List 2924).
+  `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
+  The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
+  When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
+  Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
+  `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
+  `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
+  A read with no saved rows can take over five seconds under load.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
@@ -1728,6 +1734,8 @@ If the prompt closes first, stall-watch checks the saved call's transcript resul
 A result that shows the command ran causes no refusal message.
 Claude Code can deny the prompt before the first watcher tick sees it.
 In that case, no refusal note goes to nate. The priority change still does not happen.
+If the watcher stops after the note push and before it saves the push, the next tick can send nate the same note again.
+If the watcher stops after Escape and before it saves the acknowledgement, it sends the notices only when the transcript shows the refusal.
 
 ### Delegate
 
