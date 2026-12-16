@@ -19,9 +19,12 @@ from zoneinfo import ZoneInfo
 
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_exchange, staff, the_list
-from scripts.review_links import change_page, console, list_page, org_chart, review_actions, staff_names, serve, studio_cache
+from scripts.review_links import (
+    change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
+)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OTHER, OWNER, ListPageFixture
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 
 
 def unit(identity: str, name: str, parent: staff.StaffId = OWNER.id) -> staff.StaffRow:
@@ -90,6 +93,63 @@ class OrgChartTests(ListPageFixture):
             # A unit with no active showrunner stands at the showrunner level.
             ("No producer", [("solo", 1, []), ("builds", 0, [])]),
         ])
+
+    def test_a_paused_showrunner_disables_its_children_in_both_producer_columns(self) -> None:
+        paused = staff.Paused(NOW.isoformat(), "nate", "fixture")
+        held_ids = {OWNER.id, ALPHA.id, BETA.id}
+        record = replace(MEMBERS, rows=tuple(replace(row, paused=paused) if row.id in held_ids else row
+                                            for row in MEMBERS.rows))
+        columns = org_chart.chart(record, {}, {ALPHA.id, BETA.id, GAMMA.id})
+        markup = org_chart.chart_html(columns, staff_names.StaffNames(record), "", self.root / "avatars")
+        self.assertEqual(markup.count(f'data-staff-id="{OWNER.id}" data-paused'), 2)
+        self.assertEqual(markup.count(f'aria-checked="false" aria-label="Run {OWNER.name}" data-pause-member'), 2)
+        for child in (ALPHA, BETA):
+            self.assertIn(f'data-staff-id="{child.id}" data-paused', markup)
+            self.assertIn(f'aria-checked="false" aria-label="Run {child.name}" disabled data-pause-member="{child.id}"',
+                          markup)
+        self.assertIn(f'aria-checked="true" aria-label="Run {GAMMA.name}" data-pause-member="{GAMMA.id}"', markup)
+        self.assertNotIn("<dialog", markup)
+
+    def test_a_paused_producer_disables_only_its_part_of_a_split_tree(self) -> None:
+        paused = staff.Paused(NOW.isoformat(), "nate", "fixture")
+        record = replace(MEMBERS, rows=tuple(replace(row, paused=paused) if row.id in (MORTY.id, ALPHA.id) else row
+                                            for row in MEMBERS.rows))
+        columns = org_chart.chart(record, {}, {ALPHA.id, BETA.id})
+        markup = org_chart.chart_html(columns, staff_names.StaffNames(record), "", self.root / "avatars")
+        self.assertIn(f'aria-checked="false" aria-label="Run {ALPHA.name}" disabled data-pause-member="{ALPHA.id}"',
+                      markup)
+        self.assertIn(f'aria-checked="true" aria-label="Run {BETA.name}" data-pause-member="{BETA.id}"', markup)
+        self.assertEqual(markup.count(f'aria-checked="true" aria-label="Run {OWNER.name}" data-pause-member'), 2)
+
+    def test_pause_post_requires_the_operator_and_returns_the_command_id(self) -> None:
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(serve, "builds_operator", return_value=False) as operator,
+              patch.object(pause_actions.PauseActions, "start", return_value="fixture-command") as start,
+              started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
+            address = ("127.0.0.1", server.server_port)
+            server.verified_tailscale_address = address[0]
+            serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            serving.start()
+            try:
+                def submit(origin: str, target: str = ALPHA.id) -> tuple[int, object]:
+                    with closing(HTTPConnection(*address, timeout=10)) as connection:
+                        connection.request("POST", pause_actions.PATH, json.dumps({"verb": "resume", "target": target}),
+                                           {"Content-Type": "application/json", "Origin": origin})
+                        reply = connection.getresponse()
+                        return reply.status, cast(object, json.loads(reply.read()))
+
+                origin = f"http://{address[0]}:{address[1]}"
+                self.assertEqual(submit(origin)[0], 403)
+                operator.return_value = True
+                self.assertEqual(submit("http://fixture.invalid")[0], 403)
+                self.assertEqual(submit(origin, "units")[0], 400)
+                start.assert_not_called()
+                self.assertEqual(submit(origin), (202, {"id": "fixture-command"}))
+                start.assert_called_once_with(pause_actions.Request("resume", ALPHA.id))
+            finally:
+                server.shutdown()
+                serving.join(10)
 
     def test_chart_shows_a_unit_only_when_it_owns_an_open_item(self) -> None:
         columns = org_chart.chart(MEMBERS, {}, {ALPHA.id})
@@ -174,6 +234,7 @@ class OrgChartTests(ListPageFixture):
         markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
         parts = re.findall(r'data-org-part="([A-Za-z]+)"', markup)
         self.assertEqual(parts, ["Working", "Queued", "New"])
+        assert_shared_switches(self, markup.encode())
         self.assertIn('<span class="org-count">3</span>', markup)
         rows = {found[1]: found[2] for found in re.finditer(r'data-org-row="(L\d+)"(.*?)</li>', markup, re.DOTALL)}
         self.assertIn('class="org-eta"', rows[working.id])
