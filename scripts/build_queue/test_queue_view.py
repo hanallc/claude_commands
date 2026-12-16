@@ -1,6 +1,7 @@
 """The fixed queue stays one row per step and explains waits once."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_records
 
@@ -889,7 +890,7 @@ class QueueViewTests(QueueViewFixtureTests):
                 model = self.service_model(fixture)
                 running, = [step for step in model.reading.view.running if step.pid == request.owner.pid]
                 self.assertEqual((running.project, running.step), (repository, "nextest"))
-                saved = service.read_state(fixture.state_dir).reservations[request.episode]
+                saved = admission_state.read_state(fixture.state_dir).reservations[request.episode]
                 self.assertEqual((saved.repo, saved.step), (repository, "nextest"))
                 self.assertEqual((saved.queue_waiter.get("repository_name"), saved.queue_waiter.get("step")),
                                  (repository, "nextest"))

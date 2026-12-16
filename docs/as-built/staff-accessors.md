@@ -291,8 +291,9 @@ The shared pane launch builder uses `set_home`.
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
 | `docs/as-built/unit-rename.md` | write | staff.py add-former-name (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
+| `scripts/accounts/account_colors.py` | read | `StaffRow` supplies the role for the color. |
 | `scripts/accounts/account_faults.py` | read | `duty_alert.recipient` with `Duty.ACCOUNT_FAULTS` |
-| `scripts/accounts/accounts.py` | read | local_snapshot |
+| `scripts/accounts/accounts.py` | read | `local_snapshot`, `initial_snapshot`, and `authority_snapshot` supply staff rows for account operations. |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
 | `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |
 | `scripts/accounts/pane_moves.py` | read | local_snapshot, WorkerName.parse |
@@ -327,16 +328,19 @@ The shared pane launch builder uses `set_home`.
 | `scripts/buildlog/machine_watch.py` | read | Duty selects the machine outage and idle block notices. |
 | `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
-| `scripts/copies/copies.py` | read | local_snapshot, caller_identity; current owner names by row id |
+| `scripts/copies/copies.py` | read | `local_snapshot`, `caller_identity`, and `by_id` resolve copy owners. `snapshot` checks cleanup permission. `mirror_authority_snapshot` verifies the retirement receipt. |
+| `scripts/copies/remote_copy_records.py` | read | `RetiredCopyCleanupRequest` records the staff row, retirement token, and machine for mirror removal. |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
+| `scripts/build_queue/admission_alerts.py` | read | `Duty.BUILD_QUEUE_ALERTS` selects the recipient for a source refusal. |
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
-| `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree; Duty names the build reading alert duty |
+| `scripts/build_queue/admission_service.py` | read | `local_snapshot`, `by_member_reference`, `resolve_member_reference`, `unit_by_worktree`, and `by_worktree` resolve queue owners. `Duty` selects recipients for queue reading and placement alerts. |
+| `scripts/build_queue/admission_state.py` | read | `StaffId` identifies the gate slot owner in a saved grant. |
 | `scripts/build_queue/admission_test_support.py` | read | Duty, StaffId, StaffSnapshot and StaffRow; the fixture holders of the build reading alert and queue alert duties, and the fixture staff row that a machine permission test names (List 2602) |
 | `scripts/build_queue/head_stall.py` | read | Duty selects the queue stall and space notices. |
 | `scripts/build_queue/named_machines.py` | read | local_snapshot, by_current_session, native_id, StaffRow; the staff kind of the Claude session on a queue caller's process chain (List 845) |
 | `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
-| `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
+| `scripts/build_queue/memory_feed.py` | read | `snapshot` and `supplied_snapshot` supply staff rows. `active` and `serving_merge_unit` identify the merge owner. |
 | `scripts/build_queue/scheduled_runs.py` | read | local_snapshot, StaffId, by_id, qualified_name. Show the assigned unit for a failed nightly run. |
 | `scripts/build_queue/snapshot_codec.py` | read | StaffSnapshot, StaffId, by_id; resolves a stored caller staff id to its current name from the snapshot a reader supplies |
 | `scripts/direct/assign.py` | read and write | runtime_id, reviewer_startup, snapshot and reserve_document_job_host |
@@ -453,7 +457,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/investigation.py` | read | snapshot, by_current_session and by_id find the caller and the owner of an investigation |
 | `scripts/production/investigation_items.py` | read | snapshot routes each moved investigation to the owner of its List item |
 | `scripts/production/land_queue.py` | read | StaffId identifies the keeper in a List item reference. |
+| `scripts/production/list_destination.py` | read | `StaffId` identifies the keeper in a List destination. |
 | `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
+| `scripts/production/list_records.py` | read | `StaffId` identifies List keepers, owners, producers, and recipients. `PriorityRequestKey` and `PriorityRequestOutcome` describe the saved priority request. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
@@ -468,7 +474,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/fast_track.py` | read | copies.source_owner |
-| `scripts/production/waiting.py` | read | Production.owner.id |
+| `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
 | `scripts/production/land_runs.py` | read | local_snapshot, by_current_session, parent_of |
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
@@ -508,7 +514,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/store_owner.py` | read | snapshot |
 | `scripts/production/stranded_checkpoints.py` | read | active, StaffRow, StaffSnapshot; finds the active showrunner of a checkpoint's unit |
 | `scripts/production/style_units.py` | read | snapshot |
-| `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
+| `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners, Go teams, and Go targets. `set_producer_top_item`, `clear_producer_top_item`, and `settle_priority_request` save priority changes. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |
 | `scripts/production/transfer_unit.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/unit_command.py` | read | snapshot |
@@ -523,12 +529,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/unrouted_alert.py` | read | StaffSnapshot supplies the current duty holder after the route check. |
 | `scripts/production/update_registration.py` | write | Reads the staff row. `publish_owner` records ownership during Codex test-role registration. |
 | `scripts/production/update_registration_test_support.py` | write | by_id, initial_snapshot, set_doc |
-| `scripts/production/waiting.py` | read | snapshot |
 | `scripts/production/waits_on.py` | read | active, StaffRow, OpenRun |
 | `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire, delivery_recorded |
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker with the design claim, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
-| `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |
+| `scripts/review_links/accounts_page.py` | read | `local_snapshot`, `initial_snapshot`, `active`, `by_id`, `native_id`, and `row_activity` supply move and role evidence. `duty_holder` and `snapshot` resolve the Accounts fault duty holder. |
 | `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `move_duty` saves the selected holder. |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |

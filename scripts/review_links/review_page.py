@@ -24,6 +24,8 @@ from typing import Literal, NamedTuple, NewType, NotRequired, TypedDict, cast, o
 from urllib.parse import parse_qs, parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
+from scripts.production.list_destination import ListDestination
+from scripts.production import list_records
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
@@ -121,11 +123,11 @@ def review_key(key: ListReviewKey) -> str:
     return key if isinstance(key, str) else key.key
 
 
-def report_review_source(item: ReviewItem) -> ListReportReview | the_list.NoReportScope:
+def report_review_source(item: ReviewItem) -> ListReportReview | list_records.NoReportScope:
     source = item.source
     if isinstance(source, review_items.InvestigationSource) and source.record.submission_scope:
         return ListReportReview(item.key, source.record.submission_scope)
-    return the_list.NoReportScope.NATIVE_RECORD
+    return list_records.NoReportScope.NATIVE_RECORD
 
 
 @dataclass(frozen=True)
@@ -135,18 +137,18 @@ class ListReviewKeys:
     closed: frozenset[ListReviewKey]
 
     @classmethod
-    def for_items(cls, items: Iterable[the_list.ListItem], *, original_question: str | None = None) -> ListReviewKeys:
+    def for_items(cls, items: Iterable[list_records.ListItem], *, original_question: str | None = None) -> ListReviewKeys:
         return cls.for_list_links((item, original_question) for item in items)
 
     @classmethod
-    def for_list_links(cls, rows: Iterable[tuple[the_list.ListItem, str | None]]) -> ListReviewKeys:
+    def for_list_links(cls, rows: Iterable[tuple[list_records.ListItem, str | None]]) -> ListReviewKeys:
         open_keys: set[ListReviewKey] = set()
         closed_keys: set[ListReviewKey] = set()
         for item, original_question in rows:
-            keys = closed_keys if item.state is the_list.ItemState.CLOSED else open_keys
+            keys = closed_keys if item.state is list_records.ItemState.CLOSED else open_keys
             report = item.report
             for key in review_detail_keys(item, original_question=original_question):
-                if (isinstance(report, the_list.ListReport) and report.evidence_key == key
+                if (isinstance(report, list_records.ListReport) and report.evidence_key == key
                         and report.submission_scope and key.startswith('investigation/')):
                     keys.add(ListReportReview(key, report.submission_scope))
                 else:
@@ -666,13 +668,13 @@ class ReviewSnapshot:
         if not keeper or not identity:
             raise LookupError(message)
         try:
-            item = the_list.load(staff.StaffId(keeper), identity)
-        except (FileNotFoundError, the_list.ListError) as error:
+            item = list_records.load(staff.StaffId(keeper), identity)
+        except (FileNotFoundError, list_records.ListError) as error:
             raise LookupError(message) from error
         request = ListReviewKeys.for_items((item,))
         opened = frozenset(k for k in request.open if review_key(k) == key)
         closed = frozenset(k for k in request.closed if review_key(k) == key)
-        if (key.startswith('question/') and item.state is not the_list.ItemState.CLOSED
+        if (key.startswith('question/') and item.state is not list_records.ItemState.CLOSED
                 and any(exchange.source_key == key and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
                         and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
                         for exchange in item.filed_exchanges)):
@@ -801,7 +803,7 @@ class ReviewSnapshot:
             assets, _ = retain_record_assets(item, change_page.DeliveryStatus(root), ReviewSourceStamps())
         if shows_on_review(item):
             raise LookupError('The report is unavailable.')
-        if isinstance(destination := studio_report_destination(item), investigation.ListDestination):
+        if isinstance(destination := studio_report_destination(item), ListDestination):
             raise OpenStudioReport(filed_item_target(destination, self.item_targets).studio_url())
         body = self.render_body(item, assets, view=ReviewBodyView.CARD)
         entry = card_entry(item, self.members, self.names, self.zone)
@@ -916,7 +918,7 @@ class ReviewSnapshot:
         return body
 
 
-def list_destination(item: ReviewItem) -> investigation.ListDestination | investigation.NoListDestination:
+def list_destination(item: ReviewItem) -> ListDestination | investigation.NoListDestination:
     return item.moved_report
 
 
@@ -952,7 +954,7 @@ def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> Review
     return replace(snapshot, records=records, entries=entries, members=members, names=names, assets=assets)
 
 
-def report_url(destination: investigation.ListDestination) -> str:
+def report_url(destination: ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
 
 
@@ -961,12 +963,12 @@ def studio_report_url(item: ReviewItem, *, view: StudioReportView = StudioReport
     if view is StudioReportView.LINKED_CARD:
         return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key, 'view': view.value})
     destination = studio_report_destination(item)
-    if isinstance(destination, investigation.ListDestination):
+    if isinstance(destination, ListDestination):
         return filed_item_target(destination, targets).studio_url()
     return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key})
 
 
-def studio_report_destination(item: ReviewItem) -> investigation.ListDestination | investigation.NoListDestination:
+def studio_report_destination(item: ReviewItem) -> ListDestination | investigation.NoListDestination:
     destination = list_destination(item)
     if isinstance(destination, investigation.NoListDestination):
         handoff = item.exchange_handoff
@@ -975,7 +977,7 @@ def studio_report_destination(item: ReviewItem) -> investigation.ListDestination
     return destination
 
 
-def filed_item_target(destination: investigation.ListDestination,
+def filed_item_target(destination: ListDestination,
                       targets: Mapping[int, item_links.ItemLinkTarget]) -> item_links.ItemLinkTarget:
     """Keep the filed keeper even when another List has the same number."""
     keeper, number = destination.keeper, destination.number
@@ -984,7 +986,7 @@ def filed_item_target(destination: investigation.ListDestination,
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
-def list_report_evidence(report: the_list.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
+def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
     """Render the answer and attachments from the selected Investigation."""
     if not report.evidence_key.startswith('investigation/'):
         return ''
@@ -1255,7 +1257,7 @@ def track_list_folders(sources: ReviewSourceStamps) -> None:
     for name, _ in sorted(sources.entries.get(root, ())):
         owner = root / name
         if owner.is_dir() and not owner.is_symlink():
-            folder = the_list.folder(staff.StaffId(name))
+            folder = list_records.folder(staff.StaffId(name))
             if name != 'counts' or folder.exists():
                 sources.append(folder)
 
@@ -1276,7 +1278,7 @@ class ListReviewPublicationInputs:
         rows = the_list.display_list_review_rows(sources=sources, aliases=aliases,
                                                  on_read_error=lambda path, error: sources.skipped(path, '', error))
         request = ListReviewKeys.for_list_links((row.item, row.original_question) for row in rows
-                                                if row.item.state is not the_list.ItemState.CLOSED)
+                                                if row.item.state is not list_records.ItemState.CLOSED)
         return cls(request, sources, rows, aliases)
 
     @property
@@ -1324,7 +1326,7 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     for item in reports:
         if (item.state == ReviewState.DONE
                 and isinstance(source := item.source, review_items.InvestigationSource)
-                and (isinstance(source.record.list_destination, investigation.ListDestination)
+                and (isinstance(source.record.list_destination, ListDestination)
                      or isinstance(source.record.list_move, investigation.PendingListMove))):
             cards.append(item)
     open_keys = {item.key for item in cards if numbered_review(item) and item.state is not ReviewState.DONE}
@@ -1334,27 +1336,27 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     return SnapshotReviewRecords(cards, tuple(numbered), list_publication)
 
 
-def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
+def linked_review_keys(item: list_records.ListItem) -> tuple[str, ...]:
     """Name the linked Review records that the List item displays."""
-    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+    if item.question_kind is not list_records.NoQuestionItem.ORDINARY:
         return ()
     origin = item.native_question
-    if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
+    if isinstance(origin, list_records.NativeQuestionItem) and origin.kind is list_records.QuestionItemKind.TO_NATE:
         return tuple(key for key in item.reviews if key != origin.source_key)
     return item.reviews
 
 
-def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
+def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
                        original_question: str | None = None) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
     native = item.native_question
-    if isinstance(native, the_list.NativeQuestionItem):
-        question_key = (native.source_key if native.kind is the_list.QuestionItemKind.TO_NATE
+    if isinstance(native, list_records.NativeQuestionItem):
+        question_key = (native.source_key if native.kind is list_records.QuestionItemKind.TO_NATE
                         else the_list.original_question_link(item) if original_question is None else original_question)
         if question_key and question_key not in change_keys and question_key not in keys:
             keys = (*keys, question_key)
     report = item.report
-    if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
+    if isinstance(report, list_records.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
         return (*keys, report.evidence_key)
     return keys
 
@@ -1733,17 +1735,17 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
         source = item.source
         explicit = (source.record.list_destination if isinstance(source, review_items.InvestigationSource)
                     else investigation.NoListDestination.ABSENT)
-        direct_row_moved = (isinstance(explicit, investigation.ListDestination)
-                            and the_list.folder(explicit.keeper) / f'L{explicit.number}.md' in moved)
+        direct_row_moved = (isinstance(explicit, ListDestination)
+                            and list_records.folder(explicit.keeper) / f'L{explicit.number}.md' in moved)
         if (rows.get(key) == previous.rows.get(key) and not direct_row_moved
-                and not (replaced_list_folder and (key in rows or isinstance(explicit, investigation.ListDestination)))):
+                and not (replaced_list_folder and (key in rows or isinstance(explicit, ListDestination)))):
             continue
         fresh = answer_sources.apply_review_handoff(item, previous.keys.exchanges.get(key, ''),
             rows.get(key, answer_sources.ReviewHandoffRows()), snapshot.zone, snapshot.members, sources, strict=True)
         if fresh is not item:
             updated[key] = fresh
     records = {**snapshot.records, **updated} if updated else snapshot.records
-    list_records = publish_list_records(
+    published = publish_list_records(
         review_root, records, snapshot.members, snapshot.zone, sources, numbered, publication, handoff_index)
     if sources.notices:
         raise ValueError('A List handoff source could not be read.')
@@ -1754,8 +1756,8 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
         _ = folders.pop(path, None)
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
                     list_handoffs=replace(previous, rows=rows, investigation_history=history), numbered_reviews=numbered,
-                    list_detail_records=list_records.details, list_detail_sources=list_records.sources,
-                    item_targets=list_records.item_targets, saved_list_records={})
+                    list_detail_records=published.details, list_detail_sources=published.sources,
+                    item_targets=published.item_targets, saved_list_records={})
     if not updated:
         return (fresh if fresh.item_targets == snapshot.item_targets
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
@@ -2215,7 +2217,7 @@ class ReviewSnapshotCache:
                 item.state == ReviewState.DONE and (item.type == ReviewType.FOR_YOU or (
                     not review_items.on_list(item) and review_items.pending_list_move(item) is investigation.NoListMove.ABSENT
                     and not (isinstance(item.source, review_items.InvestigationSource)
-                             and isinstance(item.source.record.list_destination, investigation.ListDestination))
+                             and isinstance(item.source.record.list_destination, ListDestination))
                     and not (item.type in review_items.QUESTION_TYPES
                              and any(review_items.list_move_event(event) for event in item.log))))):
             _ = records.pop(key, None)
@@ -3217,7 +3219,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                     +html.escape(path,quote=True)+'" alt="'+alt+'"></a>')
     elif isinstance(source, review_items.InvestigationSource):
         body = section(change_page.filing_words_heading('You asked', filing, names), source.record.question)
-        if isinstance(destination, investigation.ListDestination):
+        if isinstance(destination, ListDestination):
             body = f'<p><a href="{report_url(destination)}">Open List item {destination.number}</a></p>' + body
         if source.record.answer and not (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                                          and item.exchange_handoff.filed_investigation_answer):

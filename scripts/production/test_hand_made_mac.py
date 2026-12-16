@@ -20,6 +20,7 @@ from typing import TextIO, cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.copies import remote_copy_records
 from scripts.build_queue.placement import PlacementAssignment
 from scripts.build_targets.target_config import SshTarget
 from scripts.copies import copies
@@ -537,7 +538,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         resolved = claim_state.ResolvedMacMirror("key", "repo", "repo.json", "repo", str(repo))
         saved = resolved.claim_repository(history_key=claim_state.KnownMacHistoryKey("https://fixture.invalid/repo"))
         identity = claim_state.ClaimIdentity("claim", assignment.episode, assignment.attempt)
-        folder = copies.RemoteFixedFolder("fixture-owner", copies.SelectedRepository("repo"),
+        folder = remote_copy_records.RemoteFixedFolder("fixture-owner", copies.SelectedRepository("repo"),
                                           "mac-host", str(checkout), "fixture-session")
 
         def claim(controller: offload.ProcessController, *_args: object, **_kwargs: object) -> offload.FreshMacClaim:
@@ -545,7 +546,7 @@ class CopiedCheckoutTests(unittest.TestCase):
             return offload.FreshMacClaim()
 
         @contextmanager
-        def hold(_controller: offload.ProcessController, *_args: object) -> Generator[copies.RemoteFixedFolder]:
+        def hold(_controller: offload.ProcessController, *_args: object) -> Generator[remote_copy_records.RemoteFixedFolder]:
             token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(checkout))
             try:
                 yield folder

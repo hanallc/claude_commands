@@ -16,6 +16,8 @@ except FileNotFoundError:
 
 import sys
 
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.production import investigation, staff, the_list
 from scripts.review_links import review_items, review_link, review_submissions
 
@@ -39,20 +41,20 @@ def plan(members: staff.StaffSnapshot) -> list[review_items.InvestigationSource]
     return moving
 
 
-def file_item(source: review_items.InvestigationSource, members: staff.StaffSnapshot) -> investigation.ListDestination:
+def file_item(source: review_items.InvestigationSource, members: staff.StaffSnapshot) -> list_destination.ListDestination:
     """File one investigation as a List item; a read investigation becomes a closed item."""
-    def file_moved(current: investigation.Investigation) -> investigation.ListDestination:
+    def file_moved(current: investigation.Investigation) -> list_destination.ListDestination:
         return the_list.file_investigation_report(
-            current, the_list.ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
+            current, list_records.ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
             reservation=the_list.NextNumber.AVAILABLE, source=SOURCE)
 
     record = investigation.file_on_list(source.path, file_moved, mode=MODE, resume_move=True)
     destination = record.list_destination
-    if not isinstance(destination, investigation.ListDestination):
-        raise the_list.ListError(f"{record.id} has no List item after the move. Run the move again.")
+    if not isinstance(destination, list_destination.ListDestination):
+        raise list_records.ListError(f"{record.id} has no List item after the move. Run the move again.")
     identity = f"L{destination.number}"
-    saved = the_list.load(destination.keeper, identity)
-    if record.state is investigation.InvestigationState.READ and saved.state is not the_list.ItemState.CLOSED:
+    saved = list_records.load(destination.keeper, identity)
+    if record.state is investigation.InvestigationState.READ and saved.state is not list_records.ItemState.CLOSED:
         _ = the_list.close(destination.keeper, identity, CLOSING_WORDS, source=SOURCE)
     return destination
 
@@ -63,7 +65,7 @@ def apply(moving: list[review_items.InvestigationSource], members: staff.StaffSn
     for source in moving:
         try:
             destination = file_item(source, members)
-        except (OSError, ValueError, the_list.ListError, investigation.InvestigationError, staff.StaffRefused) as error:
+        except (OSError, ValueError, list_records.ListError, list_destination.InvestigationError, staff.StaffRefused) as error:
             failed += 1
             print(f"{source.record.owner}/{source.record.id}: not moved to the List: {error}", file=sys.stderr)
         else:

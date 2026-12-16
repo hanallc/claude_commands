@@ -27,6 +27,7 @@ from typing import TextIO, cast, final, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.production import list_destination
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
@@ -2815,7 +2816,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 raise PermissionError('Test read failure')
             return cast('Callable[..., TextIO]', original)(path_to_read, *args, **kwargs)
 
-        with (patch.object(Path, 'open', read), self.assertRaisesRegex((OSError, investigation.InvestigationError), 'I1.md')):
+        with (patch.object(Path, 'open', read), self.assertRaisesRegex((OSError, list_destination.InvestigationError), 'I1.md')):
             _ = investigation.write_record(OWNER, 'Second report', 'Words', waiting_why='Owner answers this')
         self.assertEqual(list(store.glob('*.md')), [path])
         newer = investigation.write_record(OWNER, 'Second report', 'Words', waiting_why='Owner answers this')
