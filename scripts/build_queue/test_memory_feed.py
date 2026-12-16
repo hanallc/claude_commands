@@ -2526,11 +2526,11 @@ document.getElementById("result").textContent =
         with book.transaction() as evidence:
             evidence.gate_reservations.append(reservation)
         stamp = conf.file_stamp(book.path)
-        saved = book.read_snapshot()
+        saved = book.read_open_gate_evidence()
         expected = tuple(saved.gate_reservations)
         self.assertEqual(len(expected), 1)
         admission = self.root / "admission"
-        with mock.patch.object(ledger.CostLedger, "read_snapshot",
+        with mock.patch.object(ledger.CostLedger, "read_open_gate_evidence",
                                side_effect=(ledger.LedgerUnavailable("temporary read error"), saved)) as read:
             first = memory_feed.RunningAwsPrices(admission, now, now)
             self.assertEqual(first.bookings, ())
@@ -2939,8 +2939,9 @@ document.getElementById("result").textContent =
         price = {"usd_per_hour": "0.40", "zone": zone}
         priced = {"launched_at": now - 1800, "spot_price": price}
         launch_path = box / "launch.json"
-        read_snapshot = ledger.CostLedger.read_snapshot
-        with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
+        read_open = ledger.CostLedger.read_open_gate_evidence
+        with mock.patch.object(ledger.CostLedger, "read_open_gate_evidence", autospec=True,
+                               side_effect=read_open) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
                 ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
                  1800, "$0.200", 0, 0),
