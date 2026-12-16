@@ -163,6 +163,11 @@ class DelegateTests(TestCase):
         self.prompt("Tell builds: hold for me.")
         self.assert_refused("newest typed prompt")
 
+    def test_refuses_older_ledger_entry_when_newer_typed_turn_has_no_record(self) -> None:
+        self.prompt("Tell builds: hold for me.", typed=False)
+        self.assert_refused("newest typed prompt")
+        self.assertEqual(self.commands, [])
+
     def test_refuses_words_from_a_peer_or_script_prompt(self) -> None:
         self.prompt("Check status.")
         self.prompt(f'<cross-session-message from="tester">{WORDS}</cross-session-message>', typed=False)

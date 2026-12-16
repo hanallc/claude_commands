@@ -92,7 +92,7 @@ def newest_typed_record(session: str) -> prompt_ledger.Line | None:
 
 
 def require_words(session: str, words: str, projects: Path) -> None:
-    """Check the last prompt that the hook recorded as typed in this session."""
+    """Require the newest typed transcript turn to match the ledger."""
     if not words.strip() or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", words):
         raise Refused("the words must be one nonempty line without control characters")
     record = newest_typed_record(session)
@@ -104,13 +104,14 @@ def require_words(session: str, words: str, projects: Path) -> None:
             for raw in herdr.complete_transcript_lines_from_end(stream):
                 operation_deadline.check()
                 for prompt in nate_turns.typed_turn(transcript_fields(raw)):
+                    source = conversation_pause.prompt_source(prompt.full_text, frozenset, tuple, lambda _: False)
+                    if source is not conversation_pause.PromptSource.TYPED:
+                        continue
                     if (abs(prompt.time - recorded) <= window
                             and prompt_ledger.digest(prompt.full_text) == record["prompt_sha256"]
-                            and conversation_pause.prompt_source(
-                                prompt.full_text, frozenset, tuple, lambda _: False,
-                            ) is conversation_pause.PromptSource.TYPED
                             and words in prompt.text):
                         return
+                    raise Refused(UNPROVED_WORDS)
     raise Refused(UNPROVED_WORDS)
 
 

@@ -3054,7 +3054,7 @@ raise SystemExit(stall_watch.main())
             _ = self.unit(name)
             _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
         command = "~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py --to builds --words 'go check Mac'"
-        _ = self.stage_priority_prompt("delegate-producer", command=command, tool="toolu_delegate")
+        path = self.stage_priority_prompt("delegate-producer", command=command, tool="toolu_delegate")
         _ = self.stage_priority_prompt("other-producer", command=f'echo "{command}"')
         due = START + self.priority_delay()
         self.assertEqual(self.tick(due - 1).returncode, 0)
@@ -3063,12 +3063,24 @@ raise SystemExit(stall_watch.main())
         result = self.tick(due)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
+        self.assertEqual(self.sent(), [])
+        refusal = {"type": "user", "toolDenialKind": "user-rejected", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_unrelated", "is_error": True}]}}
+        with path.open("a") as transcript:
+            _ = transcript.write(json.dumps(refusal) + "\n")
+        self.panes["delegate-producer"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(due + 1).returncode, 0)
+        self.assertEqual(self.sent(), [])
+        refusal["message"] = {"content": [{"type": "tool_result", "tool_use_id": "toolu_delegate", "is_error": True}]}
+        with path.open("a") as transcript:
+            _ = transcript.write(json.dumps(refusal) + "\n")
+        self.assertEqual(self.tick(due + 2).returncode, 0)
         caller, push = self.sent()
         self.assertEqual((caller["to"], push["to"]), (f"session:{unit_session('delegate-producer')}", "user"))
         self.assertEqual(caller["key"], push["key"])
         self.assertIn(f"stall-watch refused your delegate call to builds ({command}).", caller["text"])
         self.assertEqual((push["text-id"], push["need"]), ("stall_watch.delegate_refused", "note"))
-        self.assertEqual(self.tick(due + 1).returncode, 0)
+        self.assertEqual(self.tick(due + 3).returncode, 0)
         self.assertEqual(self.sent(), [caller, push])
         self.assertEqual(len(self.priority_escapes()), 1)
 
@@ -3089,6 +3101,34 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
         self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(self.sent(), [])
+
+    def test_producer_delegate_that_ran_after_escape_sends_no_notice(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "delegate-producer"
+        _ = self.unit(name)
+        _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        command = "scripts/lib/py scripts/production/delegate.py --to builds --words 'go check Mac'"
+        results: tuple[tuple[dict[str, object], dict[str, object]], ...] = (
+            ({}, {"is_error": False}),
+            ({"toolDenialKind": "user-rejected", "toolDenialAfterRun": True}, {"is_error": True}),
+            ({}, {"is_error": True, "content": "The user rejected this tool use"}),
+        )
+        for index, (fields, outcome) in enumerate(results):
+            with self.subTest(outcome=outcome, fields=fields):
+                tool = f"toolu_delegate_{index}"
+                start = START + index * (self.priority_delay() + 2)
+                path = self.stage_priority_prompt(name, command=command, at=start, tool=tool)
+                due = start + self.priority_delay()
+                self.assertEqual(self.tick(due).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), index + 1)
+                self.assertEqual(self.sent(), [])
+                block = {"type": "tool_result", "tool_use_id": tool, **outcome}
+                with path.open("a") as transcript:
+                    _ = transcript.write(json.dumps({"type": "user", "message": {"content": [block]}, **fields}) + "\n")
+                self.panes[name].update(pane=PANE, agent_status="idle")
+                self.assertEqual(self.tick(due + 1).returncode, 0)
+                self.assertEqual(self.sent(), [])
+                self.assertEqual(list((self.state / "top-priority").glob("*.json")), [])
 
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
         command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]

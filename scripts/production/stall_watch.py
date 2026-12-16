@@ -1513,14 +1513,17 @@ def top_priority_result(attempt: TopPriorityAttempt) -> bool | None:
                 continue
             if block.get("is_error") is not True or fields.get("toolDenialAfterRun") is True:
                 return False
+            denied = (fields.get("toolDenialUnanswered") is True
+                      or entry.get("toolDenialKind") in ("automode-blocked", "user-rejected"))
+            # Bash output can contain the refusal words. Delegate requires the denial fields.
+            if denied or attempt.get("delegate_to"):
+                return denied
             body = block.get("content")
             reason = body.removeprefix("<tool_use_error>").strip().lower() if isinstance(body, str) else ""
-            known_refusal = reason.startswith((
+            return reason.startswith((
                 "the user doesn't want to proceed with this tool use", "the user rejected this tool use",
                 "permission request timed out", "the permission request timed out", rca.CLASSIFIER_REFUSAL.lower(),
             ))
-            return (fields.get("toolDenialUnanswered") is True
-                    or entry.get("toolDenialKind") in ("automode-blocked", "user-rejected") or known_refusal)
     return None
 
 
@@ -1530,11 +1533,12 @@ def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> N
             return
         try:
             attempt = read_top_priority_attempt(path)
+            delegate_to = attempt.get("delegate_to", "")
             delivered = attempt["caller_sent"] and attempt["push_sent"]
             if delivered and attempt["result_seen"]:
                 path.unlink()
                 continue
-            if delivered or not attempt["refused"]:
+            if delivered or not attempt["refused"] or (delegate_to and not attempt["result_seen"]):
                 try:
                     with operation_deadline.within(deadline):
                         result = top_priority_result(attempt)
@@ -1542,13 +1546,12 @@ def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> N
                     result = None
                 if result is None:
                     continue
-                if delivered or not result or attempt.get("delegate_to"):
+                if delivered or not result or (delegate_to and not attempt["refused"]):
                     path.unlink()
                     continue
                 attempt["result_seen"] = True
                 attempt["refused"] = True
                 save_top_priority_attempt(path, attempt)
-            delegate_to = attempt.get("delegate_to", "")
             subject = "delegate" if delegate_to else "top-priority"
             key = f"stall-watch:{subject}:{path.stem}"
             if not attempt["caller_sent"]:
