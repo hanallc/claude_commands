@@ -8,11 +8,10 @@ import unittest
 from typing import cast
 from unittest import mock
 
-from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
+from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, named_machines
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import target_config
 
-from scripts.direct.verify_machine_pin_test_support import FIXTURE_PRODUCER
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture, TARGETS as TARGETS, RUNNER as RUNNER
 from scripts.lib.shell_test_support import shell_functions
 
@@ -139,8 +138,8 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
             result = self.run_verify("check", "sample", "--local", "creates a Linux install")
         self.assertTrue(submitted)
-        self.assertTrue(all(request.route == target_config.LocalRequired(f"producer {FIXTURE_PRODUCER}: creates a Linux install")
-                            for request in submitted))
+        # The request sends no route, and a natedev pin sends no fact: the queue takes the pin at the assignment (L2602).
+        self.assertEqual({named_machines.field_route(request) for request in submitted}, {target_config.ANY_ELIGIBLE_TARGET})
         facts = records.VerifyCall("check", "verify check sample", 1, 1)
         self.assertTrue(all(request.identity.verify == facts for request in submitted))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -172,7 +171,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         mac, local = requests.values()
         self.assertEqual(local.constraints.command, mac.constraints.command)
         self.assertEqual(local.identity.verify, mac.identity.verify)
-        self.assertEqual(local.route, target_config.LocalRequired("the package has Linux-only code"))
+        self.assertEqual(named_machines.field_route(local), target_config.LocalRequired("the package has Linux-only code"))
         self.assert_removed()
 
     def test_linux_only_check_reports_a_natedev_failure_after_mac(self) -> None:

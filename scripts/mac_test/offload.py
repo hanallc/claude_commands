@@ -5770,7 +5770,6 @@ def parser() -> argparse.ArgumentParser:
     _ = run.add_argument("--call-id", required=True)
     _ = run.add_argument("--run-id", default="")
     _ = run.add_argument("--settings", default="")
-    _ = run.add_argument("--target", default="")
     _ = run.add_argument("--assignment-file", default="")
     _ = run.add_argument("--last-decline", choices=("busy", "blocked"), default="")
     _ = run.add_argument("--filter-run", action="store_true")
@@ -5814,8 +5813,8 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
         assigned = AssignedOffloadRequest(saved.assignment, saved.item)
-        if saved.assignment.destination.target != "mac" or arguments.target:
-            arguments.target = saved.assignment.destination.target
+        # The queue names the machine; no caller word names it (L2602 part a).
+        arguments.target = saved.assignment.destination.target
     return OffloadRequest(
         placement=assigned,
         repo_root=claim_worktree_path(arguments.repo_root),
@@ -5931,8 +5930,8 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
         since, local.profile, constraints, run=local.run, prerequisite=placement.TokenNotRequired(), plan=local.plan,
-        # A direct call names its machine: the queue makes the pin from this field (List 2760).
-        identity=replace(local.identity, asked=wire.AskedMachines((request.target or "mac",))))
+        # A direct call runs on the Mac: it sends the macos fact, and the queue proves it or refuses (L2602 part a).
+        identity=replace(local.identity, facts=(target_config.StepFact.MACOS.value,)))
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):
@@ -6085,7 +6084,7 @@ def main() -> int:
         target_settings = eligibility.configured_ssh_target(arguments.target).settings.expanduser().resolve()
         if settings and Path(settings).expanduser().resolve() != target_settings:
             cli.error(f"--settings {Path(settings).expanduser().resolve()} differs from "
-                      + f"--target {arguments.target} settings {target_settings}")
+                      + f"the assigned {arguments.target} settings {target_settings}")
         settings = str(target_settings)
     target = eligibility.configured_ssh_target(request.target or 'mac')
     if not target_config.uses_legacy_mac_layout(target.platform):

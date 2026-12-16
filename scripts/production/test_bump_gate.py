@@ -59,25 +59,20 @@ class BumpGateTests(unittest.TestCase):
             run.assert_called_once_with(command, cwd=root, capture_output=True, text=True, check=False, pass_fds=())
             self.assertIn(rows, Path(record["log"]).read_text())
 
-    def test_named_gate_leaves_placement_to_the_checkpoint_caller(self) -> None:
+    def test_bump_gate_prepares_its_copy_for_the_gate(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
-            record = bump_record(root)
-            for names, preparation in (("natedev,mac-linux", []), ("", GATE)):
-                with (self.subTest(names=names),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": names}),
-                      mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
-                      mock.patch.object(copies, "command_tree", return_value=nullcontext(root)) as tree,
-                      mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed") as test_steps,
-                      mock.patch.object(bump_gate, "complete_gate") as complete):
-                    checkpoint_gate.save_record(record_path, record)
-                    self.assertEqual(bump_gate.run_gate(record_path), 0)
-                    tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"),
-                        preparation, step="integrate")
-                    test_steps.assert_called_once()
-                    self.assertEqual(test_steps.call_args.args[2], (tuple(GATE),))
-                    complete.assert_called_once()
+            with (mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
+                  mock.patch.object(copies, "command_tree", return_value=nullcontext(root)) as tree,
+                  mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed") as test_steps,
+                  mock.patch.object(bump_gate, "complete_gate") as complete):
+                checkpoint_gate.save_record(record_path, bump_record(root))
+                self.assertEqual(bump_gate.run_gate(record_path), 0)
+                tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"), GATE, step="integrate")
+                test_steps.assert_called_once()
+                self.assertEqual(test_steps.call_args.args[2], (tuple(GATE),))
+                complete.assert_called_once()
 
     def test_a_green_gate_releases_the_holds_of_its_red_fix(self) -> None:
         """linus, Dec 13 (List 2467): the green gate of a red fix frees the rows held on its item."""
@@ -86,7 +81,6 @@ class BumpGateTests(unittest.TestCase):
             record_path = root / "bump-gate.json"
             for saved in (True, False):
                 with (self.subTest(saved=saved),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
                       mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                       mock.patch.object(copies, "command_tree", return_value=nullcontext(root)),
                       mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed"),
@@ -107,7 +101,7 @@ class BumpGateTests(unittest.TestCase):
                 "owner": SimpleNamespace(name="showrunner", current_session="owner-session"),
                 "unit": SimpleNamespace(name="unit", current_session="unit-session"),
             }
-            with (mock.patch.dict(os.environ, {"CONF_DIR": str(root), "BUILDLOG_GATE_TARGETS": ""}),
+            with (mock.patch.dict(os.environ, {"CONF_DIR": str(root)}),
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                   mock.patch.object(copies, "command_tree") as tree,
@@ -182,8 +176,7 @@ class RetryPlacementTests(unittest.TestCase):
         checkpoint_gate.save_record(path, bump_record(root))
         steps = mock.Mock(side_effect=error) if at_tests else mock.Mock(return_value="passed")
         tree = mock.Mock(return_value=nullcontext(root)) if at_tests else mock.Mock(side_effect=error)
-        with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
-              mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
+        with (mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
               mock.patch.object(copies, "command_tree", tree),
               mock.patch.object(bump_gate, "run_checkpoint_test_steps", steps),
               mock.patch.object(checkpoint_gate, "send_result")):

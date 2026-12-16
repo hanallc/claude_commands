@@ -1602,7 +1602,7 @@ document.getElementById("result").textContent =
     def machine_move_pages(self) -> tuple[memory_feed.MemoryPage, memory_feed.MemoryPage]:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
-        first = replace(first, route=target_config.LOCAL_CALLER)
+        first = replace(first, route=target_config.PinnedTarget("natedev"))
         second = replace(first, pid=first.pid + 1, session_id="second")
         pages: list[memory_feed.MemoryPage] = []
         for index, steps in enumerate(((first, second), (second, first))):
@@ -1652,17 +1652,16 @@ document.getElementById("result").textContent =
                                  [[memory_feed.MachineWait(machine="aws", place=place, reason=reason)]
                                   for _, place, reason in waits])
 
-    def test_gate_reasons_show_for_caller_defaults_and_remote_waits(self) -> None:
+    def test_gate_reasons_show_for_local_defaults_and_remote_waits(self) -> None:
         local, guest, _scaler = gate_candidates(placement.TemporaryExclusion("busy"))
-        caller = placement.GATE_CALLER_EXCLUSION
-        pinned = placement.GateTargets(("natedev",), (("mac-linux", caller), ("aws", caller)), caller_supplied=True)
+        local_only = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
         defaults = placement.GateTargets(("natedev", "mac-linux"), (("aws", "off"),))
-        remote = placement.GateTargets(("mac-linux",), (("natedev", caller), ("aws", caller)), caller_supplied=True)
+        remote = placement.GateTargets(("mac-linux",), (("natedev", "off"), ("aws", "off")))
         cases = (
-            (pinned, (local,), (), "mac-linux: requested by the caller · aws: requested by the caller"),
+            (local_only, (local,), (), "mac-linux: the target is off · aws: the target is off"),
             (defaults, (local, replace(guest, eligibility=placement.AllowedHost())), (), "aws: the target is off"),
             (remote, (guest,), ("mac-linux",),
-             "natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller"),
+             "natedev: the target is off · mac-linux: the target is busy · aws: the target is off"),
             (None, (local,), (),
              "mac-linux: the queue did not record a reason · aws: the queue did not record a reason"),
         )
@@ -1727,8 +1726,7 @@ document.getElementById("result").textContent =
         base = replace(base, view=replace(base.view, running=(step,)),
             explanation=replace(base.explanation, running=(entry,)))
         reading = cloud_reading(base)
-        aws_only = placement.GateTargets(("claude-aws",),
-            (("natedev", placement.GATE_CALLER_EXCLUSION), ("mac-linux", "off")), caller_supplied=True)
+        aws_only = placement.GateTargets(("claude-aws",), (("natedev", "off"), ("mac-linux", "off")))
         reading = replace(reading, cloud=tuple(replace(row, identity=replace(row.identity, gate_targets=aws_only))
                                                for row in reading.cloud))
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
@@ -1740,7 +1738,7 @@ document.getElementById("result").textContent =
         cloud_rows = [row for row in (*page["walk"], *page["waiters"]) if row.get("kind") == "cloud"]
         self.assertEqual(len(cloud_rows), 2)
         for cloud in cloud_rows:
-            self.assertEqual(cloud.get("because"), "natedev: requested by the caller · mac-linux: the target is off")
+            self.assertEqual(cloud.get("because"), "natedev: the target is off · mac-linux: the target is off")
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         cells = dict(cast(list[tuple[str, str]],
@@ -6417,8 +6415,7 @@ const refresh = createPageRefresh(tick);
 
     def test_can_run_on_names_a_route_that_limits_the_step_before_the_mac_routes(self) -> None:
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
-        for route, expected in ((target_config.LOCAL_CALLER, "natedev only"),
-                                (target_config.WRITES_TREE, "natedev only"),
+        for route, expected in ((target_config.WRITES_TREE, "natedev only"),
                                 (target_config.MAC_ONLY, "mac only"),
                                 (target_config.PinnedTarget("mac"), "mac only"),
                                 (target_config.PinnedTarget("natedev"), "natedev only")):
@@ -6437,7 +6434,6 @@ const refresh = createPageRefresh(tick);
             (target_config.MAC_ONLY, "mac only", True, "build hold by research (hana) until released"),
             (target_config.PinnedTarget("mac"), "mac only", True, "build hold by research (hana) until released"),
             (target_config.PinnedTarget("natedev"), "natedev only", False, ""),
-            (target_config.LOCAL_CALLER, "natedev only", False, "requested by the caller"),
             (target_config.WRITES_TREE, "natedev only", False, "edits the tree"),
             (target_config.LocalRequired(reason), "natedev only", False,
              "edits the merged checkout on natedev with mend and fmt, and the push goes from there"),
@@ -6472,9 +6468,6 @@ const refresh = createPageRefresh(tick);
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):
             self.assertEqual(memory_feed.target_notes(target_config.PinnedTarget("mac"), routes, "nextest", "/r", "p"),
                              {"runs_on": "mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
-                              "mac_text": ""})
-            self.assertEqual(memory_feed.target_notes(target_config.LOCAL_CALLER, routes, "nextest", "/r", "p"),
-                             {"runs_on": "natedev only", "targets": ["natedev"], "because": "requested by the caller",
                               "mac_text": ""})
         with mock.patch.object(routes, "holds", return_value=""):
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
@@ -7257,6 +7250,7 @@ const refresh = createPageRefresh(tick);
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, placement_request, publish_candidate, register_scaler,
         )
+        from scripts.production.gate import DIRECT_GATE_TARGETS_ONLY
 
         with PlacementFixture() as fixture:
             fixture.configure_cloud_lanes(8)
@@ -7277,17 +7271,14 @@ const refresh = createPageRefresh(tick);
             assert isinstance(request.profile, admission_records.StepProfile)
             local = local_candidate(fixture)
             exclusions = (("aws", placement.CLOUD_GATE_OFF_REASON if mode == "off"
-                           else placement.GATE_CALLER_EXCLUSION),)
+                           else DIRECT_GATE_TARGETS_ONLY),)
             candidates = (scaler, local) if mode == "full" else (local,)
             request = replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
                     gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
                         # Named targets keep natedev while AWS is on and full (List 2521).
-                        () if mode == "full" else exclusions, caller_supplied=mode in ("local", "full")),
-                    # The asked field alone says that the caller named the targets (List 2760).
-                    asked=(wire.AskedMachines(tuple(item.destination.target for item in candidates))
-                           if mode in ("local", "full") else wire.NO_ASKED_MACHINE)))
+                        () if mode == "full" else exclusions)))
             if mode == "full":
                 _ = publish_candidate(fixture, request)
             reply, = fixture.connect(request).replies()

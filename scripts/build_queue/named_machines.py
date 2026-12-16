@@ -1,5 +1,6 @@
-"""Only a producer session can ask the queue for a run on named machines (List 845, List 2602).
+"""Prove the staff row of a queue caller and the producer permissions it holds (List 845, List 2602).
 
+No caller word names a machine (L2602 part a). A producer's permission pins the next run of a staff row.
 The kernel names the peer process of each request. The service walks the parent
 chain from that process to the Claude session that started it, and the staff
 record gives the session's kind. A caller cannot change its parent chain, so a
@@ -93,19 +94,12 @@ COPY_REFUSAL = (f"{wire.NAMED_MACHINES_RULE} The queue cannot prove this copy: i
                 + "test step of the caller's own run.")
 
 
-def requested_machines(request: wire.Request) -> tuple[str, ...]:
-    """The machines that the caller chose, or none when the code and the configuration choose (List 2602, List 2760).
-
-    The asked field holds the caller's own word. A route, a selection or a candidate list never names a machine:
-    the queue makes them from the fields and its own configuration.
-    """
-    if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) and isinstance(request.identity.asked, wire.AskedMachines):
-        return request.identity.asked.names
-    return ()
-
-
 def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | None:
-    """The step fact that the request's facts field claims, which the queue proves (List 2760)."""
+    """The step fact that the request's facts field claims (List 2760).
+
+    macos sends the step to the one macOS target, so the queue proves it. linux-only keeps the step on the Linux
+    machines and names none of them, so it needs no proof (L2602 part a, bob 11:22).
+    """
     facts = request.identity.facts
     if "macos" in facts:
         return target_config.StepFact.MACOS
@@ -115,26 +109,16 @@ def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | Non
 
 
 def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
-    """The route that the asked and facts fields give; the queue reads no route from the caller (List 2760).
+    """The route that the facts field gives; no caller names a machine (List 2760, L2602 part a).
 
     A gate's candidates hold its targets, so its route names no machine.
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
-    facts, asked = request.identity.facts, request.identity.asked
-    if "linux-only" in facts:
-        return target_config.LocalRequired(target_config.step_fact_local_reason(frozenset({target_config.StepFact.LINUX_ONLY})))
     if writes_tree(request):
         return target_config.WRITES_TREE
-    names = asked.names if isinstance(asked, wire.AskedMachines) else ()
-    if len(names) == 1 and names[0] in local_machines():
-        # The caller's own reason (a producer's pin) is the text the Builds page shows.
-        route = request.route
-        return route if isinstance(route, target_config.LocalRequired) else target_config.LOCAL_CALLER
-    if "macos" in facts:
+    if "macos" in request.identity.facts:
         return target_config.MAC_ONLY
-    if len(names) == 1:
-        return target_config.PinnedTarget(names[0])
     # The page shows the fixed local reason when the configuration excludes every other machine.
     return placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, request.constraints)
 
@@ -168,11 +152,6 @@ def local_machine() -> str:
     return target_config.local_target().name
 
 
-def local_machines() -> tuple[str, ...]:
-    """The configured local targets; a configuration with none has no local machine to ask for."""
-    return tuple(target.name for target in target_config.read_targets() if isinstance(target, target_config.LocalTarget))
-
-
 def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission
                    ) -> wire.PlacementRequest | wire.Refused:
     """The request of a permitted run that asks for nothing: only the permitted machine is a candidate (List 2602)."""
@@ -193,18 +172,9 @@ def permission_route(permission: wire.MachinePermission) -> target_config.StepRo
     return target_config.PinnedTarget(permission.machine)
 
 
-def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
-    return f"{wire.NAMED_MACHINES_RULE} This run asks for {', '.join(machines)}, and the caller is {role.reason}."
-
-
 def fact_refusal(fact: target_config.StepFact, why: str) -> str:
     """The refusal of a step fact that the queue cannot prove; a hand --needs gets this line (List 2602)."""
     return f"{wire.NAMED_MACHINES_RULE} This run asks for {fact}, and the queue cannot prove it: {why}."
-
-
-def fact_machine(fact: target_config.StepFact) -> str:
-    """The machine a step fact sends a step to; a producer's permission for that machine also allows the fact."""
-    return target_config.MAC_TARGET if fact == target_config.StepFact.MACOS else local_machine()
 
 
 def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:

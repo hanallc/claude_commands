@@ -20,7 +20,7 @@ from scripts.build_targets import gate_targets, target_config
 from scripts.buildlog import treekey
 from scripts.build_queue.placement_test_support import (
     SCALER_TARGET_NAME, PlacementFixture, adopt_assignment, assignment_for, consume_permission,
-    local_candidate, mac_linux_candidate, placement_request, publish_candidate, read_aws_gate_evidence,
+    gate_names, local_candidate, mac_linux_candidate, placement_request, publish_candidate, read_aws_gate_evidence,
     register_scaler, scaler_gate_request,
 )
 from scripts.copies import copies
@@ -101,8 +101,7 @@ class FirstStepTests(unittest.TestCase):
                     cloud.destination, request.constraints.source_key, request.owner,
                     request.constraints.session, request.since))
 
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": cloud.destination.target,
-                                               "BUILDLOG_MEM_WAIT_LIMIT_S": "0"}),
+            with (mock.patch.dict(os.environ, {"BUILDLOG_MEM_WAIT_LIMIT_S": "0"}),
                   mock.patch.object(records, "process_start_time", return_value="123"),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(first_step, "_placement_grant", side_effect=grant) as place,
@@ -130,8 +129,7 @@ class FirstStepTests(unittest.TestCase):
             source = gate_source(fixture, "hana")
             script = source / "gate.py"
             _ = script.write_text("import os\nassert 'BUILDLOG_PLACEMENT_FILE' not in os.environ\n")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
+            with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
                   mock.patch.object(copies, "commit_at", return_value="fixture-tip"),
                   mock.patch.object(copies, "standing", return_value=nullcontext(source)),
@@ -200,8 +198,7 @@ class FirstStepTests(unittest.TestCase):
                     self.assertIsInstance(admitted.grant, first_step.GatePlacement)
                 return subprocess.CompletedProcess(argv, 0)
 
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(records, "process_start_time", return_value="123"),
+            with (mock.patch.object(records, "process_start_time", return_value="123"),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(first_step, "_placement_grant", side_effect=grant),
                   mock.patch.object(queue_place, "request_place", side_effect=AssertionError("plain memory admission")),
@@ -229,7 +226,6 @@ class FirstStepTests(unittest.TestCase):
             _ = commit_repository(source, "Install the gate test runner")
             environment = {key: value for key, value in os.environ.items()
                            if key not in (*CALLER_RUN_VARIABLES, "GATE_PARENT_PID", client.RESERVED_STEP_ENV)}
-            environment["BUILDLOG_GATE_TARGETS"] = "natedev"
             with (mock.patch.dict(os.environ, environment, clear=True),
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
@@ -241,9 +237,6 @@ class FirstStepTests(unittest.TestCase):
             submit.assert_called_once()
             request, = cast(tuple[wire.PlacementRequest], submit.call_args.args)
             self.assertEqual(request.constraints.candidates, (cloud, mac_linux_candidate(), local_candidate(fixture)))
-            targets = request.identity.gate_targets
-            assert targets is not None
-            self.assertFalse(targets.caller_supplied)
 
     def test_gate_modes_submit_one_default_request(self) -> None:
         self.check_gate_mode_candidates(register_aws=True)
@@ -266,7 +259,7 @@ class FirstStepTests(unittest.TestCase):
             with (mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(first_step, "_placement_grant", side_effect=grant),
                   mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
-                  first_step.admitted_run(command, source, targets=(cloud.destination.target, "mac-linux", "natedev"))
+                  first_step.admitted_run(command, source, targets=gate_names((cloud.destination.target, "mac-linux", "natedev")))
                   as admitted):
                 owned = admitted.grant
                 assert isinstance(owned, first_step.OwnedGatePlacement)
@@ -283,7 +276,7 @@ class FirstStepTests(unittest.TestCase):
                     request.constraints.source_key, request.owner, request.constraints.session, request.since)
                 return wire.LocalPlacementGranted(assignment, PROGRAM_GRANT)
 
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "", "BUILDLOG_RESERVED_STEP": ""}),
+            with (mock.patch.dict(os.environ, {"BUILDLOG_RESERVED_STEP": ""}),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(first_step, "_placement_grant", side_effect=grant) as submit,
                   mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
@@ -302,14 +295,14 @@ class FirstStepTests(unittest.TestCase):
                             self.assertEqual(grant_for_gate.grant.assignment.destination, local.destination)
                             self.assertEqual(grant_for_gate.request.constraints.candidates, candidates)
                         submit.assert_called_once()
-                        with first_step.admitted_run(command, source, targets=names) as admitted:
+                        with first_step.admitted_run(command, source, targets=gate_names(names)) as admitted:
                             mixed_grant = admitted.grant
                             assert isinstance(mixed_grant, first_step.OwnedGatePlacement)
                             self.assertEqual(mixed_grant.request.constraints.candidates, candidates)
                         self.assertEqual(submit.call_count, 2)
                 promote = (*GATE_COMMAND[:2], "--promote-only", "--merge-branch", "main")
                 with self.assertRaisesRegex(first_step.FirstStepRefused, "--promote-only runs only on natedev"):
-                    with first_step.admitted_run(promote, source, targets=names[:-1]):
+                    with first_step.admitted_run(promote, source, targets=gate_names(names[:-1])):
                         self.fail("A remote-only promotion request was accepted")
 
     def test_types_placement_refreshes_the_reservation_from_the_gate_state(self) -> None:
@@ -333,7 +326,7 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(client, "CLOCK", fixture.clock),
                   forbid_admission_calls()):
                 command = (*GATE_COMMAND[:2], "--types-only", "--merge-branch", "main")
-                with first_step.admitted_run(command, source, targets=("natedev",)) as admitted:
+                with first_step.admitted_run(command, source, targets=gate_names(("natedev",))) as admitted:
                     owned = admitted.grant
                     assert isinstance(owned, first_step.OwnedGatePlacement)
                     request = owned.request
@@ -362,8 +355,7 @@ class FirstStepTests(unittest.TestCase):
                     request.constraints.candidates[0].destination, request.constraints.source_key, request.owner,
                     request.constraints.session, request.since))
 
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(records, "process_start_time", return_value="123"),
+            with (mock.patch.object(records, "process_start_time", return_value="123"),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(first_step, "_placement_grant", side_effect=grant),
                   mock.patch.object(queue_place, "request_place", side_effect=AssertionError("plain memory admission")),
@@ -381,9 +373,8 @@ class FirstStepTests(unittest.TestCase):
                                              "python3", str(script), "--tests-only"]), 0)
                 self.assertEqual(len(requests), 4)
                 self.assertEqual(requests[-1].constraints.candidates, expected)
-                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}):
-                    with first_step.admitted_run(GATE_COMMAND, source) as admitted:
-                        self.assertIsInstance(admitted.grant, first_step.GatePlacement)
+                with first_step.admitted_run(GATE_COMMAND, source, targets=gate_names(("natedev",))) as admitted:
+                    self.assertIsInstance(admitted.grant, first_step.GatePlacement)
                 self.assertEqual(len(requests), 5)
                 self.assertEqual(requests[-1].constraints.candidates, (local_candidate(fixture),))
                 with first_step.admitted_run(GATE_COMMAND, source) as outer:
@@ -511,95 +502,37 @@ class FirstStepTests(unittest.TestCase):
                         self.assertEqual(result.stderr, "Gate placement blocked. no machine is left\n")
                         run.assert_called_once()
 
-    def test_explicit_gate_targets_override_the_claude_default(self) -> None:
-        with PlacementFixture() as fixture:
-            source = gate_source(fixture, "claude_commands")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "mac-linux"}):
-                explicit = first_step.gate_targets(GATE_COMMAND, source=source, requested="mac")
-                inherited = first_step.gate_targets(GATE_COMMAND, source=source)
-            self.assertEqual(explicit.names, ("mac",))
-            self.assertEqual(inherited.names, ("mac-linux",))
-            self.assertTrue(explicit.caller_supplied)
-            self.assertTrue(inherited.caller_supplied)
-            self.assertEqual(dict(inherited.exclusions), {
-                "aws": placement.GATE_CALLER_EXCLUSION, "natedev": placement.GATE_CALLER_EXCLUSION})
-
     def test_pinned_gate_keeps_only_aws_and_refuses_a_pin_that_aws_cannot_take(self) -> None:
         # List 931: a pinned run never runs on another machine.
         command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
-            _ = register_scaler(fixture)
             with mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None):
-                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,claude-aws"}):
-                    pinned = first_step.gate_targets(command, source=source)
-                with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
-                      self.assertRaisesRegex(first_step.FirstStepRefused, "^gate.py --box-type c7a.8xlarge runs only on AWS: ")):
+                with self.assertRaisesRegex(first_step.FirstStepRefused, "^gate.py --box-type c7a.8xlarge runs only on AWS: "):
                     _ = first_step.gate_targets(command, source=source)
+                _ = register_scaler(fixture)
+                pinned = first_step.gate_targets(command, source=source)
             self.assertEqual(pinned.names, ("claude-aws",))
             self.assertEqual(dict(pinned.exclusions)["natedev"], "gate.py --box-type c7a.8xlarge runs only on AWS")
             with (mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value="--box-type c7a.8xlarge is not a deployed gate type"),
-                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "claude-aws"}),
                   self.assertRaisesRegex(first_step.FirstStepRefused, "not a deployed gate type")):
                 _ = first_step.gate_targets(command, source=source)
 
-    def test_copies_run_nested_named_gate_reuses_the_parent_with_target_overrides(self) -> None:
+    def test_copies_run_nested_named_gate_reuses_the_parent(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             script = source / "gate.py"
             _ = script.write_text("raise SystemExit(17)\n")
             command = ("python3", str(script), *MODULE_GATE_COMMAND[2:])
             parent = client.OuterReservation("parent", os.getpid())
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "mac-linux"}),
-                  mock.patch.object(gate_targets, "outer_reservation", return_value=parent),
+            with (mock.patch.object(gate_targets, "outer_reservation", return_value=parent),
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
                   mock.patch.object(copies, "commit_at", return_value="fixture-tip"),
                   mock.patch.object(copies, "standing", return_value=nullcontext(source)),
                   mock.patch.object(first_step, "admitted_run",
                                     side_effect=AssertionError("A nested gate requested admission."))):
-                for targets in ([], ["--targets", "aws"]):
-                    with self.subTest(targets=targets):
-                        self.assertEqual(copies.main(["run", "--repo", str(source), "--commit", "HEAD",
-                                                     *targets, "--", *command]), 17)
-
-    def test_copies_run_passes_named_targets_to_a_gate_behind_another_program(self) -> None:
-        with PlacementFixture() as fixture:
-            source = gate_source(fixture, "claude_commands")
-            script = source / "scripts/production/gate.py"
-            script.parent.mkdir(parents=True)
-            seen = fixture.root / "seen.txt"
-            # The child records the targets that a gate in it reads.
-            _ = script.write_text("import os, pathlib, sys\n"
-                                  + f"pathlib.Path({str(seen)!r}).write_text(os.environ.get('BUILDLOG_GATE_TARGETS', '-'))\n"
-                                  + "sys.exit(17)\n")
-            probe = source / "probe.py"
-            _ = probe.write_text(script.read_text())
-            wrapped = ("env", "python3", str(script), *GATE_COMMAND[2:])
-            plain = ("python3", str(probe))
-            first = ("python3", str(script), *MODULE_GATE_COMMAND[2:])
-            parent = client.OuterReservation("parent", os.getpid())
-            cases: tuple[tuple[tuple[str, ...], list[str], str], ...] = ((wrapped, ["--targets", "natedev"], "natedev"), (wrapped, [], "-"),
-                     (plain, ["--targets", "natedev"], "natedev"), (plain, [], "-"),
-                     (first, ["--targets", "natedev"], "-"))
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(gate_targets, "outer_reservation", return_value=parent),
-                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                  mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
-                  mock.patch.object(copies, "commit_at", return_value="fixture-tip"),
-                  mock.patch.object(copies, "standing", return_value=nullcontext(source)),
-                  mock.patch.object(first_step, "admitted_run",
-                                    side_effect=AssertionError("The command requested admission."))):
-                _ = os.environ.pop("BUILDLOG_GATE_TARGETS")
-                self.assertEqual(first_step.gate_targets(GATE_COMMAND, source).names, ("mac-linux", "natedev"))
-                for command, targets, expected in cases:
-                    with self.subTest(command=command, targets=targets):
-                        seen.unlink(missing_ok=True)
-                        self.assertEqual(copies.main(["run", "--repo", str(source), "--commit", "HEAD",
-                                                     *targets, "--", *command]), 17)
-                        self.assertEqual(seen.read_text(), expected)
-                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}):
-                    self.assertEqual(first_step.gate_targets(GATE_COMMAND, source).names, ("natedev",))
+                self.assertEqual(copies.main(["run", "--repo", str(source), "--commit", "HEAD", "--", *command]), 17)
 
     def test_nested_gate_reports_targets_to_the_parent_reservation(self) -> None:
         from scripts.production import gate
@@ -636,29 +569,17 @@ class FirstStepTests(unittest.TestCase):
                     f"targets={scaler},mac-linux,{local}\nenabled.{scaler}={aws}\n"
                     + f"kind.{local}=local\nplatform.{local}=linux\nenabled.{local}=on\n"
                     + f"lanes.{local}.claude_commands={lanes}\n")
-                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                    for mode, prepared in (("--nightly", True), ("--tests-only", True), ("--tests-only", False)):
-                        with self.subTest(mode=mode, prepared=prepared):
-                            args = gate.GateArguments(command=(*GATE_COMMAND[:2], mode),
-                                                      prepared_copy=prepared and mode != "--nightly")
-                            selected = gate.gate_placement_targets(args, source, prepare_handoff=mode == "--nightly")
-                            if prepared:
-                                self.assertEqual(selected.names, (scaler, "mac-linux", local))
-                                self.assertEqual(selected.exclusions, ())
-                            else:
-                                self.assertEqual(selected.names, ("mac-linux", local))
-                                self.assertEqual(selected.exclusions, (("aws", gate.DIRECT_GATE_TARGETS_ONLY),))
-
-    def test_nightly_uses_the_registry_even_with_caller_targets(self) -> None:
-        with PlacementFixture() as fixture:
-            source = gate_source(fixture, "claude_commands")
-            _ = register_scaler(fixture)
-            command = (*GATE_COMMAND[:2], "--nightly")
-            for explicit in ("", "natedev"):
-                with (self.subTest(explicit=explicit),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"})):
-                    self.assertEqual(first_step.gate_targets(command, source, explicit).names,
-                                     (SCALER_TARGET_NAME, "mac-linux", "natedev"))
+                for mode, prepared in (("--nightly", True), ("--tests-only", True), ("--tests-only", False)):
+                    with self.subTest(mode=mode, prepared=prepared):
+                        args = gate.GateArguments(command=(*GATE_COMMAND[:2], mode),
+                                                  prepared_copy=prepared and mode != "--nightly")
+                        selected = gate.gate_placement_targets(args, source, prepare_handoff=mode == "--nightly")
+                        if prepared:
+                            self.assertEqual(selected.names, (scaler, "mac-linux", local))
+                            self.assertEqual(selected.exclusions, ())
+                        else:
+                            self.assertEqual(selected.names, ("mac-linux", local))
+                            self.assertEqual(selected.exclusions, (("aws", gate.DIRECT_GATE_TARGETS_ONLY),))
 
     def test_nightly_waits_for_aws_with_natedev_and_mac_linux_off(self) -> None:
         with PlacementFixture() as fixture:
@@ -707,8 +628,7 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(reply.assignment.since, all_off.since)
                 return reply
 
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
-                  mock.patch.object(records, "process_start_time", return_value=owner.start_time),
+            with (mock.patch.object(records, "process_start_time", return_value=owner.start_time),
                   mock.patch.object(first_step, "time", mock.Mock(time=fixture.clock.now)),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(queue_place, "wait_for_placement", side_effect=wait_then_grant) as place,
@@ -723,8 +643,7 @@ class FirstStepTests(unittest.TestCase):
     def test_default_gate_reports_an_unregistered_aws_target(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                selected = first_step.gate_targets(GATE_COMMAND, source)
+            selected = first_step.gate_targets(GATE_COMMAND, source)
             self.assertEqual(selected.names, ("mac-linux", "natedev"))
             self.assertEqual(selected.exclusions, (("aws", gate_targets.TARGET_NOT_CONFIGURED),))
 
@@ -732,25 +651,22 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                # The request keeps every target; the queue applies AWS first at each pass (List 2521).
-                enabled = first_step.gate_targets(GATE_COMMAND, source)
-                self.assertEqual(enabled.names, ("claude-aws", "mac-linux", "natedev"))
-                self.assertEqual(enabled.exclusions, ())
-                selected = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
-                self.assertEqual(selected.exclusions, (("mac-linux", placement.GATE_CALLER_EXCLUSION),))
-                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
-                # A switched-off scaler stays; the queue reads its switch at each pass (bob, Dec 9).
-                disabled = first_step.gate_targets(GATE_COMMAND, source)
-                self.assertEqual(disabled.names, ("claude-aws", "mac-linux", "natedev"))
-                self.assertEqual(disabled.exclusions, ())
+            # The request keeps every target; the queue applies AWS first at each pass (List 2521).
+            enabled = first_step.gate_targets(GATE_COMMAND, source)
+            self.assertEqual(enabled.names, ("claude-aws", "mac-linux", "natedev"))
+            self.assertEqual(enabled.exclusions, ())
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+            # A switched-off scaler stays; the queue reads its switch at each pass (bob, Dec 9).
+            disabled = first_step.gate_targets(GATE_COMMAND, source)
+            self.assertEqual(disabled.names, ("claude-aws", "mac-linux", "natedev"))
+            self.assertEqual(disabled.exclusions, ())
 
     def test_named_gate_keeps_a_switched_off_scaler_for_the_queue_to_read(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
             _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
-            targets = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
+            targets = gate_names(("natedev", "claude-aws"))
             owner = fixture.fixture_owner(os.getpid(), "123")
             def check_request(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 scaler = next(candidate for candidate in request.constraints.candidates
@@ -780,27 +696,23 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(candidate.destination.provider, "scaler")
                 self.assertEqual(candidate.settings, placement.ExplicitProviderSettings(fixture.root / "cloud_gate.conf"))
                 self.assertEqual(candidate.eligibility, placement.AllowedHost())
-                # The route names no machine; the caller's own targets are the asked field (List 2760).
+                # The route names no machine (List 2760); the gate targets come from the configuration (L2602).
                 self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
-                self.assertEqual(request.identity.asked, wire.AskedMachines(("claude-aws",)))
-                self.assertEqual(request.identity.gate_targets, placement.GateTargets(
-                    ("claude-aws",), (("natedev", placement.GATE_CALLER_EXCLUSION),
-                                      ("mac-linux", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True))
+                self.assertEqual(request.identity.gate_targets, gate_names(("claude-aws",)))
                 raise first_step.FirstStepRefused("The fixture checked the gate request")
 
             with (mock.patch.object(records, "process_start_time", return_value=owner.start_time),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(queue_place, "wait_for_placement", side_effect=grant) as place,
                   self.assertRaisesRegex(first_step.FirstStepRefused, "The fixture checked the gate request")):
-                with first_step.admitted_run(GATE_COMMAND, source, targets=("claude-aws",)):
+                with first_step.admitted_run(GATE_COMMAND, source, targets=gate_names(("claude-aws",))):
                     self.fail("The gate received a placement")
             place.assert_called_once()
 
     def test_hana_gate_has_no_default_targets(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "hana")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ())
+            self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ())
 
     def test_disabled_targets_keep_the_claude_gate_in_the_queue(self) -> None:
         with PlacementFixture() as fixture:
@@ -809,42 +721,41 @@ class FirstStepTests(unittest.TestCase):
             registry = fixture.root / "build_targets.conf"
             _ = write_config_fixture(registry, "enabled.natedev=on\nenabled.claude-aws=off\n"
                                      + "lanes.natedev.claude_commands=0\n")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                selected = first_step.gate_targets(GATE_COMMAND, source=source)
-                self.assertEqual(selected.names, ("claude-aws", "mac-linux", "natedev"))
-                self.assertEqual(selected.exclusions, ())
-                owner = fixture.fixture_owner(os.getpid(), "123")
+            selected = first_step.gate_targets(GATE_COMMAND, source=source)
+            self.assertEqual(selected.names, ("claude-aws", "mac-linux", "natedev"))
+            self.assertEqual(selected.exclusions, ())
+            owner = fixture.fixture_owner(os.getpid(), "123")
 
-                def reopened_place(request: wire.PlacementRequest, _reason: str,
-                                   **_options: object) -> wire.LocalPlacementGranted:
-                    waiting, = fixture.server.handle_request(request)
-                    assert isinstance(waiting, wire.PlacementWait), waiting
-                    self.assertEqual(waiting.position, 1)
-                    view, = fixture.server.handle_request(wire.ViewRequest())
-                    assert isinstance(view, wire.ViewReply)
-                    row, = view.reading.view.waiting
-                    reasons = memory_feed.waiting_candidate_reasons(row)
-                    for target in selected.names:
-                        self.assertIn(f"{target}:", reasons)
+            def reopened_place(request: wire.PlacementRequest, _reason: str,
+                               **_options: object) -> wire.LocalPlacementGranted:
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.position, 1)
+                view, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(view, wire.ViewReply)
+                row, = view.reading.view.waiting
+                reasons = memory_feed.waiting_candidate_reasons(row)
+                for target in selected.names:
+                    self.assertIn(f"{target}:", reasons)
 
-                    _ = write_config_fixture(registry, "lanes.natedev.claude_commands=1\n")
-                    reply, = fixture.server.handle_request(request)
-                    assert isinstance(reply, wire.LocalPlacementGranted), reply
-                    self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
-                    self.assertEqual(reply.assignment.since, waiting.since)
-                    return reply
+                _ = write_config_fixture(registry, "lanes.natedev.claude_commands=1\n")
+                reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.LocalPlacementGranted), reply
+                self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
+                self.assertEqual(reply.assignment.since, waiting.since)
+                return reply
 
-                with (mock.patch.object(records, "process_start_time", return_value=owner.start_time),
-                      mock.patch.object(first_step, "time", mock.Mock(time=fixture.clock.now)),
-                      mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
-                      mock.patch.object(queue_place, "wait_for_placement", side_effect=reopened_place),
-                      mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
-                      forbid_admission_calls()):
-                    with first_step.admitted_run(GATE_COMMAND, source, targets=selected) as admitted:
-                        self.assertIsInstance(admitted.grant, first_step.GatePlacement)
-                _ = write_config_fixture(registry, "enabled.natedev=invalid\n")
-                with self.assertRaisesRegex(first_step.FirstStepRefused, "enabled.natedev"):
-                    _ = first_step.gate_targets(GATE_COMMAND, source=source)
+            with (mock.patch.object(records, "process_start_time", return_value=owner.start_time),
+                  mock.patch.object(first_step, "time", mock.Mock(time=fixture.clock.now)),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(queue_place, "wait_for_placement", side_effect=reopened_place),
+                  mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
+                  forbid_admission_calls()):
+                with first_step.admitted_run(GATE_COMMAND, source, targets=selected) as admitted:
+                    self.assertIsInstance(admitted.grant, first_step.GatePlacement)
+            _ = write_config_fixture(registry, "enabled.natedev=invalid\n")
+            with self.assertRaisesRegex(first_step.FirstStepRefused, "enabled.natedev"):
+                _ = first_step.gate_targets(GATE_COMMAND, source=source)
 
     def test_bad_target_settings_refuse_when_the_other_targets_are_off(self) -> None:
         for reason, value, with_history in (
@@ -871,17 +782,15 @@ class FirstStepTests(unittest.TestCase):
                     settings.mkdir()
                 else:
                     _ = write_config_fixture(registry, f"{reason}={value}\n")
-                with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                      self.assertRaisesRegex(first_step.FirstStepRefused, reason)):
+                with (self.assertRaisesRegex(first_step.FirstStepRefused, reason)):
                     _ = first_step.gate_targets(GATE_COMMAND, source)
 
     def test_disabling_only_mac_linux_keeps_its_candidate(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands", enabled="off")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                selected = first_step.gate_targets(GATE_COMMAND, source=source)
-                self.assertEqual(selected.names, ("mac-linux", "natedev"))
-                self.assertEqual(selected.exclusions, (("aws", gate_targets.TARGET_NOT_CONFIGURED),))
+            selected = first_step.gate_targets(GATE_COMMAND, source=source)
+            self.assertEqual(selected.names, ("mac-linux", "natedev"))
+            self.assertEqual(selected.exclusions, (("aws", gate_targets.TARGET_NOT_CONFIGURED),))
 
     def test_default_gate_omits_an_unsupported_linux_target(self) -> None:
         with PlacementFixture() as fixture:
@@ -890,16 +799,14 @@ class FirstStepTests(unittest.TestCase):
                 "targets=linux-extra,natedev\nkind.linux-extra=ssh\nplatform.linux-extra=linux\n"
                 + "settings.linux-extra=linux-extra.conf\n")
             _ = (fixture.root / "linux-extra.conf").write_text("host=fixture-linux\nkinds=check,test\n")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
+            self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
 
     def test_default_gate_omits_mac_linux_when_its_enable_key_is_missing(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             registry = fixture.root / "build_targets.conf"
             _ = registry.write_text(registry.read_text().replace("enabled.mac-linux=on\n", ""))
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
+            self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
 
     def test_named_module_gate_keeps_both_explicit_targets_eligible(self) -> None:
         self.check_named_gate_candidates(MODULE_GATE_COMMAND)
@@ -920,10 +827,11 @@ class FirstStepTests(unittest.TestCase):
             owner = fixture.fixture_owner(os.getpid(), "123")
             guest = mac_linux_candidate()
             if targets is None:
-                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "", "BUILDLOG_RESERVED_STEP": ""}):
+                with mock.patch.dict(os.environ, {"BUILDLOG_RESERVED_STEP": ""}):
                     targets = first_step.gate_targets(command, source=source)
                 self.assertEqual(targets.names, ("mac-linux", "natedev"))
-            names = targets.names if isinstance(targets, placement.GateTargets) else targets
+            selected = targets if isinstance(targets, placement.GateTargets) else gate_names(targets)
+            names = selected.names
             candidates = (guest, local_candidate(fixture)) if "natedev" in names else (guest,)
 
             def grant(request: wire.PlacementRequest) -> wire.LocalPlacementGranted | wire.Assignment:
@@ -937,7 +845,7 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(client, "acquire_placement", side_effect=grant) as acquire,
                   mock.patch.object(client, "cancel_placement", return_value=wire.Ok())):
-                with first_step.admitted_run(command, source, targets=targets) as admitted:
+                with first_step.admitted_run(command, source, targets=selected) as admitted:
                     placed = admitted.grant
                     assert isinstance(placed, first_step.OwnedGatePlacement)
                     self.assertEqual(placed.grant.assignment.destination.target, "mac-linux")
@@ -1002,7 +910,7 @@ class FirstStepTests(unittest.TestCase):
             source = gate_source(fixture, "claude_commands")
             configured = conf.read("build_targets").text("targets").split(",")
             expected = tuple(name for name in configured if name != "mac")
-            with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "", client.RESERVED_STEP_ENV: ""}):
+            with mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: ""}):
                 if use_default:
                     targets = first_step.gate_targets(command, source=source)
                     self.assertEqual(targets.names, expected)
@@ -1012,14 +920,11 @@ class FirstStepTests(unittest.TestCase):
                     promote = (*GATE_COMMAND[:2], "--promote-only", "--merge-branch", "main")
                     self.assertEqual(first_step.gate_targets(modules, source=source).names, expected)
                     self.assertEqual(first_step.gate_targets(promote, source=source).names, ())
-                    for explicit in (modules, promote):
-                        self.assertEqual(first_step.gate_targets(explicit, source=source, requested="natedev").names,
-                                         ("natedev",))
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev,mac\n")
                     self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=" + ",".join(configured) + "\n")
                 else:
-                    targets = expected[::-1]
+                    targets = gate_names(expected[::-1])
             remote = mac_linux_candidate()
             local = local_candidate(fixture)
             requests: list[wire.PlacementRequest] = []
@@ -1075,8 +980,7 @@ class FirstStepTests(unittest.TestCase):
     def test_unnamed_gate_uses_program_memory_admission(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "hana")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(records, "process_start_time", return_value="123"),
+            with (mock.patch.object(records, "process_start_time", return_value="123"),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
                   mock.patch.object(first_step, "_placement_grant") as place,
                   mock.patch.object(queue_place, "request_place", return_value=PROGRAM_GRANT) as program,

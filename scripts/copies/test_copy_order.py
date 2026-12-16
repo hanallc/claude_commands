@@ -266,8 +266,7 @@ class CopyOrderTests(unittest.TestCase):
         # Reuse child imports in a private cache outside the checkout.
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
-        # An outer copies.py run --targets gives BUILDLOG_GATE_TARGETS: the launcher then takes a copy
-        # before admission, and the peer gets the next copy.
+        # Clear the run variables of an outer run, so that each launcher asks for its own admission.
         for key in CALLER_RUN_VARIABLES:
             _ = os.environ.pop(key, None)
         self.queue = self.enterContext(AdmissionFixture(root=Path(environment["CONF_DIR"])))
@@ -1911,7 +1910,8 @@ placement_once
             (("check", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             # List 2602: the fixture's producer pin stands in for each old machine flag; a Mac pin is a Mac-only run.
             (("build", "sample", "--target", "mac"), placement.MacOnlyHost(), target_config.MAC_ONLY),
-            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(), target_config.LOCAL_CALLER),
+            # A natedev pin sends no fact; the queue takes the pin at the assignment (L2602 part a).
+            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             (("test", "sample", "--mac", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("lint", "sample"), placement.ConfiguredOrder(), target_config.WRITES_TREE),
             (("doc", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),

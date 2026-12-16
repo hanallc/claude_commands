@@ -266,7 +266,6 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
         self.prepare_bump_gate(blocked=False)
         self.env["BUILDLOG_DIR"] = str(self.root / "buildlog")
-        self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
         queue = self.root / "queue"
         queue.mkdir()
         registry = "targets=natedev\nlanes.natedev.origin=99\n"

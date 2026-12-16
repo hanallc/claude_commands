@@ -172,9 +172,9 @@ def fixture_queue() -> Generator[None]:
     def place(request: admission_wire.PlacementRequest) -> admission_wire.Assignment | admission_wire.PlacementWait:
         targets = request.identity.gate_targets
         configured = {"claude-aws", "mac-linux", "natedev"}
-        if targets is None or targets.caller_supplied or not configured.issuperset(targets.names):
+        if targets is None or not configured.issuperset(targets.names):
             raise AssertionError(f"Expected the configured gate targets: {targets}")
-        if not isinstance(request.identity.asked, admission_wire.NoAskedMachine) or request.constraints.aws_only.pinned:
+        if request.constraints.aws_only.pinned:
             raise AssertionError("Expected automatic gate placement without an AWS pin")
         candidates = request.constraints.candidates
         if tuple(candidate.destination.target for candidate in candidates) != targets.names:

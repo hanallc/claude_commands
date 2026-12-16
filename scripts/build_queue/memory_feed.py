@@ -1276,15 +1276,11 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
     return RunsOn((LOCAL_TARGET,))
 
 
-# A run that asks for natedev: the plain words of the local caller route.
-RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
-
-
 def step_runs_on(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
                  package: str | admission_records.PackageNotRecorded) -> RunsOn:
     """The targets that can take a natedev queue step: a route that limits the step first, else the Mac routes."""
     if isinstance(route, target_config.LocalRequired):
-        return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
+        return RunsOn((LOCAL_TARGET,), route.reason)
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
     if isinstance(route, target_config.MacOnly):
@@ -3198,8 +3194,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
 
 def route_reason(reason: str) -> str:
     """Use a phrase for the route restriction."""
-    phrases = {"step writes the tree": "edits the tree", RUN_ASKS_TEXT: "requested by the caller",
-               "a direct cargo command runs where it starts": "direct cargo command"}
+    phrases = {"step writes the tree": "edits the tree", "a direct cargo command runs where it starts": "direct cargo command"}
     phrase = phrases.get(reason, reason.strip().removeprefix("it "))
     return phrase.rstrip(".!?")
 

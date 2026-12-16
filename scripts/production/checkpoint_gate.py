@@ -257,9 +257,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
-        start = copies.gate_program_start(command)
-        with copies.gate_target_environment(copies.gate_assignments(command[:start])):
-            return gate_targets(command[start:], folder).names
+        return gate_targets(command[copies.gate_program_start(command):], folder).names
     except FirstStepRefused as error:
         reason = str(error)
         raise Stop("test", "blocked", reason, reason) from error
