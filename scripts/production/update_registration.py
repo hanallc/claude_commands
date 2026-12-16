@@ -3716,7 +3716,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             current, current_exchange = _native_reply_target(record, text, question_id)
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
-            if (followup := current.item.get("followup")) is not None:
+            if not isinstance(exchange, delivery_state.AnsweredQuestion) and (followup := current.item.get("followup")) is not None:
                 identity = question_id or staff_question_exchange_id(current.item)
                 saved_reply = _save_list_reply(current, identities.record, words=settled.words,
                                                question_id=identity, prompt=followup["text"])

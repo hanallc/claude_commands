@@ -1333,6 +1333,7 @@ def save_message(
     recipient: staff.StaffId | None = None, notify: bool = False,
     check: Callable[[ListItem], object] | None = None,
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
+    unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
     locked_store: _LockedListStore | None = None,
 ) -> SavedMessage | None:
@@ -1374,7 +1375,7 @@ def save_message(
         moment = now()
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
-                                        intent, local_id, recipient if opened else None)
+                                        intent, local_id, recipient if opened else None, unavailable_producer)
         changed = _project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,

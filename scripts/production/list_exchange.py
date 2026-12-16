@@ -393,6 +393,7 @@ class Message:
     intent: SendIntent | None = None
     local_question: str = ""
     recipient: StaffId | None = None
+    unavailable_producer: StaffId | None = None
 
 
 @dataclass(frozen=True)
@@ -444,7 +445,7 @@ def encode_conversation(conversation: Conversation) -> str:
             "recorded_sender": isinstance(sender, RecordedAnswerer), "words": message.words,
             "time": _time_text(message.time), "reply_to": message.reply_to, "request": message.request,
             "action": message.action, "local_question": message.local_question,
-            "recipient": message.recipient or "",
+            "recipient": message.recipient or "", "unavailable_producer": message.unavailable_producer or "",
             "intent": [message.intent.recipient, message.intent.key] if message.intent is not None else None,
         })
     return json.dumps({
@@ -484,9 +485,11 @@ def decode_conversation(raw: str) -> Conversation | None:
             case _:
                 raise ValueError("Invalid List message send intent.")
         receiver = _field(row, "recipient")
+        unavailable = _field(row, "unavailable_producer") if "unavailable_producer" in row else ""
         messages.append(Message(identity, sender, _field(row, "words"), _read_time(_field(row, "time")),
                                 reply_to, request, ConversationAction(_field(row, "action")), intent,
-                                _field(row, "local_question"), StaffId(receiver) if receiver else None))
+                                _field(row, "local_question"), StaffId(receiver) if receiver else None,
+                                StaffId(unavailable) if unavailable else None))
     first = _nonempty_field(data, "first")
     if not messages or first != messages[0].id:
         raise ValueError("Invalid first List message.")
@@ -548,7 +551,9 @@ def project_questions(
         question = questions.get(identity)
         if question is None and message.recipient is not None:
             question = question_record.Question(identity, message.time.isoformat(), message.words,
-                                                recipient=message.recipient)
+                                                recipient=(question_record.KeeperForUnavailableProducer(
+                                                    message.recipient, message.unavailable_producer)
+                                                    if message.unavailable_producer else message.recipient))
         if question is None:
             continue
         reply = replies.get(message.id)

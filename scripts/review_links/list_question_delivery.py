@@ -137,21 +137,32 @@ def ask_question(
                 attempt = change_page.question_delivery_view(status, prior).attempt
                 if isinstance(attempt, delivery_state.QuestionAttempt) and not prior.matches(attempt):
                     return change_page.NoMessageDelivery()
-        if prepared is the_list.ListQuestionRoute.CURRENT:
-            source = None
-            if legacy_source is not None:
-                # TEMPORARY: removed in List 2973 phase 4
-                current_source = update_registration.read_question_record(legacy_source.path, legacy_source.owner)
-                source = conversation_source(current_source, members,
-                                             destination=investigation.ListDestination(keeper, item.number))
-            if (item.conversation is not None or source is not None
-                    or item.native_question is the_list.NoQuestionItem.ORDINARY):
+        source = None
+        if legacy_source is not None:
+            # TEMPORARY: removed in List 2973 phase 4
+            current_source = update_registration.read_question_record(legacy_source.path, legacy_source.owner)
+            source = conversation_source(current_source, members,
+                                         destination=investigation.ListDestination(keeper, item.number))
+        if (item.conversation is not None or source is not None
+                or item.native_question is the_list.NoQuestionItem.ORDINARY):
+            try:
                 result = the_list.save_message(
                     keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
                     words=request.words, request=request.request, recipient=receiver.identity, notify=True,
+                    unavailable_producer=(receiver.recipient.producer if isinstance(
+                        receiver.recipient, question_record.KeeperForUnavailableProducer) else None),
                     locked_store=locked, source=source.exchanges if source is not None else None)
-                if result is not None:
-                    return claim_saved_question(keeper, result.item, result.message, status)
+            except OSError:
+                if prepared is the_list.ListQuestionRoute.CURRENT:
+                    record = {"request": the_list.request_fields(request), "receiver_name": receiver.name,
+                              **question_record.recipient_fields(receiver.recipient)}
+                    write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
+                raise
+            if result is not None:
+                if prepared is not the_list.ListQuestionRoute.CURRENT:
+                    with suppress(OSError):
+                        preparation.unlink()
+                return claim_saved_question(keeper, result.item, result.message, status)
         questions = the_list.ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
         open_question = next((question for question in item.questions if question.answer is None
                               and question.words == request.words
@@ -197,6 +208,9 @@ def claim_saved_question(
             if isinstance(view, change_page.QuestionSendPermitted) and not view.state is delivery_state.QuestionSendState.FAILED:
                 return change_page.ready_and_claim_question(status, path, previous, saved)
             return change_page.question_envelope(page, previous)
+        if path.exists():
+            status.defer_question(path)
+            return change_page.NoMessageDelivery()
         attempt = delivery_state.QuestionAttempt(
             saved.source, saved.recipient, saved.message, 1, delivery_state.QuestionSendState.PREPARED, intent.key)
         change_page.publish_question_attempt(path, attempt)

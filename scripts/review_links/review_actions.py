@@ -394,7 +394,7 @@ def studio_question_target(item: review_items.ReviewItem) -> StudioQuestionTarge
     return StudioQuestionTarget(destination.keeper, row.number, row.owner)
 
 
-def studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
+def save_studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
                            action: Literal['answer', 'question'], words: str,
                            status: change_page.DeliveryStatus, route: change_browser.QuestionRoute,
                            target: StudioQuestionTarget, *, verify_revision: Callable[[], object], request: str = ""
@@ -407,6 +407,14 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
                                   if action == "answer" else "")
     if result is not None:
         return result
+    return studio_question_action(item, record, action, words, status, route, target, verify_revision=verify_revision)
+
+
+def studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
+                           action: Literal['answer', 'question'], words: str,
+                           status: change_page.DeliveryStatus, route: change_browser.QuestionRoute,
+                           target: StudioQuestionTarget, *, verify_revision: Callable[[], object]
+                           ) -> tuple[change_page.MessageDelivery, str]:
     question = change_browser.WaitingQuestion(item.key, '', record, update_registration.question_source(route.production),
                                               record.owner, '')
     message = change_browser.question_message(action, route.production.name, item.title, route.relay.unit, words, item.key)
@@ -444,7 +452,7 @@ def list_question_action(
 ) -> tuple[change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
     from scripts.review_links.answer_sources import conversation_source
 
-    if not request:
+    if not request or "permission_refusals" in record.item or "refusal_card" in record.item:
         return None
     source = conversation_source(record, staff.snapshot(), destination=destination, create=True)
     if source is None:

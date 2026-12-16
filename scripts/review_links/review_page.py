@@ -3522,9 +3522,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     key, token, outcome, words = (fields[field][0] for field in ('row', 'token', 'outcome', 'feedback'))
     if not secrets.compare_digest(token, change_browser.row_token(snapshot.browser, key)):
         raise question_record.AnswerRefused('row or page token does not match this page')
-    if not request:
-        request = hashlib.sha256(repr((key, token, outcome, words, fields.get('revision', []))).encode()).hexdigest()
-    elif (delivered := review_actions.replay_list_question_action(root, key, outcome, words, request, status)) is not None:
+    if request and (delivered := review_actions.replay_list_question_action(root, key, outcome, words, request, status)) is not None:
         return ReviewActionSave(delivered, 'question sent' if outcome == 'question' else words, words_saved=True)
     if 'studio_item' in fields:
         return submit_linked_change(root, snapshot.browser, fields, status)
@@ -3656,7 +3654,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 raise question_record.AnswerRefused('enter an answer')
             action = cast(change_page.QuestionOutcome, outcome)
             if isinstance(studio_target, review_actions.StudioQuestionTarget) and outcome in ('answer', 'question'):
-                delivery, answer = review_actions.studio_question_action(
+                delivery, answer = review_actions.save_studio_question_action(
                     item, source.record, outcome, words, status, route, studio_target, verify_revision=validate_question,
                     request=request)
                 if isinstance(delivery, (review_actions.ListFeedbackDelivery, change_page.PageQuestionSend,

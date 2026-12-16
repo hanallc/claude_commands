@@ -4725,7 +4725,9 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         current = read_current()
         slots = status.slots(page, row)
         question = reply_target(current, slots)
-        if isinstance(question, OpenQuestion):
+        if (isinstance(question, OpenQuestion) and isinstance(slots.question, OpenQuestion)
+                and slots.question.question_id == question_id and not slots.earlier_questions
+                and not current.item.get("followups")):
             saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
                                             prompt=question.text)
             if saved_reply is not None:

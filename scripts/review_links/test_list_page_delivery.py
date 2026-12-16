@@ -335,7 +335,7 @@ class ListPageDeliveryTests(ListPageFixture):
 """)
             self.assertTrue(alerted.wait(TEST_HANG_GUARD_SECS))
         saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual(saved.state, the_list.ItemState.WORKING)
+        self.assertEqual(saved.state, the_list.ItemState.CLOSED)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_answer_keeps_pending_delivery_for_recovery(self) -> None:
@@ -373,14 +373,14 @@ class ListPageDeliveryTests(ListPageFixture):
 """)
             self.assertTrue(pending.wait(TEST_HANG_GUARD_SECS))
         saved = the_list.load(MORTY.id, item.id)
-        exchange, = saved.filed_exchanges
+        exchange, = the_list.displayed_exchanges(saved)
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(len(set(keys)), 1)
         status = change_page.DeliveryStatus(self.root / "reviews")
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)) as recover:
-            change_page.recover_question_answers(status)
-            change_page.recover_question_answers(status)
+            list_page.recover_pending(status.root)
+            list_page.recover_pending(status.root)
         recover.assert_called_once()
         self.assertEqual(cast(str, recover.call_args.kwargs["key"]), keys[0])
 

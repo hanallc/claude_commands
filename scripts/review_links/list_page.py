@@ -4017,7 +4017,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
             if question is not None and question.answer is None:
                 saved = list_question_delivery.list_question_target(keeper, item, message.intent.recipient).saved(question)
                 with status.locked():
-                    if not isinstance(change_page.question_delivery_view(status, saved).attempt, delivery_state.QuestionAttempt):
+                    if not status.path(saved.page(), saved.source.row).exists():
                         if message.words != request.words:
                             raise the_list.ListError("this request already has a different action or words")
                         return list_question_delivery.claim_saved_question(keeper, item, message, status)
