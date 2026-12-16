@@ -1099,13 +1099,16 @@ def retire_key(path: Path, key: str) -> Delivery:
     return Delivery(path, "retire", push_texts.user_retire_argv(SENDER, key, send_script=SEND))
 
 
-def end_prompt(watch: WatchedUnit | WatchedShowrunner) -> Delivery | None:
+def end_prompt(watch: WatchedUnit | WatchedShowrunner, *, absent_at: float = math.inf) -> Delivery | None:
     """Retire the alert or remove the prompt state when the prompt ends."""
     path = watch.prompt_path
     record = prompt_record(path)
     if isinstance(record, InvalidPrompt):
         return retire_key(path, record.key) if record.key else None
     saved = record.value if isinstance(record, (CurrentPrompt, LegacyPrompt)) else None
+    # An earlier pane scan cannot prove that a new prompt has ended.
+    if saved is not None and saved["created"] > absent_at:
+        return None
     if saved is None or not saved["alerted"]:
         path.unlink(missing_ok=True)
         return None
@@ -2317,7 +2320,7 @@ def watched_showrunner(row: staff.StaffRow, record: staff.StaffSnapshot) -> Watc
 
 def registered_prompt_work(record: staff.StaffSnapshot, observed: session_staff.SessionLabelObservations,
                            pending: list[Delivery], deadline: float, *,
-                           inspected_units: set[staff.StaffId]) -> list[PromptInspection]:
+                           inspected_units: set[staff.StaffId], scan_started: float) -> list[PromptInspection]:
     work: list[PromptInspection] = []
     for row in record.rows:
         if row.kind not in ("showrunner", "test_showrunner", "producer", "test_producer",
@@ -2348,7 +2351,7 @@ def registered_prompt_work(record: staff.StaffSnapshot, observed: session_staff.
             watch = watched_showrunner(row, record)
             try:
                 if watch.prompt_path.exists() and not any(item.state_path == watch.prompt_path for item in pending):
-                    if (retire := end_prompt(watch)) is not None:
+                    if (retire := end_prompt(watch, absent_at=scan_started)) is not None:
                         pending.append(retire)
             except OSError as error:
                 print(f"stall-watch: showrunner {row.name}: retire prompt: {error}", file=sys.stderr)
@@ -2820,6 +2823,7 @@ def checkpoint_tick(now: float, *, deadline: float) -> None:
 
 
 def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[herdr.PaneIdentity]]) -> int:
+    scan_started = time.time()
     deadline = min(deadline, time.monotonic() + 110)
     PROMPT_WARNINGS.clear()
     pending = reconcile_prompts()
@@ -2849,7 +2853,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
             if isinstance(owner, staff.OwnerStopped):
                 watch = watched_staff_unit("", row.name, row)
                 if not any(item.state_path == watch.prompt_path for item in pending):
-                    if (retire := end_prompt(watch)) is not None:
+                    if (retire := end_prompt(watch, absent_at=scan_started)) is not None:
                         pending.append(retire)
         observed = unit_lookup.observed_session_labels(record=record)
         sessions = session_staff.group_labeled_sessions(observed, record=record)
@@ -2926,6 +2930,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
     pane_worker_parents = tuple(item.row for item in work if isinstance(item, PaneInspection))
     if observed is not None and not snapshot_failed:
         work.extend(registered_prompt_work(record, observed, pending, inspection_deadline,
+                                           scan_started=scan_started,
                                            inspected_units={row.id for row in pane_worker_parents}))
     runs = unit_lookup.HeldRunLookup(record=record)
     busy_pane_workers: PaneWorkersUnread | BusyPaneWorkerParents = PaneWorkersUnread()
@@ -2966,7 +2971,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
         if isinstance(agent, unit_lookup.ClaudeNotRunning):
             if isinstance(run, unit_lookup.NoUnfinishedRun):
                 watch.stretch_path.unlink(missing_ok=True)
-            if (retire := end_prompt(watch)) is not None:
+            if (retire := end_prompt(watch, absent_at=scan_started)) is not None:
                 pending.append(retire)
             continue
         if isinstance(run, (unit_lookup.NoUnfinishedRun, unit_lookup.HeldRunUnknown)):
