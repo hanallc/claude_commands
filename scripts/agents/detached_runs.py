@@ -4718,6 +4718,8 @@ def _result_retry_pending(record: RunRecord) -> bool:
 
 
 def _waiter_result_retry_pending(record: RunRecord) -> bool:
+    if record.get("push_alert_failed_sends") == "exhausted":
+        return False
     if record.get("delivery") == WORKER_BLOCKED_RESULT and record.get("blocked_notice_accepted"):
         return False
     return _result_retry_pending(record)
@@ -4820,7 +4822,6 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
     if record.get("ended") == "supervisor gone":
         text += f"\n{WAITER_LOSS_NOTE}"
     checked_receipt = False
-    attempted_send = False
     try:
         membership = staff.snapshot()
         current_delivery = record.get("delivery", "")
@@ -4848,14 +4849,13 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
                     "--key", f"detached-result-alert:{record['run_id']}", "--once-per-key",
                     "--timeout", str(send_budget.seconds()), "--text", text, urgent=False,
                 ))
-                attempted_send = True
                 alert = send.send(options)
             if alert.outcome not in ("sent", "queued", "kept", "skipped"):
                 raise RuntimeError(f"{alert.outcome}: {alert.detail}")
     except conf.Unusable:
         raise
     except (Exception, SystemExit) as error:
-        _report_push_alert_failure(path, error, attempted_send=attempted_send)
+        _report_push_alert_failure(path, error)
         return
     with record_lock(path):
         record = _read_record(path)
@@ -4865,7 +4865,7 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
-def _report_push_alert_failure(path: Path, error: Exception | SystemExit, *, attempted_send: bool) -> None:
+def _report_push_alert_failure(path: Path, error: Exception | SystemExit) -> None:
     from scripts.production import worker_admission
 
     detail = " ".join(str(error).splitlines())
@@ -4878,7 +4878,6 @@ def _report_push_alert_failure(path: Path, error: Exception | SystemExit, *, att
         cause = "staff snapshot unreadable"
     else:
         cause = f"{type(error).__name__}: {detail}"
-    exhausted = False
     with record_lock(path):
         record = _read_record(path)
         if not record.get("push_alert_delivery"):
@@ -4886,26 +4885,31 @@ def _report_push_alert_failure(path: Path, error: Exception | SystemExit, *, att
         reported = record.get("push_alert_reported_causes", [])
         first_report = cause not in reported and not (
             cause == "director missing" and record.get("push_alert_missing_director_reported"))
-        if not first_report and not attempted_send:
-            return
         if first_report:
             record["push_alert_reported_causes"] = [*reported, cause]
-        if attempted_send:
-            limit = conf.read("detached_runs").whole("result_push_retries")
-            failed_sends = record.get("push_alert_failed_sends", 0)
-            assert isinstance(failed_sends, int)
-            exhausted = failed_sends >= limit
-            record["push_alert_failed_sends"] = "exhausted" if exhausted else failed_sends + 1
-            if exhausted:
-                _ = record.pop("push_alert_delivery", None)
+        exhausted = False
         if staff_absent:
             _ = record.pop("push_alert_delivery", None)
             record["push_alert_attempted"] = True
+        else:
+            limit = conf.read("detached_runs").whole("result_push_retries")
+            failed_sends = record.get("push_alert_failed_sends", 0)
+            assert isinstance(failed_sends, int)
+            failed_sends += 1
+            exhausted = failed_sends >= limit
+            record["push_alert_failed_sends"] = "exhausted" if exhausted else failed_sends
+            if exhausted:
+                _ = record.pop("push_alert_delivery", None)
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
     if first_report:
         print(f"anomaly: {record['run_id']}: could not alert the director: {detail}", file=sys.stderr, flush=True)
     if exhausted:
-        print(f"detached_runs: {record['run_id']}: director alert retry limit reached", file=sys.stderr, flush=True)
+        source = Path(saved_source) if (saved_source := record.get("finish_source_root")) else _main_checkout(
+            Path(__file__).resolve().parents[2])
+        command = shlex.join([str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"),
+                              "deliver", str(path.resolve())])
+        print(f"detached_runs: {record['run_id']}: director alert retry limit reached. Run {command}",
+              file=sys.stderr, flush=True)
 
 
 class PaneAttemptFollowUp(Enum):
@@ -5003,7 +5007,7 @@ def _retry_result_delivery_once(path: Path, *, before_send: Callable[[], None] |
     record = _read_record_if_present(path)
     if record is None:
         return SupervisedResultPruned.REMOVED
-    if not _result_retry_pending(record):
+    if not _waiter_result_retry_pending(record):
         return record
     alert_due = _alert_due(record, limit)
     if not alert_due and before_send is not None:
@@ -5012,7 +5016,7 @@ def _retry_result_delivery_once(path: Path, *, before_send: Callable[[], None] |
         record = _read_record_if_present(path)
         if record is None:
             return SupervisedResultPruned.REMOVED
-        if not _result_retry_pending(record):
+        if not _waiter_result_retry_pending(record):
             return record
         relay_retry = _relay_only_retry(record)
         if alert_due:
