@@ -3606,6 +3606,44 @@ class LedgerTests(CostFixture):
             book.deliver_limit_notices(self.settings, now, lambda _event: True)
             self.assertEqual(book.report_launch_rows(0), ())
 
+    def test_a_failed_ledger_read_fails_each_bounded_read(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        now = self.start + 3600
+        trial = ledger.GateTrialBudget('trial', Decimal(1))
+        ended = ledger.GateReservation('ended', self.start, now, Decimal('.4'), Decimal(0),
+            ledger.GateTerminated(now, 'i-ended'), instance_type='m7a.4xlarge', region='us-east-2',
+            mode='gpu-size-trial', trial=trial)
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ended)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        reads: dict[str, Callable[[], object]] = {
+            'open bookings': book.read_open_gate_evidence,
+            'account': book.read_account_evidence,
+            'one booking': lambda: book.read_gate_booking('ended'),
+            'saved booking': lambda: cloud_gate_run.saved_booking(book, 'ended'),
+            'trial bookings': lambda: book.read_trial_bookings('trial'),
+            'compute requests': book.pending_compute_requests,
+        }
+        history = ledger._GateBookingHistory(staging).path  # pyright: ignore[reportPrivateUsage]
+        for damaged in (book.path, history):
+            saved = damaged.read_bytes()
+            _ = damaged.write_bytes(b'damaged')
+            for name, read in reads.items():
+                if damaged == history and name in ('open bookings', 'account', 'compute requests'):
+                    continue
+                with self.subTest(damaged=damaged.name, read=name), self.assertRaises(ledger.LedgerUnavailable):
+                    _ = read()
+            _ = damaged.write_bytes(saved)
+        restored = book.read_gate_booking('ended')
+        self.assertEqual(restored.attempt if restored is not None else None, 'ended')
+        memory_feed.running_cost_bookings.cache_clear()
+        _ = book.path.write_bytes(b'damaged')
+        with self.assertRaises(ledger.LedgerUnavailable):
+            _ = memory_feed.running_cost_bookings(staging, conf.ConfigurationStamp(0, 0, 0, 1))
+
     def test_active_trial_cap_counts_ended_bookings_after_resume_and_close(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
