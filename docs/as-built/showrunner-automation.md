@@ -1248,8 +1248,11 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  Both footers use the same local row reader and `statusline.jq` formatter.
-  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  The provider holds only the standard library, about 14 MB (List 2924).
+  For each read it runs `statusline.sh`, the path of the Claude footer, with the Codex payload.
+  `statusline.sh` reuses the saved session rows while their watched files and deadline hold; else `assignment.py` reads and saves them.
+  `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
+  The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
   The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
   The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.

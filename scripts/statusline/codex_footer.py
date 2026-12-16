@@ -1,4 +1,7 @@
-"""Serve the shared status line as a Codex MCP resource."""
+"""Serve the shared status line as a Codex MCP resource.
+
+The server holds only the standard library; statusline.sh reads and saves the session rows.
+"""
 from __future__ import annotations
 
 import json
@@ -9,14 +12,11 @@ import sys
 from pathlib import Path
 from typing import TypedDict, cast
 
-from scripts.lib import conf, conf_reads, user_zone
-from scripts.production import staff
-from scripts.statusline import assignment
-from scripts.whoami.agent_accounts import codex_home_role_label
-
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
+# A render with no saved rows runs assignment.py, which takes about two seconds.
+RENDER_TIMEOUT_SECONDS = 5
 TOOL_NAME = "statusline"
 TOOL: dict[str, object] = {
     "name": TOOL_NAME,
@@ -137,33 +137,19 @@ def styled_row(row: str) -> dict[str, object]:
     return {"type": "text", "props": {"preserveWhitespace": True}, "children": children}
 
 
-def readable_file(path: Path) -> Path:
-    return path if path.is_file() and os.access(path, os.R_OK) else Path(os.devnull)
-
-
-@conf_reads.without_recording()
 def render(state: dict[str, object]) -> dict[str, object]:
+    """Render the rows through statusline.sh, the reader the Claude footer uses."""
     payload = footer_payload(state)
-    footer = assignment.read_footer(dict(payload), payload["cwd"], staff.record_path(),
-                                    mode=assignment.FooterMode.LOCAL_READ_ONLY)
     account_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    account = codex_home_role_label(account_home)
-    colors = readable_file(conf.path("statusline"))
-    labels = readable_file(Path.home() / ".local/state/agent-notes/by-label.json")
-    try:
-        zone = user_zone.user_zone_name()
-    except (ValueError, OSError, conf.Unusable):
-        zone = "America/New_York"
-    env = {**os.environ, "TZ": zone}
-    if "TZDIR" not in env and Path("/etc/zoneinfo").is_dir():
-        env["TZDIR"] = "/etc/zoneinfo"
-    # Use the same formatter for the order, colors, thresholds, and reset times.
+    folder = Path(payload["cwd"])
+    if not folder.is_dir():
+        folder = Path.cwd()
+    env = {name: value for name, value in os.environ.items() if name != "CONF_READ_LOG"}
+    env.update(STATUSLINE_CODEX_HOME=str(account_home), PWD=str(folder))
     result = subprocess.run(
-        ["jq", "-nr", "--argjson", "payload", json.dumps(payload), "--arg", "pwd", payload["cwd"],
-         "--arg", "account", account, "--slurpfile", "labels", str(labels), "--rawfile", "colors", str(colors),
-         *(argument for name, value in footer.fields.items() for argument in ("--arg", name, value)),
-         "-f", str(Path(__file__).with_name("statusline.jq"))],
-        env=env, capture_output=True, text=True, timeout=0.5, check=False,
+        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
+        input=json.dumps(payload), cwd=folder, env=env, capture_output=True, text=True,
+        timeout=RENDER_TIMEOUT_SECONDS, check=False,
     )
     if result.returncode:
         return {"type": "text", "children": ["Status line unavailable"]}
