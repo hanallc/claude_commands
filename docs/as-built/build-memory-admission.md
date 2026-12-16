@@ -126,6 +126,18 @@ A query holds no step and no cargo token, so its reason does not say "step stopp
 `_query` does not print a refusal. The caller prints the reason once.
 The Mac cargo gate runs this check over ssh. A failed check refuses the call with the status and the last error line of the check.
 The check grants no permission and records no caller version.
+
+### cargo-berth on Mac return
+
+The admission service starts `mac_queue_run.py` after the Mac answers its return probe.
+The install requests a cargo-liner placement and builds the fetched `origin/main` in a detached Git worktree.
+The Mac cargo gate checks the placement for that build.
+Only the installer that the service starts can pass the return hold.
+If the install fails, the service saves the failure and holds new Mac work until the next Mac return.
+natedev admission continues during the hold.
+
+### Placement lifetime
+
 The status and replay paths share the same placement lifetime check.
 An ended local reservation or run returns closed even when its saved assignment still says current.
 Without a terminal report, claim release requires a later provider reading, an ended holder, and no pending start.

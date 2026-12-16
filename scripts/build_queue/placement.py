@@ -535,6 +535,7 @@ class HostEvidenceKey:
     command_kind: CommandKind | CommandKindNotSent = CommandKindNotSent()
     mac_switch_check: MacSwitchCheck = MacSwitchCheck.BEFORE_CLAIM
     aws_only: GatePin = NO_PIN
+    mac_berth_installer: bool = False
 
 
 @dataclass(frozen=True)
