@@ -209,14 +209,14 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn("2 not moved", visible)
             self.assertIn("The 2 units that did not move stay on claude6. New units start on claude6 again.", visible)
             self.assertIn("The 2 units that moved are on claude5.", visible)
-            self.assertNotIn('<td class="left">report</td>', view)
+            self.assertIn('<td class="left">report</td><td class="left"><strong>Not moved.</strong> Runs on claude6.</td>', view)
 
         mixed = replace(finished, members=(*finished.members[:-1], replace(finished.members[-1], source_account="claude4")))
         for view in (accounts_page.moves_board((mixed,), end, timezone.utc, 75, (), shown_after_end=shown_after_end),
                      accounts_page.moves_dialog((mixed,), timezone.utc, 75)):
             visible = html.unescape(re.sub(r"<[^>]*>", " ", view))
-            self.assertIn("1 stays on claude6.", visible)
-            self.assertIn("1 stays on claude4.", visible)
+            self.assertIn("One of the units that did not move stays on claude6.", visible)
+            self.assertIn("One of the units that did not move stays on claude4.", visible)
             self.assertNotIn("The 2 units that did not move stay on claude6.", visible)
             self.assertIn("New units start on claude6 again.", visible)
 
@@ -264,6 +264,33 @@ class MovesBoardTests(unittest.TestCase):
         for name in ("fastest", "report", "lfo"):
             self.assertNotIn(name, board)
         self.assertNotIn("Earlier moves", board)
+
+    def test_saved_unconfirmed_resume_message_keeps_the_member_in_the_running_count(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        progress = move_progress_fixture()
+        ordinary = progress.members[0]
+        reported = ordinary.state
+        assert isinstance(reported, moves.MemberMoved)
+        warning = replace(ordinary, member=moves.MoveMember("member-5", "builds/aws"),
+                          resume_message=moves.MoveResumeMessage.UNCONFIRMED)
+        queued = replace(ordinary, member=moves.MoveMember("member-6", "builds/queue"),
+                         resume_message=moves.MoveResumeMessage.QUEUED)
+        end = reported.ended
+        progress = replace(progress, members=(ordinary, warning, queued))
+        moves.finish_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(21, "start"), end))
+        path = scratch / "move-progress" / f"{progress.batch_id}.json"
+        self.assertIn('"resume_message": "unconfirmed"', path.read_text())
+        saved = moves.read_tracked_move(progress.batch_id).progress
+        for view in (accounts_page.moves_board((saved,), end, timezone.utc),
+                     accounts_page.moves_dialog((saved,), timezone.utc)):
+            self.assertIn('data-move-stage="running">3</b> running', view)
+            self.assertIn('<td class="left">builds/aws</td>'
+                          + '<td class="left"><strong>Runs.</strong> The resume message is not confirmed.</td>'
+                          + f'<td class="left">{end:%H:%M:%S}</td>', view)
+            self.assertNotIn('<td class="left">lfo</td>', view)
+            self.assertNotIn('<td class="left">builds/queue</td>', view)
+            self.assertNotIn('data-retry-move=', view)
 
     def test_a_running_move_counts_stops_before_starting_members(self) -> None:
         move = move_progress_fixture()
@@ -356,7 +383,8 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("units → destination unavailable", board)
         self.assertIn('data-move-stage="running">1</b> running', board)
         self.assertIn('data-move-stage="not moved">1</b> not moved', board)
-        self.assertNotIn("fastest", board)
+        self.assertIn('<td class="left">fastest</td><td class="left"><strong>Not moved.</strong></td>', board)
+        self.assertNotIn("Move fastest again", board)
         self.assertIn("Move praxis again", board)
 
     def test_count_shows_starting_when_the_destination_is_unknown(self) -> None:
@@ -1050,9 +1078,11 @@ window.fetch=(path,options)=>{
         no_sessions: frozenset[tuple[str, str]] = frozenset()
         eligible = (no_sessions, staff.RowAvailable(), False, False, True)
         succeeded = (no_sessions, staff.RowAvailable(), False, True, False)
+        source_session = frozenset({(identity, "claude2")})
         cases: tuple[tuple[frozenset[tuple[str, str]], staff.RowAvailable | staff.RowBusy, bool, bool, bool], ...] = (
             eligible,
-            (frozenset({(identity, "claude2")}), staff.RowAvailable(), False, False, False),
+            (source_session, staff.RowAvailable(), False, False, True),
+            (source_session, staff.RowBusy(), False, False, False),
             (frozenset({(identity, "claude1")}), staff.RowAvailable(), False, False, False),
             (frozenset(), staff.RowBusy(), False, False, False),
             (frozenset(), staff.RowAvailable(), True, False, False),
@@ -1076,9 +1106,11 @@ window.fetch=(path,options)=>{
                     page = accounts_page.page()
                     ssh.assert_not_called()
                     self.assertEqual(b"Move praxis again</button>" in page, visible)
-                    attention = not sessions and not retried
+                    attention = (not sessions or sessions == source_session) and not retried
                     self.assertEqual(b'<td class="left">praxis</td>' in page, attention)
-                    if attention:
+                    if sessions == source_session:
+                        self.assertIn(b"Not moved.</strong> Runs on claude2.", page)
+                    elif attention:
                         self.assertIn(b"Did not start.</strong> No prompt after 90 s.", page)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")

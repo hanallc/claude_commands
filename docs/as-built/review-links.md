@@ -1751,8 +1751,11 @@ A failed clear shows its reason above the table, and the next refresh shows the 
 Each refresh updates the card and the dialog, also while the dialog is open.
 The page preserves the open state of the details for units that need attention.
 The writer records the batch end in its final write.
-The details show only members that stopped and failed to start. The row shows a plain cause and the result time.
-An eligible row offers **Move <unit> again**. A running unit has no row.
+Each attention row shows the unit, its status, and the result time.
+A unit that failed to stop shows **Not moved.** The row names its account when known.
+A unit that stopped but failed to start shows **Did not start.** The row gives the reason.
+A running unit with a recorded unconfirmed resume message stays in the running count and shows **Runs. The resume message is not confirmed.**
+An eligible failed move offers **Move <unit> again**.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
 The command handles the row lock, queue and wait limit.

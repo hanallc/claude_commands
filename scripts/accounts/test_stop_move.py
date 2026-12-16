@@ -737,7 +737,10 @@ class StopMoveTests(unittest.TestCase):
         self.assertFalse(skipped.stopped)
         dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc, 75)
         self.assertIn("not moved", dialog)
-        self.assertNotIn("fixture/skipped", dialog)
+        self.assertIn('<td class="left">fixture/skipped</td>'
+                      + f'<td class="left"><strong>Not moved.</strong> Runs on {SOURCE}.</td>'
+                      + f'<td class="left">{skipped.ended:%H:%M:%S}</td>', dialog)
+        self.assertNotIn("Move fixture/skipped again", dialog)
         self.assertEqual(accounts.group_accounts().get("units"), SOURCE)
 
     def test_move_back_uses_the_source_of_each_stopped_batch(self) -> None:

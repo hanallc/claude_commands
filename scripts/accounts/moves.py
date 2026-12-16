@@ -1644,6 +1644,13 @@ class MoveMemberKind(Enum):
     REQUEST = "request"
 
 
+class MoveResumeMessage(Enum):
+    PENDING = "pending"
+    SENT = "sent"
+    QUEUED = "queued"
+    UNCONFIRMED = "unconfirmed"
+
+
 class MoveStep(Enum):
     TRIGGER_TO_ADMISSION = "trigger_to_admission"
     MEMBER_DISCOVERY = "member_discovery"
@@ -1694,6 +1701,7 @@ class MoveMemberProgress:
     kind: MoveMemberKind = MoveMemberKind.NATIVE
     source_account: str | None = None
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
+    resume_message: MoveResumeMessage | None = field(default=None, kw_only=True)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):
@@ -2637,9 +2645,10 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
+        message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
         return MoveMemberProgress(member, MemberMoved(ended, duration, "task" if holder == "operation" else holder,
                                                        destination, later=fields.get("later") is True), kind, source_account,
-                                  step_times=step_times)
+                                  step_times=step_times, resume_message=message)
     if state == "already on target" and isinstance(destination, str):
         return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account,
                                   step_times=step_times)
@@ -2661,6 +2670,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         fields["source_account"] = row.source_account
     if row.step_times:
         fields["step_times"] = _encode_step_times(row.step_times)
+    if row.resume_message is not None:
+        fields["resume_message"] = row.resume_message.value
     state = row.state
     if isinstance(state, MoveQueued):
         return fields | {"state": "queued"}

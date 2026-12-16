@@ -1900,7 +1900,7 @@ def _checked_move_history(history: Sequence[moves.MoveProgress], reading: accoun
         running = observation.running_account if reading.checked_at >= state.ended else None
         if running is not None and running != state.target:
             return replace(row, state=moves.MemberRetainedOnAccount(
-                state.ended, state.elapsed, state.reason, state.target, account=running))
+                state.ended, state.elapsed, state.reason, state.target, failure_kind=state.failure_kind, account=running))
         if running is not None or observation.check is moves.MoveRetryRefusal.LATER_SUCCESS:
             return replace(row, state=moves.MemberMoved(
                 state.ended, state.elapsed, target=state.target,
@@ -1953,7 +1953,8 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
             recovery += 1
         elif account := row.account_if_skipped(stop.source):
             accounts_left[account] = accounts_left.get(account, 0) + 1
-    stays = [f"The {count} {group} that did not move stay on {html.escape(account)}."
+    stays = [(f"One of the {group} that did not move stays on {html.escape(account)}." if count == 1 else
+              f"The {count} {group} that did not move stay on {html.escape(account)}.")
              for account, count in sorted(accounts_left.items())]
     restored_account = stop.source if stop.restored_account is None else stop.restored_account
     if restored_account and stop.restored:
@@ -2035,27 +2036,36 @@ def _move_stage(move: moves.MoveProgress, zone: tzinfo) -> str:
 def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
     for row in move.members:
-        failure = row.state
-        if not isinstance(failure, moves.MemberMoveFailed):
-            continue
+        state = row.state
         member = row.member
         if row.kind is moves.MoveMemberKind.REQUEST:
-            return _move_refusal(move, failure)
-        if not failure.stopped:
+            if isinstance(state, moves.MemberMoveFailed):
+                return _move_refusal(move, state)
             continue
-        detail = move_failure_text(failure.failure_kind, member.name, source="move row")
-        if not detail:
-            prompt = re.fullmatch(r"Claude gave no prompt in ([0-9]+) s\.", failure.reason)
-            detail = f"No prompt after {prompt[1]} s." if prompt else "The session did not become ready."
         action = ""
-        if (move.batch_id, member.reference) in retryable:
-            action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
-                      f' data-move-member="{html.escape(member.reference, quote=True)}">'
-                      f'Move {html.escape(member.name)} again</button>')
-        at = failure.ended.astimezone(zone).strftime("%H:%M:%S")
-        rows.append("<tr>" + _cell(html.escape(member.name))
-                    + _cell(f'<strong class="error">Did not start.</strong> {html.escape(detail)}')
-                    + _cell(at) + _cell(action, "right") + "</tr>")
+        if isinstance(state, moves.MemberMoved) and row.resume_message is moves.MoveResumeMessage.UNCONFIRMED:
+            status = '<strong>Runs.</strong> The resume message is not confirmed.'
+        elif isinstance(state, moves.MemberMoveFailed):
+            detail = move_failure_text(state.failure_kind, member.name, source="move row")
+            if isinstance(state, moves.MemberRetainedOnAccount):
+                status = f'<strong>Not moved.</strong> Runs on {html.escape(state.account)}.'
+            elif state.stopped:
+                if not detail:
+                    prompt = re.fullmatch(r"Claude gave no prompt in ([0-9]+) s\.", state.reason)
+                    detail = f"No prompt after {prompt[1]} s." if prompt else "The session did not become ready."
+                status = f'<strong class="error">Did not start.</strong> {html.escape(detail)}'
+            else:
+                source = row.account_if_skipped(move.stopped.source if move.stopped is not None else "")
+                explanation = f"Runs on {html.escape(source)}." if source else html.escape(detail)
+                status = '<strong>Not moved.</strong>' + (f" {explanation}" if explanation else "")
+            if (move.batch_id, member.reference) in retryable:
+                action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
+                          f' data-move-member="{html.escape(member.reference, quote=True)}">'
+                          f'Move {html.escape(member.name)} again</button>')
+        else:
+            continue
+        at = state.ended.astimezone(zone).strftime("%H:%M:%S")
+        rows.append("<tr>" + _cell(html.escape(member.name)) + _cell(status) + _cell(at) + _cell(action, "right") + "</tr>")
     if not rows:
         return ""
     count = len(rows)
