@@ -469,6 +469,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
 | `scripts/production/new_item_answer.py` | read | StaffId type for the List keeper that the new item check passes on |
 | `scripts/production/next_item.py` | read | snapshot |
+| `scripts/production/old_changes.py` | read | StaffId type for the List keeper whose finished items get old changes |
 | `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, retire_unit, set_doc, snapshot |

@@ -1,7 +1,8 @@
 """List 2929: put old changes on old finished items, as closed rows that ask nothing of nate.
 
 Each Delivered or Closed item with no change row gets its changes. A merge on main before Dec 4 that names the
-item gets one row. An item with no such merge gets one row for the whole item, made from its Done text. Every
+item gets one row: its Change-Review words, else its commit subject; the check falls back to the item's Done when
+line. An item with no such merge gets one row for the whole item: its Done when line, with NO_CHECK. Every
 row goes straight to Reviewed with OLD_VERDICT, so it raises no count, no push and no Needs me mark (rule 4).
 Without --write the run writes copies of the lists and reports the rows (the rehearsal).
 Run merge_records.py add-entries first: an item whose merges are all from Dec 4 on is its work, not this tool's.
@@ -20,9 +21,10 @@ import sys
 import tempfile
 
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import change_review, staff, the_list
+from scripts.production import change_review, item_refs, staff, the_list
 
 OLD_VERDICT = "before Dec 16, no check"
+NO_CHECK = "No check steps were recorded for this old change."
 WHOLE_ITEM = "whole item"
 BEFORE = "2026-12-04"
 KEEPER = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
@@ -64,28 +66,55 @@ def _git(repository: Path, *arguments: str) -> str:
                           check=True).stdout
 
 
-def merge_items(repository: Path, branch: str = "origin/main") -> dict[str, dict[str, bool]]:
-    """Each item, and each first-parent commit of main that names it with True when it is before BEFORE.
+@dataclass(frozen=True)
+class MergeText:
+    """What one merge did for one item: before is True when it is before BEFORE."""
+    before: bool
+    change: str
+    check: str
 
-    A commit names an item in its own message or in the messages of the commits it merges.
+
+def _text(item: str, subject: str, body: str) -> tuple[str, str, bool]:
+    """The change and check words of one message for one item, and whether they come from a Change-Review line."""
+    for entry in item_refs.entries(body):
+        named = entry.work_item if isinstance(entry, item_refs.Visible) else None
+        if isinstance(entry, item_refs.Visible) and (not isinstance(named, item_refs.WorkListItem)
+                                                     or named.identity.removeprefix("L") == item):
+            return _words(entry.change), _words(entry.how()), True
+    return _words(subject), "", False
+
+
+def merge_items(repository: Path, branch: str = "origin/main") -> dict[str, dict[str, MergeText]]:
+    """Each item, and each first-parent commit of main that names it, with the words of its change.
+
+    A commit names an item in its own message or in the messages of the commits it merges. The change words
+    come from a Change-Review line that names the item, else from the subject of a merged commit, else from
+    the subject of the commit itself.
     """
-    found: dict[str, dict[str, bool]] = {}
+    found: dict[str, dict[str, MergeText]] = {}
     log = _git(repository, "log", "--first-parent", "--format=%H%x00%P%x00%cI%x00%s%x00%b%x01", branch)
     for record in filter(None, (chunk.strip("\n") for chunk in log.split("\x01"))):
         sha, parents, when, subject, body = record.split("\x00", 4)
-        names = named_items(subject, body)
+        messages: list[tuple[str, str]] = []
         if len(merged := parents.split()) == 2:
             inner = _git(repository, "log", "--format=%s%x00%b%x01", f"{merged[0]}..{merged[1]}")
             for message in filter(None, (chunk.strip("\n") for chunk in inner.split("\x01"))):
-                names |= named_items(*message.split("\x00", 1))
-        for item in names:
-            found.setdefault(item, {})[sha] = when[:10] < BEFORE
+                inner_subject, _, inner_body = message.partition("\x00")
+                messages.append((inner_subject, inner_body))
+        messages.append((subject, body))
+        texts: dict[str, tuple[str, str, bool]] = {}
+        for message_subject, message_body in messages:
+            for item in named_items(message_subject, message_body):
+                text = _text(item, message_subject, message_body)
+                if item not in texts or text[2] and not texts[item][2]:
+                    texts[item] = text
+        for item, (change, check, _) in texts.items():
+            found.setdefault(item, {})[sha] = MergeText(when[:10] < BEFORE, change, check)
     return found
 
 
-def _done_text(item: the_list.ListItem) -> str:
-    """The words that say what nate sees: the Done when line, else the closing words, else the title."""
-    return " ".join((item.done_when or item.closing_words or item.title).split())
+def _words(text: str) -> str:
+    return " ".join(text.split())
 
 
 def no_work(item: the_list.ListItem) -> str:
@@ -139,12 +168,12 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     existing = _rows(paths)
     linked = {_item(row) for _, row in existing}
     lists = producer_lists(items, existing)
-    merges: dict[str, dict[str, str]] = {}
+    merges: dict[str, dict[str, tuple[MergeText, str]]] = {}
     later: set[str] = set()
     for repository, owner in REPOSITORIES.items():
         for item, found in merge_items(repository).items():
-            merges.setdefault(item, {}).update((sha, owner) for sha, before in found.items() if before)
-            later.update(item for before in found.values() if not before)
+            merges.setdefault(item, {}).update((sha, (text, owner)) for sha, text in found.items() if text.before)
+            later.update(item for text in found.values() if not text.before)
     rows: list[OldChange] = []
     skipped: Counter[str] = Counter()
     for item in finished:
@@ -152,13 +181,16 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
         if number in linked:
             skipped["has a change row"] += 1
         elif found := merges.get(number):
-            rows.extend(OldChange(number, sha, item.title, _done_text(item), owner) for sha, owner in sorted(found.items()))
+            done = _words(item.done_when)
+            rows.extend(OldChange(number, sha, text.change, text.check or done or NO_CHECK, owner)
+                        for sha, (text, owner) in sorted(found.items()))
         elif number in later:
             skipped["only merges from Dec 4 on (add-entries)"] += 1
         elif not every_item and (reason := no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
-            rows.append(OldChange(number, "", item.title, _done_text(item), lists.get(str(item.producer), DEFAULT_LIST)))
+            change = _words(item.done_when) or _words(item.title)
+            rows.append(OldChange(number, "", change, NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))
     return Plan(rows, skipped)
 
 

@@ -30,6 +30,17 @@ class NamedItemsTest(unittest.TestCase):
         self.assertEqual(old_changes.named_items("fix: List 41 repair", body), {"40", "41"})
 
 
+class TextTest(unittest.TestCase):
+    def test_a_change_review_line_gives_the_change_and_check_words(self) -> None:
+        body = "Change-Review: Rows show icons | open the Builds page | each machine shows as its icon | item L7\n"
+        self.assertEqual(old_changes._text("7", "fix: icons", body),  # pyright: ignore[reportPrivateUsage]
+                         ("Rows show icons", "open the Builds page. You see: each machine shows as its icon", True))
+
+    def test_a_message_with_no_change_review_line_gives_its_subject(self) -> None:
+        self.assertEqual(old_changes._text("7", "fix: keep the order (L7)", "words"),  # pyright: ignore[reportPrivateUsage]
+                         ("fix: keep the order (L7)", "", False))
+
+
 class MergeItemsTest(unittest.TestCase):
     def test_a_merge_names_the_items_of_the_commits_it_merges_and_marks_its_date(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -42,8 +53,8 @@ class MergeItemsTest(unittest.TestCase):
             _git(repository, "merge", "-q", "--no-ff", "-m", "merge work", "work")
             _git(repository, "commit", "-q", "--allow-empty", "-m", "fix: List 8 later", when="2026-12-05T10:00:00+00:00")
             found = old_changes.merge_items(repository, "main")
-        self.assertEqual(list(found["7"].values()), [True])
-        self.assertEqual(list(found["8"].values()), [False])
+        self.assertEqual([(text.before, text.change) for text in found["7"].values()], [(True, "fix: the order (L7)")])
+        self.assertEqual([text.before for text in found["8"].values()], [False])
 
 
 class WriteRowsTest(unittest.TestCase):
