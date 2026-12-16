@@ -8,8 +8,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Collection, Mapping
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Collection, Generator, Mapping
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -88,6 +88,43 @@ def make_claude_account(notes: Path, label: str, login: str) -> None:
     _ = (notes / note_name(label)).write_text(f"---\nlogin: {login}\n---\n")
 
 
+@contextmanager
+def world_home(zone: str, login: str) -> Generator[Path]:
+    """Make a temporary natedev home with its configuration, folders and login; quiet its output."""
+    from scripts.accounts import role_map
+    from scripts.accounts.home_test_support import scratch_account_home
+    from scripts.agents import pane_record, unit_staff_test_support
+    from scripts.agents.test_support import write_machine_config
+    from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+    from scripts.whoami import run_out
+    with ExitStack() as stack:
+        _ = stack.enter_context(redirect_stdout(io.StringIO()))
+        _ = stack.enter_context(redirect_stderr(io.StringIO()))
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        _ = stack.enter_context(patch.object(pane_record, "RECORD_DIR", home / "herdr-panes"))
+        _ = stack.enter_context(scratch_account_home(home, {
+            "PATH": os.defpath, "AGENT_NOTES_DIR": str(home / "notes"),
+            "SHUTDOWN_STATE_DIR": str(home / "shutdown"), "XDG_STATE_HOME": str(home / "state"),
+            "NOTIFIER_SESSIONS_DIR": str(home / "sessions"), "USER_ZONE": zone,
+        }, clear=True))
+        configuration = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(configuration / "agent_notes.conf",
+                                 "watchdog.dispatch_seconds=5\nwatchdog.recovery_seconds=240\n"
+                                 + "watchdog.pass_dispatch_seconds=30\nwatchdog.result_seconds=300\n")
+        write_machine_config(configuration)
+        for name in ("send", "postmaster", "codex_daemon", "shutdown"):
+            _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf",
+                                         configuration / f"{name}.conf")
+        for folder in ("notes", ".claude", "sessions", "notifier"):
+            (home / folder).mkdir()
+        _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        _ = stack.enter_context(unit_staff_test_support.isolated_parents())
+        _ = stack.enter_context(patch.object(socket, "gethostname", return_value="natedev"))
+        _ = stack.enter_context(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = stack.enter_context(patch.object(run_out, "READINGS_LOG", home / "pace.jsonl"))
+        yield home
+
+
 class WorldTime(datetime):
     """One clock for the watch, the move batch and the account readings."""
 
@@ -138,37 +175,12 @@ class MoveWorld(ExitStack):
     # The world: home, configuration, clock and the process edge.
     def _build(self) -> None:
         from scripts.accounts import accounts, role_map
-        from scripts.accounts.home_test_support import scratch_account_home
-        from scripts.agents import pane_record, unit_staff_test_support
-        from scripts.agents.test_support import write_machine_config
-        from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+        from scripts.agents import pane_record
         from scripts.message import session_records, sessions as status_sessions
-        from scripts.whoami import account, run_out
+        from scripts.whoami import account
 
-        _ = self.enter_context(redirect_stdout(io.StringIO()))
-        _ = self.enter_context(redirect_stderr(io.StringIO()))
-        self.home = Path(self.enter_context(tempfile.TemporaryDirectory())).resolve()
-        _ = self.enter_context(scratch_account_home(self.home, {
-            "PATH": os.defpath, "AGENT_NOTES_DIR": str(self.home / "notes"),
-            "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"), "XDG_STATE_HOME": str(self.home / "state"),
-            "NOTIFIER_SESSIONS_DIR": str(self.home / "sessions"), "USER_ZONE": "Asia/Ho_Chi_Minh",
-        }, clear=True))
-        configuration = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(configuration / "agent_notes.conf",
-                                 "watchdog.dispatch_seconds=5\nwatchdog.recovery_seconds=240\n"
-                                 + "watchdog.pass_dispatch_seconds=30\nwatchdog.result_seconds=300\n")
-        write_machine_config(configuration)
-        for name in ("send", "postmaster", "codex_daemon", "shutdown"):
-            _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf",
-                                         configuration / f"{name}.conf")
-        for folder in ("notes", ".claude/projects/world", "sessions", "notifier"):
-            (self.home / folder).mkdir(parents=True)
-        _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "home@example.invalid"}}))
-        _ = self.enter_context(unit_staff_test_support.isolated_parents())
-        _ = self.enter_context(patch.object(socket, "gethostname", return_value="natedev"))
-        _ = self.enter_context(patch.object(role_map, "is_role_map_host", return_value=True))
-        _ = self.enter_context(patch.object(run_out, "READINGS_LOG", self.home / "pace.jsonl"))
-        _ = self.enter_context(patch.object(pane_record, "RECORD_DIR", self.home / "herdr-panes"))
+        self.home = self.enter_context(world_home("Asia/Ho_Chi_Minh", "home@example.invalid"))
+        (self.home / ".claude/projects/world").mkdir(parents=True)
         WorldTime.at = self.start
         for module in self._clocked_modules():
             _ = self.enter_context(patch.object(module, "datetime", WorldTime))
@@ -187,7 +199,9 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(staff, "local_snapshot", side_effect=self._staff))
         _ = self.enter_context(patch.object(staff, "snapshot", side_effect=self._staff))
         _ = self.enter_context(patch.object(staff, "initial_snapshot", side_effect=self._staff))
-        _ = self.enter_context(patch.object(subprocess, "run", side_effect=AssertionError("the world runs no process")))
+        for name in ("run", "Popen"):
+            _ = self.enter_context(patch.object(subprocess, name, side_effect=AssertionError("the world runs no process")))
+        _ = self.enter_context(patch.object(os, "kill", side_effect=AssertionError("the world signals no process")))
         _ = self.enter_context(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("the world uses no ssh")))
         for name in ("create_connection", "getaddrinfo"):
             _ = self.enter_context(patch.object(socket, name, side_effect=AssertionError("the world uses no network")))
