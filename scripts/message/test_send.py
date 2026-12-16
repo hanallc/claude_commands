@@ -14230,7 +14230,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 error = io.StringIO()
                 with (FakeDaemon(daemon_owner.socket, reject),
                       mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])), redirect_stderr(error)):
-                    stop_resume._deliver_move_prompt(thread, "Resume the interrupted work.")  # pyright: ignore[reportPrivateUsage]
+                    _ = stop_resume._deliver_move_prompt(thread, "Resume the interrupted work.")  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(requests, [thread])
                 self.assertIn("resume message relay failed: thread/queue/add: fixture queue rejection", error.getvalue())
                 self.assertEqual([row for path in (self.root / "queue").glob("*.jsonl") for row in send.read_queue(path)], [])

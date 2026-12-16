@@ -360,7 +360,9 @@ A separate stay check watches the process and records an early exit for watchdog
 A failed account check does not prove that the process stopped.
 
 The member row records the resume message separately from the move count.
-Herdr has up to `opening_prompt_seconds` within the operation deadline for the first submission.
+The unit starts its opening prompt after the move deadline scope ends.
+The native identity check and the first submission share `opening_prompt_seconds`.
+An earlier deadline in the member thread shortens this window.
 If Herdr reports `not_sent` or `unknown`, the move sends the message once through `_deliver_move_prompt`.
 The move does not read the transcript again.
 The row records whether the relay sent or queued the message or could not confirm delivery.

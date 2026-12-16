@@ -9669,6 +9669,32 @@ class StopResumeTests(unittest.TestCase):
         tell.assert_called_once()
         self.assertIn("resume on claude4 failed: launch failed", str(cast(object, tell.call_args.args[2])))
 
+    def test_member_error_does_not_prevent_watchdog_recovery_for_another_unit(self) -> None:
+        broken = self.entry["session_id"]
+        parent = fixture_member("showrunner", name="linus")
+        down = fixture_runtime_id("typesafe")
+        _ = fixture_member("unit", name="typesafe", parent=parent.id, runtime_id=down)
+
+        def stop_member(identity: str) -> stop_resume.Stopped:
+            return stop_resume.Stopped(identity, 123)
+
+        def retire(identity: str) -> None:
+            if identity == broken:
+                raise RuntimeError("prompt retirement failed")
+
+        with (patch.object(stop_resume, "_stop", new=stop_member),
+              patch.object(stop_resume, "_retire_prompt", new=retire),
+              patch.object(stop_resume, "_resume_move", return_value=stop_resume.ResumeFailed(down, "launch failed")),
+              patch.object(stop_resume, "_early_exit") as recovery):
+            results = stop_resume.move_sessions([broken, down], "claude4", why="fixture")
+        self.assertEqual(results, [stop_resume.StopFailed(broken, "prompt retirement failed"),
+                                   stop_resume.ResumePending(down, "claude4", "launch failed")])
+        recovery.assert_called_once_with(down, "", "claude4", 0.0, requester="", why="fixture", failure="launch failed")
+        progress, = moves.read_move_progress(recover=False)
+        failed = next(row.state for row in progress.members if row.member.reference == broken)
+        assert isinstance(failed, moves.MemberMoveFailed)
+        self.assertEqual(failed.reason, "prompt retirement failed")
+
     def test_each_stopped_unit_gets_the_target_or_a_reported_failed_outcome(self) -> None:
         names = ["devtools", "fix-rounds", "style", "verify", "natest", "queue"]
 
@@ -11044,10 +11070,14 @@ class MoveNowTests(unittest.TestCase):
     def test_move_sends_the_message_on_the_observed_account(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="wrong")
 
+    def test_detached_automatic_move_retries_the_member_on_the_wrong_account(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="wrong", detached=True)
+
     def test_live_move_records_queued_after_an_unknown_submission(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.QUEUED)
 
-    def _check_move_resend(self, expected: moves.MoveResumeMessage, *, proof: str = "target") -> None:
+    def _check_move_resend(self, expected: moves.MoveResumeMessage, *, proof: str = "target",
+                           detached: bool = False) -> None:
         identity = str(uuid4())
         tab = herdr.TabSession("w1:p1", "alpha", "w1", identity)
         folder = self.root / ".claude3"
@@ -11100,7 +11130,12 @@ class MoveNowTests(unittest.TestCase):
                                                  side_effect=OSError("gone") if proof == "gone" else None))
             relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt", return_value=expected))
             errors = stack.enter_context(redirect_stderr(io.StringIO()))
-            result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
+            if detached:
+                request = stop_resume.DetachedMoveRequest(uuid4().hex, frozenset())
+                moves.write_latest_request(identity, moves.LatestMoveRequest(request.request_id, "claude3"))
+                result, = stop_resume.move_sessions([identity], "claude3", why="fixture", cause="auto", request=request)
+            else:
+                result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
         watch.assert_called_once()
         progress, = moves.read_move_progress(recover=False)
         member, = progress.members
@@ -11121,6 +11156,14 @@ class MoveNowTests(unittest.TestCase):
             self.assertEqual(progress.moved_count, 0)
             if proof == "wrong":
                 self.assertIsInstance(member.state, moves.MemberRetainedOnAccount)
+                if detached:
+                    self.assertIsInstance(moves.read_latest_request(identity), moves.NoLatestMoveRequest)
+                    command = member.state.reason.split("Run again: ")[1]
+                    with (patch.object(stop_resume, "_load_batch_modules"),
+                          patch.object(stop_resume, "move_sessions", return_value=[self.up(identity)]) as retry):
+                        self.assertEqual(stop_resume.main(shlex.split(command.removeprefix(moves.MOVE_COMMAND))), 0)
+                    self.assertEqual(retry.call_args.args, ([identity], "claude3"))
+                    self.assertTrue(retry.call_args.kwargs["user_command"])
             if proof == "unreadable":
                 self.assertIn("live", member.state.reason)
         relay.assert_called_once_with(identity, message)

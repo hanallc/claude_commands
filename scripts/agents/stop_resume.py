@@ -239,7 +239,7 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
 
 
-class ResendablePromptCursor(herdr.TranscriptCursor):
+class DirectorTakeoverCursor(herdr.TranscriptCursor):
     @override
     def allows_resend(self) -> bool:
         return isinstance(self.readability, herdr.TranscriptReadable)
@@ -271,7 +271,7 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
                     home=staff.SessionHome(pending.home.absolute()))
                 _ = pane_launch.staff_admitted(admitted)
         transcript = herdr.SessionTranscript(pending.home, pending.session)
-        cursor = ResendablePromptCursor(transcript, pending.since)
+        cursor = DirectorTakeoverCursor(transcript, pending.since)
         text = script_prompt(pending.text)
         if isinstance(cursor.submitted_prompt(text), herdr.PromptSubmitted):
             return place.pane
@@ -2865,7 +2865,7 @@ def _resume_liveness(identity: str, *, deadline: float = math.inf,
 
 
 def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage:
-    """Send an unsent resume message through its normal delivery path."""
+    """Send the resume message once through the relay when Herdr cannot confirm submission."""
     from scripts.message import send
 
     address = f"session:{identity}"
@@ -2957,8 +2957,7 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     transcript = herdr.SessionTranscript(Path(home), entry["session_id"])
     cursor: herdr.TranscriptCursor | herdr.UnspecifiedPromptTranscript = herdr.UnspecifiedPromptTranscript()
     if message:
-        cursor_type = ResendablePromptCursor if move_prompt else herdr.TranscriptCursor
-        cursor = cursor_type(transcript, datetime.now(timezone.utc))
+        cursor = herdr.TranscriptCursor(transcript, datetime.now(timezone.utc))
         cursor.skip_existing_turns()
     launched_at = datetime.now(timezone.utc)
     if isinstance(cursor, herdr.TranscriptCursor):
@@ -4521,6 +4520,8 @@ def _prove_unit_move(result: ClaudeUp, target: str, process: sessions.LiveSessio
         return ResumeFailed(identity, "The destination process generation changed." + advice)
     if observed.session.account != target:
         reason = f"The session runs on {observed.session.account}. The requested account is {target}."
+        if attempt.retry_command == moves.RETRY_COMMAND:
+            advice = _move_retry_advice(moves.batch_move_command(identity, target, user_command=True))
         return MoveTargetNotReached(identity, reason + advice, observed.session.account)
     if attempt.command_at is not None:
         started_at = accounts.session_started_at(observed.pid, observed.started)
@@ -4546,7 +4547,7 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
                 result = ResumeFailed(identity, str(error))
             if isinstance(result, ClaudeUp):
                 if move.checked_pending_takeover and result.account != target:
-                    reason = (f"the director session {result.session_id} runs on {result.account}. "
+                    reason = (f"The director session {result.session_id} runs on {result.account}. "
                               + f"The requested account is {target}.")
                     return MoveTargetNotReached(identity, reason, result.account)
                 result = replace(result, elapsed_seconds=monotonic() - began)
@@ -6335,6 +6336,17 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
     def run_member(session: str, attempt: MoveStopAttempt,
                    reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
                    policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]) -> None:
+        try:
+            move_member(session, attempt, reporting, defer_workers, policies)
+        except Exception as error:
+            try:
+                finish_stop_failure(session, StopFailed(attempt.target.identity, str(error)))
+            finally:
+                attempt.claim_renewals.close()
+
+    def move_member(session: str, attempt: MoveStopAttempt,
+                    reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
+                    policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]) -> None:
         stopped, resumed = stop_and_resume(session, attempt, reporting, defer_workers, policies)
         with batch.progress_lock:
             batch.member_step_times.setdefault(session, {}).update(attempt.step_times)
@@ -6569,8 +6581,11 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
         for session, failure in failures.items():
             finish_stop_failure(session, failure)
-        for future in submitted.values():
-            future.result()
+        for session, future in submitted.items():
+            try:
+                future.result()
+            except Exception as error:
+                print(f"{session}: could not finish the failed move: {error}", file=sys.stderr)
     for outcome in down:
         # Release the row before the watchdog checks it.
         _ = _early_exit(outcome.session_id, "", target, 0.0, requester=requester, why=why, failure=outcome.reason)
