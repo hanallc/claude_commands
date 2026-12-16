@@ -3978,7 +3978,7 @@ def _failure_stay_deadline(identity: str, account: str, pid: int, generation: st
         failure = shutdown_failures.active(identity, account)
         if isinstance(failure, shutdown_failures.ActiveRestartFailure):
             stay = conf.read("shutdown").number("stay_seconds")
-            began = accounts._session_started_at(pid, generation)  # pyright: ignore[reportPrivateUsage]
+            began = accounts.session_started_at(pid, generation)
             deadline = observed_at + stay
             if isinstance(began, datetime):
                 age = (datetime.now(timezone.utc) - began).total_seconds()

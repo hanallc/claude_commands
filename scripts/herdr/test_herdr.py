@@ -2509,7 +2509,7 @@ class PromptSubmissionTests(unittest.TestCase):
         with (patch.object(self.client, "command_footer", return_value=("  gpt-6-as…",)),
               patch.object(self.client, "native_pane_process", return_value=native),
               patch.object(self.client, "foreground_launch", return_value=launch),
-              patch.object(accounts, "_session_started_at", return_value=self.launched_at),
+              patch.object(accounts, "session_started_at", return_value=self.launched_at),
               patch.object(transcripts, "open_transcript", side_effect=append_on_first_read)):
             restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
                                              owner_kind="test_unit")
@@ -2549,7 +2549,7 @@ class PromptSubmissionTests(unittest.TestCase):
                 with (patch.object(self.client, "command_footer", return_value=("  gpt-6-as…",)),
                       patch.object(self.client, "native_pane_process", return_value=native),
                       patch.object(self.client, "foreground_launch", return_value=launch),
-                      patch.object(accounts, "_session_started_at", return_value=self.launched_at),
+                      patch.object(accounts, "session_started_at", return_value=self.launched_at),
                       patch.object(transcripts, "open_transcript", side_effect=count_reads),
                       patch.object(time, "sleep", side_effect=finish_record)):
                     restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
