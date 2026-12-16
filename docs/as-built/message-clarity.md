@@ -199,6 +199,7 @@ A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 Send checks the key for earlier delivery before it waits for the conversation lock.
+If the relay reaches its attempt limit without a receipt, Send reports failure and blocks further sends for that key.
 Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
 The transcript record must have a timestamp later than the start of the relay attempt.
 For older receipts without a relay timestamp, Send uses the claim start time.

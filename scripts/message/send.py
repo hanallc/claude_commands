@@ -9775,12 +9775,16 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
                     return prior.skipped(review_delivery=message.review_delivery)
                 if prior.wait is not HandoffWait.QUEUED:
                     return Result("skipped", ONCE_ACCEPTED)
+            elif isinstance(prior, RelayTriesExhausted):
+                return Result("failed", prior.reason)
             elif isinstance(prior, RepeatUnconfirmed):
                 return UnconfirmedPostmasterDelivery("failed", prior.reason)
             elif isinstance(prior, RepeatPending):
                 return Result("pending", prior.reason)
     if kept is None and isinstance(recipient, StaffClaudeRecipient):
         prior = _legacy_staff_reservation(key, recipient)
+        if isinstance(prior, RelayTriesExhausted):
+            return Result("failed", prior.reason)
         if isinstance(prior, RepeatAccepted):
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
