@@ -37,7 +37,7 @@ from scripts.rebuild import need
 from scripts.review_links import for_you
 from scripts.agents import remote
 from scripts.review_links.test_for_you import comparison_cache_details
-from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row
+from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row, render_cache
 from scripts.whoami.note_file import note_name
 
 PROGRAM = Path(__file__).with_name("statusline.jq")
@@ -1175,8 +1175,36 @@ class RoleTests(ConfiguredShellTests):
             capture_output=True, text=True, check=True, timeout=30,
         )
         modules, kind = reply.stdout.splitlines()
-        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer"])
+        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer",
+                                               "scripts.statusline.render_cache"])
         self.assertEqual(kind, "col")
+
+    def test_codex_footer_reuses_the_saved_rows_without_assignment(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
+        first = self.codex_tree(snapshot)
+        with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
+            second = self.codex_tree(snapshot)
+        environment = cast(dict[str, str], shell.call_args.args[1])
+        self.assertIn("STATUSLINE_FIELDS", environment)
+        self.assertEqual(second, first)
+
+    def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
+        watched = self.home / "watched"
+        _ = watched.write_text("one", encoding="utf-8")
+        sources = assignment.RenderSources()
+        sources.watch(render_cache.IMPLEMENTATION)
+        sources.watch(watched)
+        sources.watch(self.home / "absent")
+        sources.deadline = int(time.time()) + 60
+        target = self.home / "rows"
+        assignment.publish_render(target, "fixture-key", {"for_you": "0"}, sources)
+        saved = render_cache.fresh_rows(target)
+        assert saved is not None
+        self.assertEqual((saved.key, saved.fields), ("fixture-key", {"for_you": "0"}))
+        _ = watched.write_text("two", encoding="utf-8")
+        self.assertIsNone(render_cache.fresh_rows(target))
 
     def test_codex_account_change_replaces_the_saved_rows(self) -> None:
         _ = self.prepare_codex_footer()
