@@ -12,8 +12,10 @@ The phase directory stores the name in `berth_work_name` beside the checkout rec
 A phase instance keeps its name when another instance uses the same phase label.
 Checkpoint merge and bound release use the instance in the checkpoint event.
 Each style claim keeps the name of the phase instance that acquired it.
-A session switch keeps the same name.
-If the phase has no name at the switch, its first claim saves the name.
+A worker gets `CARGO_BERTH_SESSION_ID` from the unit's stored work name for the dispatched phase.
+If the name differs, dispatch relaunches the idle worker in the same native conversation.
+Restore and resume use the phase of the worker's open pass.
+If the phase has no stored name, its first claim saves the name.
 
 Run `phase_reservation.py migrate-work-names --session-dir <run>` to preview the names of open legacy work.
 Use `--staff-file <file>` to read the owners from a copied staff record.

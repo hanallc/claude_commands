@@ -26,6 +26,7 @@ import math
 import os
 import re
 import selectors
+import shlex
 import stat
 import threading
 import time
@@ -1957,12 +1958,12 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
             return ExitCode.REFUSED
         completion_notices = _completion_notices()
         recovered = CompletionRecovery.NO_PENDING_NOTICE
-        if row is not None and (owner := record.parent_of(row)) is not None:
+        if row is not None and (recorded_owner := record.parent_of(row)) is not None:
             recorded = progress_history.recorded_dispatch_run(row.id)
             if isinstance(recorded, progress_history.RecordedDispatchRun):
                 previous = worker_panes.worker_pass(row, recorded.directory, record=record)
                 try:
-                    _require_review_delivery(owner, row, recorded.directory, previous)
+                    _require_review_delivery(recorded_owner, row, recorded.directory, previous)
                 except (OSError, ValueError, ProductionPathsError, staff.StaffRefused, staff.StaffUnreadable) as error:
                     print(error, file=sys.stderr)
                     return ExitCode.REFUSED
@@ -1970,7 +1971,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 pane = worker_panes.KeepCompletedPane.KEEP if same_pass else worker_panes.ReuseCompletedPane(completion_actions.held_role)
                 try:
                     if not _awaiting_dispatch_hook(previous, same_pass=same_pass):
-                        recovered = completion_notices.recover_completion(row, owner, recorded.directory, hold,
+                        recovered = completion_notices.recover_completion(row, recorded_owner, recorded.directory, hold,
                                                                          record=record, pane=pane)
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError,
                         staff.StaffRefused, staff.StaffUnreadable) as error:
@@ -2020,6 +2021,18 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                     row.name, worker_admission.parent(staff.snapshot(), run=session_dir), session_dir,
                     worker_panes.worker_pass(row, session_dir)))
                 return DispatchSubmission.SUBMITTED
+        if isinstance(started, worker_panes.OpenWorker):
+            if not started.row.reports_to(parent) or not hold.owns(started.row):
+                print("dispatch startup does not belong to this worker", file=sys.stderr)
+                return ExitCode.REFUSED
+            if phase:
+                matches = worker_panes.matches_phase_work_name(_client(), started, owner, session_dir, phase)
+                if not isinstance(matches, bool):
+                    return startup_result(name, matches)
+                if not matches:
+                    if not started.status.idle:
+                        return _busy_dispatch(f"{name.value}: agent is {started.status.value}")
+                    started = START_AT_DISPATCH
         if isinstance(started, StartAtDispatch):
             before = rows_before_launch()
             current_start = worker_panes.start_or_resume(parent, name, role, lock=hold, policy=policy,
@@ -2027,12 +2040,13 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 configuration=configuration)
             arm_launch_cleanup(cleanup, before, current_start)
         else:
-            if not started.row.reports_to(parent) or not hold.owns(started.row):
-                print("dispatch startup does not belong to this worker", file=sys.stderr)
-                return ExitCode.REFUSED
             current_start = started
         if not isinstance(current_start, worker_panes.OpenWorker):
-            return startup_result(name, current_start)
+            code = startup_result(name, current_start)
+            if code is ExitCode.UNCERTAIN and row is not None and phase and launcher_command:
+                command = shlex.join(pass_recorder.worker_launcher(launcher_command, name.value))
+                print(f"{name.value}: retry dispatch for phase {phase} with {command}", file=sys.stderr)
+            return code
         started = current_start
         if not isinstance(matched, pass_recorder.MatchedDispatch):
             ready = _dispatch_ready(parent, started, _client())
@@ -3527,6 +3541,7 @@ NO_LAUNCH_CLEANUP = NoLaunchCleanup()
 class WorkerResume:
     step: BusyPass | UnsubmittedAssignment | NoOwnPass
     detached: str = ""
+    dispatch_run: Path | None = None
 
 
 class RestoreMode(Enum):
@@ -3596,18 +3611,19 @@ def _resume_needed(state: worker_panes.OpenWorker | worker_panes.StoppedWorker |
                 _ = active.setdefault(dispatch.instance_id, (directory, dispatch))
     if len(active) > 1:
         return DispatchEvidenceUnknown("The worker has multiple active dispatches")
+    dispatch_run = None
     if active:
-        run, dispatch = next(iter(active.values()))
-        step = resume_step(state.row, dispatch, run=run)
+        dispatch_run, dispatch = next(iter(active.values()))
+        step = resume_step(state.row, dispatch, run=dispatch_run)
     else:
         step = NO_OWN_PASS
     if isinstance(step, DispatchEvidenceUnknown):
         return step
     if detached or isinstance(step, UnsubmittedAssignment):
-        return WorkerResume(step, detached)
+        return WorkerResume(step, detached, dispatch_run)
     already_working = (isinstance(state, worker_panes.OpenWorker)
                        and state.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING))
-    return WorkerResume(step) if isinstance(step, BusyPass) and not already_working else None
+    return WorkerResume(step, dispatch_run=dispatch_run) if isinstance(step, BusyPass) and not already_working else None
 
 
 def own_pass(row: staff.StaffRow, record: staff.StaffSnapshot, *,
@@ -3726,16 +3742,22 @@ def not_restored(row: staff.StaffRow, record: staff.StaffSnapshot, *,
 
 
 def _restore_worker_pane(parent: StaffId, row: staff.StaffRow, hold: worker_panes.WorkerLockHold, *,
-                         selection: worker_panes.SelectedWorkerRows,
+                         selection: worker_panes.SelectedWorkerRows | Literal["by_name"],
+                         run: Path | None = None, dispatch_id: str = "",
                          account: worker_panes.ConfiguredWorkerAccount | worker_panes.DestinationWorkerAccount
                                   | accounts.AccountSelection = worker_panes.ConfiguredWorkerAccount.CURRENT,
                          runs: dict[str, list[str]] | None = None,
                          codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
                          policy: worker_panes.UseRolePolicy | worker_panes.LaunchPolicy = worker_panes.UseRolePolicy.CURRENT,
                          ) -> worker_panes.WorkerStart:
+    run = run if run is not None else worker_panes.worker_run(row, scanned=runs)
+    passed = (progress_history.pass_for_finalization(run, dispatch_id) if dispatch_id
+              else worker_panes.worker_pass(row, run))
+    phase = worker_panes.open_pass_phase(passed)
     return worker_panes.start_or_resume(parent, WorkerName.parse(row.name), worker_panes.dispatch_role(row),
                                         account=account, lock=hold, runs=runs, codex=codex, policy=policy,
-                                        selection=selection)
+                                        selection=selection, phase=phase or None,
+                                        dispatch_run=worker_panes.DispatchRun(run) if phase else worker_panes.HolderRun.CURRENT)
 
 
 @dataclass(frozen=True)
@@ -3794,9 +3816,9 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
             restore_request.held_workers[row.id] = held
         return False
     if restore_request is None:
-        result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
+        result = _restore_worker_pane(parent, row, hold, selection=selection, run=run, policy=policy)
     else:
-        result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,
+        result = _restore_worker_pane(parent, row, hold, selection=selection, run=run, policy=policy,
                                       account=account, codex=restore_request.codex)
         if isinstance(result, worker_panes.OpenWorker):
             restore_request.started_panes[row.id] = result.pane
@@ -4230,8 +4252,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
                             continue
                         before = rows_before_launch()
-                        result = worker_panes.start_or_resume(parent, worker_name, role,
-                            account=launch_account, lock=hold, runs=runs, codex=codex, selection=selection)
+                        result = _restore_worker_pane(parent, state.row, hold,
+                            account=launch_account, runs=runs, codex=codex, selection=selection,
+                            run=plan.dispatch_run or run,
+                            dispatch_id=plan.step.dispatch_id if not isinstance(plan.step, NoOwnPass) else "")
                         arm_launch_cleanup(cleanup, before, result)
                         if not isinstance(result, worker_panes.OpenWorker):
                             code, reason = _startup_failure(result)

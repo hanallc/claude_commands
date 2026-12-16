@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from scripts.berth import work_name
+from scripts.berth.tests.installed_front_end import INSTALLED_BINARY
 from scripts.direct import pass_record as pass_recorder
 
 import io
@@ -526,8 +527,8 @@ class WorkerCommandTests(unittest.TestCase):
             "UNIT_PASS_OWNER": "launcher", "UNIT_TEAM_ROLE": "impl", "UNIT_SYNC_WRITES": "0"})))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.agent.run))
 
-    def opened(self, name: str = "impl", role: staff.WorkerRole = "impl") -> worker_panes.OpenWorker:
-        result = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse(name), role)
+    def opened(self, name: str = "impl", role: staff.WorkerRole = "impl", *, phase: str | None = None) -> worker_panes.OpenWorker:
+        result = worker_panes.start_or_resume(self.fixture.parent.id, staff.WorkerName.parse(name), role, phase=phase)
         self.assertIsInstance(result, worker_panes.OpenWorker)
         assert isinstance(result, worker_panes.OpenWorker)
         pane_fixtures.idle_transcript(result.row)
@@ -1867,7 +1868,8 @@ class WorkerCommandTests(unittest.TestCase):
         resumed = states[busy.row.id]
         assert isinstance(resumed, worker_panes.OpenWorker)
         resume.assert_called_once_with(resumed,
-            worker.WorkerResume(worker.UnsubmittedAssignment(dispatch_id, ("assign.sh", "--to", busy.row.name))))
+            worker.WorkerResume(worker.UnsubmittedAssignment(dispatch_id, ("assign.sh", "--to", busy.row.name)),
+                                dispatch_run=self.run_dir))
         self.assertEqual(resumed.pane, busy.pane)
         self.assertEqual(resumed.terminal, busy.terminal)
         self.assertIsInstance(states[idle.row.id], worker_panes.ClosedWorker)
@@ -1944,7 +1946,8 @@ class WorkerCommandTests(unittest.TestCase):
         resumed = worker_panes.observe_worker(self.fixture.parent.id, opened.row, staff.snapshot())
         self.assertIsInstance(resumed, worker_panes.OpenWorker)
         resume.assert_called_once_with(resumed,
-            worker.WorkerResume(worker.UnsubmittedAssignment(active.instance_id, active.launcher_command)))
+            worker.WorkerResume(worker.UnsubmittedAssignment(active.instance_id, active.launcher_command),
+                                dispatch_run=self.run_dir))
         self.assertEqual(len(self.fixture.world.launches), launches)
         self.assertEqual(self.agent.submitted, [])
         self.assertEqual(progress_history.active_dispatch(opened.row.id, self.run_dir), active)
@@ -2712,6 +2715,168 @@ class WorkerCommandTests(unittest.TestCase):
             "agent state is running"))
         self.assertEqual(world.stops, [])
         self.assertEqual(len(world.launches), 1)
+
+    def phase_work_names(self) -> dict[str, str]:
+        path = self.run_dir / unit_runs.STATE_FILE
+        fields = unit_runs.read_run_fields(self.run_dir)
+        phases = cast(list[dict[str, object]], fields["open_phases"])
+        phases.append({"id": "9", "title": "Merge the change", "instance_id": "phase-nine",
+                       "status": "active", "started_at": 2})
+        atomic_file.write_text_atomic(path, json.dumps(fields))
+        names = {"8": "unit.2026-12-05.12:13:08", "9": "unit.2026-12-05.12:13:09"}
+        for phase, name in names.items():
+            directory = self.run_dir / "phases" / phase
+            directory.mkdir(parents=True, exist_ok=True)
+            atomic_file.write_text_atomic(directory / work_name.WORK_NAME_FILE, name + "\n")
+        return names
+
+    def dispatch_opened_worker(self, opened: worker_panes.OpenWorker, phase: str) -> worker.DispatchSubmission | worker.ExitCode:
+        return worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse(opened.row.name), "impl", self.prompt,
+            session_dir=self.run_dir, slot=opened.row.name, phase=phase, kind="impl", started=opened,
+            launcher_command=["assign.sh", "--phase", phase, "--prompt", str(self.prompt)], reply=self.reply)
+
+    def test_dispatch_relaunches_a_preopened_worker_for_the_new_phase(self) -> None:
+        names = self.phase_work_names()
+        opened = self.opened(phase="8")
+        world = self.fixture.world
+
+        self.assertIs(self.dispatch_opened_worker(opened, "9"), worker.DispatchSubmission.SUBMITTED)
+
+        self.assertEqual(len(world.launches), 2)
+        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], names["9"])
+        self.assertIn(str(opened.row.current_session), world.requests[-1][1])
+        self.assertEqual(self.agent.submitted[-1][0], opened.pane)
+        self.assertEqual(self.agent.row(opened.pane).current_session, opened.row.current_session)
+
+    def test_dispatch_keeps_the_preopened_worker_when_the_phase_matches(self) -> None:
+        _ = self.phase_work_names()
+        opened = self.opened(phase="8")
+        world = self.fixture.world
+        process = world.foreground[opened.pane][0]
+
+        self.assertIs(self.dispatch_opened_worker(opened, "8"), worker.DispatchSubmission.SUBMITTED)
+
+        self.assertEqual(world.foreground[opened.pane][0], process)
+        self.assertEqual(world.stops, [])
+        self.assertEqual(len(world.launches), 1)
+
+    def test_phase_dispatch_does_not_relaunch_a_worker_in_a_live_turn(self) -> None:
+        _ = self.phase_work_names()
+        opened = self.opened(phase="8")
+        world = self.fixture.world
+        world.locations[opened.pane]["agent_status"] = herdr.AgentStatus.WORKING.value
+        with redirect_stderr(io.StringIO()) as errors:
+            result = self.dispatch_opened_worker(replace(opened, status=herdr.AgentStatus.WORKING), "9")
+
+        self.assertIs(result, worker.ExitCode.BUSY, errors.getvalue())
+        self.assertEqual(world.stops, [])
+        self.assertEqual(len(world.launches), 1)
+        self.assertEqual(self.agent.submitted, [])
+
+    def test_restore_uses_the_pass_phase_with_two_open_phases(self) -> None:
+        names = self.phase_work_names()
+        opened = self.opened(phase="8")
+        instance = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="9", role="impl",
+            worker_name=opened.row.name, worker_id=opened.row.id, launcher_command=["assign.sh", "--to", "impl"],
+            prompt=self.prompt, kind="impl", lens="")
+        self.assertTrue(self.fixture.world.stop(opened.row, self.fixture.world))
+        with patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK) as resume:
+            self.assertIs(worker.restore(self.fixture.parent.id), worker.ExitCode.OK)
+
+        resume.assert_called_once()
+        self.assertEqual(self.fixture.world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], names["9"])
+        self.assertIn(str(opened.row.current_session), self.fixture.world.requests[-1][1])
+        self.assertEqual(worker_panes.worker_pass(opened.row, self.run_dir)["instance_id"], instance)
+
+    def test_failed_phase_relaunch_keeps_the_pass_and_prints_the_dispatch_retry(self) -> None:
+        names = self.phase_work_names()
+        opened = self.opened(phase="8")
+        world = self.fixture.world
+        self.assertIs(self.dispatch_opened_worker(opened, "8"), worker.DispatchSubmission.SUBMITTED)
+        name = staff.WorkerName.parse(opened.row.name)
+        with worker_panes.worker_lock(self.fixture.parent.id, name) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertIs(turn_end.recover_completion(opened.row, self.fixture.parent, self.run_dir, hold,
+                record=staff.snapshot(), pane=worker_panes.KeepCompletedPane.KEEP),
+                worker.CompletionRecovery.NO_PENDING_NOTICE)
+        previous = worker_panes.worker_pass(opened.row, self.run_dir)
+        prompt = self.prompt.with_name("next.md")
+        atomic_file.write_text_atomic(prompt, "Merge the change.\n")
+        args = ["assign", "impl", str(prompt), "--name", "impl", "--slot", "impl", "--phase", "9",
+                "--kind", "assign", "--session-dir", str(self.run_dir), "--reply", str(self.reply),
+                "--launcher-command", '["assign.sh"]']
+        command = ["./scripts/lib/py", "scripts/production/worker.py", *args]
+        args += ["--launcher-command", json.dumps(command)]
+        with patch.object(herdr, "launch_prepared_agent", side_effect=OSError("fixture relaunch failed")):
+            code, _, errors = self.command(*args)
+        self.assertEqual(code, worker.ExitCode.UNCERTAIN, errors)
+        self.assertIn("fixture relaunch failed", errors)
+        saved = worker_panes.worker_pass(opened.row, self.run_dir)
+        self.assertEqual((saved["instance_id"], saved["status"]), (previous["instance_id"], "completed"))
+        line = next(line for line in errors.splitlines() if "retry dispatch for phase 9 with " in line)
+        retry = shlex.split(line.split(" with ", 1)[1])
+        self.assertEqual(retry, command)
+
+        code, output, errors = self.command(*retry[2:])
+        self.assertEqual(code, worker.ExitCode.OK, output + errors)
+        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], names["9"])
+        self.assertEqual(staff.snapshot().by_id(opened.row.id), opened.row)
+
+    @unittest.skipUnless(INSTALLED_BINARY.is_file(), "requires the installed cargo-berth binary")
+    def test_merge_worker_commits_in_each_phase_with_the_real_git_gate(self) -> None:
+        names = self.phase_work_names()
+        repository = self.fixture.root / "merge-repository"
+        repository.mkdir()
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith(("GIT_", "CARGO_BERTH_"))}
+        environment.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                           CARGO_BERTH_EXECUTABLE=str(INSTALLED_BINARY))
+
+        def run(folder: Path, *command: str, name: str = "", succeeds: bool = True) -> str:
+            result = self.agent.run_process(list(command), cwd=folder, text=True, capture_output=True, timeout=25,
+                check=False, env={**environment, "CARGO_BERTH_SESSION_ID": name})
+            self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
+            return result.stdout + result.stderr
+
+        _ = run(repository, "git", "init", "-q", "-b", "main")
+        _ = run(repository, "git", "config", "user.email", "fixture@example.invalid")
+        _ = run(repository, "git", "config", "user.name", "Merge Fixture")
+        _ = run(repository, "git", "commit", "-q", "--allow-empty", "-m", "initial")
+        _ = run(repository, str(INSTALLED_BINARY), "init", "--json")
+        self.assertIn("cargo-berth managed hook", (repository / ".git/hooks/reference-transaction").read_text())
+        _ = run(repository, "git", "add", "-f", ".claude/config/berth.toml")
+        _ = run(repository, "git", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "configure berth")
+        for phase, name in names.items():
+            checkout = self.fixture.root / f"phase-{phase}"
+            _ = run(repository, "git", "worktree", "add", "-qb", f"phase-{phase}", str(checkout))
+            source = f"phase-{phase}.txt"
+            _ = run(checkout, str(INSTALLED_BINARY), "claim", "--json", "--target", "main", source, name=name)
+            atomic_file.write_text_atomic(checkout / source, f"Phase {phase}\n")
+            _ = run(checkout, "git", "add", source)
+
+        opened = self.opened("merge-impl", phase="8")
+        commit = ("git", "commit", "-qm", "merge worker checkpoint")
+        self.assertIs(self.dispatch_opened_worker(opened, "8"), worker.DispatchSubmission.SUBMITTED)
+        first = self.fixture.world.requests[-1][2]["CARGO_BERTH_SESSION_ID"]
+        checkout = self.fixture.root / "phase-8"
+        self.assertEqual(run(checkout, *commit, name=first), "")
+        first_tip = run(checkout, "git", "rev-parse", "HEAD").strip()
+        second_checkout = self.fixture.root / "phase-9"
+        refused = run(second_checkout, "git", "update-ref", "refs/heads/main", first_tip, name=first, succeeds=False)
+        self.assertIn(f'Session key "{first}" selects this reservation.', refused)
+        self.assertIn("This command ran in", refused)
+
+        self.prompt = self.prompt.with_name("merge-next.md")
+        atomic_file.write_text_atomic(self.prompt, "Commit the next phase.\n")
+        with redirect_stderr(io.StringIO()) as errors:
+            result = self.dispatch_opened_worker(opened, "9")
+        self.assertIs(result, worker.DispatchSubmission.SUBMITTED, errors.getvalue())
+        second = self.fixture.world.requests[-1][2]["CARGO_BERTH_SESSION_ID"]
+        self.assertEqual((first, second), (names["8"], names["9"]))
+        self.assertIn(str(opened.row.current_session), self.fixture.world.requests[-1][1])
+        self.assertEqual(run(second_checkout, *commit, name=second), "")
+        second_tip = run(second_checkout, "git", "rev-parse", "HEAD").strip()
+        self.assertEqual(run(second_checkout, "git", "update-ref", "refs/heads/main", second_tip, name=second), "")
 
     def test_explicit_start_releases_the_recorder_before_the_first_turn_wait(self) -> None:
         world = self.fixture.world

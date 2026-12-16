@@ -2488,24 +2488,54 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     return herdr.SplitPane(ordered[-1], "down", ratio, label)
 
 
+def open_pass_phase(passed: dict[str, object]) -> str:
+    """Read the phase named by an open pass."""
+    if passed.get("status") not in ("active", "refused"):
+        return ""
+    return pass_recorder.string((pass_recorder.object_dict(passed.get("phase")) or {}).get("id"))
+
+
 def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None, run: Path,
                   record: staff.StaffSnapshot) -> str:
-    """Read the worker's phase from the pass, the only open phase, or the saved launch."""
+    """Prefer the open pass to the open phase list and the saved launch."""
+    if row is not None:
+        passed = max((item for item in _worker_passes_in(row, state, record) if open_pass_phase(item)),
+                     key=_pass_started_at, default=None)
+        if passed is not None:
+            return open_pass_phase(passed)
     phases = recorder_state.open_phase_ids(state)
     if len(phases) == 1:
         return phases[0]
-    if row is not None:
-        passed = _pass_in(row, state, record)
-        phase = pass_recorder.string((pass_recorder.object_dict(passed.get("phase")) or {}).get("id"))
-        if phase in phases:
-            return phase
-        launch = (pane_launch.newest_publication(pane_launch.record_directory(), (row.id, row.current_session))
-                  if phases else None)
+    if row is not None and phases:
+        launch = pane_launch.newest_publication(pane_launch.record_directory(), (row.id, row.current_session))
         if launch is not None:
             saved = launch.entry["environment"].get(phase_reservation.SESSION_ENVIRONMENT)
             return next((phase for phase in phases
                          if saved and phase_reservation.phase_session_for_owner(owner, run, phase) == saved), "")
     return ""
+
+
+def matches_phase_work_name(client: herdr.Herdr, worker: OpenWorker, owner: staff.StaffRow, run: Path,
+                            phase: str) -> bool | AdmissionRefused | UncertainWorker:
+    """Compare the live work name with the unit's record for the phase."""
+    try:
+        expected = phase_reservation.phase_session_for_owner(owner, run, phase)
+    except (OSError, ValueError) as error:
+        return AdmissionRefused(str(error))
+    backend = staff.backend(worker.row)
+    kind = pane_launch.native_kind(worker.row) if isinstance(backend, staff.BackendUnavailable) else backend.family
+    if not kind:
+        return _uncertain(worker.row, "the worker backend is unavailable before dispatch")
+    try:
+        pane = client.pane_row(worker.pane)
+        if isinstance(pane, herdr.NoPane) or pane.get("terminal_id") != worker.terminal:
+            return _uncertain(worker.row, "the worker terminal changed before dispatch")
+        launched = client.native_pane_process(worker.pane, kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
+        if launched.current_identity != worker.row.current_session:
+            return _uncertain(worker.row, "the worker conversation changed before dispatch")
+    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+        return _uncertain(worker.row, f"running launch environment is unproved: {error}")
+    return launched.environment.get(phase_reservation.SESSION_ENVIRONMENT, "") == expected
 
 
 def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> dict[str, str]:
