@@ -3784,7 +3784,7 @@ class AdmissionServer:
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
         self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
-        self.mac_berth_return = self._read_mac_berth_return()
+        self.mac_berth_return: MacBerthReturn | None = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
         self.mac_berth_outage_at: float | None = None
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
