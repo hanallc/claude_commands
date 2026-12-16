@@ -3913,8 +3913,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         for run in held_runs:
             for name in selected_workers if only != "all" else ("",):
                 try:
-                    reaped = (detached_runs.reap_orphans(str(run), name) if name else
-                              detached_runs.reap_orphans(str(run)))
+                    with detached_runs.restore_parked_results(request.workers):
+                        reaped = (detached_runs.reap_orphans(str(run), name) if name else
+                                  detached_runs.reap_orphans(str(run)))
                     if report is None:
                         for run_id in reaped:
                             print(f"{holder.name}: reaped detached run {run_id}")
@@ -4548,8 +4549,33 @@ def _listed_worker(state: worker_panes.WorkerPane, selection: WorkerFilter, *, p
             or selection is WorkerFilter.CLOSED and isinstance(state, worker_panes.ClosedWorker))
 
 
-def _waiting_on(row: staff.StaffRow, detached: session_state.RunningDetachedWork) -> str:
-    return ", ".join(detached.labels.get(row.id, ())) or "-"
+def _waiting_on(row: staff.StaffRow, detached: session_state.RunningDetachedWork,
+                held: dict[StaffId, list[str]]) -> str:
+    return ", ".join((*detached.labels.get(row.id, ()), *held.get(row.id, ()))) or "-"
+
+
+def _listed_detached_work(record: staff.StaffSnapshot, directories: unit_runs.LauncherRunDirectories,
+                          ) -> tuple[session_state.RunningDetachedWork, dict[StaffId, list[str]]]:
+    owners: dict[Path, set[StaffId]] = {}
+    for identity, folders in directories.by_worker.items():
+        for folder in folders:
+            owners.setdefault(folder, set()).add(identity)
+    names = {row.id: row.name for row in record.find(kind="worker")}
+    evidence = detached_runs.live_run_evidence_in_folders(
+        {folder: frozenset(identities) for folder, identities in owners.items()}, staff_names=names, include_held=True)
+    evidence.report_errors()
+    busy = frozenset(StaffId(item["staff_id"]) for item in evidence.runs)
+    labels: dict[StaffId, list[str]] = {}
+    for item in evidence.runs:
+        if isinstance(label := cast(object, item.get("label")), str):
+            labels.setdefault(StaffId(item["staff_id"]), []).append(label)
+    detached = session_state.RunningDetachedWork(
+        busy, labels={identity: tuple(items) for identity, items in labels.items()}, launcher_runs=directories,
+        unreadable_workers=frozenset(identity for error in evidence.read_errors for identity in error.staff_ids))
+    held: dict[StaffId, list[str]] = {}
+    for identity, label in evidence.held_results:
+        held.setdefault(identity, []).append(label)
+    return detached, held
 
 
 def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = WorkerFilter.ALL,
@@ -4558,7 +4584,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
     dispatches = _recorded_worker_dispatches(record, read=read)
     workers = record.find(kind="worker")
     directories = worker_panes.worker_run_directories(record, scanned=dispatches.by_session, read=read)
-    detached = _worker_detached_work(record, directories, (row.id for row in workers))
+    detached, held = _listed_detached_work(record, directories)
     states = {state.row.id: state for parent_id in dict.fromkeys(
         row.parent.id for row in workers if isinstance(row.parent, staff.ReportsTo))
         for state in worker_panes.observe(parent_id, record)} if selection is not WorkerFilter.ALL or not as_json else {}
@@ -4608,10 +4634,12 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
                 item["list_activity"] = activity or item["role"]
                 if pane != "-":
                     item["pane"] = pane
-            if _waiting_on_done(row, detached, record):
+            if row.id in held:
+                item["waiting_on"] = _waiting_on(row, detached, held)
+            elif _waiting_on_done(row, detached, record):
                 item["waiting_on"] = "worker DONE"
             elif parked or not as_json:
-                item["waiting_on"] = _waiting_on(row, detached)
+                item["waiting_on"] = _waiting_on(row, detached, held)
             listing.append(item)
     if not as_json:
         listing.sort(key=lambda fields: not (StaffId(str(fields["id"])) in states
@@ -4649,7 +4677,7 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     listing: list[dict[str, object]] = []
     rows = tuple(row for row in record.rows if base_kind(row.kind) != "worker" or row.reports_to(parent))
     directories = worker_panes.worker_run_directories(replace(record, rows=rows))
-    detached = _worker_detached_work(record, directories, directories.by_worker)
+    detached, held = _listed_detached_work(record, directories)
     observed = _read_workers(next(row for row in record.rows if row.id == parent), record,
                              scanned=detached.launcher_runs.by_session)
     dispatches = (_recorded_worker_dispatches(record, runs=observed.runs)
@@ -4680,10 +4708,12 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
                 dispatch = progress_history.last_dispatch(state.row.id)
                 fields["list_activity"] = (dispatch.role if isinstance(dispatch, progress_history.RecordedDispatch)
                                            and dispatch.status in ("active", "refused") else fields["role"])
-            if _waiting_on_done(state.row, detached, record):
+            if state.row.id in held:
+                fields["waiting_on"] = _waiting_on(state.row, detached, held)
+            elif _waiting_on_done(state.row, detached, record):
                 fields["waiting_on"] = "worker DONE"
             elif parked or not as_json:
-                fields["waiting_on"] = _waiting_on(state.row, detached)
+                fields["waiting_on"] = _waiting_on(state.row, detached, held)
             listing.append(fields)
     return listing
 
