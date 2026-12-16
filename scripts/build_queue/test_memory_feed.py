@@ -9728,7 +9728,8 @@ const refresh = createPageRefresh(tick);
         _ = write_aws_cost_fixture(self.root)
         numeric_settings(account_fixture_path(self.root), {"cost_explorer_interval_seconds": "82800"})
         with (mock.patch.object(subprocess, "run", side_effect=AssertionError("AWS costs only read saved records")),
-              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records"))):
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records")),
+              mock.patch.object(ledger.CostLedger, "launches", side_effect=AssertionError("the page read the whole journal"))):
             costs = aws_costs.read_saved_costs(AWS_COST_TIME)
             report = memory_feed.report_file(charts.IndexUnavailable("no index"), costs)
         self.assertEqual(cast(dict[str, object], json.loads(report.text))["aws_costs"], costs)

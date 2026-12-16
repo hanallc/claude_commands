@@ -790,7 +790,7 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
 @lru_cache(maxsize=1)
 def running_cost_bookings(directory: Path, _stamp: conf.ConfigurationStamp) -> tuple[ledger.GateReservation, ...]:
     """Read open bookings for this version of the cost ledger."""
-    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+    return tuple(row for row in ledger.CostLedger(directory).read_open_gate_evidence().gate_reservations
                  if isinstance(row.state, (ledger.GateLaunchPending, ledger.GateRunning)))
 
 
