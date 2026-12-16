@@ -135,9 +135,12 @@ The command refuses morty, a remote producer, a pending admission, and a destina
 6. Change the staff name through `staff.rename`. The row keeps the old name as a former name.
 7. Repair the session and display names.
 8. Start the same conversation in the new folder if it was live.
-9. Send the renamed session the list of tracked `~/.claude` files that hold the old name as a whole word.
+9. Send the renamed session one list: the tracked `~/.claude` files that hold the old name as a whole word, and the tracked vault files that link to the old folder by its full path or its vault path.
 10. Send each live session one "OLD is now NEW" message with the notice key.
 
+When the producer runs the command in its own session, the stop in step 2 would end that command.
+So that session writes the journal, starts the same command in a detached process through `stop_resume.detach`, and prints the log path.
+The detached process has no session id, and it does steps 2 to 10.
 Every step uses moves only, so the conversation files keep the same bytes.
 Run the same command again after an interruption. The journal and the folders show the steps that remain.
 The renamed session corrects the listed files in its own commit. The command changes no file text.

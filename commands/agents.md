@@ -123,7 +123,8 @@ agents set-model units sol high --account codex2 --request-id R --dry-run
 Use `agents rename OLD NEW` to rename a producer.
 The command keeps the staff id and the conversation.
 It stops the session, moves the document folder to the new name, and starts the same conversation there.
-It sends the renamed session a list of the tracked files that still hold the old name.
+It sends the renamed session a list of the tracked files that still hold the old name or link to the old folder.
+A producer that renames itself gets the rest from a detached process; the command prints its log path.
 Each live session gets one "OLD is now NEW" message.
 It reports the path of the document folder.
 

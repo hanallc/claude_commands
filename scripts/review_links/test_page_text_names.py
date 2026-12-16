@@ -7,8 +7,9 @@ import unittest
 from pathlib import Path
 
 PAGES = Path(__file__).resolve().parent
-# The producers when List 2946 added this test. Page text reads producer names from staff.
-PRODUCERS = ("bob", "brain", "dwight", "morty")
+# The producers. Page text reads producer names from staff. A producer rename lists this file to the renamed
+# producer, which corrects its name here in its own commit.
+PRODUCERS = ("bob", "brain", "dwight", "morty", "simone")
 NAME = re.compile(r"(?<![\w-])(?:" + "|".join(PRODUCERS) + r")(?![\w-])", re.IGNORECASE)
 
 

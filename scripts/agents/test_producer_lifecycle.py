@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Generator, Mapping
@@ -670,6 +671,86 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertTrue(key.startswith("producer-rename-files:"))
         for name, text in files.items():
             self.assertEqual((repository / name).read_text(), text)
+
+    def test_a_self_rename_continues_in_a_detached_process(self) -> None:
+        old = self.producer("dwight")
+        folder, moved = self.root / "documents/dwight", self.root / "documents/new"
+        live = [True]
+        stops: list[str] = []
+
+        def members(rows: list[staff.StaffRow], _record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            return rows if live[0] else []
+
+        def stop(_row: staff.StaffRow, _client: herdr.Herdr) -> bool:
+            stops.append(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+            live[0] = False
+            return True
+
+        def start(_row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr) -> str:
+            live[0] = True
+            return "pane"
+
+        log = self.root / "rename.log"
+        with (patch.object(restart, "live_members", side_effect=members),
+              patch.object(restart, "stop_row", side_effect=stop),
+              patch.object(restart, "start_row", side_effect=start),
+              patch.object(stop_resume, "detach", return_value=log) as detach,
+              patch.object(worktree_links.TranscriptMoves, "require_idle"),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(shutdown, "rename_repair_displays", return_value=True)):
+            with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(old.current_session)}):
+                code, output, errors = command("rename", old.name, "new")
+            self.assertEqual(code, 0, errors)
+            detach.assert_called_once_with(["rename", "dwight", "new"], "rename",
+                                           program=producer_lifecycle.AGENTS_PROGRAM)
+            self.assertIn(f"Log: {log}", output)
+            self.assertEqual(stops, [])
+            self.assertTrue(folder.exists())
+            self.assertTrue(producer_lifecycle.pending_rename(old.name))
+            # The detached process has no session id and writes its output to the log.
+            with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
+                saved = os.dup(1), os.dup(2)
+                try:
+                    code = shutdown.main(["rename", "--log", str(log), "--requester", "dwight", old.name, "new"])
+                finally:
+                    _ = sys.stdout.flush(), sys.stderr.flush()
+                    _ = os.dup2(saved[0], 1), os.dup2(saved[1], 2)
+                    os.close(saved[0])
+                    os.close(saved[1])
+        self.assertEqual(code, 0)
+        self.assertTrue(log.exists())
+        self.assertEqual(stops, [""])
+        self.assertTrue(live[0])
+        self.assertFalse(folder.exists())
+        self.assertTrue(moved.exists())
+        self.assertFalse(producer_lifecycle.pending_rename(old.name))
+        detach.assert_called_once()
+
+    def test_rename_lists_the_vault_files_that_link_to_the_old_folder(self) -> None:
+        old = self.producer("dwight")
+        documents = self.root / "documents"
+        files = {"index.md": "See dwight/README.md.\n", "full.md": f"Open {documents}/dwight/notes.md\n",
+                 "other.md": "See subdwight/x and dwight.md\n"}
+        for name, text in files.items():
+            _ = (documents / name).write_text(text)
+        environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "init", "-q"], cwd=documents, check=True, env=environment)
+        _ = subprocess.run(["git", "add", "."], cwd=documents, check=True, env=environment)
+        sent: list[str] = []
+
+        def send(_recipient: str, _summary: str, text: str, *, key: str, repeat_minutes: int) -> dict[str, str]:
+            self.assertEqual((key.startswith("producer-rename-files:"), repeat_minutes), (True, 1440))
+            sent.append(text)
+            return {"kind": "sent"}
+
+        with (patch.object(restart_support, "send_message", side_effect=send),
+              patch.object(shutdown, "rename_repair_displays", return_value=True)):
+            self.assertEqual(command("rename", old.name, "new")[0], 0)
+        self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
+                                           str(documents / "full.md"), str(documents / "index.md"),
+                                           "Correct them in your own commit."))])
+        for name, text in files.items():
+            self.assertEqual((documents / name).read_text(), text)
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")

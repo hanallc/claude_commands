@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 TEMPLATE = REPOSITORY / "templates/producer/README.md"
+AGENTS_PROGRAM = REPOSITORY / "scripts/agents/shutdown.py"
 RETIRE_SOURCE = "agents retire"
 
 
@@ -230,6 +231,7 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
     """
     producer_creation.check_name(new)
     path = _path("rename", journal_reference)
+    hand_off = False
     with staff.slot_operation("producer-lifecycle", journal_reference):
         record = staff.initial_snapshot()
         saved = _read(path)
@@ -282,11 +284,26 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
                 print(f"{row.name}: the document folder remains {folder}")
                 return 0
             destination = Path(value) if isinstance(value := saved.get("destination"), str) else folder
-            row = _move_and_rename(row, path, saved, destination, repair_displays)
-            _notify_rename(row, path, saved, previous)
-            path.unlink(missing_ok=True)
-        print(f"{new}: the document folder is {destination}")
+            # The stop ends the session that runs this command, so that session hands the rest to a detached process.
+            hand_off = _runs_in(row) and destination != folder and os.path.lexists(folder)
+            if not hand_off:
+                row = _move_and_rename(row, path, saved, destination, repair_displays)
+                _notify_rename(row, path, saved, previous, destination)
+                path.unlink(missing_ok=True)
+    if hand_off:
+        # The locks are free now, so the detached process can take them.
+        log = stop_resume.detach(["rename", old, new], "rename", program=AGENTS_PROGRAM)
+        print(f"{previous}: this session runs the rename, so a detached process continues it. "
+              + f"This session stops, and the same conversation starts as {new}. Log: {log}")
         return 0
+    print(f"{new}: the document folder is {destination}")
+    return 0
+
+
+def _runs_in(row: staff.StaffRow) -> bool:
+    """Tell if the session of the row runs this command."""
+    callers = {os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CODEX_THREAD_ID")} - {None, ""}
+    return str(row.current_session) in callers
 
 
 def _move_and_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], destination: Path,
@@ -336,14 +353,40 @@ def old_name_files(name: str) -> tuple[str, ...]:
     return tuple(result.stdout.splitlines())
 
 
-def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str) -> None:
-    """Send the old-name file list to the renamed session, then tell each live session the new name."""
+def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
+    """List the tracked vault files that link to the old document folder, by its full or vault path."""
+    top = subprocess.run(["git", "-C", str(destination.parent), "rev-parse", "--show-toplevel"],
+                         check=False, capture_output=True, text=True)
+    if top.returncode:
+        return ()
+    vault = Path(top.stdout.strip())
+    paths = [str(folder)]
+    if folder.is_relative_to(vault):
+        paths.append(folder.relative_to(vault).as_posix())
+    patterns = [arg for text in paths for arg in ("-e", r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text) + "/")]
+    result = subprocess.run(["git", "-C", str(vault), "grep", "-l", "-E", *patterns],
+                            check=False, capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(f"{vault}: git grep failed: {result.stderr.strip()}")
+    return tuple(str(vault / line) for line in result.stdout.splitlines())
+
+
+_ERE_SPECIAL = re.compile(r"[.\[\]()*+?{}|^$\\]")
+
+
+def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:
+    """Send the old-name and old-folder file lists to the renamed session, then tell each live session the new name."""
     notice = _text(saved, "notice")
     if saved.get("listed") is not True:
-        if files := old_name_files(previous):
-            _send(_address(row), "\n".join((
-                f"{previous} is now {row.name}. These tracked files still name {previous}:",
-                *files, "Correct them in your own commit.")), f"producer-rename-files:{notice}", summary="producer rename")
+        folder = Path(_text(saved, "folder"))
+        files = old_name_files(previous)
+        links = old_folder_files(folder, destination) if folder != destination else ()
+        lines = ([f"These tracked files still name {previous}:", *files] if files else []) + (
+            [f"These tracked vault files link to {folder}/:", *links] if links else [])
+        if lines:
+            _send(_address(row), "\n".join((f"{previous} is now {row.name}. {lines[0]}", *lines[1:],
+                                            "Correct them in your own commit.")),
+                  f"producer-rename-files:{notice}", summary="producer rename")
         saved["listed"] = True
         _write(path, saved)
     if saved.get("notified") is not True:
