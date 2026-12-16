@@ -370,6 +370,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
      A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     Only the first Verify command receives the prepared assignment. Later commands and reruns request their own placement.
      When the first group needs another folder, Verify requests admission from that folder.
      Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
