@@ -1,6 +1,6 @@
 """Test admission at the bump gate caller."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
@@ -37,12 +37,12 @@ class BumpGateTests(unittest.TestCase):
             verify = root / "verify.sh"
             _ = verify.write_text(
                 'printf "%s %s %s %s %s %s\\n" "$2" "${3:-initial}" "$BUILDLOG_RUN" '
-                '"${BUILDLOG_FIRST_STEP_ASSIGNMENT:--}" "${BUILDLOG_FIRST_STEP_ROUTE:--}" '
-                '"${BUILDLOG_FIRST_STEP_SINCE:--}"\n'
-                'if [[ "$2" == merge && "$#" == 2 ]]; then\n'
-                '    echo "        FAIL [   0.001s] (1/1) bin checks::flaky"\n'
-                '    exit 1\n'
-                'fi\n'
+                + '"${BUILDLOG_FIRST_STEP_ASSIGNMENT:--}" "${BUILDLOG_FIRST_STEP_ROUTE:--}" '
+                + '"${BUILDLOG_FIRST_STEP_SINCE:--}"\n'
+                + 'if [[ "$2" == merge && "$#" == 2 ]]; then\n'
+                + '    echo "        FAIL [   0.001s] (1/1) bin checks::flaky"\n'
+                + '    exit 1\n'
+                + 'fi\n'
             )
             _ = (root / "Cargo.toml").write_text('[package]\nname = "package"\nversion = "0.1.0"\n')
             (root / "src").mkdir()
@@ -54,7 +54,7 @@ class BumpGateTests(unittest.TestCase):
             checkpoint_gate.save_record(record_path, record)
 
             @contextmanager
-            def prepared_tree() -> Iterator[Path]:
+            def prepared_tree() -> Generator[Path]:
                 with mock.patch.dict(os.environ, {
                     "BUILDLOG_RUN": "owner:123",
                     "BUILDLOG_FIRST_STEP_ASSIGNMENT": "package-assignment.json",
