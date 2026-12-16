@@ -20,7 +20,7 @@ from typing import TextIO, cast, override
 from unittest import mock
 
 from scripts.agents import worker_lifecycle
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lib import conf, free_space, test_hang_guard
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_commands import write_shell
@@ -95,14 +95,85 @@ class FloorSweepTests(unittest.TestCase):
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
 
         settings = eligibility.probe_settings(conf.read(self.settings))
+        old, new, absent, malformed = (
+            offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
+            for name in ("old", "new", "absent", "malformed")
+        )
+        _ = malformed.folder.path.write_text("relative/path\n")
         with mock.patch.object(self.controller, "capture", side_effect=capture) as command:
-            snapshot = offload.probe_mac_host(self.controller, settings, "mac", ("old", "new", "absent"))
+            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (old, new, malformed, absent))
         self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {
-            "old": offload.MacMirrorProcess(41, "fixture-start-41"),
-            "new": offload.MacMirrorProcess(42, "fixture-start-42"),
+            old: offload.MacMirrorProcess(41, "fixture-start-41"),
+            new: offload.MacMirrorProcess(42, "fixture-start-42"),
+            absent: offload.MacClaimIdle(),
         }))
         self.assertEqual(scans.read_text().splitlines(), ["scan"])
         command.assert_called_once()
+
+    def test_host_probe_finds_a_process_with_an_open_file_in_the_saved_fixed_checkout(self) -> None:
+        _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
+        identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+        folder = offload.fixed_folder_record(identity, "mac", "hana")
+        record = self.root / folder.path
+        record.parent.mkdir(parents=True)
+        checkout = self.root / "fixed builds + (output)" / "hana"
+        _ = record.write_text(f"{checkout}\n")
+        commands = (
+            f"export HOME={shlex.quote(str(self.root))}\n"
+            + "osascript() { printf '176093659136\n'; }\n"
+            + "hostname() { printf 'fixture-mac\n'; }\n"
+            + "pgrep() { return 1; }\n"
+            + 'lsof() { case " $* " in *" -d cwd "*) return 0;; esac; '
+            + f"printf 'p41\\nn%s\\n' {shlex.quote(str(checkout / 'output.log'))}; }}\n"
+            + "ps() { printf 'fixture-start-41\\n'; }\n"
+        )
+
+        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+            result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
+                                    capture_output=True, text=True, timeout=5, check=False)
+            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+        settings = eligibility.probe_settings(conf.read(self.settings))
+        claim = offload.MacClaimProbe("hana", folder)
+        with mock.patch.object(self.controller, "capture", side_effect=capture) as command:
+            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (claim,))
+        assert isinstance(snapshot, offload.MacHostProbeSnapshot), snapshot
+        self.assertEqual(snapshot.claims, {claim: offload.MacMirrorProcess(41, "fixture-start-41")})
+        command.assert_called_once()
+
+    def test_host_probe_reports_no_idle_claim_after_a_scan_failure(self) -> None:
+        _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
+        settings = eligibility.probe_settings(conf.read(self.settings))
+        record = self.root / "hana.folder"
+        claim = offload.MacClaimProbe("hana", offload.SavedOffloadFolder(record))
+        commands = (
+            "osascript() { printf '176093659136\\n'; }\n"
+            + "hostname() { printf 'fixture-mac\\n'; }\n"
+            + "pgrep() { return 1; }\n"
+            + "lsof() { printf 'p41\\nn/home/fixture/fixture-mirrors/hana\\n'; }\n"
+            + "ps() { printf 'fixture-start-41\\n'; }\n"
+        )
+
+        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+            result = subprocess.run(["/bin/sh", "-c", commands + failure + arguments[-1]],
+                                    capture_output=True, text=True, timeout=5, check=False)
+            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+        for failure in (
+            "lsof() { return 1; }\n",
+            "lsof() { printf 'lsof: incomplete process list\\n' >&2; }\n",
+            "pgrep() { return 2; }\n",
+            "pgrep() { printf 'pgrep: incomplete process list\\n' >&2; }\nlsof() { return 0; }\n",
+            "ps() { return 1; }\n",
+            "",
+        ):
+            with self.subTest(failure=failure), mock.patch.object(self.controller, "capture", side_effect=capture):
+                if not failure:
+                    _ = record.write_text("relative/path\n")
+                snapshot = offload.probe_mac_host(self.controller, settings, "mac", (claim,))
+                expected: dict[offload.MacClaimProbe, offload.MacMirrorProcess | offload.MacClaimIdle] = (
+                    {} if failure else {claim: offload.MacMirrorProcess(41, "fixture-start-41")})
+                self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), expected))
 
     def test_two_callers_share_one_sweep_and_both_read_after_it(self) -> None:
         entered = threading.Event()
@@ -122,7 +193,7 @@ class FloorSweepTests(unittest.TestCase):
             entered.set()
             if not release.wait(10):
                 raise AssertionError("The sweep did not receive its release.")
-            return offload.CommandOutput(0, "", "")
+            return offload.CommandOutput(0, "rc=0\n", "")
 
         with (mock.patch.object(self.controller, "capture", side_effect=capture) as command,
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(100, "fake-mac")) as probe,
@@ -150,13 +221,13 @@ class FloorSweepTests(unittest.TestCase):
         def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
             self.assertEqual(deadline, offload.CommandTimeLimit(3))
             self.assertEqual(arguments[-2], "mac")
-            self.assertEqual(shlex.split(arguments[-1]), [
+            self.assertEqual(shlex.split(arguments[-1].splitlines()[1]), [
                 "~/.claude/scripts/lib/py", "~/.claude/scripts/lint/sweep.py",
                 "--mac-floor-deadline", str(sent_at + 1.5), "--floor-only", "--host", "mac",
             ])
             with (state / "state.lock").open("a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return offload.CommandOutput(0, "", "")
+            return offload.CommandOutput(0, "rc=0\n", "")
 
         sent_at = time.time()
         with (mock.patch.object(time, "time", return_value=sent_at),
@@ -167,18 +238,19 @@ class FloorSweepTests(unittest.TestCase):
 
     def test_failed_sweep_result_keeps_its_cause(self) -> None:
         for result, cause in (
-            (offload.CommandOutput(7, "mac_floor_cleanup=complete\n", "cannot sweep"),
+            (offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=7\n", "cannot sweep"),
              "floor sweep exited with status 7: cannot sweep"),
-            (offload.CommandOutput(137, "discovery blocked\n", ""),
+            (offload.CommandOutput(0, "discovery blocked\n\nrc=137\n", ""),
              "floor sweep exited with status 137: discovery blocked. Mac floor cleanup is unconfirmed"),
-            (offload.CommandOutput(143, "mac_floor_cleanup=complete\n", "floor sweep stopped by SIGTERM"),
+            (offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=143\n", "floor sweep stopped by SIGTERM"),
              "floor sweep exited with status 143: floor sweep stopped by SIGTERM"),
-            (offload.CommandOutput(124, "mac_floor_cleanup=complete\n", "floor sweep timed out"),
+            (offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=124\n", "floor sweep timed out"),
              "floor sweep timed out on the Mac"),
-            (offload.CommandOutput(124, "", "floor sweep timed out"),
+            (offload.CommandOutput(0, "rc=124\n", "floor sweep timed out"),
              "floor sweep timed out on the Mac. Mac floor cleanup is unconfirmed"),
             (offload.COMMAND_TIMED_OUT, "floor sweep timed out after 9 s. Mac floor cleanup is unconfirmed"),
             (offload.COMMAND_COULD_NOT_START, "floor sweep could not start"),
+            (offload.CommandOutput(0, "", ""), "floor sweep returned no valid status. Mac floor cleanup is unconfirmed"),
         ):
             errors = io.StringIO()
             with (self.subTest(cause=cause),
@@ -190,14 +262,14 @@ class FloorSweepTests(unittest.TestCase):
                 probe.assert_called_once()
 
     def test_recheck_failure_keeps_the_disk_exclusion(self) -> None:
-        with (mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "", "")),
+        with (mock.patch.object(self.controller, "capture", return_value=offload.CommandOutput(0, "rc=0\n", "")),
               mock.patch.object(offload, "probe_mac", return_value=offload.UNAVAILABLE_PROBE)):
             self.assertEqual(self.sweep(), offload.SweepFailed("Mac disk reading failed after the floor sweep"))
 
     def test_a_sweep_error_allows_the_step_when_the_fresh_read_meets_the_minimum(self) -> None:
         errors = io.StringIO()
         with (mock.patch.object(self.controller, "capture",
-                  return_value=offload.CommandOutput(7, "mac_floor_cleanup=complete\n", "cannot remove old output")),
+                  return_value=offload.CommandOutput(0, "mac_floor_cleanup=complete\n\nrc=7\n", "cannot remove old output")),
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(120, "fake-mac")) as probe,
               redirect_stderr(errors)):
             self.assertEqual(self.sweep(), offload.MacDiskReady(120))
@@ -444,7 +516,7 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 _ = process.communicate(timeout=20)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
         self.assertNotIn("mac_test: floor sweep", output)
-        self.assertFalse(self.claim_file.exists())
+        self.assertFalse(self.claim_file.exists(), output)
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
         for path in [*locks, state_lock]:

@@ -16,11 +16,11 @@ from scripts.style import candidate_generators, style_ledger
 from scripts.style.refill_facts import RefillFacts
 from scripts.style.refill_inputs import RefillInputs, UnstoredFact, regex_tool_identity
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @final

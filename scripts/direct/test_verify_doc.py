@@ -7,13 +7,48 @@ from pathlib import Path
 import subprocess
 from typing import cast
 import unittest
+from unittest import mock
 
+from scripts.build_queue import admission_protocol as wire, admission_service, placement
+from scripts.build_queue.admission_test_support import caller_admission
+from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.direct.verify_doc_test_support import DocPassRecord, VerifyDocFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class VerifyDocTests(VerifyDocFixture):
+    def test_direct_gpu_doc_placement_uses_the_preparation_run_identity(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf",
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
+            + "settings.hana-gpu=cloud_gate.conf\nstall_timeout_seconds=120\n")
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "execution_transport=hana-gpu\n")
+        admission = caller_admission(self, self.root, self.environment)
+        run = admission.run_owner()
+        self.environment["BUILDLOG_RUN"] = f"{run.pid}:{run.start_time}"
+        requests: list[wire.PlacementRequest] = []
+        previous = admission.server.handle_request
+        reason = "The fixture closed placement before launch"
+
+        def capture(request: wire.Request,
+                    connection: admission_service.Connection | admission_service.NoConnection = admission_service.NO_CONNECTION
+                    ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                requests.append(request)
+                return [wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
+                    placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason))]
+            return previous(request, connection)
+
+        with mock.patch.object(admission.server, "handle_request", side_effect=capture):
+            result = self.verify("--target", "hana-gpu")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn(reason, output)
+        request, = requests
+        self.assertEqual(request.route, target_config.PinnedTarget("hana-gpu"))
+        self.assertEqual(request.run, run)
+
     def test_installed_verify_reads_the_staged_tree_with_the_working_checkout(self) -> None:
         installed_scripts = Path(self.environment["HOME"]) / ".claude/scripts"
         scripts = self.repo / "scripts"

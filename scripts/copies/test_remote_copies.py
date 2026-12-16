@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
+import ctypes
 import errno
 import fcntl
 import io
@@ -15,6 +16,7 @@ import shlex
 import shutil
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1135,7 +1137,7 @@ signal.pause()
               mock.patch.object(copies, "write_text_atomic", side_effect=record),
               mock.patch.object(copies, "local_mirror_lease", wraps=copies.local_mirror_lease) as lease):
             self.assertEqual(copies.mirror_run(args), 0)
-        lease.assert_called_once_with(self.mirror, "receiver-session", create_tree=False)
+        lease.assert_called_once_with(self.mirror, "receiver-session", create_tree=False, ignore_system_processes=True)
         with copies.local_mirror_lease(self.mirror, "after-transfer"):
             pass
         metadata = self.mirror / ".copy-record.json"
@@ -1219,7 +1221,7 @@ signal.pause()
                 return readlink(path, dir_fd=dir_fd)
 
             with mock.patch.object(os, "readlink", unreadable_readlink):
-                with self.assertRaisesRegex(copies.CopyError, "busy.*group-session"):
+                with self.assertRaisesRegex(copies.CopyError, r"busy; held by an unreadable holder \(mirror process check\)"):
                     with copies.local_mirror_lease(self.mirror, "remove", create=False):
                         self.fail("An unreadable process lost its lease group")
 
@@ -1272,6 +1274,116 @@ signal.pause()
                     self.assertIsInstance(result, tmp_sweep.ProcessUsesUnavailable if status == 2 else tmp_sweep.ProcessUsesKnown)
                 with self.subTest(status=status, behavior="mirror protection"):
                     self.assertEqual(copies.mirror_has_process(self.mirror, copies.scan_mirror_processes((self.mirror,))), status == 2)
+
+    def mac_identity_reader(self, records: dict[int, bytes]) -> Callable[
+        [int, int, ctypes.c_uint64, ctypes.Array[ctypes.c_char], int], int
+    ]:
+        def read_info(pid: int, flavor: int, _flags: ctypes.c_uint64,
+                      buffer: ctypes.Array[ctypes.c_char], size: int) -> int:
+            self.assertEqual(flavor, 17)
+            self.assertEqual(size, 56)
+            record = records[pid]
+            _ = ctypes.memmove(buffer, record, len(record))
+            return len(record)
+
+        return read_info
+
+    def test_mac_mirror_launch_ignores_only_a_verified_system_executable(self) -> None:
+        self.mirror.mkdir(parents=True)
+        arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
+        mapped_path = self.mirror / "index"
+        tools = self.root / "lsof-tools"
+        tools.mkdir()
+        lsof = tools / "lsof"
+
+        path = b"/System/Library/mdworker"
+        launchd = 211
+        receiver = 314
+        worker = 94721
+        complete = (56, 56)
+        cases = (
+            ("mds_stores", 502, launchd, path, complete, False),
+            ("fseventsd", 363, launchd, path, complete, False),
+            ("mdworker_shared", worker, launchd, path, complete, False),
+            ("writer from another SSH run", worker, 96908, path, complete, True),
+            ("writer from the current SSH run", worker, receiver, path, complete, True),
+            ("SSH writer that starts a new session", worker, 96903, path, complete, True),
+            # The old rule exempted this adopted daemon with PPID 1, SID equal to its PID, and UID 0.
+            ("adopted daemon", worker, 1152, path, complete, True),
+            ("live parent other than launchd", worker, 388, path, complete, True),
+            ("non-system executable", worker, launchd, b"/usr/bin/example", complete, True),
+            ("parent unique ID equals launchd PID only", worker, 1, path, complete, True),
+            ("executable read fails", worker, launchd, b"", complete, True),
+            ("writer identity is short", worker, launchd, path, (56, 55), True),
+            ("launchd identity read fails", worker, launchd, path, (0, 56), True),
+            ("launchd identity is short", worker, launchd, path, (55, 56), True),
+            ("writer identity read fails", worker, launchd, path, (56, 0), True),
+        )
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ["PATH"]})):
+            for label, pid, original_parent, executable, (launchd_size, holder_size), keep in cases:
+                fields = f"p{pid}\ncmdworker\nftxt\nn/System/Library/example\nftxt\nn{mapped_path}\n"
+                _ = lsof.write_text("#!/bin/sh\nprintf '%s' " + shlex.quote(fields) + "\n")
+                lsof.chmod(0o755)
+                read_info = self.mac_identity_reader({
+                    1: struct.pack("=16xQQ24x", launchd, 0)[:launchd_size],
+                    pid: struct.pack("=16xQQ24x", pid + 5000, original_parent)[:holder_size],
+                })
+
+                def read_path(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+                    _ = ctypes.memmove(buffer, executable, len(executable))
+                    return len(executable)
+
+                with (self.subTest(case=label),
+                      mock.patch.object(ctypes, "CDLL",
+                                        return_value=mock.Mock(proc_pidpath=read_path, proc_pidinfo=read_info))):
+                    if keep:
+                        with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(mapped file\)"):
+                            _ = copies.mirror_run(arguments)
+                    else:
+                        self.assertEqual(copies.mirror_run(arguments), 0)
+
+    @contextmanager
+    def mac_system_writer(self, pid: int, group: int, original_parent: int) -> Generator[None]:
+        uses = tmp_sweep.ProcessUsesKnown([(str(self.mirror / "output"), pid, tmp_sweep.WRITES_FILE)],
+                                         commands={pid: "mdworker"})
+        read_info = self.mac_identity_reader({
+            1: struct.pack("=16xQQ24x", 1, 0),
+            pid: struct.pack("=16xQQ24x", pid + 5000, original_parent),
+        })
+
+        def executable(_pid: int, buffer: ctypes.Array[ctypes.c_char], _size: int) -> int:
+            path = b"/System/Library/mdworker"
+            _ = ctypes.memmove(buffer, path, len(path))
+            return len(path)
+
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "getpgid", return_value=group),
+              mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=executable, proc_pidinfo=read_info)),
+              mock.patch.object(copies, "scan_mirror_processes",
+                                return_value=copies.MirrorProcessScan(uses, frozenset()))):
+            yield
+
+    def test_mac_mirror_keeps_a_previous_run_writer_after_record_replacement(self) -> None:
+        self.mirror.mkdir(parents=True)
+        pid = os.getpid() + 1
+        previous_group = pid + 2
+        copies.mark_mirror(self.mirror, "alpha", "repository", "previous", process_group=previous_group)
+        arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
+        self.assertEqual(copies.mirror_run(arguments), 0)
+
+        with self.mac_system_writer(pid, previous_group, previous_group):
+            with self.assertRaisesRegex(copies.MirrorClaimRefused, rf"pid {pid} mdworker \(written file\)"):
+                _ = copies.mirror_run(arguments)
+
+    def test_mac_mirror_ignores_a_system_writer_with_a_reused_group_number(self) -> None:
+        self.mirror.mkdir(parents=True)
+        pid = os.getpid() + 1
+        copies.mark_mirror(self.mirror, "alpha", "repository", "previous", process_group=pid)
+        arguments = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-use")
+
+        with self.mac_system_writer(pid, pid, 1):
+            self.assertEqual(copies.mirror_run(arguments), 0)
 
     def test_many_mirrors_share_one_process_scan(self) -> None:
         idle = self.mirror.parent / "idle"

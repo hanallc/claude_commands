@@ -14,6 +14,7 @@ from scripts.build_queue import admission_service, build_queue, head_facts, pers
 from scripts.buildlog import record as buildlog_record
 from scripts.production import staff
 from scripts.build_queue.admission_test_support import AdmissionFixture, InjectedCrash
+from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
 
@@ -69,7 +70,7 @@ class QueueTests(unittest.TestCase):
         for arguments in ((), ("--help",)):
             with (self.subTest(arguments=arguments),
                   mock.patch.object(memory_feed, "page_url", return_value="https://fixture/builds"),
-                  mock.patch.object(queue_snapshot, "read_queue_snapshot") as read):
+                  mock.patch.object(queue_snapshot, "read_view_snapshot") as read):
                 self.assertEqual(self.bump_output(*arguments),
                     (0, "Usage: /build:bump <position|session|folder> | clear [unit]\nhttps://fixture/builds\n", ""))
                 read.assert_not_called()
@@ -281,6 +282,51 @@ class QueueTests(unittest.TestCase):
                     (3, "build bump: use /build:bump <position|session|folder>\n", ""))
         self.assertEqual(self.bumps(), [])
 
+    def publish_gpu_floor_wait(self) -> tuple[wire.AdmitRequest, wire.AdmitRequest]:
+        floor = self.waiter(100, "gpu", session_id="shared-session")
+        ordinary = self.waiter(200, "ordinary", session_id="shared-session")
+        published = queue_snapshot.read_view_snapshot(self.fixture.state_dir)
+        reading = published.reading
+        floor_step, ordinary_step = reading.view.waiting
+        self.assertEqual((floor_step.pid, ordinary_step.pid), (floor.owner.pid, ordinary.owner.pid))
+        floor_step = replace(floor_step, reason=records.NeedsMemory())
+        ordinary_step = replace(ordinary_step, folder=floor_step.folder)
+        (floor_path, floor_row), (ordinary_path, ordinary_row) = reading.ordered
+        reading = replace(reading, view=replace(reading.view, waiting=(floor_step, ordinary_step)),
+                          ordered=[(floor_path, {**floor_row, "gpu_claim": "hana-gpu"}),
+                                   (ordinary_path, {**ordinary_row, "folder": floor_step.folder})])
+        queue_snapshot.write_view_snapshot(self.fixture.state_dir, published.written_at, published.fresh_until,
+                                          wire.encode_reply(wire.ViewReply(reading)).encode())
+        return floor, ordinary
+
+    def test_numeric_bump_skips_the_gpu_floor_wait(self) -> None:
+        _, ordinary = self.publish_gpu_floor_wait()
+
+        self.assertEqual(self.bump_output("1")[0], 0)
+        step_key = self.fixture.server.waiters[ordinary.episode].row.get("move_id", "")
+        self.assertTrue(step_key)
+        bump, = self.bumps()
+        self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 1), "ordinary"))
+        self.assertEqual(self.bump_output("2")[0], 3)
+        self.assertEqual(self.bumps(), [bump])
+
+    def test_named_bump_refuses_a_gpu_floor_wait_before_a_later_match(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        _ = conf.path("machines").write_text(
+            """aliases=worker-mac build-host
+worker-mac.platform=darwin
+worker-mac.hosts=worker-mac
+build-host.platform=linux
+build-host.hosts=build-host
+""", encoding="utf-8")
+        labels = {floor.identity.session_id: unit_labels.UnitLabels("shared-worker")}
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value=labels):
+            for selector in (floor.identity.session_id, "shared-worker", floor.identity.folder, "tree-100", "recorded-gpu"):
+                with self.subTest(selector=selector):
+                    self.assertEqual(self.bump_output(selector), (3,
+                        "build queue: the step waits for the build-host safety floor and has no place to bump\n", ""))
+        self.assertEqual(self.bumps(), [])
+
     def test_bump_selectors_record_the_selected_step_and_unit(self) -> None:
         _ = self.waiter(100, "head")
         tail = self.waiter(200, "tail")
@@ -360,18 +406,33 @@ class QueueTests(unittest.TestCase):
 
     def test_numeric_bump_requires_the_published_view(self) -> None:
         _ = self.waiter(100, "head")
-        worker = self.waiter(200, "worker")
+        _ = self.waiter(200, "worker")
         (self.fixture.state_dir / queue_snapshot.VIEW_NAME).unlink()
 
         self.assertEqual(self.bump_output("2"),
                          (2, "", "build queue: a numeric selector requires the published queue view\n"))
         self.assertEqual(self.bumps(), [])
 
+    def test_named_bump_requires_the_complete_view_when_the_snapshot_omits_a_floor_wait(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        directory = self.fixture.state_dir
+        published = queue_snapshot.read_view_snapshot(directory)
+        snapshot = queue_snapshot.read_queue_snapshot(directory)
+        assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+        queue_snapshot.write_queue_snapshot(directory, replace(snapshot.inputs, ordered=published.reading.ordered[1:]),
+                                            snapshot.policy)
+        view_path = directory / queue_snapshot.VIEW_NAME
+        view_path.unlink()
+        refused = (2, "", "build queue: a named selector requires the complete published queue view\n")
         with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
-            self.assertEqual(self.bump_output(worker.identity.folder)[0], 0)
-        bump, = self.bumps()
-        step_key = self.fixture.server.waiters[worker.episode].row.get("move_id", "")
-        self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 2), "worker"))
+            for selector in (floor.identity.session_id, floor.identity.folder):
+                with self.subTest(view="missing", selector=selector):
+                    self.assertEqual(self.bump_output(selector), refused)
+            _ = view_path.write_text("{", encoding="utf-8")
+            for selector in (floor.identity.session_id, floor.identity.folder):
+                with self.subTest(view="unreadable", selector=selector):
+                    self.assertEqual(self.bump_output(selector), refused)
+        self.assertEqual(self.bumps(), [])
 
 
 class ServiceQueryTests(unittest.TestCase):

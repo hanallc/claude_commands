@@ -27,9 +27,11 @@ from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 
 # Each function imports the modules that only its own path uses.
+from scripts.production.development_roles import base_kind
 from scripts.direct import recorder_state
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.operation_environment import decode_model_configuration
 from scripts.production import staff
 
 def now_epoch() -> float:
@@ -171,7 +173,7 @@ def staff_directory(fields: dict[str, object], record: staff.StaffSnapshot, *,
                     continue
                 passed = cast(dict[str, object], value)
                 worker = record.by_id(staff.StaffId(string(passed.get("worker_id"))))
-                if worker is None or worker.kind != "worker" or worker.parent != staff.ReportsTo(row.id):
+                if worker is None or base_kind(worker.kind) != "worker" or worker.parent != staff.ReportsTo(row.id):
                     continue
                 passed["worker_name"] = worker.name
                 called = passed.get("called_agent")
@@ -267,11 +269,7 @@ def _config_path() -> Path:
 
 def inherited_registry_text(encoded: str) -> str:
     """Read the exact inherited registry text without opening a publication path."""
-    match cast(object, json.loads(encoded)):
-        case [str(), str() as text]:
-            return text
-        case _:
-            raise ValueError("invalid model configuration; start a new operation")
+    return decode_model_configuration(encoded).text
 
 
 def config_digest() -> str:
@@ -688,6 +686,33 @@ def phase_stamp(phase: dict[str, object]) -> dict[str, object]:
     }
 
 
+def assignment_identity_fields(phase: dict[str, object], agent: AgentIdentity,
+                               worker: staff.StaffRow | None) -> dict[str, object]:
+    """Stamp recovery fields for the current test worker."""
+    from scripts.production.development_roles import is_test_kind
+
+    stamp = phase_stamp(phase)
+    fields: dict[str, object] = {"phase": stamp}
+    if worker is not None and base_kind(worker.kind) == "worker" and is_test_kind(worker.kind):
+        if work_order := string(phase.get("work_order_file")):
+            stamp["work_order_file"] = work_order
+        fields["frozen_called_agent"] = {"family": agent["family"], "model": agent["model"], "effort": agent["effort"]}
+    return fields
+
+
+def freeze_director_profile(state: dict[str, object], membership: staff.StaffSnapshot,
+                            worker: staff.StaffRow | None) -> None:
+    """Save the director's profile when a test director starts a test pass."""
+    from scripts.production.development_roles import is_test_kind
+
+    if worker is None or base_kind(worker.kind) != "worker" or not is_test_kind(worker.kind):
+        return
+    owner = unit_runs.recorded_run_owner(state, membership)
+    if isinstance(owner, staff.StaffRow) and is_test_kind(owner.kind):
+        identity = object_dict(state.get("main_agent")) or {}
+        state["frozen_main_agent"] = {name: string(identity.get(name)) for name in ("family", "model", "effort")}
+
+
 def open_phase_named(state: dict[str, object], phase_id: str) -> dict[str, object] | None:
     return next((phase for phase in recorder_state.open_phases(state) if phase.get("id") == phase_id), None)
 
@@ -977,6 +1002,79 @@ class ContinueDispatchStage(MatchedDispatch):
 
 
 @dataclass(frozen=True)
+class AssignmentRecoveryKey:
+    run_id: str
+    phase_instance: str
+    staff_id: staff.StaffId
+    slot: str
+    instance_id: str
+    completion_id: str
+
+    def matches_pass(self, passed: dict[str, object]) -> bool:
+        return (passed.get("instance_id") == self.instance_id and passed.get("worker_id") == self.staff_id
+                and record_slot(passed) == self.slot and pass_phase_instance(passed) == self.phase_instance)
+
+    def matches(self, passed: dict[str, object]) -> bool:
+        return self.matches_pass(passed) and dispatch_delivery(passed).completion_id == self.completion_id
+
+    def precedes_current_stage(self, passed: dict[str, object]) -> bool:
+        return (self.matches_pass(passed) and self.completion_id == self.instance_id
+                and dispatch_delivery(passed).completion_id == f"{self.instance_id}-2")
+
+
+class AssignmentDeliveryState(StrEnum):
+    PREPARED = "prepared"
+    STARTED = "started"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    UNKNOWN = "unknown"
+
+
+def assignment_delivery_state(passed: dict[str, object], completion_id: str) -> AssignmentDeliveryState:
+    if completion_id in string_list(passed.get("confirmed_delivery_ids")):
+        return AssignmentDeliveryState.ACCEPTED
+    saved = object_dict(passed.get("assignment_delivery_states")) or {}
+    value = saved.get(completion_id)
+    try:
+        return AssignmentDeliveryState(string(value))
+    except ValueError:
+        return AssignmentDeliveryState.UNKNOWN
+
+
+def set_assignment_delivery_state(passed: dict[str, object], completion_id: str, state: AssignmentDeliveryState) -> None:
+    saved = object_dict(passed.get("assignment_delivery_states")) or {}
+    passed["assignment_delivery_states"] = {**saved, completion_id: state.value}
+
+
+_PROMPT_PATH = re.compile(r'Read the unchanged prompt file ("(?:[^"\\]|\\.)*")\. ')
+_FINAL_DIFF_PATH = re.compile(r'^Stage 2: the final diff is at ("(?:[^"\\]|\\.)*")\. ')
+
+
+def _delivery_path(line: str, pattern: re.Pattern[str]) -> str:
+    match = pattern.search(line)
+    return string(cast(object, json.loads(match[1]))) if match else ""
+
+
+def assignment_delivery_prompt(line: str) -> str:
+    return _delivery_path(line, _PROMPT_PATH)
+
+
+def assignment_final_diff(line: str) -> str:
+    return _delivery_path(line, _FINAL_DIFF_PATH)
+
+
+def relocate_assignment_line(line: str, prompt: str, diff: str, completion_id: str) -> str:
+    marker = "End your final reply with this line alone: DONE "
+    if (not assignment_delivery_prompt(line) or line.count(f"{marker}{completion_id}\n") != 1
+            or bool(assignment_final_diff(line)) != bool(diff)):
+        raise ValueError("The saved assignment line has an invalid prompt or completion marker")
+    rebound = _PROMPT_PATH.sub(lambda _: f"Read the unchanged prompt file {json.dumps(prompt)}. ", line, count=1)
+    if diff:
+        rebound = _FINAL_DIFF_PATH.sub(lambda _: f"Stage 2: the final diff is at {json.dumps(diff)}. ", rebound, count=1)
+    return rebound
+
+
+@dataclass(frozen=True)
 class NoMatchedDispatch:
     """No saved dispatch matches the requested assignment."""
 
@@ -1063,6 +1161,13 @@ class NewAssignment:
 
 
 @dataclass(frozen=True)
+class NewDispatchWithId(NewAssignment):
+    """Open a pass with the dispatch ID supplied by the caller."""
+
+    instance_id: uuid.UUID
+
+
+@dataclass(frozen=True)
 class DispatchSelection:
     slot: str
     phase_id: str
@@ -1095,6 +1200,27 @@ def validate_dispatch_selection(state: dict[str, object], selection: DispatchSel
             or string((current_phase or {}).get("instance_id")) != selection.phase_instance_id
             or dispatch_predecessor(pass_slots(state), slot) != selection.predecessor):
         raise DispatchSelectionChanged(f"Slot {slot} or phase {phase} changed during dispatch")
+    if isinstance(selection.action, NewDispatchWithId):
+        requested = str(selection.action.instance_id)
+        if _dispatch_id_recorded(state, requested):
+            raise DispatchSelectionChanged(f"Dispatch {requested} already has a recorded pass")
+
+
+def _dispatch_id_recorded(state: dict[str, object], instance_id: str) -> bool:
+    if (instance_id in retained_passes(state)
+            or any(passed.get("instance_id") == instance_id for passed in pass_slots(state).values())):
+        return True
+    if not (history := string(state.get("history_file"))):
+        return False
+    try:
+        with Path(history).open(encoding="utf-8") as stream:
+            for line in stream:
+                if instance_id in line and (event := json_object(line)) is not None and (
+                        event.get("event_type") == "pass_started" and event.get("pass_instance_id") == instance_id):
+                    return True
+    except FileNotFoundError:
+        return False
+    return False
 
 
 def start_pass(args: argparse.Namespace,
@@ -1118,9 +1244,9 @@ def start_pass(args: argparse.Namespace,
     if not optional_arg(args, "worker_id") and (name := optional_arg(args, "worker_name")):
         owner = unit_runs.run_owner(state, membership)
         if isinstance(owner, staff.StaffRow):
-            worker = next((row for row in membership.find(kind="worker", parent=owner.id)
+            worker = next((row for row in membership.children(owner.id, "worker")
                            if name in (row.name, row.id)), None)
-    if worker is not None and worker.kind == "worker" and isinstance(worker.parent, staff.ReportsTo):
+    if worker is not None and base_kind(worker.kind) == "worker" and isinstance(worker.parent, staff.ReportsTo):
         args.worker_id = worker.id
         args.worker_name = worker.name
         if not state.get(unit_runs.OWNER_FIELD):
@@ -1184,7 +1310,10 @@ def start_pass(args: argparse.Namespace,
     if owner_id:
         state[unit_runs.OWNER_FIELD] = owner_id
     refresh_main_identity(session_dir, state)
+    freeze_director_profile(state, membership, worker)
     proposed: object = getattr(args, "new_pass_instance_id", None)
+    if isinstance(match, NewDispatchWithId):
+        proposed = match.instance_id
     instance_id = early_id or str(proposed if isinstance(proposed, uuid.UUID) else uuid.uuid4())
     current_pass: dict[str, object] = {
         **dispatch_fields,
@@ -1198,7 +1327,7 @@ def start_pass(args: argparse.Namespace,
         "launcher_pid": launcher_pid,
         "called_agent": called_agent,
         "team_slot": team_slot,
-        "phase": phase_stamp(phase),
+        **assignment_identity_fields(phase, called_agent, worker),
         "status": "active",
     }
     if getattr(args, "dispatch_owned", False):
@@ -1530,7 +1659,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def resolve_run_owner(session_dir: Path, state: dict[str, object], record: staff.StaffSnapshot, *,
                       starting_director: str = "") -> staff.StaffRow | unit_runs.RunOwnerUnrecorded:
     folder = session_dir.resolve()
-    owners = [row for row in record.rows if row.kind in ("unit", "showrunner")
+    owners = [row for row in record.rows if base_kind(row.kind) in ("unit", "showrunner")
               and isinstance(row.run, staff.OpenRun) and row.run.path.resolve() == folder]
     if len(owners) > 1:
         raise ValueError(f"{session_dir}: more than one staff member owns the run")
@@ -1542,7 +1671,7 @@ def resolve_run_owner(session_dir: Path, state: dict[str, object], record: staff
     if isinstance(saved, staff.StaffRow) or not starting_director:
         return saved
     caller = record.owner_of(starting_director)
-    return caller if caller is not None and caller.kind in ("unit", "showrunner") else saved
+    return caller if caller is not None and base_kind(caller.kind) in ("unit", "showrunner") else saved
 
 
 def read_run_owner(session_dir: Path, *, starting_director: str = "") -> staff.StaffRow | unit_runs.RunOwnerUnrecorded:
@@ -1552,7 +1681,7 @@ def read_run_owner(session_dir: Path, *, starting_director: str = "") -> staff.S
     except FileNotFoundError:
         state = {}
     owner = resolve_run_owner(session_dir, state, staff.initial_snapshot(), starting_director=starting_director)
-    if isinstance(owner, staff.StaffRow) and owner.kind == "showrunner" and isinstance(
+    if isinstance(owner, staff.StaffRow) and base_kind(owner.kind) == "showrunner" and isinstance(
             owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
         # Only a showrunner owner needs remote.
         from scripts.agents import remote
@@ -1565,7 +1694,7 @@ def read_run_owner(session_dir: Path, *, starting_director: str = "") -> staff.S
 def require_ordinary_review_run(session_dir: Path) -> None:
     """Refuse the alternate launcher before any artifacts exist."""
     owner = read_run_owner(session_dir)
-    if isinstance(owner, staff.StaffRow) and owner.kind == "showrunner" and isinstance(
+    if isinstance(owner, staff.StaffRow) and base_kind(owner.kind) == "showrunner" and isinstance(
             owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
         if staff.declares_merge_checkout(owner.doc.path.read_text(encoding="utf-8").splitlines()):
             raise ValueError(f"{owner.name}: enrolled showrunners must use the assigned review launcher")

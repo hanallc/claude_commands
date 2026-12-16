@@ -61,7 +61,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   A saved pane without a staff row uses its saved identity, account, and folder.
   Both routes send no opening prompt.
   They preserve the saved Remote Control setting and `disableAgentView`.
-  Producers use the current `[producers]` model and effort.
+  Producers use the current `producer_defaults.model` profile.
   Other Claude resumes use the model and effort from the latest real assistant turn.
   A saved-pane resume or worker account move uses the saved model when there is no usable turn.
   A worker account move uses the role model if the saved model is empty.
@@ -79,6 +79,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 - Before a power-off, run `agents stop --all`. It saves each local live staff row before its stop.
 - After login, run `agents restart`. Stop starts nothing.
 - `agents restart --all` uses the same selection and stop loop, then starts the selected rows.
+- `restart.start_parallel` in `config/shutdown.conf` limits concurrent native history loads during a bulk restart.
 - The selection includes producers. A live session without a staff row prints one line and stays unsaved.
 - `agents restart` starts the missing rows from the saved row ID list.
 - Staff supplies the current session and worktree. Herdr saves tab order by staff row ID.
@@ -105,9 +106,23 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   dropped as it is read. The Mac hides the environment of a system binary such as `/bin/zsh`,
   never of Claude.
 
+## Restart one idle agent
+
+`agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its Herdr pane.
+The command uses the active staff row ID and checks that the pane runs that row's conversation.
+It resumes the same conversation in the same pane.
+A director or showrunner receives a continuation that includes the reason.
+The command prints one result line.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
+
 ## Codex panes
 
-- A Codex pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
+- `member_launch.codex_command` builds the program, arguments and environment for a Codex start, resume or fork.
+  Herdr sends the command to the pane. Accounts executes the command for a direct launch.
+- A Codex worker pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
 - A fresh Codex worker gets one short first turn, `worker_first_turn_text`, with the limit
   `worker_first_turn_seconds` (`config/direct.conf`). `worker_panes.start_or_resume` then publishes
   the staff row from the pane's `agent_session`.
@@ -115,12 +130,12 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 - A Codex launch entry holds `codex_policy`: the `--sandbox`, `--ask-for-approval` and `-c` option
   and value pairs, in launch order (`pane_launch.launch`, paired and `--opt=<v>` forms, stopping at
   `--`). A Claude entry has no such field.
-- `pane_record.resume_arguments` gives `resume <id>`, then `--model <m>` when set, then the recorded
-  pairs unchanged. So a restored worker keeps its `model_reasoning_effort`, `service_tier`,
-  rate-limit nudge and `notify` settings. An entry without the field resumes with `resume <id>` and
-  `--model` only.
-- The record leaves out a `-c projects=...` pair. `codex_trust.trust_arguments` puts its own
-  `projects` pair before every Codex resume, and a recorded pair after it would win after a folder move.
+- `pane_record.resume_arguments` passes the saved identity and policy to `member_launch.codex_command`.
+  The command uses `resume <id>` and keeps the saved effort, service tier, rate-limit notice and `notify` settings.
+  Configured producer resumes use the current model, effort and service tier.
+- The record omits `-c projects=...` so a resume uses the current launch folder after a move.
+  `member_launch.codex_command` passes one `projects` value when the launch needs folder trust.
+  It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
   - an `agent_session` equal to the row's `current_session` proves the pane;
   - a `resume` argument proves the pane when the report is empty (`UnreportedResume`: a resumed
@@ -147,15 +162,18 @@ Each upkeep run uses this order:
 2. Save the shared layout.
 3. Refresh the detection rules.
 4. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
+5. Check unassigned nightly and main red results.
+
+If a Herdr step raises an exception, upkeep still checks those results and the job fails.
 
 `accounts.producer_upkeep_members()` reads the local staff snapshot.
 It selects local, unpaused producers from both families, including producers with exit holds.
 Absent staff returns `()`.
 One `accounts.settings_report_scope()` covers the operation.
-Invalid producer settings exclude that producer and produce one warning per operation.
+Invalid producer settings exclude each producer and produce one warning per operation.
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
-Resume uses its current conversation, current `[producers]` settings, and family account.
+Resume uses its current conversation, the current `producer_defaults.model` profile, and family account.
 A live producer starts nothing.
 A paused producer stays stopped.
 The resume path checks exit and pause holds under the producer's row lock.

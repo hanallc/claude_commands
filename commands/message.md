@@ -6,6 +6,16 @@ description: Read agent message rules and delivery.
 
 ## Sending
 
+<TurnTraffic>
+nate approved List 1671–1673 on 2026-12-02 at 18:23 EST. He said, "i think all of the turn traffic is using our agents too fast".
+
+1. Only the showrunner sends a fact to a producer. A unit does not also send it to the producer.
+2. Reply only with a new fact, a question, or a refusal. Skip replies that only say "recorded", "accepted", "relayed", or "thanks".
+3. Skip messages about time changes under 30 minutes unless they affect a producer's top priority item.
+
+Send faults, blocks, and nate's own words at once.
+</TurnTraffic>
+
 - **Use `send.py` for peer messages.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py`.
   A `Remote Control` row is on another machine.
   The sender hook refuses native `SendMessage` to another session, including urgent messages.
@@ -21,8 +31,15 @@ description: Read agent message rules and delivery.
   The delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
   The delay starts at the first kept message or nate's last typed input in the producer's tab, whichever is later.
   A peer prompt leaves the release time unchanged.
-- A showrunner gets a group only while nate types in its tab: a normal message waits until `producer_batch_minutes` after his last input there.
-  With no recent input, the showrunner gets the message at once.
+- A showrunner, unit director, or producer can send a message to a director group.
+  Omit `--from` or give your own staff name.
+  The recipient is a live Claude showrunner or unit director with a confirmed socket.
+  The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
+  The group arrives in one message with each sender and sent time.
+  Urgent messages, explicit socket addresses, and messages with `--key` bypass the group.
+  A group waits while nate types in a showrunner's session.
+  The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
+  If the next message would exceed the group limit, the current group sends first.
 - Use `send.py --urgent` or start the text with `URGENT:` when nate must act before a merge, data loss, or stall.
   An active producer receives the urgent text and the kept group in one delivery.
   A paused producer receives messages with the pause continuation.
@@ -38,6 +55,7 @@ description: Read agent message rules and delivery.
 - For staff workers, unit-director and showrunner relationships, or the other machine, run `~/.claude/scripts/lib/py ~/.claude/scripts/message/roster.py`; `--json` gives `entries` and `problems`.
   The roster hides closed workers by default; `--all` includes them.
 - Send to a roster address with `send.py --to <address> --from "<your session name>" --text "<message>"`.
+  Omit `--from` or give your own staff name when you send as yourself.
   Use `session:<id>` for Claude, `worker:<unit>/<short name>` for staff workers, or `codex:<thread id>` for Codex daemon sessions.
   A unique name also works.
   Addresses find their machine without `--machine`.
@@ -89,7 +107,12 @@ Filing a question alone never sends a push.
 
 When results are partly missing, roster still prints every row it read. `could not read: <host>: not reached: <why>` on stderr (exit 1) names a missing machine; use the rows and report which machine is missing. Other roster problems are also on stderr and in JSON `problems`.
 
-Broadcast prints `<name> - <role> - sent`, `<name> - <role> - no live session: <reason>`, or `<name> - <role> - NOT sent: <why>`. Other-machine lines have the prefix `<host>: `. `<group> - none on this machine` is not a failure. Report delivery only from `sent` lines. It ends with `<N> sent in <S> s` and a line naming the groups and machines. `--here` keeps roster, send and broadcast to this machine, including `--of` resolution.
+Broadcast prints `<name> [<address>] - <outcome>[: <detail>]` for each session. The outcomes are `sent`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
+Report delivery only from `sent` lines. A `skipped` line gives the reason and leaves the exit status unchanged.
+For an announcement, `Sessions not reached - ` lists each session the announcement missed and gives the reason.
+Other-machine lines have the prefix `<host>: `. `<group> - none on this machine` is informational.
+The report ends with `<N> sent in <S> s` and a line naming the groups and machines.
+`--here` keeps roster, send and broadcast on this machine, including `--of` resolution.
 
 ## Receiving
 

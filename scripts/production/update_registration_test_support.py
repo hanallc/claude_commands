@@ -205,8 +205,9 @@ class RegistrationFixture(unittest.TestCase):
         return process.stdout.strip()
 
     def fixture_owner_name(self) -> str:
-        return next(row.name for row in staff.snapshot().find(kind="showrunner")
-                    if row.id == self.owner_id)
+        owner = staff.initial_snapshot().by_id(self.owner_id)
+        assert owner is not None
+        return owner.name
 
     def run_command(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         environment = env or self.env

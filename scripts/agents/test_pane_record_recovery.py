@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
+from scripts.herdr import foreground_test_support
 from scripts.agents.test_support import write_machine_config
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.rename_test_support import FolderMoveFixture
@@ -32,7 +33,9 @@ from scripts.production import staff, session_staff
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.agents import pane_record as restart_records
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, fixture_runtime_id, write_staff_launch_accounts,
+)
 from scripts.message import sessions as runtime_sessions
 from scripts.production import unit_move
 from scripts.herdr import herdr
@@ -101,6 +104,9 @@ class FakeClient(herdr.Herdr):
             return {"tabs": [{"tab_id": row.get("tab_id", str(row["pane_id"]) + ":tab"),
                               "label": row["label"], "pane_count": 1} for row in self.rows]}
         if arguments[:2] == ("pane", "process-info"):
+            root = herdr.proc_root()
+            if root != Path("/proc"):
+                foreground_test_support.write_reply_argv(root, self.process_info, only_missing=True)
             return {"process_info": self.process_info}
         if arguments[:2] == ("agent", "list"):
             return {"agents": []}
@@ -144,8 +150,10 @@ class FakeClient(herdr.Herdr):
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
                     claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                    codex_switch_terminal: str = "",
+                    restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = (kind, opening, timeout_ms, publication, claude_pane)
+        _ = (kind, opening, timeout_ms, publication, claude_pane, codex_switch_terminal, restart_pane)
         if not any(row["pane_id"] == pane for row in self.rows):
             self.rows.append({"pane_id": pane, "label": name, "workspace_id": "w1",
                               "terminal_id": pane + "-terminal"})
@@ -238,7 +246,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
             _ = write_config_fixture(configuration / source.name)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        registry = write_registry(configuration / "models.conf", {"producers": {"alpha": "claude:opus:max"}})
+        registry = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(registry.parent)})))
         for pid in (123, 4242):
             self.native_processes[pid] = herdr.NativeAgentProcess(herdr.EnvironmentThread(self.row.current_session),
@@ -279,6 +287,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
                         mock.patch.object(restart_records, "RECORD_DIR", self.root / "herdr-panes"),
                         mock.patch.object(pane_record, "PROC", self.root / "proc"),
                         mock.patch.dict(os.environ, {"HOME": str(self.root),
+                            "AGENT_NOTES_DIR": str(self.root / "notes"),
                             "HERDR_PANE_RECORD_DIR": str(self.root / "herdr-panes")}),
                         mock.patch.object(sessions, "session_liveness", side_effect=session_liveness),
                         mock.patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
@@ -286,6 +295,8 @@ class PaneRecordRecoveryTests(unittest.TestCase):
                         mock.patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(())),
                         mock.patch.object(herdr, "open_tab", self.open_tab)):
             _ = cast(object, self.enterContext(patcher))
+        write_staff_launch_accounts(self.root, claude="claude3")
+        create_staff_launch_claude_account("claude3", "recovery-fixture@example.invalid")
 
     def open_tab(self, name: str, space: str, title: str, cwd: str, environment: dict[str, str], *, member: str = "") -> str:
         del member

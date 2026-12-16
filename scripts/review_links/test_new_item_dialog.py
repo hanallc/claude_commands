@@ -153,7 +153,7 @@ async function sendSaved() {
    type(__DISPLAY_WORDS__);
    document.querySelector('#new-item-title').tabIndex = -1;
    document.querySelector('#new-item-title').focus();
-   check(dialog.open && dialog.offsetWidth === Math.min(560, innerWidth - 32), 'Screenshot dialog width');
+   check(dialog.open && dialog.offsetWidth === Math.min(700, innerWidth - 32), 'Screenshot dialog width');
   } else {
    await open();
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
@@ -168,9 +168,25 @@ async function sendSaved() {
 
    const bounds = dialog.getBoundingClientRect();
    check(innerWidth === __WIDTH__, 'Firefox uses the requested viewport width.');
-   check(bounds.width === Math.min(560, innerWidth - 32), 'The dialog fits the viewport.');
+   check(bounds.width === Math.min(700, innerWidth - 32), 'The dialog fits the viewport.');
    check(Math.abs(bounds.left - (innerWidth - bounds.right)) < 1 &&
          Math.abs(bounds.top - (innerHeight - bounds.bottom)) < 1, 'The dialog is centered on both axes.');
+   const chips = [...dialog.querySelectorAll('.new-item-chip[data-kind]')];
+   const group = chips[0].parentElement.getBoundingClientRect();
+   const boxes = chips.map(chip => chip.getBoundingClientRect());
+   check(boxes[0].left === group.left && boxes.every(box => box.right <= group.right),
+         'The type icons fit and align at the left.');
+   check(boxes.every((box, index) => index === 0 || box.top !== boxes[index - 1].top ||
+         box.left - boxes[index - 1].right === 8), 'The type icons use 8 px gaps.');
+   check(innerWidth < 700 || boxes.every(box => box.top === boxes[0].top),
+         'The desktop dialog shows the type icons on one row.');
+   const typeTip = chip => getComputedStyle(chip, '::after').content;
+   const bug = chips[0].querySelector('input');
+   bug.focus();
+   check(bug.matches(':focus-visible') && typeTip(chips[0]).startsWith('"Bug"'),
+         'Keyboard focus shows the type name.');
+   textarea.focus();
+   check(typeTip(chips[0]) === 'none', 'The type name hides when focus moves away.');
    const details = dialog.querySelector('[data-sent-details]');
    check(details.getBoundingClientRect().top > textarea.getBoundingClientRect().bottom,
          'The page details follow the words.');
@@ -358,8 +374,9 @@ async function sendSaved() {
     check(to().length === 9 && to()[0].checked && to()[0].value === 'builds-staff', 'The page owner is selected.');
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
-    const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'The dialog has all seven types.');
+    const shown = [...dialog.querySelectorAll('.new-item-chip[data-kind]:not([hidden])')].map(chip => chip.title);
+    check(shown.join(',') === 'Bug,Enhancement,Investigation,Proposal,Question,Scheduled,Task',
+          'The dialog shows all seven types in alphabetical order.');
    }
    async function sendOwner() {
     selectType('investigation');
@@ -727,8 +744,14 @@ OWNER_OPTIONS_PROBE = r"""
   buttons[0].click();
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
-  const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'All seven types appear in order.');
+  const types = [...dialog.querySelectorAll('input[name="kind"]')];
+  check(types.map(input => input.getAttribute('aria-label')).join(',') ===
+        'Bug,Enhancement,Investigation,Proposal,Question,Scheduled,Task', 'The types are in alphabetical order.');
+  check(types.every(input => {
+   const chip = input.closest('label');
+   return chip.title === input.getAttribute('aria-label') && !chip.textContent.trim() &&
+          chip.querySelector('svg[aria-hidden="true"]');
+  }), 'Each type has an icon, a tooltip, and a matching accessible name.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -1707,7 +1730,9 @@ const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/own
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
 if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1844,6 +1869,12 @@ const type = text => {
    const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
    check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
    fade.finish();
@@ -3240,15 +3271,28 @@ window.fetch = (path, options) => {
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_reports_when_only_the_review_item_is_saved(self) -> None:
+        self.check_list_send_without_row()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_list_send_shows_the_studio_receipt_with_or_without_an_attachment_warning(self) -> None:
+        self.check_list_send_without_row(studio=True)
+
+    def check_list_send_without_row(self, *, studio: bool = False) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        fixture = DialogFixture(temporary, reject_first_send=False, list_row_saved=False)
-        configuration = temporary / "config"
-        configuration.mkdir()
-        _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
         owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         probe = r"""
 (async () => {
  const failures = [];
+ const destination = __STUDIO__ ? '/console/studio.html?report=investigation%2Fowner%2FI1' : '';
+ const warning = __WARNING__ ? 'The saved screenshot is missing or damaged.' : '';
+ const fetchHTTP = window.fetch;
+ if (destination) window.fetch = async (path, options) => {
+  const response = await fetchHTTP(path, options);
+  if (response.status !== 201 || !String(path).startsWith('/console/review/new-item')) return response;
+  const receipt = {...await response.json(), studio_report:destination};
+  if (warning) receipt.attachment_warning = warning;
+  return Response.json(receipt, {status:201});
+ };
  try {
   const dialog = document.querySelector('#review-new-item');
   const words = dialog.querySelector('textarea');
@@ -3280,10 +3324,21 @@ window.fetch = (path, options) => {
   send.click();
   await waitFor(() => send.form.getAttribute('aria-busy') === 'false');
   if (!dialog.open) failures.push('The dialog closed without showing the missing List row.');
-  if (!dialog.textContent.includes('Saved I1 in Review. No List row was filed.')) {
+  const confirmation = dialog.querySelector('[data-saved-confirmation]');
+  const place = destination ? 'Studio' : 'Review';
+  if (!confirmation.textContent.includes('Saved I1 in '+place+'. No List row was filed.')) {
    failures.push('The result does not name the missing List row.');
   }
-  if (words.value || !send.disabled) failures.push('The dialog can send the saved words again.');
+  if (destination) {
+   const link = confirmation.querySelector('a');
+   const route = link && new URL(link.href);
+   if (route?.pathname !== '/console/' || route.searchParams.get('page') !== 'studio' ||
+       route.searchParams.get('at.studio') !== destination || link.textContent !== 'Open I1 on Studio' ||
+       link.target !== '_top') failures.push('The confirmation lacks the Studio link.');
+  }
+  if (warning && (!confirmation.textContent.includes(warning) || !dialog.querySelector('[data-close]').hidden))
+   failures.push('The dialog does not require acknowledgment of the attachment warning.');
+  if ((!warning && words.value) || !send.disabled) failures.push('The dialog can send the saved words again.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -3291,12 +3346,23 @@ window.fetch = (path, options) => {
  parent.postMessage('finished', location.origin);
 })();
 """
-        page = fixture_page(1440, photo=False, script=probe).replace(
-            b'data-page-owner="builds"', b'data-page-owner="list"')
+        fixtures: dict[int, DialogFixture] = {}
+        pages: dict[int, bytes] = {}
+        for width, warning in ((1440, False), (1280, True)) if studio else ((1440, False),):
+            fixture = fixtures[width] = DialogFixture(temporary / str(width), reject_first_send=False,
+                                                       list_row_saved=False)
+            configuration = fixture.root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
+            script = probe.replace("__STUDIO__", json.dumps(studio)).replace("__WARNING__", json.dumps(warning))
+            pages[width] = fixture_page(width, photo=False, script=script).replace(
+                b'data-page-owner="builds"', b'data-page-owner="list"')
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
-            capture_dialogs({1440: fixture}, pages={1440: page})
-        self.assertEqual(fixture.results, [])
-        self.assertEqual(len(fixture.posts), 1)
+            capture_dialogs(fixtures, pages=pages)
+        for width, fixture in fixtures.items():
+            with self.subTest(width=width):
+                self.assertEqual(fixture.results, [])
+                self.assertEqual(len(fixture.posts), 1)
 
     def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
         fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
@@ -3439,6 +3505,10 @@ window.fetch = (path, options) => {
     def test_a_retry_does_not_capture_another_page(self) -> None:
         self._check_capture_lifecycle("retry-other-page")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
+    def test_cancel_after_a_refused_send_releases_the_capture(self) -> None:
+        self._check_capture_lifecycle("refused-cancel")
+
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
 const failures = [], fetchHTTP = window.fetch;
@@ -3542,6 +3612,9 @@ window.fetch = async (path, options = {}) => {
  }
  sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
  if (sends.length === 1) {
+  if (outcome === 'refused-cancel') {
+   return Response.json({reason:'The title is too long.'},{status:400});
+  }
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
@@ -3691,6 +3764,14 @@ async function checkOtherPage() {
    check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
          sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
+  }
+  if (outcome === 'refused-cancel') {
+   check(dialog.open && notice.textContent.includes('The title is too long.') && !words.readOnly,
+         'A fresh refusal restores the editable draft.');
+   close.click();
+   check(upload.aborted && discarded.includes(key), 'Cancel after a refusal discards the capture.');
+   checkReleased();
+   return;
   }
   if (['lost','error-close'].includes(outcome)) {
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
@@ -3998,7 +4079,8 @@ window.fetch = (path, options = {}) => {
         legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
-            with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
+            with patch.object(review_submissions, "_submission_fingerprints",
+                              return_value=review_submissions.SubmissionFingerprints(current=legacy_hash)):
                 saved = review_submissions.submit(request, members=members)
             receipt_path = review_submissions.image_folder(saved).parent / "receipt.json"
             receipt = receipt_path.read_bytes()

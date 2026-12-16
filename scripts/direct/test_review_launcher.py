@@ -81,7 +81,10 @@ print(json.dumps({"type": "result", "result": "No findings."}))
                 agent_exec = helper.with_name("agent_exec_real.sh")
                 _ = shutil.copy2(scripts / "agents/agent_exec.sh", agent_exec)
                 _ = shutil.copy2(scripts / "agents/claude_result.py", helper.with_name("claude_result.py"))
-                _ = shutil.copy2(scripts / "lib/nix_env.py", self.root / "scripts/lib/nix_env.py")
+                nix_env = self.root / "scripts/lib/nix_env.py"
+                real_nix_env = scripts / "lib/nix_env.py"
+                _ = nix_env.write_text("import os, sys\nos.execv(sys.executable, "
+                                       + f"[sys.executable, {str(real_nix_env)!r}, *sys.argv[1:]])\n")
                 _ = helper.write_text('''#!/usr/bin/env bash
 set -euo pipefail
 printf '%s' "$NEXT_REVIEW_REGISTRY" > "$CONF_DIR/models.conf"
@@ -95,7 +98,8 @@ exec bash "''' + str(agent_exec) + '''" "$@"
                 probe = RegistryReadProbe(self.root, registry)
                 result = subprocess.run(self.review_command(session, "contract", ""), env=probe.environment(environment),
                     capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + "\n".join(
+                    path.read_text() for path in session.glob("review_agent_*_contract.log")))
                 launched = cast(dict[str, object], json.loads(recorded.read_text()))
                 arguments = cast(list[str], launched["arguments"])
                 self.assertEqual(arguments[arguments.index("--model") + 1], expected_model)

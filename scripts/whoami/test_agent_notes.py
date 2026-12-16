@@ -21,8 +21,9 @@ from types import SimpleNamespace
 from typing import Self, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
-from scripts.lib.signal_test_support import install_signal_pid_guard
+from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib import conf
+from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami.note_file import note_name
 
@@ -522,7 +523,7 @@ class AgentNotesTests(unittest.TestCase):
             return {"claudeAiOauth": {"accessToken": "fixture"}}
 
         def usage_response(request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
-            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage")
+            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
             self.assertEqual(timeout, 15)
             return io.BytesIO(json.dumps({"seven_day": {
                 "utilization": 25, "resets_at": self.future.isoformat()}}).encode())
@@ -924,51 +925,16 @@ class AgentNotesTests(unittest.TestCase):
                 sweep.assert_called_once()
                 self.assertFalse(stale.exists())
 
-    def test_first_snapshot_renames_legacy_notes_without_changing_body_or_mode(self) -> None:
-        old = self.root / "codex 2.md"
-        text = "---\nlogin: legacy@example.invalid\nuse_credits: off\nsessions: 0\n---\nMy untouched account notes.\n"
-        _ = old.write_text(text)
-        old.chmod(0o644)
-        inode = old.stat().st_ino
-        self.rows.return_value = session_table.SessionsUnread("no sessions fixture")
-        previous_umask = os.umask(0o077)
-        try:
-            messages = self.snapshot([]).messages
-        finally:
-            _ = os.umask(previous_umask)
-        numbered = self.root / "codex2.md"
-        self.assertFalse(old.exists())
-        self.assertEqual(numbered.read_text(), text)
-        self.assertEqual(numbered.stat().st_mode & 0o777, 0o644)
-        self.assertEqual(numbered.stat().st_ino, inode)
-        self.assertIn("agents: renamed codex 2.md to codex2.md", messages)
-        self.rows.return_value = session_table.SessionsUnread("no sessions fixture")
-        _ = self.snapshot([])
-        self.assertIn("My untouched account notes.", numbered.read_text())
-
-    def test_snapshot_names_legacy_collision_without_replacing_either_file(self) -> None:
-        old, new = self.root / "codex 2.md", self.root / "codex2.md"
-        _ = old.write_text("---\nlogin: legacy@example.invalid\n---\nOld body.\n")
-        _ = new.write_text("---\nlogin: current@example.invalid\n---\nNew body.\n")
-        before = (old.read_bytes(), new.read_bytes())
-        messages = agent_notes.rename_legacy_notes(self.root)
-        self.assertEqual((old.read_bytes(), new.read_bytes()), before)
-        self.assertEqual(messages, ["agents: codex 2.md and codex2.md both exist; reading codex2.md"])
-
-    def test_note_discovery_and_migration_are_idempotent_for_each_filename_combination(self) -> None:
+    def test_repeated_snapshots_keep_the_numbered_note_unchanged(self) -> None:
         self.rows.return_value = session_table.SessionsUnread("fixture")
-        for names in (("codex2.md",), ("codex 2.md",), ("codex 2.md", "codex2.md")):
-            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                for name in names:
-                    _ = (root / name).write_text("---\nlogin: current@example.invalid\n---\nKeep this body.\n")
-                with patch.dict(os.environ, {"AGENT_NOTES_DIR": directory}):
-                    _ = self.snapshot([])
-                    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.glob("*.md")}
-                    _ = self.snapshot([])
-                    self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.glob("*.md")}, before)
-                    self.assertEqual([(note.label, note.path.name) for note in note_file.read_notes()], [("codex2", "codex2.md")])
-                    self.assertIn("Keep this body.", (root / "codex2.md").read_text())
+        path = self.root / "codex2.md"
+        _ = path.write_text("---\nlogin: current@example.invalid\n---\nKeep this body.\n")
+        _ = self.snapshot([])
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        _ = self.snapshot([])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual([(note.label, note.path.name) for note in note_file.read_notes()], [("codex2", "codex2.md")])
+        self.assertIn("Keep this body.", path.read_text())
 
     def test_snapshot_writes_configured_roles_sessions_and_section_without_state(self) -> None:
         note = self.note("claude1.md", "unit@example.invalid", "state: active\n")
@@ -1416,7 +1382,7 @@ class AgentNotesTests(unittest.TestCase):
         refused_at = self.now - timedelta(seconds=3)
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex 1", "--window", "five_hour", "--refused-at", refused_at.isoformat()]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1428,7 +1394,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_missing_time_has_explicit_unknown_refusal_time(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         self.assertEqual(blocked.call_args.kwargs["refused_at"], quota_alert.RefusalTimeUnknown())
@@ -1437,7 +1403,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_converts_stopped_worker_at_the_argument_boundary(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1", "--stopped", "own-director", "impl"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1568,8 +1534,7 @@ class AgentNotesTests(unittest.TestCase):
         _ = agent_notes.write_note(workers, {"role": ("worker",)}, stamp={"date_modified": "fixture"})
         stamp = self.now.isoformat(timespec="seconds")
         episode: quota_alert.Episode = {"since": stamp, "last": {}}
-        state: quota_alert.State = {"episodes": {"codex1": episode.copy()},
-                                    "fallback": quota_alert.NoCodexQuotaFallback()}
+        state: quota_alert.State = {"episodes": {"codex1": episode.copy()}}
         workers_report = Report("Codex", problem="Account unavailable", source=CodexHomeSource(selected))
         spare_report = Report("Codex", email="spare@example.com", source=CodexHomeSource(default),
             quotas=[Quota("Weekly", 95, self.future)], credit_balance="23")
@@ -2317,6 +2282,52 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(records, [recent, {
             "account": "claude1", "at": "2026-10-05T19:45:00+00:00", "remaining": 60,
         }])
+
+    def test_readings_writer_rebuilds_page_history_with_boundary_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        config = self.enterContext(scratch_accounts_config())
+        _ = write_config_fixture(config / "accounts.conf", "rate.lookback_minutes=120\nrate.last_rise_reach_minutes=180\n")
+        now = self.now
+        path = self.root / "readings.jsonl"
+        reset = (now + timedelta(days=1)).isoformat()
+        old: list[agent_notes.StoredReading] = [
+            {"account": label, "at": (now - timedelta(minutes=age)).isoformat(), "remaining": left,
+             "fable_remaining": left, "fable_reset": reset}
+            for label, age, left in (("claude1", 600, 80), ("claude1", 450, 60), ("claude1", 260, 60),
+                                     ("claude1", 250, 60), ("claude1", 15, 60), ("claude2", 260, 90),
+                                     ("claude2", 247, 89), ("claude2", 236, 88), ("claude2", 123, 87))
+        ]
+        _ = path.write_text("".join(json.dumps(row) + "\n" for row in reversed(old)), encoding="utf-8")
+        cutoff = now - timedelta(minutes=255)
+        recent: list[agent_notes.StoredReading] = [{"account": "codex1", "at": now.isoformat(),
+                                                     "remaining": 0, "credits": 950}]
+        agent_notes.append_readings(recent, now)
+
+        page = run_out.read_page_history(path, cutoff)
+        full = run_out.read_account_history(path)
+        current = run_out.Reading(now, 40)
+        self.assertEqual(run_out.estimated_weekly_left(page.weekly["claude1"], current, 0.02, now), 59.85)
+        self.assertEqual([value.reading for value in page.fable["claude1"]], page.weekly["claude1"])
+        self.assertLess(len(page.weekly["claude1"]), len(full.weekly["claude1"]))
+        arrival = run_out.RoleArrival("units", note_file.NumberedAccountLabel("claude", 2),
+                                      note_file.NumberedAccountLabel("claude", 1), now - timedelta(minutes=119))
+        def source_rate(history: run_out.AccountReadingHistory) -> run_out.PageUsageRate:
+            return run_out.page_usage_rate("claude1", run_out.WeeklyReadingUnavailable(), now,
+                lookback=timedelta(hours=2), last_rise_reach=timedelta(hours=3), histories=history.weekly,
+                current_reset=note_file.NoResetKnown(), arrivals=(arrival,))
+
+        rate = source_rate(full)
+        self.assertIsInstance(rate, run_out.LastKnownRate)
+        self.assertEqual(source_rate(page), rate)
+        self.assertEqual(page.credits["codex1"], [run_out.CreditReading(now, 950)])
+        self.assertEqual(run_out.read_page_history(path, cutoff - timedelta(seconds=1)).weekly, {})
+
+        path.with_suffix(".page-history-v1").unlink()
+        next_at = now + timedelta(minutes=1)
+        agent_notes.append_readings([{"account": "claude1", "at": next_at.isoformat(), "remaining": 59}], next_at)
+        rebuilt = run_out.read_page_history(path, cutoff + timedelta(minutes=1))
+        self.assertEqual(rebuilt.weekly["claude1"][-1], run_out.Reading(next_at, 41))
 
     def test_unwritable_log_reports_once_and_keeps_note_write(self):
         checked = datetime(2026, 10, 5, 19, 45, tzinfo=timezone.utc)

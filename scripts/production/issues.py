@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from io import StringIO
 import re
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple, TextIO, cast
 
 ALL_FIELDS: frozenset[str] = frozenset()
 FENCE = "---"
@@ -88,6 +88,17 @@ def values(raw: str) -> list[str]:
     return [value.text for value in _field_values(raw, 0)]
 
 
+def _closed_by_values(raw: str, start: int) -> list[IssueFieldValue]:
+    """Read the closer as one name. Writers always store it as a JSON string."""
+    name = raw.strip()
+    if name.startswith('"'):
+        try:
+            name = decode_numbered_field(name)
+        except ValueError:
+            pass
+    return [IssueFieldValue(name, start)] if name else []
+
+
 @dataclass(frozen=True)
 class IssueField:
     """One field declaration and its values, including continuation lines."""
@@ -109,7 +120,8 @@ def located_header_fields(lines: Iterable[str], keys: frozenset[str] = ALL_FIELD
             key = found["key"]
             selected = not keys or key in keys
             if selected:
-                active = IssueField(_field_values(found["value"], start + found.start("value")))
+                read_values = _closed_by_values if key == "closed_by" else _field_values
+                active = IssueField(read_values(found["value"], start + found.start("value")))
                 fields.setdefault(key, []).append(active)
         start += len(source)
     return fields
@@ -226,9 +238,14 @@ def located_numbered_note(text: str) -> LocatedNumberedNote:
     """Read a numbered record without changing its line endings."""
     stream = StringIO(text, newline="\n")
     fields = numbered_header_fields(read_numbered_header(stream))
+    return LocatedNumberedNote(fields, read_numbered_body(stream))
+
+
+def read_numbered_body(stream: TextIO) -> str:
+    """Read the body after the closing fence."""
     if stream.readline() not in ("\n", "\r\n"):
         raise ValueError("missing blank line after frontmatter")
-    return LocatedNumberedNote(fields, stream.read())
+    return stream.read()
 
 
 def frontmatter(path: Path, *, sources: list[Path] | None = None,

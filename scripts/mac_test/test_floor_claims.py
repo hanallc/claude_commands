@@ -11,6 +11,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.buildlog import store
 from scripts.copies import copies
 from scripts.mac_test import floor_claims, mac_test
 
@@ -48,3 +49,33 @@ class FloorClaimReplyTests(unittest.TestCase):
                 "scripts": {"session": "s" * limit, "what": "gate tests"},
             },
         })
+
+
+class LocalClaimReadTests(unittest.TestCase):
+    def test_local_only_reads_this_machine_without_ssh(self) -> None:
+        commands: list[list[str]] = []
+
+        def reply(command: list[str], deadline: float) -> object:
+            del deadline
+            commands.append(command)
+            return {"repositories": ["hana"], "mirrors": [], "holders": {}}
+
+        with (mock.patch.object(store, "host_name", return_value="mac"),
+              mock.patch.object(floor_claims, "claim_reader_reply", side_effect=reply)):
+            snapshot = floor_claims.read_claims(5, local_only=True)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][-1], "--serve")
+        self.assertEqual(snapshot.repositories, frozenset({"hana"}))
+
+    def test_off_natedev_without_local_only_also_asks_natedev(self) -> None:
+        commands: list[list[str]] = []
+
+        def reply(command: list[str], deadline: float) -> object:
+            del deadline
+            commands.append(command)
+            return {"repositories": [], "mirrors": []}
+
+        with (mock.patch.object(store, "host_name", return_value="mac"),
+              mock.patch.object(floor_claims, "claim_reader_reply", side_effect=reply)):
+            _ = floor_claims.read_claims(5)
+        self.assertEqual([command[0] for command in commands][1:], ["ssh"])

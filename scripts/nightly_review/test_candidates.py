@@ -16,9 +16,11 @@ from typing import cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from scripts.console_text.test_support import accepting_console_text
+from scripts.notify import review
 from scripts.nightly_review import candidates
 from scripts.nightly_review.candidates import Candidate, TimeGain, TokenGain, Unmeasured
-from scripts.production import staff
+from scripts.production import staff, the_list
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 # Importable once candidates has put scripts/lib on the path.
@@ -69,19 +71,24 @@ Denied tonight:
 class CandidatesTests(unittest.TestCase):
     root: Path = Path()
     note: Path = Path()
+    keeper: staff.StaffId = staff.StaffId("")
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="review")
+        self.keeper = fixture_member("producer", name="morty").id
         _ = self.enterContext(mock.patch.object(staff, "caller_identity", return_value=""))
         configuration = self.root / "config"
         configuration.mkdir()
         _ = write_config_fixture(configuration / "nightly_review.conf",
                                  "title_characters=90\nstate_folder=nightly-review\n")
+        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={self.keeper}\n")
+        _ = write_config_fixture(configuration / "the_list.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         self.note = self.root / "nightly improvement list.md"
         with contextlib.ExitStack() as environment:
@@ -115,6 +122,23 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertIn("Check the display sooner", ledger.read_text())
         self.assertIn("Keep the display visible", ledger.read_text())
+
+    def test_record_saves_an_edited_candidate_after_one_model_refusal(self) -> None:
+        report = self.root / "2026-10-12" / "report.md"
+        report.parent.mkdir()
+        ledger = self.root / "ledger.md"
+        _ = report.write_text("# Check sooner\n**Target:** Display\n")
+        with mock.patch.object(review, "review_question",
+                               return_value=review.QuestionReviewFailed("", ("Name the check.",))) as reader:
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+            self.assertFalse(ledger.exists())
+            _ = report.write_text("# Check the display sooner\n**Target:** Display\n")
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 0, errors)
+            reader.assert_called_once()
+        self.assertIn("Check the display sooner", ledger.read_text())
 
     def test_record_repairs_an_interrupted_last_heading_before_queueing_it(self) -> None:
         report = self.root / "2026-10-12/report.md"
@@ -226,6 +250,7 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual((code, out.splitlines()[2].split(" | ")[0]), (0, "| recommended"))
 
     def test_outcome_writes_each_state_on_its_own_line_and_a_rerun_changes_nothing(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
         ledger = self.root / "ledger.md"
         head = "- 2026-10-12 rust/hana: Run the GPU tests 8 at a time [gain/week: 38 min waiting] [by: unit-1]"
         other = "- 2026-10-05 config: Other [gain/week: 2 min waiting] — proposed"
@@ -257,6 +282,53 @@ class CandidatesTests(unittest.TestCase):
                               ["outcome", "P2", "declined"], ["outcome", "E0", "declined"], ["outcome", "E2", "kept"]):
                 with self.subTest(arguments=arguments):
                     self.assertEqual(self.run_main(arguments)[0], 2)
+
+        with self.subTest(state="declined", operation="ledger only"):
+            keeper = fixture_member("producer", name="morty")
+            _ = write_config_fixture(self.root / "config/console.conf", f"page.list.owner={keeper.id}\n")
+            _ = ledger.write_text(f"{head} — proposed\n")
+            title = "Run the GPU tests 8 at a time"
+            report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+            destination = the_list.file_report(keeper.id, report, title, owner=keeper.id, producer=keeper.id,
+                                               unit="", source="efficiency ledger")
+            identity = f"L{destination.number}"
+            before = the_list.load(keeper.id, identity)
+            self.assertIs(before.state, the_list.ItemState.NEW)
+            declined = f"{head} — declined"
+            self.assertEqual(candidates.record_ledger_outcome("E1", "declined", "", ledger), (True, declined))
+            self.assertEqual(ledger.read_text(), declined + "\n")
+            self.assertEqual(the_list.load(keeper.id, identity), before)
+            self.assertEqual(self.run_main(["outcome", "E1", "declined"]), (0, f"E1 unchanged: {declined}\n", ""))
+            after = the_list.load(keeper.id, identity)
+            self.assertEqual((after.state, after.closing_words),
+                             (the_list.ItemState.CLOSED, "The efficiency ledger records: declined."))
+
+    def test_outcome_refuses_a_damaged_list_report_before_writing_the_ledger(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
+        ledger = self.root / "ledger.md"
+        proposal = "- 2026-10-12 rust/hana: Run the GPU tests 8 at a time — proposed\n"
+        _ = ledger.write_text(proposal)
+        title = "Run the GPU tests 8 at a time"
+        report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+        destination = the_list.file_report(self.keeper, report, title, owner=self.keeper, producer=self.keeper,
+                                           unit="", source="efficiency ledger")
+        identity = f"L{destination.number}"
+        path = the_list.folder(self.keeper) / f"{identity}.md"
+        original = path.read_bytes()
+        damaged = original.replace(b'state: "New"', b'state: "invalid"')
+        self.assertNotEqual(original, damaged)
+        _ = path.write_bytes(damaged)
+
+        status, output, error = self.run_main(["outcome", "E1", "declined"])
+
+        self.assertEqual(ledger.read_text(), proposal)
+        self.assertEqual(path.read_bytes(), damaged)
+        self.assertFalse(self.note.exists())
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(identity, error)
+        _ = path.write_bytes(original)
+        self.assertEqual(self.run_main(["outcome", "E1", "declined"])[0], 0)
+        self.assertIs(the_list.load(self.keeper, identity).state, the_list.ItemState.CLOSED)
 
     def test_cli_ledger_writes_exclude_a_review_writer_from_the_read_through_the_write(self) -> None:
         ledger = self.root / "ledger.md"
@@ -619,13 +691,10 @@ class CandidatesTests(unittest.TestCase):
         unit = fixture_member("unit", name="tests", parent=owner.id)
         unit = staff.update_current_session(unit.current_session, staff.native_id(fixture_runtime_id("review-restarted")))
         worker = fixture_member("worker", name="writer", parent=unit.id)
-        for caller, source, has_staff in (("", "", True), (owner.current_session, "", True),
-                                          (unit.current_session, unit.id, True), (worker.current_session, "", True),
-                                          ("", "", False)):
-            with (self.subTest(caller=caller, has_staff=has_staff),
+        for caller, source in (("", ""), (owner.current_session, ""),
+                               (unit.current_session, unit.id), (worker.current_session, "")):
+            with (self.subTest(caller=caller),
                   mock.patch.object(staff, "caller_identity", return_value=caller)):
-                if not has_staff:
-                    (self.root / "staff.json").unlink()
                 _ = (self.root / "ledger.md").write_text("- 2026-10-11 config: Earlier — proposed\n", encoding="utf-8")
                 expected = [line.replace(" — proposed", f" [by: {source}] — proposed")
                             if source else line for line in untagged]
@@ -636,6 +705,13 @@ class CandidatesTests(unittest.TestCase):
                 self.assertEqual([each.title for each in candidates.ranked(ledger)][:2],
                                  ["Run the GPU tests 8 at a time", "The reload tests share one port"])
                 self.assertEqual(self.run_main(["record", str(report)]), (0, "nothing new to record\n", ""))
+
+        rows = the_list.records(self.keeper)
+        self.assertEqual(len(rows), len(untagged))
+        for row in rows:
+            assert isinstance(row.report, the_list.ListReport)
+            self.assertIs(row.report.kind, the_list.ReportKind.EFFICIENCY)
+            self.assertIn(the_list.Tag("efficiency"), row.tags)
 
     def test_record_keeps_a_line_whose_outcome_was_already_written(self) -> None:
         night = self.root / "2026-10-12"

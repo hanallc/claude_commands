@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from textwrap import indent
 from typing import TextIO, cast, override
 import unittest
 from unittest import mock
@@ -38,15 +39,33 @@ from scripts.test_times import measurement_gate, module_cost, task_cpu
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
-def stage_cpu_sample(path: Path) -> str:
-    # Sample the runner after it reaps the fixture's children.
-    return f"""
-def tearDownModule():
-    from pathlib import Path
-    stage = 'time' if isinstance(runner.TimedRunner.destination, runner.TimesOutput) else 'trace'
-    with Path({str(path)!r}).open('a', encoding='utf-8') as output:
-        print(stage, runner.startup_cpu_s + runner.cpu_seconds(), file=output)
+def install_stage_cpu_sample(tree: Path, path: Path) -> None:
+    # Sample the supervisor after it reaps the test and its children.
+    # End the fixture supervisor immediately so interpreter shutdown adds no CPU after the sample.
+    copy_test_runner(tree)
+    runner = tree / "scripts/test_times/module_run.py"
+    # The first __main__ guard disables garbage collection. The last guard starts the runner.
+    entry = '\nif __name__ == "__main__":\n'
+    source, marker, body = runner.read_text(encoding="utf-8").rpartition(entry)
+    if not marker:
+        raise AssertionError("The copied runner has no entry point")
+    sample = f"""
+    sample_runner_pid = os.getpid()
+    sample_stage = 'time' if 'TEST_TIMES_OUT' in os.environ else 'trace'
+
+    try:
+{indent(body, '    ')}
+    except SystemExit as exit_status:
+        if os.getpid() != sample_runner_pid or not isinstance(exit_status.code, int):
+            raise
+        sys.stdout.flush()
+        sys.stderr.flush()
+        with open({str(path)!r}, 'a', encoding='utf-8') as output:
+            print(sample_stage, cpu_seconds(), file=output)
+        os._exit(exit_status.code)
+
 """
+    _ = runner.write_text(source + marker + sample, encoding="utf-8")
 
 
 class ModuleCostTests(unittest.TestCase):
@@ -978,7 +997,7 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             self.enterContext(mock.patch.dict(os.environ, {
                 "PYTHONPATH": os.pathsep.join((str(tree / "scripts/lib/python_startup"), os.environ.get("PYTHONPATH", ""))),
             }))
-            copy_test_runner(tree)
+            install_stage_cpu_sample(tree, stage_cpu)
             folder = tree / "scripts" / "fixture"
             folder.mkdir(parents=True)
             _ = (folder / "test_cpu.py").write_text(
@@ -993,8 +1012,7 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                 + "    def test_light(self):\n"
                 + "        if isinstance(runner.TimedRunner.destination, runner.TimesOutput):\n"
                 + "            end=time.process_time()+0.02\n"
-                + "            while time.process_time()<end: pass\n"
-                + stage_cpu_sample(stage_cpu), encoding="utf-8")
+                + "            while time.process_time()<end: pass\n", encoding="utf-8")
             output = io.StringIO()
             with redirect_stdout(output):
                 status = module_cost.main(["--tree", str(tree), "--tests", "2", "--commands", "10", module])
@@ -1086,7 +1104,7 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             self.enterContext(mock.patch.dict(os.environ, {
                 "PYTHONPATH": os.pathsep.join((str(tree / "scripts/lib/python_startup"), os.environ.get("PYTHONPATH", ""))),
             }))
-            copy_test_runner(tree)
+            install_stage_cpu_sample(tree, stage_cpu)
             folder = tree / "scripts" / "fixture"
             folder.mkdir(parents=True)
             heavy = tree / "heavy.py"
@@ -1111,8 +1129,7 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                 + "        seconds = '0.4' if isinstance(runner.TimedRunner.destination, runner.NoTimesOutput) else '0.02'\n"
                 + f"        subprocess.run([sys.executable, '-S', {str(heavy)!r}, seconds], check=True)\n"
                 + "    def test_light(self):\n"
-                + f"        subprocess.run([sys.executable, '-S', {str(light)!r}], check=True)\n"
-                + stage_cpu_sample(stage_cpu), encoding="utf-8")
+                + f"        subprocess.run([sys.executable, '-S', {str(light)!r}], check=True)\n", encoding="utf-8")
             with AdmissionFixture(root=tree / "admission") as admission, admission.serving():
                 result = subprocess.run(
                     [sys.executable, str(Path(module_cost.__file__)), "--tree", str(tree), "--commands", "10", module],
@@ -1129,7 +1146,7 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
     def assert_pass_cpu(self, report: str, module: str, stage_cpu: Path) -> list[str]:
         samples = dict(row.split(maxsplit=1) for row in stage_cpu.read_text(encoding="utf-8").splitlines())
         time_cpu, trace_cpu = float(samples["time"]), float(samples["trace"])
-        # The sample omits the CPU used while the runner exits and cleans up.
+        # Allow for writing the sample and rounding the displayed CPU.
         tolerance = 0.05
         self.assertGreater(abs(time_cpu - trace_cpu), 2 * tolerance, report)
         rows = report.splitlines()

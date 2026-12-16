@@ -3,33 +3,51 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import secrets
 import shutil
+import stat
+import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
+from enum import Enum
+from functools import lru_cache
+from hashlib import file_digest, sha256
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
+from scripts.message.send_result import HandoffWait
 from scripts.production import change_routing, delivery_state
-from scripts.review_links import question_record
+from scripts.review_links import question_record, review_keys
 
 CHANGE_FOLDER = "change-images"
 IMAGES_FOLDER = "images"
 RECORD = ".review-link-image.json"
+REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
 IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
+_PAGE_ANSWERS_PREFIX = ".review-link-image-page-answers-"
+_LEGACY_REPLACEMENT_PREFIX = ".review-link-image-replacement-"
+# The first field of a new answer carries its size and replacement.
+_REPLACEMENT_HEADER = re.compile(rb'\{"_picture_revision":"([0-9a-f]{16}):([0-9a-f]{12}|------------)",')
+_REPLACEMENT_HEADER_SIZE = len(b'{"_picture_revision":"0000000000000000:------------",')
+# The page index stores JSON metadata before the display text.
+_FEEDBACK_HEADER = re.compile(rb"M2 ([0-9a-f]{16}) ([0-9a-f]{64})\n")
+_FEEDBACK_HEADER_SIZE = len(b"M2 ") + 16 + 1 + 64 + 1
+_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 _LIST_ITEM_ID = re.compile(r"L[1-9][0-9]*")
 LOCK = ".review-link-images.lock"
 # The first line of a Mockups page answer message is this prefix and then the answer.
 ANSWER_PREFIX = "From the user (via the Mockups page): "
 APPROVED_ANSWER = "your image is approved."
+ANSWERS = {"approved": APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
 # Chrome clips a headless screenshot below about 150 pixels.
 MIN_OUTPUT_IMAGE_HEIGHT = 160
 
@@ -47,6 +65,12 @@ class ImageHeading(TypedDict):
     look_for: list[str]
 
 
+class ImageReviewBrief(TypedDict, total=False):
+    purpose: str
+    changes: str
+    decision: str
+
+
 class SequenceImage(TypedDict):
     file: str
     name: str
@@ -55,6 +79,7 @@ class SequenceImage(TypedDict):
 class ImageRecord(ImageReference, ImageHeading):
     file: str
     subject: str
+    review_brief: NotRequired[ImageReviewBrief]
     # A pair keeps its second image in file and its first image here.
     before: NotRequired[str]
     # A sequence keeps each image and its name in order; file names the first image for older services.
@@ -64,19 +89,91 @@ class ImageRecord(ImageReference, ImageHeading):
     questions: NotRequired[list[question_record.StoredQuestion]]
 
 
-class ImageAnswer(TypedDict):
-    message: str
-    words: NotRequired[str]
+class AnswerDeliveryProgress(TypedDict):
     answered: list[str]
     recipients: list[str]
     confirmed: list[str]
+    owner_feedback: NotRequired[bool]
+    waits: NotRequired[dict[str, HandoffWait]]
 
 
-class ImageAnswers(ImageReference):
+class ImageAnswer(AnswerDeliveryProgress):
+    message: str
+    words: NotRequired[str]
+    pending: NotRequired[bool]
+    redirected: NotRequired[dict[str, str]]
+
+
+class ImageFeedbackReference(ImageReference):
     heading: NotRequired[ImageHeading]
-    attempts: dict[str, ImageAnswer]
+
+
+class ImageAnswerHistory(ImageFeedbackReference):
     # A newer registration of the same picture removed this copy.
     replaced_by: NotRequired[str]
+
+
+class ImageAnswers(ImageAnswerHistory):
+    attempts: dict[str, ImageAnswer]
+
+
+class MockupsFeedbackAttempt(AnswerDeliveryProgress):
+    display: NotRequired[FeedbackWords]
+    draft: NotRequired[DraftMatch]
+
+
+class MockupsFeedback(ImageFeedbackReference):
+    attempts: dict[str, MockupsFeedbackAttempt]
+
+
+def feedback_round(answered: set[str]) -> str:
+    return sha256("\n".join(sorted(answered)).encode()).hexdigest()
+
+
+class DraftMatch(NamedTuple):
+    action: str
+    round_id: str | None
+    words_digest: str
+
+
+class SavedDraftStatus(Enum):
+    NO_MATCH = "the saved answer does not match a draft"
+
+
+@dataclass(frozen=True)
+class AnswerDraft:
+    action: str
+    words: str
+    round_id: str | None
+
+    def key(self, folder: Path, registered_at: str) -> str:
+        parts = [registered_at, self.action, self.words]
+        if self.round_id is not None:
+            parts.append(self.round_id)
+        return review_keys.review_delivery_key(folder / RECORD, folder.name, json.dumps(parts))
+
+    def matches(self, folder: Path, saved: ImageReference, attempt: AnswerDeliveryProgress, key: str) -> bool:
+        return (self.key(folder, saved["registered_at"]) == key
+                or bool(attempt.get("owner_feedback") and self.key(folder, "") == key))
+
+    def match_fields(self) -> DraftMatch:
+        # The browser hashes the same UTF-16 code units.
+        digest = sha256(self.words.encode("utf-16-le", errors="surrogatepass")).hexdigest()
+        return DraftMatch(self.action, self.round_id, digest)
+
+
+def _saved_draft_match(folder: Path, saved: ImageReference, key: str,
+                       attempt: ImageAnswer) -> DraftMatch | SavedDraftStatus:
+    heading, _, words = attempt.get("words", "").partition("\n")
+    delivery_key, separator, submitted_round = key.partition("/")
+    for action, label in ANSWERS.items():
+        if heading == f"Image {saved['id']}: {label}":
+            rounds = (submitted_round,) if separator else (feedback_round(set(attempt["answered"])), None)
+            for round_id in rounds:
+                draft = AnswerDraft(action, words, round_id)
+                if draft.matches(folder, saved, attempt, delivery_key):
+                    return draft.match_fields()
+    return SavedDraftStatus.NO_MATCH
 
 
 def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
@@ -115,12 +212,35 @@ def _answers_path(directory: Path, identity: str) -> Path:
     return directory / f"{_ANSWERS_PREFIX}{identity}.json"
 
 
+def _page_answers_path(directory: Path, identity: str) -> Path:
+    return directory / f"{_PAGE_ANSWERS_PREFIX}{identity}.index"
+
+
+def is_removed(folder: Path) -> bool:
+    """Check the removal marker for a picture."""
+    try:
+        _ = (folder / REMOVED).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def saved_answer_ids(directory: Path) -> Iterator[str]:
+    try:
+        with os.scandir(directory) as listing:
+            identities = [entry.name[len(_ANSWERS_PREFIX):-len(".json")] for entry in listing
+                          if entry.name.startswith(_ANSWERS_PREFIX) and entry.name.endswith(".json")
+                          and not entry.is_symlink()]
+    except FileNotFoundError:
+        return
+    yield from sorted(identity for identity in identities if IDENTITY.fullmatch(identity))
+
+
 def deleted_answer_ids(directory: Path) -> Iterator[str]:
-    """Find saved answers for pictures with no picture record."""
-    for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
-        identity = path.stem.removeprefix(_ANSWERS_PREFIX)
+    """Find saved answers for missing records."""
+    for identity in saved_answer_ids(directory):
         folder = directory / identity
-        if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
+        if folder.is_symlink():
             continue
         try:
             _ = (folder / RECORD).lstat()
@@ -143,40 +263,314 @@ def _image_heading(title: object, lines: object, identity: str) -> ImageHeading:
     return {"title": title, "look_for": cast(list[str], lines)}
 
 
+def _review_brief(value: object) -> ImageReviewBrief:
+    brief: ImageReviewBrief = {}
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        for key in ("purpose", "changes", "decision"):
+            answer = fields.get(key)
+            if isinstance(answer, str) and (answer := answer.strip()):
+                brief[key] = answer
+    return brief
+
+
 def read_answers(directory: Path, identity: str) -> ImageAnswers:
     """Read the saved picture reference and answer attempts."""
-    fields = delivery_state.read_fields(_answers_path(directory, identity))
+    return _answer_fields(delivery_state.read_fields(_answers_path(directory, identity)), identity)
+
+
+def _answer_fields(fields: dict[str, object], identity: str) -> ImageAnswers:
+    answers: ImageAnswers = {**_answer_history(fields, identity), "attempts": {}}
+    for key, attempt in _answer_attempts(fields, identity):
+        if not isinstance(message := attempt.get("message"), str):
+            raise ValueError(f"{identity}: missing image answer message")
+        saved: ImageAnswer = {**_delivery_progress(attempt, identity), "message": message}
+        if "words" in attempt:
+            if not isinstance(words := attempt["words"], str):
+                raise ValueError(f"{identity}: invalid image answer words")
+            saved["words"] = words
+        if attempt.get("pending") is True:
+            saved["pending"] = True
+        if "redirected" in attempt:
+            redirected = attempt["redirected"]
+            if not isinstance(redirected, dict) or not all(
+                    isinstance(recipient, str) and isinstance(reason, str)
+                    for recipient, reason in cast(dict[object, object], redirected).items()):
+                raise ValueError(f"{identity}: invalid image answer routes")
+            saved["redirected"] = cast(dict[str, str], redirected)
+        answers["attempts"][key] = saved
+    return answers
+
+
+def _answer_attempts(fields: dict[str, object], identity: str) -> Iterator[tuple[str, dict[str, object]]]:
     attempts = fields.get("attempts")
     if not isinstance(attempts, dict):
         raise ValueError(f"{identity}: invalid image answer record")
-    answers: ImageAnswers = {**image_reference(fields, identity), "attempts": {}}
+    for key, attempt in cast(dict[str, object], attempts).items():
+        if not isinstance(attempt, dict):
+            raise ValueError(f"{identity}: invalid image answer attempt")
+        yield key, cast(dict[str, object], attempt)
+
+
+def _feedback_reference(fields: dict[str, object], identity: str) -> ImageFeedbackReference:
+    reference: ImageFeedbackReference = {**image_reference(fields, identity)}
     if "heading" in fields:
         value = fields["heading"]
         if not isinstance(value, dict):
             raise ValueError(f"{identity}: invalid image heading")
         heading = cast(dict[str, object], value)
-        answers["heading"] = _image_heading(heading.get("title"), heading.get("look_for"), identity)
+        reference["heading"] = _image_heading(heading.get("title"), heading.get("look_for"), identity)
+    return reference
+
+
+def _answer_history(fields: dict[str, object], identity: str) -> ImageAnswerHistory:
+    answers: ImageAnswerHistory = {**_feedback_reference(fields, identity)}
     if "replaced_by" in fields:
         newer = fields["replaced_by"]
         if not isinstance(newer, str) or not IDENTITY.fullmatch(newer):
             raise ValueError(f"{identity}: invalid newer image id")
         answers["replaced_by"] = newer
-    for key, attempt in cast(dict[str, object], attempts).items():
-        if not isinstance(attempt, dict):
-            raise ValueError(f"{identity}: invalid image answer attempt")
-        fields = cast(dict[str, object], attempt)
-        if not isinstance(message := fields.get("message"), str):
-            raise ValueError(f"{identity}: missing image answer message")
-        saved: ImageAnswer = {"message": message, "answered": _texts(fields.get("answered")),
-                              "recipients": _texts(fields.get("recipients")),
-                              "confirmed": _texts(fields.get("confirmed"))}
-        if "words" in fields:
-            words = fields["words"]
-            if not isinstance(words, str):
-                raise ValueError(f"{identity}: invalid image answer words")
-            saved["words"] = words
-        answers["attempts"][key] = saved
     return answers
+
+
+def _delivery_progress(fields: dict[str, object], identity: str) -> AnswerDeliveryProgress:
+    progress: AnswerDeliveryProgress = {"answered": _texts(fields.get("answered")),
+                                        "recipients": _texts(fields.get("recipients")),
+                                        "confirmed": _texts(fields.get("confirmed"))}
+    if fields.get("owner_feedback") is True:
+        progress["owner_feedback"] = True
+    if "waits" in fields:
+        waits = fields["waits"]
+        if not isinstance(waits, dict):
+            raise ValueError(f"{identity}: invalid image answer waits")
+        progress["waits"] = {recipient: HandoffWait(wait) for recipient, wait in cast(dict[str, str], waits).items()}
+    return progress
+
+
+class AnswerFileRevision(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+
+def _answer_file_revision(path: Path) -> AnswerFileRevision:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path.name}: not a regular image answer file")
+    return _file_revision(info)
+
+
+def _file_revision(info: os.stat_result) -> AnswerFileRevision:
+    return AnswerFileRevision(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class AnswerFileUnavailable(Enum):
+    UNAVAILABLE = "the answer file or its index is unavailable"
+
+
+class MockupsFeedbackRevision(NamedTuple):
+    identity: str
+    source: AnswerFileRevision | AnswerFileUnavailable
+    index_file: AnswerFileRevision | AnswerFileUnavailable
+
+
+@dataclass(frozen=True)
+class InvalidMockupsIndex:
+    reason: str
+
+
+def _available_revision(path: Path) -> AnswerFileRevision | AnswerFileUnavailable:
+    try:
+        return _answer_file_revision(path)
+    except (OSError, ValueError):
+        return AnswerFileUnavailable.UNAVAILABLE
+
+
+def mockups_feedback_revisions(directory: Path) -> tuple[MockupsFeedbackRevision, ...]:
+    return tuple(MockupsFeedbackRevision(identity, _available_revision(_answers_path(directory, identity)),
+                                        _available_revision(_page_answers_path(directory, identity)))
+                 for identity in saved_answer_ids(directory))
+
+
+def read_page_answers(directory: Path, identity: str) -> MockupsFeedback:
+    """Read the index only when it matches the current answer file."""
+    path = _answers_path(directory, identity)
+    revision = _answer_file_revision(path)
+    try:
+        index_revision = _answer_file_revision(_page_answers_path(directory, identity))
+        index = _read_page_answers(directory, identity, revision, index_revision)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{identity}: the Mockups answer index is unavailable: {error}") from error
+    if isinstance(index, InvalidMockupsIndex):
+        raise ValueError(f"{identity}: the Mockups answer index is unavailable: {index.reason}")
+    if _answer_file_revision(path) != revision:
+        raise ValueError(f"{identity}: the answer file changed during the index read")
+    return index
+
+
+@dataclass(frozen=True)
+class FeedbackWords:
+    path: Path
+    revision: AnswerFileRevision
+    offset: int
+    length: int
+    digest: str
+
+    def read(self) -> str:
+        return _read_feedback_words(self)
+
+
+@lru_cache(maxsize=256)
+def _read_feedback_words(words: FeedbackWords) -> str:
+    with words.path.open("rb", buffering=0) as source:
+        if _file_revision(os.fstat(source.fileno())) != words.revision:
+            raise ValueError(f"{words.path.name}: the Mockups index changed")
+        _ = source.seek(words.offset)
+        data = source.read(words.length)
+    if data is None or len(data) != words.length or sha256(data).hexdigest() != words.digest:
+        raise ValueError(f"{words.path.name}: invalid Mockups answer words")
+    return data.decode("utf-8", errors="surrogatepass")
+
+
+@lru_cache(maxsize=2048)
+def _read_page_answers(directory: Path, identity: str, revision: AnswerFileRevision,
+                       index_revision: AnswerFileRevision) -> MockupsFeedback | InvalidMockupsIndex:
+    path = _page_answers_path(directory, identity)
+    try:
+        with path.open("rb", buffering=0) as source:
+            if _file_revision(os.fstat(source.fileno())) != index_revision:
+                raise OSError(f"{path.name}: the Mockups index changed")
+            header = _FEEDBACK_HEADER.fullmatch(source.read(_FEEDBACK_HEADER_SIZE) or b"")
+            if header is None:
+                return InvalidMockupsIndex("The index header is invalid.")
+            size = int(header[1], 16)
+            if size > index_revision.size - _FEEDBACK_HEADER_SIZE:
+                return InvalidMockupsIndex("The index metadata is incomplete.")
+            metadata = source.read(size) or b""
+        if sha256(metadata).hexdigest().encode("ascii") != header[2]:
+            return InvalidMockupsIndex("The index metadata does not match its checksum.")
+        fields = cast(object, json.loads(metadata))
+        if not isinstance(fields, dict):
+            return InvalidMockupsIndex("The index metadata is invalid.")
+        fields = cast(dict[str, object], fields)
+        if fields.get("revision") != list(revision):
+            return InvalidMockupsIndex("The index describes an older answer revision.")
+        return _mockups_feedback(fields, identity, path, index_revision, _FEEDBACK_HEADER_SIZE + size)
+    except (ValueError, RecursionError) as error:
+        return InvalidMockupsIndex(str(error))
+
+
+def _mockups_feedback(fields: dict[str, object], identity: str, path: Path,
+                      revision: AnswerFileRevision, offset: int) -> MockupsFeedback:
+    feedback: MockupsFeedback = {**_feedback_reference(fields, identity), "attempts": {}}
+    for key, attempt in _answer_attempts(fields, identity):
+        preview: MockupsFeedbackAttempt = {**_delivery_progress(attempt, identity)}
+        if "draft" in attempt:
+            preview["draft"] = _draft_match(attempt["draft"])
+        if "display" in attempt:
+            length, digest = _display_span(attempt["display"], revision.size - offset)
+            preview["display"] = FeedbackWords(path, revision, offset, length, digest)
+            offset += length
+        elif answer_needs_delivery(preview):
+            raise ValueError(f"{identity}: missing Mockups answer words")
+        feedback["attempts"][key] = preview
+    if offset != revision.size:
+        raise ValueError(f"{identity}: invalid Mockups display size")
+    return feedback
+
+
+def _draft_match(value: object) -> DraftMatch:
+    fields = cast(list[object], value) if isinstance(value, list) else []
+    if len(fields) == 3:
+        action, round_id, digest = fields
+        if (isinstance(action, str) and action in ANSWERS and (round_id is None or isinstance(round_id, str))
+                and isinstance(digest, str) and _HEX_DIGEST.fullmatch(digest)):
+            return DraftMatch(action, round_id, digest)
+    raise ValueError("Invalid Mockups draft match.")
+
+
+def _display_span(value: object, remaining: int) -> tuple[int, str]:
+    fields = cast(list[object], value) if isinstance(value, list) else []
+    if len(fields) == 2:
+        length, digest = fields
+        if type(length) is int and 0 <= length <= remaining and isinstance(digest, str) and _HEX_DIGEST.fullmatch(digest):
+            return length, digest
+    raise ValueError("Invalid Mockups display span.")
+
+
+def answer_needs_delivery(attempt: AnswerDeliveryProgress) -> bool:
+    return not attempt["recipients"] or any(recipient not in attempt["confirmed"] for recipient in attempt["recipients"])
+
+
+@dataclass(frozen=True)
+class LivePicture:
+    identity: str
+
+
+class PictureUnavailable(Enum):
+    DELETED = "no picture or live replacement"
+    REPLACEMENT_UNAVAILABLE = "the replacement data is unavailable"
+
+
+class ReplacementDataUnavailable(OSError):
+    """The picture is gone and its replacement data cannot be read."""
+
+
+class PictureRecordReadError(OSError):
+    """An existing picture has an unreadable record."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(f"Cannot read the picture record in {folder}.")
+        self.identity: str = folder.name
+
+
+def _saved_replacement(directory: Path, identity: str) -> str:
+    try:
+        return read_answers(directory, identity).get("replaced_by", "")
+    except (FileNotFoundError, ValueError):
+        return ""
+
+
+def picture_replacement_chain(directory: Path, identity: str, *,
+                              replacement: Callable[[Path, str], str] = _saved_replacement) -> Iterator[str]:
+    """Yield each picture ID before reading its replacement."""
+    seen: set[str] = set()
+    while identity and identity not in seen:
+        seen.add(identity)
+        yield identity
+        identity = replacement(directory, identity)
+
+
+def page_picture_link_destination(directory: Path, identity: str) -> LivePicture | PictureUnavailable:
+    try:
+        return picture_link_destination(directory, identity, replacement=_page_replacement)
+    except ReplacementDataUnavailable:
+        return PictureUnavailable.REPLACEMENT_UNAVAILABLE
+
+
+def picture_link_destination(directory: Path, identity: str, *,
+                             replacement: Callable[[Path, str], str] = _saved_replacement
+                             ) -> LivePicture | PictureUnavailable:
+    """Find the first picture with a readable record in the replacement chain."""
+    for current in picture_replacement_chain(directory, identity, replacement=replacement):
+        folder = directory / current
+        # Replacement saves the answers before it removes the picture folder.
+        try:
+            mode = folder.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise PictureRecordReadError(folder) from error
+        try:
+            if not stat.S_ISDIR(mode):
+                raise ValueError("Expected a picture folder.")
+            _ = read_record(folder)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            raise PictureRecordReadError(folder) from error
+        return LivePicture(current)
+    return PictureUnavailable.DELETED
 
 
 def approved_at(identity: str) -> datetime | None:
@@ -195,8 +589,207 @@ def approved_at(identity: str) -> datetime | None:
     return datetime.fromtimestamp(saved, UTC)
 
 
+class ReplacementHeader(Enum):
+    UNAVAILABLE = "the answer has no replacement header for this revision"
+
+
+@lru_cache(maxsize=2048)
+def _published_replacement(path: Path, revision: AnswerFileRevision) -> str | ReplacementHeader:
+    with path.open("rb", buffering=0) as source:
+        if _file_revision(os.fstat(source.fileno())) != revision:
+            raise OSError(f"{path.name}: the answer file changed")
+        data = source.read(_REPLACEMENT_HEADER_SIZE) or b""
+    if (header := _REPLACEMENT_HEADER.fullmatch(data)) is None or int(header[1], 16) != revision.size:
+        return ReplacementHeader.UNAVAILABLE
+    return "" if header[2] == b"------------" else header[2].decode("ascii")
+
+
+def _legacy_replacement_path(directory: Path, identity: str) -> Path:
+    return directory / f"{_LEGACY_REPLACEMENT_PREFIX}{identity}.index"
+
+
+def _legacy_replacement(directory: Path, identity: str, revision: AnswerFileRevision) -> str:
+    with _legacy_replacement_path(directory, identity).open("rb", buffering=0) as source:
+        raw = source.read(256)
+    if raw is None or len(raw) == 256:
+        raise ValueError(f"{identity}: invalid replacement data")
+    value = cast(object, json.loads(raw))
+    fields = cast(list[object], value) if isinstance(value, list) else []
+    if len(fields) == 2:
+        source_revision, replacement = fields
+        if source_revision == list(revision) and isinstance(replacement, str):
+            if not replacement or IDENTITY.fullmatch(replacement):
+                return replacement
+    raise ValueError(f"{identity}: invalid replacement data")
+
+
+def _page_replacement(directory: Path, identity: str) -> str:
+    path = _answers_path(directory, identity)
+    sys.audit("review_links.source", path)
+    try:
+        try:
+            revision = _answer_file_revision(path)
+        except FileNotFoundError:
+            return ""
+        replacement = _published_replacement(path, revision)
+        if replacement is ReplacementHeader.UNAVAILABLE:
+            replacement = _legacy_replacement(directory, identity, revision)
+        if _answer_file_revision(path) != revision:
+            raise OSError(f"{path.name}: the answer file changed")
+        return replacement
+    except (OSError, ValueError, RecursionError) as error:
+        raise ReplacementDataUnavailable(f"{identity}: {error}") from error
+
+
 def write_answers(directory: Path, answers: ImageAnswers) -> None:
-    atomic_file.write_bytes_atomic(_answers_path(directory, answers["id"]), json.dumps(answers).encode(), mode=0o600)
+    """Publish the answer and replacement together while the caller holds the image lock."""
+    identity = answers["id"]
+    path = _answers_path(directory, identity)
+    body = json.dumps(answers).encode()[1:]
+    size = _REPLACEMENT_HEADER_SIZE + len(body)
+    replacement = answers.get("replaced_by", "------------")
+    header = f'{{"_picture_revision":"{size:016x}:{replacement}",'.encode("ascii")
+    atomic_file.write_bytes_atomic(path, header + body, mode=0o600)
+    try:
+        _publish_feedback_index(directory, answers, _answer_file_revision(path))
+    except (OSError, ValueError, RecursionError) as error:
+        print(f"review-links Mockups index for {identity}: {error}", file=sys.stderr)
+
+
+def _publish_feedback_index(directory: Path, saved: ImageAnswers, revision: AnswerFileRevision) -> None:
+    identity = saved["id"]
+    attempts: dict[str, dict[str, object]] = {}
+    display: list[bytes] = []
+    for key, answer in saved["attempts"].items():
+        pending = answer_needs_delivery(answer)
+        draft = _saved_draft_match(directory / identity, saved, key, answer)
+        if not (pending or isinstance(draft, DraftMatch) or answer.get("waits")):
+            continue
+        attempt: dict[str, object] = dict(_delivery_progress(dict(answer), identity))
+        if isinstance(draft, DraftMatch):
+            attempt["draft"] = draft
+        if pending:
+            words = answer.get("words", answer["message"]).encode("utf-8", errors="surrogatepass")
+            attempt["display"] = (len(words), sha256(words).hexdigest())
+            display.append(words)
+        attempts[key] = attempt
+    reference = _feedback_reference(dict(saved), identity)
+    metadata = json.dumps({**reference, "attempts": attempts, "revision": revision},
+                          separators=(",", ":")).encode()
+    header = f"M2 {len(metadata):016x} {sha256(metadata).hexdigest()}\n".encode("ascii")
+    atomic_file.write_locked_atomic(_page_answers_path(directory, identity), b"".join((header, metadata, *display)),
+                                   mode=0o600)
+
+
+class InvalidAnswerRevision(Enum):
+    INVALID = "the saved answer cannot be decoded"
+
+
+@dataclass(frozen=True)
+class AnswerInspection:
+    revision: AnswerFileRevision
+    retry_keys: tuple[str, ...] | InvalidAnswerRevision
+
+
+@dataclass(frozen=True)
+class AnswerRetryScan:
+    saved_ids: frozenset[str]
+    retry_keys: dict[str, tuple[str, ...]]
+
+
+@lru_cache(maxsize=2048)
+def _verify_feedback_words(spans: tuple[FeedbackWords, ...]) -> None:
+    for words in spans:
+        _ = words.read()
+
+
+class AnswerMaintenance:
+    """Inspect saved answers outside requests and repair their page files."""
+
+    def __init__(self) -> None:
+        self.inspected: dict[str, AnswerInspection] = {}
+
+    def refresh(self, directory: Path, *, stopping: Callable[[], bool] = lambda: False) -> AnswerRetryScan:
+        identities = frozenset(saved_answer_ids(directory))
+        for identity in self.inspected.keys() - identities:
+            del self.inspected[identity]
+        retry_keys: dict[str, tuple[str, ...]] = {}
+        for identity in sorted(identities):
+            if stopping():
+                break
+            try:
+                self._inspect(directory, identity)
+                inspection = self.inspected[identity]
+                if isinstance(inspection.retry_keys, tuple):
+                    retry_keys[identity] = inspection.retry_keys
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RecursionError) as error:
+                print(f"review-links Mockups answer for {identity}: {error}", file=sys.stderr)
+        return AnswerRetryScan(identities, retry_keys)
+
+    def _inspect(self, directory: Path, identity: str) -> None:
+        source = _answers_path(directory, identity)
+        revision = _answer_file_revision(source)
+        previous = self.inspected.get(identity)
+        if previous is not None and previous.revision != revision:
+            del self.inspected[identity]
+            previous = None
+        if previous is not None and previous.retry_keys is InvalidAnswerRevision.INVALID:
+            return
+
+        repair_index = not _feedback_index_valid(directory, identity)
+        repair_replacement = not _replacement_data_valid(directory, identity, revision)
+        if previous is not None and not repair_index and not repair_replacement:
+            return
+        try:
+            saved = read_answers(directory, identity)
+        except (ValueError, RecursionError) as error:
+            if _answer_file_revision(source) == revision:
+                self.inspected[identity] = AnswerInspection(revision, InvalidAnswerRevision.INVALID)
+            raise ValueError(f"Invalid saved answer: {error}") from error
+        if _answer_file_revision(source) != revision:
+            raise OSError(f"{source.name}: the answer file changed")
+        keys = tuple(key for key, answer in saved["attempts"].items()
+                     if answer_needs_delivery(answer) or answer.get("waits"))
+        self.inspected[identity] = AnswerInspection(revision, keys)
+        if repair_index or repair_replacement:
+            try:
+                self._repair(directory, saved, revision, repair_index, repair_replacement)
+            except (OSError, ValueError, RecursionError) as error:
+                print(f"review-links Mockups index for {identity}: {error}", file=sys.stderr)
+
+    @staticmethod
+    def _repair(directory: Path, saved: ImageAnswers, revision: AnswerFileRevision,
+                repair_index: bool, repair_replacement: bool) -> None:
+        identity = saved["id"]
+        with file_lock.exclusive(directory / LOCK):
+            if _answer_file_revision(_answers_path(directory, identity)) != revision:
+                return
+            if repair_index:
+                _publish_feedback_index(directory, saved, revision)
+            if repair_replacement:
+                atomic_file.write_locked_atomic(_legacy_replacement_path(directory, identity),
+                                               json.dumps((revision, saved.get("replaced_by", ""))), mode=0o600)
+
+
+def _feedback_index_valid(directory: Path, identity: str) -> bool:
+    try:
+        feedback = read_page_answers(directory, identity)
+        _verify_feedback_words(tuple(attempt["display"] for attempt in feedback["attempts"].values()
+                                     if "display" in attempt))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def _replacement_data_valid(directory: Path, identity: str, revision: AnswerFileRevision) -> bool:
+    try:
+        if _published_replacement(_answers_path(directory, identity), revision) is ReplacementHeader.UNAVAILABLE:
+            _ = _legacy_replacement(directory, identity, revision)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return True
 
 
 def _sequence(value: object, record: ImageRecord) -> list[SequenceImage]:
@@ -225,6 +818,8 @@ def read_record(folder: Path) -> ImageRecord:
         raise ValueError(f"{folder.name}: invalid image record")
     record: ImageRecord = {**image_reference(fields, folder.name), "file": file, "subject": subject,
                            **_image_heading(title, fields.get("look_for", []), folder.name)}
+    if brief := _review_brief(fields.get("review_brief")):
+        record["review_brief"] = brief
     for key in ("before", "feedback_at"):
         value = fields.get(key)
         if value is not None and not isinstance(value, str):
@@ -267,7 +862,7 @@ class ImageQuestionStore:
         if not IDENTITY.fullmatch(item):
             raise question_record.AnswerRefused('not an image id')
         folder = self.root / item
-        if folder.is_symlink() or not folder.is_dir():
+        if folder.is_symlink() or not folder.is_dir() or is_removed(folder):
             raise question_record.AnswerRefused(f'no image {item}')
         return folder
 
@@ -303,7 +898,8 @@ class ImageQuestionStore:
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
                   private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
-                  sequence: tuple[tuple[Path, str], ...] = ()) -> ImageRecord:
+                  sequence: tuple[tuple[Path, str], ...] = (),
+                  review_brief: ImageReviewBrief | None = None) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
 
     A sequence names every image and its name in order, and image is its first image.
@@ -335,6 +931,8 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
         record: ImageRecord = {"id": identity, "file": files[sources[0 if sequence else -1][0]],
                                "title": title.strip(), "look_for": list(look_for), "owner": owner, "subject": subject,
                                "registered_at": datetime.now(UTC).isoformat(timespec="seconds")}
+        if brief := _review_brief(review_brief):
+            record["review_brief"] = brief
         if "before" in files:
             record["before"] = files["before"]
         if sequence:
@@ -384,6 +982,16 @@ def change_image(root: Path, identity: str) -> str:
     return f"/{CHANGE_FOLDER}/{identity}/{file.name}" if file is not None else ""
 
 
+def registered_change_digest(identity: str) -> str:
+    """Hash the image that the change store published."""
+    folder = change_routing.review_root().resolve() / CHANGE_FOLDER
+    image = _checked_image_file(folder / identity) if IDENTITY.fullmatch(identity) else None
+    if image is None:
+        raise ValueError(f"{identity}: no such change image")
+    with image.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
 def copy_page_image(identity: str) -> str:
     """Copy a Mockups page file into the change store and return its new id, or an empty string."""
     if not IDENTITY.fullmatch(identity):
@@ -407,7 +1015,19 @@ def remove_change(root: Path, identity: str) -> None:
 
 def register_output(output: Path) -> str:
     """Render command output as a dark terminal image and register it."""
-    text = output.read_text(encoding="utf-8", errors="replace").expandtabs(4)
+    return capture_output(output).identity
+
+
+@dataclass(frozen=True)
+class RegisteredOutput:
+    identity: str
+    input_digest: str
+
+
+def capture_output(output: Path) -> RegisteredOutput:
+    """Register an image and hash the input that produced it."""
+    data = output.read_bytes()
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
     lines = text.splitlines() or [""]
     width = min(1440, max(640, max(map(len, lines)) * 9 + 48))
     with tempfile.TemporaryDirectory(prefix="change-output-") as temporary:
@@ -432,4 +1052,39 @@ def register_output(output: Path) -> str:
         window_height = min(4096, max(MIN_OUTPUT_IMAGE_HEIGHT, int(size[1])))
         run_process_group([*chrome, f"--window-size={width},{window_height}", f"--screenshot={shot}", page.as_uri()],
                           timeout=30).check_returncode()
-        return register_change(shot)
+        return RegisteredOutput(register_change(shot), sha256(data).hexdigest())
+
+
+def images_root(root: Path) -> Path:
+    return root / IMAGES_FOLDER
+
+
+def records(root: Path, *, include_removed: bool = False,
+            unavailable: set[str] | None = None, unreadable: set[str] | None = None) -> list[ImageRecord]:
+    """Read registered images in order. Report unreadable records and skip them."""
+    folder = images_root(root)
+    found: list[ImageRecord] = []
+    try:
+        with os.scandir(folder) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        if unavailable is None:
+            raise
+        unavailable.add('image records')
+        return found
+    for entry in entries:
+        try:
+            if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                picture = Path(entry.path)
+                if include_removed or not is_removed(picture):
+                    found.append(read_record(picture))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            print(f"review-links images: {error}", file=sys.stderr)
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.add(entry.name)
+            if unavailable is not None:
+                unavailable.add(f'image {entry.name}')
+    # A new image goes to the end, so the cards above it keep their places.
+    return sorted(found, key=lambda record: record["registered_at"])

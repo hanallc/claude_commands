@@ -32,6 +32,13 @@ class WaitsOnTests(unittest.TestCase):
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
+    def test_board_treats_failed_carry_evidence_as_empty(self) -> None:
+        commit = "a" * 40
+        failure = subprocess.CompletedProcess(["git", "rev-list"], 128, "", "Fixture Git failure")
+        with patch.object(waits_on, "git", return_value=failure) as carry:
+            self.assertEqual(waits_on.carried(self.repo, commit), [])
+        carry.assert_called_once_with(self.repo, "rev-list", commit, "--not", "origin/main")
+
     def test_bulk_phase_merges_keep_the_newest_commit_time_with_one_read(self) -> None:
         output = ("a" * 40 + "\0" + "200\0Merge builds phase 5 (1234567) into sdlc\n"
                   + "b" * 40 + "\0" + "100\0Merge builds phase 5 (7654321) into sdlc\n"

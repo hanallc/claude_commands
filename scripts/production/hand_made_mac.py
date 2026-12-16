@@ -99,7 +99,7 @@ def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[Ma
     controller = offload.ProcessController(rsync_stall_limit=offload.RsyncStallLimit.UNLIMITED)
     with ExitStack() as lease:
         try:
-            config = eligibility.read_config(eligibility.configured_ssh_target(target).settings)
+            config = eligibility.read_config(eligibility.configured_ssh_target(target).settings, target=target)
             if config.host != assignment.destination.host:
                 raise MachineFailed("the Mac assignment host changed")
             request = offload.OffloadRequest(repo, "", assignment.episode, offload.NoResultFile(), (),

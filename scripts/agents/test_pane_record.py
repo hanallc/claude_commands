@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.agents import remote
 
 import io
@@ -253,7 +254,7 @@ class PaneRecordTests(unittest.TestCase):
                     self.assertEqual(arguments, expected)
                     self.assertEqual(entry["model"], model)
                 else:
-                    expected = ["resume", "codex-thread"] + (["--model", model] if model else [])
+                    expected = ["resume", "codex-thread"]
                     self.assertEqual(pane_record.resume_arguments(entry), expected + (policy if recorded else []))
                 if recorded:
                     self.assertEqual(entry.get("codex_policy", []), policy)
@@ -314,7 +315,7 @@ class PaneRecordTests(unittest.TestCase):
                               "session_id": fixture_runtime_id("pane-record-codex") if kind == "codex" and rows else ""}])
         arguments = ["codex"] if kind == "codex" else ["claude", "-n", "claude-name", "--model", "opus"]
         client.process_info = {"foreground_processes": [{"pid": 4242, "argv": arguments, "cwd": str(self.root)}]}
-        write_text_atomic(process / "cmdline", "\0".join(arguments))
+        foreground_test_support.write_argv(process.parent, 4242, arguments)
         output = io.StringIO()
         with (mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_PROC": str(process.parent),
                                           "HERDR_PLATFORM": "linux", "NOTIFIER_SESSIONS_DIR": str(registry)}),
@@ -529,7 +530,7 @@ class PaneRecordTests(unittest.TestCase):
                             stale = pane_record.read("agents")["w1:p2"]
                             self.assertEqual(set(stale) & {"session_id", "name", "cwd", "kind", "config_dir"}, set())
                         resumed = pane_record.resume_launch(stale)
-                        self.assertEqual(pane_record.resume_arguments(resumed),
+                        self.assertEqual(pane_record.resume_arguments(resumed, configuration=NO_WINDOWS),
                             ["--resume", current, "-n", owner.name, "--settings", '{"disableAgentView": true}'])
                         self.assertEqual((resumed["cwd"], pane_launch.config_home(resumed)),
                             (str(self.root / "current-worktree"), owner.home))

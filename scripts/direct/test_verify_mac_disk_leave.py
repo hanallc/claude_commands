@@ -55,8 +55,8 @@ runpy.run_path(os.environ["TEST_REAL_TARGETS"], run_name="__main__")
     def test_mac_disk_with_second_mac_off_leaves_memory_wait_for_a_free_mac(self) -> None:
         config = self.root / "build_targets.conf"
         _ = config.write_text(config.read_text().replace("targets=mac,natedev", "targets=mac,natedev,mac2")
-                              + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n")
-        _ = write_config_fixture(self.root / "mac2.conf", "host=fixture-mac2\noffload=off\nkinds=test\n",
+                              + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\nenabled.mac2=off\n")
+        _ = write_config_fixture(self.root / "mac2.conf", "host=fixture-mac2\nkinds=test\n",
                                  template="mac_test")
         self.assert_disk_decline_leaves_for_mac()
 
@@ -163,7 +163,8 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 self.assertEqual((assignment.episode, assignment.since), (request.episode, request.since))
                 self.assertEqual(fixture.server.run_places, original_place)
                 self.assertEqual(fixture.server.priority, original_priority)
-                self.assertEqual(fixture.server.placement_requests[request.episode], request)
+                self.assertEqual(fixture.server.placement_requests[request.episode],
+                                 replace(request, identity=replace(request.identity, item=records.MISSING_ITEM)))
                 claim = adopt_assignment(fixture, request, assignment)
                 consume = consume_permission("disk-ready", assignment, claim)
                 authorization, = fixture.connect(consume).replies()
@@ -209,18 +210,29 @@ class StepRetryPermissionTests(unittest.TestCase):
                         for name in dict(ordered):
                             configuration += f"kind.{name}=ssh\nplatform.{name}=macos\n"
                             configuration += f"settings.{name}={name}.conf\n"
+                            configuration += f"enabled.{name}=on\nlanes.{name}.hana=1\n"
                             _ = write_config_fixture(fixture.root / f"{name}.conf",
-                                "offload=on\nlinux_only.hana=\nkinds=test,check,lint,doc,build,example\n",
+                                "linux_only.hana=\nkinds=test,check,lint,doc,build,example\n",
                                 template="mac_test")
                         configuration += "kind.natedev=local\nplatform.natedev=linux\n"
-                        _ = (fixture.root / "build_targets.conf").write_text(configuration + UNREACHABLE_WAIT_FIXTURE)
+                        _ = write_config_fixture(fixture.root / "build_targets.conf", configuration + UNREACHABLE_WAIT_FIXTURE)
                         request = placement_request(fixture)
                         constraints = build_targets.fixed_placement_constraints(repository, "hana", kind,
                             ("cargo", kind), request.constraints.session, "fixed-source",
                             routing=target_config.LocalRequired("requires local files") if local_only == "1"
                                     else target_config.ANY_ELIGIBLE_TARGET,
                             writes_tree=writes_tree == "1")
-                        request = replace(request, constraints=constraints)
+                        # The client sends the route that built the constraints; the queue reads them again with it.
+                        request = replace(request, constraints=constraints, route=target_config.step_route(
+                            local=False, mac_only=False, target="", writes_tree=writes_tree == "1",
+                            local_reason="requires local files" if local_only == "1" else ""))
+                        # verify.sh --local-only asks for the local machine; --writes-tree sends the tree-write fact (List 2760).
+                        if local_only == "1":
+                            request = replace(request, identity=replace(
+                                request.identity, asked=wire.AskedMachines(("natedev",))))
+                        if writes_tree == "1":
+                            request = replace(request, identity=replace(request.identity, facts=("tree-write",)),
+                                constraints=replace(request.constraints, command=("cargo", "clippy", "--fix")))
                         reasons = dict(ordered)
                         for candidate in constraints.candidates:
                             if candidate.destination.provider == "local":

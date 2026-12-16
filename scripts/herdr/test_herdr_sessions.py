@@ -18,6 +18,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
@@ -34,11 +35,14 @@ from scripts.message.sessions import SessionRecord, UnreadableSessionRecord, rea
 from scripts.production import showrunners
 from scripts.accounts import accounts
 from scripts.accounts.home_test_support import scratch_accounts_config
+from scripts.agents import member_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, fake_unit_host
 from scripts.message import sessions as runtime_sessions
-from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership
+from scripts.production.staff_test_support import (
+    isolated_staff_file, showrunner_relationship, unit_membership, write_staff_launch_accounts,
+)
 
 
 class SessionListReply(TypedDict):
@@ -368,7 +372,7 @@ class HerdrSessionsTests(unittest.TestCase):
                 herdr.PaneSessionReport(identity) if kind == "codex" else herdr.EnvironmentThread(identity),
                 "0", {})
 
-        with (codex_foreground_cases(self.root) as cases,
+        with (codex_foreground_cases(self.root, proc=self.proc) as cases,
               patch.object(herdr, "native_process", side_effect=read_native)):
             for case in cases:
                 with self.subTest(case=case.name):
@@ -801,6 +805,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.responses_path = self.root / "responses"
         home = self.root / "home"
         home.mkdir()
+        write_staff_launch_accounts(home, claude="claude4")
         (home / ".claude/sessions").mkdir(parents=True)
         (self.root / "sessions").mkdir()
         self.enterContext(patch.dict(os.environ, {
@@ -837,6 +842,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.save()
         self.attachments = []
         _ = self.enterContext(patch.object(os, "execvp", side_effect=self.record_attachment))
+        _ = self.numbered_account()
 
     def save(self) -> None:
         _ = self.responses_path.write_text(json.dumps(self.responses))
@@ -941,7 +947,7 @@ class StandaloneLaunchTests(unittest.TestCase):
 
     def test_start_after_cutover_uses_showrunners_account_for_pane(self) -> None:
         directory = self.numbered_account()
-        groups = accounts.groups_file()
+        groups = fixture_groups_file(self.root / "home")
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude4"}))
         _ = (Path.home() / ".claude.json").write_text("{}")
@@ -1027,18 +1033,18 @@ class StandaloneLaunchTests(unittest.TestCase):
         _ = prompt.write_text("first line\nsecond line\n")
         self.destination()
         transcript = directory / "projects/fixture/recorded-id.jsonl"
-        fake_unit_host.process(os.environ, 101, 100, ["claude"], {}, started="fixture-start")
+        fake_unit_host.process(os.environ, 101, 100, ["claude"], {}, started="101")
         registry = runtime_sessions.sessions_dir() / "101.json"
         self.responses["--session agents pane process-info --pane w1:p1"] = CommandResponse(
             code=0, stdout=json.dumps({"result": {"process_info": {
                 "shell_pid": 100, "foreground_process_group_id": 101,
                 "foreground_processes": [{"pid": 101, "name": "claude", "argv": ["claude"]}]}}}),
-            write_files={str(registry): json.dumps({"pid": 101, "procStart": "fixture-start",
+            write_files={str(registry): json.dumps({"pid": 101, "procStart": "101",
                 "name": "solo", "sessionId": "recorded-id", "updatedAt": 1, "messagingSocketPath": ""})},
         )
         def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
             self.assertEqual((pid, kind), (101, "claude"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "fixture-start", {})
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "101", {})
         _ = self.enterContext(patch.object(herdr, "native_process", side_effect=native_process))
         self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
             code=0, stdout="────────\n❯ \n────────")
@@ -1079,7 +1085,8 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_uses_the_registered_window_unless_the_caller_supplies_one(self) -> None:
         identity = fixture_runtime_id("registered-producer")
         _ = fixture_member("producer", name="producer", runtime_id=identity)
-        registry = write_registry(self.root / "models.conf", {"compact_windows": {"producer": "300000"}})
+        registry = write_registry(self.root / "models.conf", {"compact_windows": {"producer": "300000"},
+                                                              "producer_defaults": {"model": "claude:opus:high"}})
         for explicit, expected in (((), ["--autocompact", "300000"]),
                                    (("--autocompact", "auto"), ["--autocompact", "auto"]),
                                    (("--autocompact=200000",), ["--autocompact=200000"])):
@@ -1091,7 +1098,7 @@ class StandaloneLaunchTests(unittest.TestCase):
                                            "--cwd", str(self.root), "--", *explicit), (0, ""))
                 start, = self.agent_starts()
                 self.assertEqual(start,
-                                 [*expected, "--resume", identity, "-n", "producer"])
+                                 ["--model", "opus", "--effort", "high", *expected, "--resume", identity, "-n", "producer"])
 
     def test_resume_standalone_session_has_no_role_window(self) -> None:
         identity = fixture_runtime_id("registered-session")
@@ -1107,31 +1114,16 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(start, ["--resume", identity, "-n", "solo"])
         self.assertEqual(errors, "")
 
-    def test_resume_keeps_the_model_when_the_unit_window_is_unavailable(self) -> None:
+    def test_resume_uses_the_configured_model_without_a_unit_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
-        registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        for readable in (True, False):
-            with self.subTest(readable=readable):
-                self.destination()
-                self.log.unlink(missing_ok=True)
-                self.launches.clear()
-                if not readable:
-                    registry.unlink()
-                    registry.mkdir()
-                code, errors = self.call("resume", "resume-window", "--session-id", unit.current_session,
-                                         "--cwd", str(self.root), "--", "--model", "native-model")
-                self.assertEqual(code, 0, errors)
-                start, = self.agent_starts()
-                self.assertEqual(start,
-                    ["--model", "native-model", "--resume", unit.current_session, "-n", "resume-window"])
-                if readable:
-                    self.assertEqual(errors, "")
-                else:
-                    anomaly, = errors.splitlines()
-                    self.assertTrue(anomaly.startswith("anomaly: cannot read the model registry:"))
-                    self.assertIn(str(registry), anomaly)
+        self.destination()
+        self.assertEqual(self.call("resume", "resume-window", "--session-id", unit.current_session,
+                                   "--cwd", str(self.root)), (0, ""))
+        start, = self.agent_starts()
+        self.assertEqual(start, ["--model", "opus", "--effort", "xhigh", "--resume",
+                                 unit.current_session, "-n", "resume-window"])
 
-    def test_resume_keeps_the_saved_unit_window_when_the_registry_is_unreadable(self) -> None:
+    def test_resume_refuses_an_unreadable_registry_even_with_a_saved_unit_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         registry.unlink()
@@ -1140,15 +1132,13 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.destination()
 
         code, errors = self.call("resume", "resume-window", "--session-id", unit.current_session,
-                                 "--cwd", str(self.root), "--", "--model", "native-model")
-        self.assertEqual(code, 0, errors)
-        anomaly, = errors.splitlines()
-        self.assertTrue(anomaly.startswith("anomaly: cannot read the model registry:"))
-        self.assertIn(str(registry), anomaly)
-        start, = self.agent_starts()
-        self.assertEqual(start,
-            ["--model", "native-model", "--autocompact", "300000", "--resume",
-             unit.current_session, "-n", "resume-window"])
+                                 "--cwd", str(self.root))
+        self.assertEqual(code, 1, errors)
+        refusal, = errors.splitlines()
+        self.assertIn("Is a directory", refusal)
+        self.assertIn(str(registry), refusal)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.agent_starts(), [])
 
     def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
         from scripts.agents import code_mode
@@ -1171,8 +1161,11 @@ class StandaloneLaunchTests(unittest.TestCase):
 
         def launch(session: str, destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
                    kind: str, agent_arguments: list[str], opening: herdr.OpeningPrompt, timeout_ms: int, *,
-                   agent: str, agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE) -> herdr.AgentLaunched:
+                   agent: str, agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
+                   configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                   member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
             del timeout_ms
+            self.assertIsInstance(configured, member_launch.ConfiguredLaunch)
             self.assertEqual((session, destination.title, kind, agent, agent_name),
                              ("agents", marked.name, "claude", old, marked.name))
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
@@ -1197,13 +1190,13 @@ class StandaloneLaunchTests(unittest.TestCase):
         started.assert_called_once()
         self.assertEqual(transcript.read_text(), original)
 
-    def test_resume_uses_the_same_snapshot_for_the_window_and_model(self) -> None:
+    def test_resume_uses_the_configured_model_and_the_loaded_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         caller_registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
-            "claude.families": {"test-alias": "caller-model"}, "compact_windows": {"unit": "200000"},
+            "production.claude": {"director": "sonnet:high"}, "compact_windows": {"unit": "200000"},
         })
         target_registry = write_registry(self.root / "target-models.conf", {
-            "claude.families": {"test-alias": "original-model"}, "compact_windows": {"unit": "300000"},
+            "compact_windows": {"unit": "300000"},
         })
         read = models_registry.registry_text
 
@@ -1214,20 +1207,20 @@ class StandaloneLaunchTests(unittest.TestCase):
 
         def change_registry(path: Path | None = None) -> str:
             snapshot = read(path)
-            _ = write_registry(target_registry, {"claude.families": {"test-alias": "changed-model"},
-                                                 "compact_windows": {"unit": "100000"}}, update=True)
+            if path == target_registry:
+                _ = write_registry(target_registry, {"compact_windows": {"unit": "100000"}}, update=True)
             return snapshot
 
         self.destination()
         with (patch.object(herdr.nix_env, "ensure", side_effect=load_target) as load,
               patch.object(models_registry, "registry_text", side_effect=change_registry) as registry_read):
             self.assertEqual(self.call("resume", "resume-window", "--session-id", unit.current_session,
-                                       "--cwd", str(self.root), "--", "--model=test-alias"), (0, ""))
+                                       "--cwd", str(self.root)), (0, ""))
         load.assert_called_once()
-        registry_read.assert_called_once_with(target_registry)
+        self.assertEqual([entry.args for entry in registry_read.call_args_list], [(caller_registry,), (target_registry,)])
         start, = self.agent_starts()
         self.assertEqual(start,
-            ["--model=original-model", "--autocompact", "300000", "--resume",
+            ["--model", "sonnet", "--effort", "high", "--autocompact", "300000", "--resume",
              unit.current_session, "-n", "resume-window"])
         self.assertFalse(any("MODELS_LAUNCH_CONFIGURATION" in argument for argument in start))
 

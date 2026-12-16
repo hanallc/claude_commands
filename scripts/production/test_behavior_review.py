@@ -15,16 +15,18 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.astra import astra_review
+from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
-from scripts.lib import file_lock, process_start, prompt_ledger, unit_runs
+from scripts.lib import file_lock, process_start, prompt_ledger, transcripts, unit_runs
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import (
+    document_job,
     behavior_check, behavior_request, behavior_review, nate_turns, record_store, session_staff, staff, the_list,
     update_registration, worker,
 )
@@ -52,6 +54,11 @@ MOVE_QUESTION = update_registration.QuestionParts(
     choices=["Yes (the change goes in: wait for the build)", "No (the change stays out: move at once)"],
     recommend="Yes, because the unit can finish the build.",
 )
+
+
+def absorbed_row(command_id: str = "fixture-source") -> dict[str, object]:
+    return {"type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
+            "commandUuid": command_id, "timestamp": "2026-11-28T00:00:00Z"}
 
 
 class BehaviorReviewTests(ScriptRepositoryTestCase):
@@ -145,7 +152,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def queued_prompt(self, text: str, **attachment: object) -> dict[str, object]:
         """Return the attachment row Claude Code writes for a prompt typed while the session works."""
         return {"type": "attachment", "isSidechain": False, "timestamp": "2026-11-25T23:30:00-08:00",
-                "attachment": {"type": "queued_command", "prompt": text, "source_uuid": "fixture",
+                "attachment": {"type": "queued_command", "prompt": text, "source_uuid": "fixture-source",
                                "commandMode": "prompt", "origin": {"kind": "human"},
                                "timestamp": "2026-11-25T23:30:00-08:00", "humanTurn": True, **attachment}}
 
@@ -156,6 +163,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             for words in (*nate_turns.typed_turn(turn), *nate_turns.queued_turn(turn)):
                 prompt_ledger.append(path.stem, words.text, words.time)
         return self.write(path, "".join(json.dumps(turn) + "\n" for turn in turns))
+
+    def recorded_transcript(self, turn: dict[str, object], prompt: str) -> Path:
+        path = self.home / ".claude/projects/fixture/recorded-conversation.jsonl"
+        prompt_ledger.append(path.stem, prompt, datetime.fromisoformat(cast(str, turn["timestamp"])))
+        return self.write(path, json.dumps(turn) + "\n")
 
     def requested(self, source: Path, quote: str, test: str = "test_move") -> dict[str, str]:
         return {"test": f"test_fixture.py::{test}", "finding": "requested", "quote": quote, "source": str(source),
@@ -508,14 +520,29 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
              "show the unassigned count. check the next", behavior_review.NateSpecified),
         ):
             with self.subTest(case=case):
-                finding = self.verify_requested(self.transcript(turn), quote)
+                finding = self.verify_requested(self.transcript(turn, absorbed_row()), quote)
                 self.assertIsInstance(finding, expected)
+
+        pasted = ('Show the first row.\n<pasted_content id="first">\nHide the first row.\n</pasted_content>\n'
+                  + 'Keep the middle row.\n<pasted_content id="second">\nHide the last row.\n</pasted_content id="second">\n'
+                  + 'Show the last row.')
+        turn = {**self.typed_turn(pasted), "pastedContents": {"first": "Hide the first row.", "second": "Hide the last row."}}
+        source = self.recorded_transcript(turn, pasted)
+        for quote, expected in (
+            ("Show the first row.", behavior_review.NateRequest),
+            ("Keep the middle row.", behavior_review.NateRequest),
+            ("Show the last row.", behavior_review.NateRequest),
+            ("Hide the first row.", behavior_review.NateSpecified),
+            ("Hide the last row.", behavior_review.NateSpecified),
+        ):
+            with self.subTest(quote=quote):
+                self.assertIsInstance(self.verify_requested(source, quote), expected)
 
     def test_queued_human_command_verifies_a_quote_and_uses_attachment_time(self) -> None:
         prompts: tuple[str | list[dict[str, object]], ...] = (MOVE_REQUEST, [{"type": "text", "text": MOVE_REQUEST}])
         for prompt in prompts:
             with self.subTest(prompt=prompt):
-                finding = self.verify_requested(self.transcript(self.queued_turn(prompt)), MOVE_REQUEST)
+                finding = self.verify_requested(self.transcript(self.queued_turn(prompt), absorbed_row()), MOVE_REQUEST)
                 self.assertIsInstance(finding, behavior_review.NateRequest)
                 assert isinstance(finding, behavior_review.NateRequest)
                 self.assertEqual(finding.day, date(2026, 11, 27))
@@ -531,32 +558,36 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
             {"type": "text", "text": MOVE_REQUEST},
         ])
-        self.assertIsInstance(self.verify_requested(self.transcript(queued), MOVE_REQUEST), behavior_review.NateRequest)
+        self.assertIsInstance(self.verify_requested(self.transcript(queued, absorbed_row()), MOVE_REQUEST),
+                              behavior_review.NateRequest)
 
     def test_queued_peer_command_does_not_verify(self) -> None:
         turn = self.queued_turn(MOVE_REQUEST, origin={"kind": "peer", "from": "fixture-peer"})
-        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateSpecified)
+        self.assertIsInstance(self.verify_requested(self.transcript(turn, absorbed_row()), MOVE_REQUEST),
+                              behavior_review.NateSpecified)
 
     def test_queued_meta_or_sidechain_command_does_not_verify(self) -> None:
         queued = self.queued_turn(MOVE_REQUEST)
         for turn in ({**queued, "isMeta": True}, {**queued, "isSidechain": True},
                      self.queued_turn(MOVE_REQUEST, isMeta=True)):
             with self.subTest(turn=turn):
-                finding = self.verify_requested(self.transcript(turn), MOVE_REQUEST)
+                finding = self.verify_requested(self.transcript(turn, absorbed_row()), MOVE_REQUEST)
                 self.assertIsInstance(finding, behavior_review.NateSpecified)
 
     def test_queued_synthetic_command_does_not_verify(self) -> None:
         turn = {**self.queued_turn(MOVE_REQUEST), "isSynthetic": True}
-        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateSpecified)
+        self.assertIsInstance(self.verify_requested(self.transcript(turn, absorbed_row()), MOVE_REQUEST),
+                              behavior_review.NateSpecified)
 
     def test_queued_compact_summary_command_does_not_verify(self) -> None:
         turn = self.queued_turn(MOVE_REQUEST, isCompactSummary=True)
-        self.assertIsInstance(self.verify_requested(self.transcript(turn), MOVE_REQUEST), behavior_review.NateSpecified)
+        self.assertIsInstance(self.verify_requested(self.transcript(turn, absorbed_row()), MOVE_REQUEST),
+                              behavior_review.NateSpecified)
 
     def test_queued_command_with_bad_time_does_not_hide_a_later_quote(self) -> None:
-        invalid = self.queued_turn(MOVE_REQUEST, timestamp="invalid")
+        invalid = self.queued_turn(MOVE_REQUEST, timestamp="invalid", source_uuid="fixture-invalid")
         valid_quote = "Keep the item open."
-        source = self.transcript(invalid, self.queued_turn(valid_quote))
+        source = self.transcript(invalid, absorbed_row("fixture-invalid"), self.queued_turn(valid_quote), absorbed_row())
         self.assertIsInstance(self.verify_requested(source, MOVE_REQUEST), behavior_review.NateSpecified)
         self.assertIsInstance(self.verify_requested(source, valid_quote), behavior_review.NateRequest)
 
@@ -577,7 +608,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("generated prefix", self.queued_turn(f"Another Claude session sent a message.\n{MOVE_REQUEST}")),
         ):
             with self.subTest(case=case):
-                finding = self.verify_requested(self.transcript(turn), MOVE_REQUEST)
+                finding = self.verify_requested(self.transcript(turn, absorbed_row()), MOVE_REQUEST)
                 self.assertIsInstance(finding, behavior_review.NateSpecified)
 
     def test_typed_turn_with_a_tool_result_or_malformed_image_does_not_verify(self) -> None:
@@ -621,6 +652,11 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         _ = self.git("commit", "--allow-empty", "-m", quote)
         commit_message = self.repo / ".git/COMMIT_EDITMSG"
         typed = self.typed_turn(quote)
+        pasted = f"<pasted_content>\n{quote}\n</pasted_content>"
+        generated = f"{quote}\n<system-reminder>Script output.</system-reminder>"
+        prefixed = f"Another Claude session sent a message.\n{quote}"
+        recorded = {"paste": pasted, "paste metadata": pasted,
+                    "generated tag with typed words": generated, "generated prefix with typed words": prefixed}
         for case, source in (
             ("notes", notes), ("commit", commit_message), ("missing", self.root / "missing.md"),
             ("external JSONL", self.write(self.root / "fake.jsonl", json.dumps(typed))),
@@ -635,8 +671,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("cross-session", {**typed, "origin": {"kind": "peer"}}),
             ("hook", {**typed, "promptSource": "system"}),
             ("forwarded", {**typed, "turnOrigin": "forwarded"}),
-            ("paste", self.typed_turn(f"<pasted_content>\n{quote}\n</pasted_content>")),
+            ("paste", self.typed_turn(pasted)),
             ("paste metadata", {**typed, "pastedContents": {"1": quote}}),
+            ("generated tag with typed words", self.typed_turn(generated)),
+            ("generated prefix with typed words", self.typed_turn(prefixed)),
             ("missing provenance", {"type": "user", "timestamp": typed["timestamp"], "message": typed["message"]}),
             ("missing date", {**typed, "timestamp": ""}),
             ("missing quote", self.typed_turn("The move starts at once.")),
@@ -658,9 +696,12 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             ("attachment prompt parts", self.queued_prompt(quote, prompt=[{"type": "text", "text": quote}])),
         ):
             with self.subTest(case=case):
-                source = self.transcript(turn)
+                source = (self.recorded_transcript(turn, recorded[case]) if case in recorded
+                          else self.transcript(turn, absorbed_row()))
                 cited = {"sentence fragment": "move at once.", "abbreviation": "Move at once."}.get(case, quote)
                 self.assertIsInstance(self.verify_requested(source, cited), behavior_review.NateSpecified)
+                if case == "paste":
+                    self.assertEqual(list(behavior_request.transcript_words(source)), [])
 
     def test_an_unverified_request_requires_a_question(self) -> None:
         args, key = self.changed_range()
@@ -774,6 +815,76 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         runner.assert_called_once()
         self.assertEqual(code, 0, output)
         self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
+
+    def test_behavior_review_collects_the_saved_explicit_astra_job(self) -> None:
+        args, key = self.changed_range()
+        transcript = self.transcript(self.typed_turn("Move at once."))
+        _ = self.write(self.home / ".claude/docs/decision_criteria.md", "Retain the saved decisions.\n")
+        caller = replace(self.producer, kind="test_producer", name=f"i1716-{uuid4().hex[:8]}-producer")
+        membership = staff.StaffSnapshot((caller, self.keeper))
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+        starts: list[Path] = []
+
+        def start(folder: Path, parent: staff.StaffRow) -> astra_work.DocumentJob:
+            self.assertEqual(parent, caller)
+            job = astra_work.read_document_job(folder)
+            self.assertEqual(job.profile, profile)
+            starts.append(folder)
+            if len(starts) > 1:
+                launch = astra_work.JobLaunchUnproved("natedev", datetime.now(timezone.utc).isoformat(),
+                                                     "fixture-herdr", str(folder / "native"))
+                job = replace(job, launch=launch)
+                astra_work.write_document_job(folder, job)
+            return job
+
+        with (mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p0"}),
+              mock.patch.object(transcripts, "config_dirs", return_value=[self.home / ".claude"]),
+              mock.patch.object(staff, "runtime_id", return_value=caller.current_session),
+              mock.patch.object(staff, "snapshot", return_value=membership),
+              mock.patch.object(staff, "authority_snapshot", return_value=membership),
+              mock.patch.object(document_job, "document_job_profile", return_value=profile) as selected,
+              mock.patch.object(document_job, "explicit_astra_review_settings",
+                                return_value=(profile.family, profile.model, profile.effort, profile.service_tier)),
+              mock.patch.object(document_job, "start_document_job", side_effect=start)):
+            code, output = self.cli("run", *args)
+            self.assertEqual(code, 1, output)
+            self.assertIn("waits for the independent review", output)
+            self.assertIsInstance(behavior_review.recover_reply(self.folder), behavior_review.ReviewNeedsDispatch)
+            self.assertIn("waits for the independent review", self.cli("run", *args)[1])
+            self.assertIn("waits for the independent review", self.cli("run", *args)[1])
+            job = astra_work.read_document_job(self.folder)
+            self.assertEqual((job.brief.caller, job.brief.role), (caller.id, "reviewer"))
+            self.assertEqual(job.brief.plan_paths, ())
+            tests = self.folder / "tests.json"
+            self.assertIn(str(tests), job.brief.prompt)
+            self.assertIn("test_fixture.py::test_move", tests.read_text())
+            commit_messages = self.folder / "commit-messages.txt"
+            decisions = self.folder / "decision-records.txt"
+            turns = self.folder / "user-transcripts.txt"
+            self.assertIn("Change move timing.", commit_messages.read_text())
+            self.assertIn("Retain the saved decisions.", decisions.read_text())
+            self.assertIn("Move at once.", turns.read_text())
+            self.assertIn(str(transcript), turns.read_text())
+            inputs = (tests, self.folder / "code.diff", commit_messages, decisions, turns)
+            self.assertEqual({revision.path for revision in job.brief.documents}, {str(path) for path in inputs})
+            for path in inputs:
+                if path in (commit_messages, decisions, turns):
+                    self.assertIn(str(path), job.brief.prompt)
+                self.assertEqual(astra_work.document_job_tool_denial(self.folder, {
+                    "tool_name": "Read", "cwd": str(self.repo), "tool_input": {"file_path": str(path)}}, "codex"), "")
+            outside = self.folder / "unlisted.md"
+            _ = outside.write_text("Private marker.\n")
+            self.assertIn("Read only the job documents", astra_work.document_job_tool_denial(self.folder, {
+                "tool_name": "Read", "cwd": str(self.repo), "tool_input": {"file_path": str(outside)}}, "codex"))
+            reply = f"{CLEAR_REPLY}\nDONE {job.id}\n"
+            astra_work.write_document_job(self.folder, replace(job, outcome=astra_work.DocumentJobOutcome(
+                "completed", reply, f"document-job:{job.id}", accepted=True, cleaned=True)))
+            code, output = self.cli("run", *args)
+        selected.assert_called_once_with("reviewer", "", explicit_astra=True)
+        self.assertEqual(starts, [self.folder, self.folder])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
+        self.assertEqual((self.folder / "completed-reply.txt").read_text(), reply)
 
     def pass_status(self, status: str) -> None:
         record = {"status": status, "delivery": {"actions": {"held_role": REVIEWER}}}

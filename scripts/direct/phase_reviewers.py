@@ -18,7 +18,7 @@ def main(arguments: list[str]) -> int:
     os.environ["UNIT_RUN_DIR"] = str(run)
     record = staff.local_snapshot()
     parent = worker_admission.parent(record, run=run)
-    for row in record.find(kind="worker", parent=parent.id):
+    for row in record.children(parent.id, "worker"):
         dispatch = progress_history.last_dispatch(row.id)
         if isinstance(dispatch, progress_history.RecordedDispatch) and dispatch.role == "review":
             print(row.name)

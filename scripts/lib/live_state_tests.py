@@ -99,6 +99,16 @@ def kept_sites(path: str, access: Access, effect: Effect, reason: str,
 
 
 KEPT_PLACES: tuple[KeptPlace, ...] = (
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read only the children of the fixture waiter whose PID start returned.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()'),
+    )),
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read the environment of the fixture workload whose PID the run record saved.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'received = Path(f"/proc/{saved.get(\'command_pid\')}/environ").read_bytes().decode()'),
+    )),
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
@@ -133,6 +143,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_value_origin_uses_repository_for_an_absent_file",
          'origin = conf.read(file).origin("usage_stale_minutes", int)'),
     )),
+    KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
+              "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
+              'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
         ("test_cancel_posts_cancel_by_tag_with_the_token_and_logs",
@@ -143,11 +156,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_uncertain_registry_switch_keeps_the_named_route_until_the_weekly_reset",
          '_ = write_registry(conf.path("models"), base_text=REGISTRY)'),
     )),
-    *kept_sites("scripts/aws_target/test_hana_receiver.py", Access.SERVICE, Effect.READ,
-                "Check user manager availability before the fixture starts its unit.", (
-        ("test_command_unit_removes_the_runtime_after_a_hard_kill",
-         "manager = subprocess.run(['systemctl', '--user', 'show-environment'], capture_output=True,"),
-    )),
     *kept_sites("scripts/build_queue/test_admission_client.py", Access.PROCESS, Effect.READ,
                 "Use the runner’s parent PID to exercise marker and reservation mismatch checks.", (
         ("test_stale_outer_markers_do_not_refuse_admission",
@@ -155,6 +163,8 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_nested_reserved_step_refuses_before_it_can_wait",
          'pid = os.getppid()'),
         ("test_reservation_pending_release_does_not_skip_admission",
+         'pid = os.getppid()'),
+        ("test_in_reservation_needs_the_scope_that_the_sidecar_names",
          'pid = os.getppid()'),
     )),
     *kept_sites("scripts/build_queue/test_admission_service.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
@@ -208,6 +218,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Check the command line of the launcher that reports its PID on the fixture socket.", (
         ("test_cargo_keeps_the_folder_after_its_launcher_dies",
          'arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\\0")'),
+    )),
+    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+                "Measure Pss for the launcher and its child while the fixture keeps the command active.", (
+        ("test_copy_wait_preserves_failure_and_stop_statuses",
+         'rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()'),
     )),
     *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
                 "Read a file from the checkout created by the copy fixture.", (
@@ -395,6 +410,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'pid = os.getppid()'),
     )),
     *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
+                "Use the runner’s parent PID as a live supervisor that does not own the retired socket.", (
+        ("test_retirement_skips_a_wrong_socket_peer_and_delivers_to_the_next_supervisor",
+         'other_pid = os.getppid()'),
+    )),
+    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a relay record.", (
         ("test_a_reply_to_a_relay_socket_finds_the_real_sender_while_another_relay_is_live",
          'record["pid"] = os.getppid()'),
@@ -449,13 +469,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_wrapped_rows_preserve_text_and_remove_only_empty_columns",
          'settings = conf.read_or_repository("production")'),
     )),
-    *kept_sites("scripts/production/test_fast_track.py", Access.PROCESS, Effect.READ,
-                "Check that recovery reaped the stalled module child; the child writes its PID to a private file.", (
-        ("test_check_time_limit_recovers_a_gate_with_relative_state",
-         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
-        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
-         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
-    )),
     *kept_sites("scripts/production/test_gate_suites_signals.py", Access.PROCESS, Effect.READ,
                 "Read the state of the child that the fixture gate records.", (
         ("test_termination_signals_roll_back_and_clean_module_groups",
@@ -465,6 +478,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Read kernel process state to check that the fixture child has ended.", (
         ("test_a_child_that_keeps_the_output_open_does_not_hold_the_run",
          'for entry in Path("/proc").iterdir():'),
+    )),
+    *kept_sites("scripts/production/test_merge_checkpoint.py", Access.PROCESS, Effect.READ,
+                "Read the process files of the gate and holder PIDs that the fixture caller reports.", (
+        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+         'self.assertFalse(Path(f"/proc/{held_text}").exists())'),
+        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+         'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
     )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
                 "Read the state of the grandchild that the fixture sender records.", (
@@ -536,13 +556,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "On macOS, stop the watcher PID from the process report after checking its fixture parent.", (
         ("test_a_caller_watch_failure_after_ready_stops_the_queue_group",
          'os.kill(watchers[0], signal.SIGKILL)'),
-    )),
-    *kept_sites("scripts/production/test_fast_track.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
-                "Kill the stalled module child that the fixture gate started; the child writes its PID to a private file.", (
-        ("test_check_time_limit_recovers_a_gate_with_relative_state",
-         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
-        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
-         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
     )),
     *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
@@ -1150,11 +1163,6 @@ class TestCaseScan:
             return frozenset({Origin.QUEUE_FIXTURE})
         if last == "owned_unit" and isinstance(node.func, ast.Attribute):
             if self.value(node.func.value, frame) == frozenset({Origin.SCOPE_GUARD}):
-                return frozenset({Origin.UNIT})
-        if last == "command_unit" and target == "scripts.aws_target.hana_receiver.command_unit":
-            base = frame.bindings.get(dotted(node.args[0])) if node.args else None
-            if (isinstance(base, ast.BinOp) and self.value(base.left, frame) == frozenset({Origin.PRIVATE})
-                    and ast.unparse(base.right) == "uuid.uuid4().hex"):
                 return frozenset({Origin.UNIT})
         if target == "scripts.build_queue.program_start_test_support.PrivateScopeGuard":
             return frozenset({Origin.SCOPE_GUARD})

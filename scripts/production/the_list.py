@@ -20,40 +20,50 @@ import stat
 import subprocess
 import sys
 import threading
+import zlib
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from heapq import merge
 from importlib import import_module
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, ClassVar, Literal, NewType, TypedDict, cast
+from typing import BinaryIO, IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, Protocol, TypedDict, cast
 from unicodedata import category
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.agents import remote, worker_lifecycle
+if __name__ == "__main__":
+    # The CLI and decision recorder must use the same List classes.
+    sys.modules["scripts.production.the_list"] = sys.modules[__name__]
+
+from scripts.agents import remote, staff_record, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
-from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
-from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
-from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
+from scripts.production import update_registration
+from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
+from scripts.review_links import question_answers, review_keys as change_keys
+from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
+from scripts.production.development_roles import base_kind
 
 
 if TYPE_CHECKING:
+    from scripts.notify import review
     from scripts.production import change_routing
-    from scripts.review_links import change_page, review_items, review_submissions
+    from scripts.review_links import review_submissions
 
 
 class ListError(ValueError):
@@ -96,6 +106,40 @@ class ItemState(StrEnum):
     SCHEDULED = "Scheduled"
     DELIVERED = "Delivered"
     CLOSED = "Closed"
+
+
+class ListChip(StrEnum):
+    """Item 941: one Show chip for each state, and Parked for the hidden items."""
+
+    ALL = "all"
+    NEW = "new"
+    WORKING = "working"
+    NEEDS_ME = "needs-me"
+    # Item 1037: a question item is in one of three chips until it closes.
+    # Question: the question waits for nate's answer.
+    QUESTION = "question"
+    # Answering: nate asked, and the producer has not answered.
+    ANSWERING = "answering"
+    # Answered: the answer is back for nate to read.
+    ANSWERED = "answered"
+    BLOCKED = "blocked"
+    PAUSED = "paused"
+    DELIVERED = "delivered"
+    CLOSED = "closed"
+    PARKED = "parked"
+    # List 2519: a Scheduled item waits for its start time. It is rare, so its chip comes last.
+    SCHEDULED = "scheduled"
+
+    @property
+    def label(self) -> str:
+        return self.value.replace("-", " ").capitalize()
+
+
+class OrdinaryStateChip(StrEnum):
+    FROM_ITEM_STATE = ""
+
+
+type ReplyChip = ListChip | OrdinaryStateChip
 
 
 class ItemMark(StrEnum):
@@ -152,7 +196,7 @@ class ItemType(StrEnum):
 
 
 class NoItemType(Enum):
-    """Item 941: an item from before the type field shows no type until its producer picks one."""
+    """The record or title supplies no type."""
 
     ABSENT = "no type"
 
@@ -214,6 +258,16 @@ class RequestedBy(StrEnum):
     DWIGHT = "dwight"
 
 
+SessionRequester = NewType("SessionRequester", str)
+type ListRequester = RequestedBy | staff.StaffId | SessionRequester
+
+
+def requester_for(member: staff.StaffRow) -> ListRequester:
+    if member.name in RequestedBy:
+        return RequestedBy(member.name)
+    return member.id
+
+
 @dataclass(frozen=True)
 class ReviewByShownId:
     """Select a review through its shown ID, which can be ambiguous."""
@@ -242,10 +296,32 @@ Parking = question_path.LaterValue | NoTimestamp
 class EtaStatus(StrEnum):
     NOT_ASKED = "Not asked"
     PENDING = "Pending"
+    NO_ETA_YET = "No ETA yet"
+    DELIVERED = "Delivered"
+
+
+class LegacyEtaWord(StrEnum):
+    """Identify the retired ETA words in records and logs."""
+
     NO_TIME_YET = "No time yet"
     WAITING_FOR_NATE = "Waiting for nate"
     PAUSED = "Paused"
-    DELIVERED = "Delivered"
+
+
+class NoRetiredEta(Enum):
+    ABSENT = "no retired ETA"
+
+
+@dataclass(frozen=True)
+class RetiredEta:
+    word: LegacyEtaWord
+    kind: Literal["text", "time or status"]
+
+
+class EtaMoveRequest(StrEnum):
+    ABSENT = ""
+    NAME_ETA = "name an ETA"
+    CHECK_WAIT = "check what the item waits for"
 
 
 @dataclass(frozen=True)
@@ -304,7 +380,10 @@ class Tag:
             raise ListError(error)
         if "," in self.text:
             raise ListError("a tag cannot contain a comma")
-        normalized = " ".join(self.text.lower().split())
+        # List 2517: a tag name has no '#'. The page shows '#' before it, so a stored '#gpuhana' reads as 'gpuhana'.
+        normalized = " ".join(self.text.lower().split()).lstrip("#").lstrip()
+        if not normalized:
+            raise ListError("a tag needs a name after '#'")
         if normalized == _EMPTY_TAG_LIST_TEXT:
             raise ListError("'none' is reserved for an empty tag list")
         object.__setattr__(self, "text", normalized)
@@ -335,6 +414,13 @@ class NoUnreadUpdate(StrEnum):
     ABSENT = ""
 
 
+@dataclass(frozen=True)
+class QuestionAskOrParkChange(ItemChange):
+    """An ask or park and the Question update that preceded it."""
+
+    seen_update: UnreadUpdate | NoUnreadUpdate
+
+
 class ReadCurrentUpdate(StrEnum):
     CURRENT = "current update"
 
@@ -345,11 +431,16 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
-                    "edit-description", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
+                    "start-delay", "edit-title", "edit-description", "unpause", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
+
+    def matches(self, submitted: PageRequest) -> bool:
+        return (self.request == submitted.request and self.action == submitted.action
+                and self.parked_until == submitted.parked_until
+                and picture_links.same_request_words((self.words, submitted.words), (self.form_words, submitted.form_words)))
 
 
 class NoPageRequest(StrEnum):
@@ -381,6 +472,10 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
+class ReadCurrentRecipient(Enum):
+    CURRENT = "current recipient"
+
+
 class NoAdditionalRecipient(Enum):
     ABSENT = "absent"
 
@@ -388,6 +483,7 @@ class NoAdditionalRecipient(Enum):
 class PageNoticeOrigin(StrEnum):
     LIST_PAGE = "List page"
     STUDIO = "Studio"
+    CLI = "CLI"
 
 
 class PriorityWordsSave(StrEnum):
@@ -413,7 +509,8 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "scheduled-assignee", "action-words", ReportVerdict.NOT_FIXED] = "tell"
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "action-words",
+                    ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
     recipient: FeedbackRecipient = LegacyFeedbackRecipient.KEEPER
@@ -429,7 +526,7 @@ class PageFeedback:
 
     @property
     def studio_save_notice(self) -> bool:
-        return ((self.action == "park" and self.origin is PageNoticeOrigin.STUDIO)
+        return ((self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -637,10 +734,12 @@ class Ask:
         return isinstance(self.status, AskOpen)
 
 
+LIST_POST_MAX_BYTES = 100_000
 PAGE_SOURCE = "nate via Studio"
 # Log lines saved before List 503 name the Studio by its old name. They keep that name.
 PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
 _IMAGE_ANSWER_SOURCE = "nate via Images"
+_IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
 _LEGACY_RECEIPT = "List request receipt: "
 _LEGACY_FEEDBACK = "Feedback to morty: "
 _TAG_CHANGE_NOTE = "Tags: "
@@ -1006,7 +1105,7 @@ class ListItem:
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     opened: Timestamp
     updated: Timestamp
     closed: Timestamp
@@ -1038,6 +1137,9 @@ class ListItem:
     # List 1126: an item with After links starts this many hours after the items before it are complete; 0 is at once.
     start_delay_hours: int = 0
     marks: frozenset[ItemMark] = NO_ITEM_MARKS
+    retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
+    eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
+    closed_by: str = ""
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1066,7 +1168,8 @@ class ListItem:
                 if entry.time == self.unread_since:
                     return
                 break
-            if isinstance(entry.what, MarkedRead) or isinstance(entry.what, FieldChange) and entry.what.action == "Closed":
+            if (isinstance(entry.what, MarkedRead) and _read_through(entry) >= self.unread_since
+                    or isinstance(entry.what, FieldChange) and entry.what.action == "Closed"):
                 break
         object.__setattr__(self, "unread_since", NoTimestamp.UNSET)
 
@@ -1080,15 +1183,6 @@ class ListItem:
         for _, moment in self._state_transitions():
             entered = moment
         return entered
-
-    @property
-    def last_delivery_time(self) -> Timestamp:
-        """Read the last transition into Delivered."""
-        delivered: Timestamp = NoTimestamp.UNSET
-        for state, entered in self._state_transitions():
-            if state is ItemState.DELIVERED:
-                delivered = entered
-        return delivered
 
     def _state_transitions(self) -> Iterator[tuple[ItemState | LegacyWaitState, datetime]]:
         state: ItemState | LegacyWaitState = ItemState.NEW
@@ -1105,9 +1199,15 @@ class ListItem:
 
     @property
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
-        if not isinstance(self.report, ListReport) or self.state != ItemState.DELIVERED:
+        bug = item_type(self) is ItemType.BUG
+        if self.state is ItemState.CLOSED or (
+                not bug and (not isinstance(self.report, ListReport) or self.state is not ItemState.DELIVERED)):
             return NoRepairRevision.ABSENT
-        text = json.dumps((str(self.state_entered), self.next_step, self.owner, self.producer), ensure_ascii=False)
+        facts = (str(self.state_entered), self.next_step, self.owner, self.producer)
+        if bug:
+            schedule = self.schedule
+            facts = (*facts, self.state, "" if schedule is NoSchedule.UNSET else schedule_revision(schedule))
+        text = json.dumps(facts, ensure_ascii=False)
         return RepairRevision(hashlib.sha256(text.encode()).hexdigest())
 
     @property
@@ -1156,25 +1256,50 @@ def _added_review_link(added: ItemChange) -> str:
     evidence = added.what.fields.get("evidence", "").partition("\n")[0]
     try:
         url = urlsplit(evidence)
-        jumps = parse_qs(url.fragment).get("jump", [])
-        if url.path != "/console/review.html" or len(jumps) != 1:
-            return ""
-        return jumps[0]
+        if url.path == "/console/review.html":
+            keys = parse_qs(url.fragment).get("jump", [])
+            return keys[0] if len(keys) == 1 else ""
+        if url.path == "/console/":
+            fields = parse_qs(url.query)
+            places = fields.get(new_item_dialog.CONSOLE_PLACE_PREFIX + "studio", [])
+            if fields.get("page") != ["studio"] or len(places) != 1:
+                return ""
+            place = urlsplit(places[0])
+            if (place.scheme or place.netloc) and (place.scheme, place.netloc) != (url.scheme, url.netloc):
+                return ""
+            url = place
+        if url.path == new_item_dialog.STUDIO_CARD_PATH:
+            fields = parse_qs(url.query, keep_blank_values=True)
+            keys = fields.get("body", [])
+            if fields.keys() == {"body"} and len(keys) == 1:
+                return keys[0]
     except ValueError:
         return ""
+    return ""
+
+
+def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling:
+    return (new_item_dialog.command_filing_source(item.log[0].source) if item.log
+            else new_item_dialog.NoCommandFiling.RECORDED)
 
 
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
-    if not item.log or isinstance(item.report, ListReport):
+    if isinstance(item.report, ListReport):
         return ""
-    added = item.log[0]
-    if not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item"):
+    return _original_question_link(iter(item.log))
+
+
+def _original_question_link(log: Iterator[ItemChange]) -> str:
+    added = next(log, None)
+    if added is None:
+        return ""
+    if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
+            and isinstance(new_item_dialog.command_filing_source(added.source), new_item_dialog.NoCommandFiling)):
         return ""
     if key := _added_review_link(added):
         return key
-    if not is_page_source(added.source) and len(item.log) > 1:
-        link = item.log[1]
+    if not is_page_source(added.source) and (link := next(log, None)) is not None:
         if (link.time == added.time and link.source == added.source and isinstance(link.what, ReviewLinksChanged)
                 and link.what.action == "Linked reviews" and len(link.what.keys) == 1):
             return link.what.keys[0]
@@ -1187,6 +1312,11 @@ def question_item(item: ListItem) -> QuestionItemKind | NoQuestionItem:
 
 class AllItems(StrEnum):
     INCLUDED = "all items"
+
+
+@dataclass(frozen=True)
+class ListOwnerUpdateCaller:
+    member: staff.StaffRow
 
 
 @dataclass(frozen=True)
@@ -1221,10 +1351,9 @@ class ItemFieldChanges(TypedDict, total=False):
     unit: str
     marks: frozenset[ItemMark]
     next_check: NextCheck
-    eta: Eta
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     next_step: str
     latest_status: str
     evidence: str
@@ -1238,20 +1367,30 @@ class ItemFieldChanges(TypedDict, total=False):
 
 
 class ItemChanges(ItemFieldChanges, total=False):
+    eta: Eta
     state: ItemState
     tags: tuple[Tag, ...]
 
 
 class LogFields(ItemFieldChanges, total=False):
+    eta: Eta | LegacyEtaWord
     state: ItemState | LegacyWaitState
     parked_until: Parking
     closing_words: str
+    closer_name: str
 
 
 @dataclass(frozen=True)
 class FieldChange:
     action: Literal["Added", "Updated", "Parked", "Closed"]
     fields: LogFields
+
+
+@dataclass(frozen=True)
+class OwnerUpdateChange(FieldChange):
+    """Record an update from the item's owner."""
+
+    action: Literal["Updated"]
 
 
 @dataclass(frozen=True)
@@ -1316,7 +1455,22 @@ class QuestionClosed:
 
 @dataclass(frozen=True)
 class MarkedRead:
-    pass
+    """nate read the item. `through` is the last reply time the page showed when it differs from the log time."""
+
+    through: Timestamp = NoTimestamp.UNSET
+
+
+def _read_through(change: ItemChange) -> datetime:
+    """Give the time up to which a read covers replies: the shown time of a page read, else the log time."""
+    content = change.what
+    return content.through if isinstance(content, MarkedRead) and isinstance(content.through, datetime) else change.time
+
+
+@dataclass(frozen=True, kw_only=True)
+class MarkedReadKeepingUpdates(MarkedRead):
+    """Read the shown replies and keep the updates from this log index unread."""
+
+    first_unseen: int
 
 
 @dataclass(frozen=True)
@@ -1390,8 +1544,8 @@ class GoNotDelivered:
 PageReceipt = PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 PageActivity = PageFeedback | PageReceipt
 ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
-             | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened | AskWithdrawn | GoGiven | GoStateChanged
-             | GoNotDelivered | PageActivity)
+             | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
+             | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
 LogContent = str | ListEvent
 
 
@@ -1786,6 +1940,8 @@ def next_check_text(value: NextCheck) -> str:
 
 
 def eta_value(text: str) -> Eta:
+    if text in LegacyEtaWord:
+        return EtaStatus.NO_ETA_YET
     if text in EtaStatus:
         return EtaStatus(text)
     parts = text.split("/")
@@ -1800,14 +1956,20 @@ def eta_value(text: str) -> Eta:
     return EtaRange(earliest, latest)
 
 
-_ETA_INPUT_STATUSES = (EtaStatus.NO_TIME_YET, EtaStatus.WAITING_FOR_NATE, EtaStatus.PAUSED, EtaStatus.DELIVERED)
+_ETA_INPUT_STATUSES = (EtaStatus.NO_ETA_YET, EtaStatus.DELIVERED)
 _ETA_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _ETA_DATE = re.compile(r"([A-Z][a-z]{2}) ([0-9]{1,2})(?: ([01][0-9]|2[0-3]):([0-5][0-9]) (\S+))?")
-_ETA_INPUT_ERROR = ("Use --eta with Mon D, Mon D HH:MM ZONE, No time yet, Waiting for nate, Paused, or Delivered. "
+_ETA_INPUT_ERROR = ("Use --eta with Mon D, Mon D HH:MM ZONE, No ETA yet, or Delivered. "
                     + "For other details, put the reason in --latest-status.")
 
 
 def _cli_eta(text: str) -> datetime | date | EtaStatus:
+    if text == LegacyEtaWord.WAITING_FOR_NATE:
+        raise ListError('Use --mark "Needs me" with a sentence.')
+    if text == LegacyEtaWord.PAUSED:
+        raise ListError("Use --mark Paused.")
+    if text == LegacyEtaWord.NO_TIME_YET:
+        raise ListError("Use No ETA yet in place of No time yet. " + _ETA_INPUT_ERROR)
     if text in _ETA_INPUT_STATUSES:
         return EtaStatus(text)
     match = _ETA_DATE.fullmatch(text)
@@ -1836,12 +1998,22 @@ def _cli_eta(text: str) -> datetime | date | EtaStatus:
     raise ListError(_ETA_INPUT_ERROR)
 
 
-def eta_text(value: Eta) -> str:
+def eta_text(value: Eta | LegacyEtaWord) -> str:
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, EtaRange):
         return f"{value.earliest.isoformat()}/{value.latest.isoformat()}"
     return value.text if isinstance(value, EtaDescription) else value.value
+
+
+def working_eta(eta: Eta) -> Eta:
+    """Give the ETA for Working state. Keep dates and legacy ETA descriptions."""
+    return EtaStatus.NO_ETA_YET if isinstance(eta, EtaStatus) else eta
+
+
+def _with_working_eta(item: ListItem) -> ListItem:
+    eta = working_eta(item.eta) if item.state is ItemState.WORKING else item.eta
+    return replace(item, eta=eta) if eta != item.eta else item
 
 
 def eta_due(eta: Eta) -> datetime | None:
@@ -1854,14 +2026,14 @@ def eta_due(eta: Eta) -> datetime | None:
     return None
 
 
-def _eta_kind(eta: Eta) -> Literal["text", "time or status"]:
+def _eta_kind(eta: Eta | LegacyEtaWord) -> Literal["text", "time or status"]:
     return "text" if isinstance(eta, EtaDescription) else "time or status"
 
 
 def _read_eta(text: str, kind: str) -> Eta:
     if kind == "text":
         _line(text, "ETA")
-        return EtaDescription(text)
+        return EtaStatus.NO_ETA_YET if text in LegacyEtaWord else EtaDescription(text)
     if kind == "time or status":
         if len(text) == 10 and ISO_TIME.fullmatch(text):
             return date.fromisoformat(text)
@@ -1879,6 +2051,12 @@ def _line(value: str, name: str) -> None:
 def _log_line(value: str, name: str) -> None:
     if not value.strip() or "\n" in value or "\r" in value:
         raise ListError(f"{name} must have one nonempty line")
+
+
+def _validate_log_source(source: str) -> None:
+    _log_line(source, "source")
+    if " — " in source:
+        raise ListError("A log source cannot contain its separator.")
 
 
 _SOURCE_CLOCK = re.compile(r"(?:^|(?<=[\s,]))(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
@@ -1958,6 +2136,11 @@ def _cleared_needs_me(before: ListItem, after: ListItem) -> bool:
     return ItemMark.NEEDS_ME in before.marks and ItemMark.NEEDS_ME not in after.marks
 
 
+def _left_paused(before: ListItem, after: ListItem) -> bool:
+    return (ItemMark.PAUSED in before.marks and ItemMark.PAUSED not in after.marks
+            and after.state in MARKABLE_STATES)
+
+
 def _mark_log_fields(before: ListItem, after: ListItem) -> LogFields:
     fields: LogFields = {}
     if before.marks != after.marks:
@@ -1975,10 +2158,21 @@ def _record_marks(item: ListItem, marks: frozenset[ItemMark], moment: datetime, 
     return replace(changed, updated=max(item.updated, moment), log=(*changed.log, event))
 
 
-def _requester(value: str) -> RequestedBy:
-    if value not in RequestedBy:
-        raise ListError("invalid requester")
-    return RequestedBy(value)
+def _requester(value: str) -> ListRequester:
+    if value in RequestedBy:
+        return RequestedBy(value)
+    if staff_record.valid_staff_id(value):
+        return staff.StaffId(value)
+    if value.endswith(new_item_dialog.NO_STAFF_ROW):
+        session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
+        if new_item_dialog.valid_filing_session(session):
+            return SessionRequester(value)
+    raise ListError("invalid requester")
+
+
+def filing_requester(author: staff.StaffId, members: staff.StaffSnapshot) -> ListRequester:
+    member = members.by_id(author)
+    return requester_for(member) if member is not None else _requester(author)
 
 
 def _validate_unit(value: str) -> None:
@@ -2145,10 +2339,36 @@ def open_asks(item: ListItem) -> tuple[Ask, ...]:
     return tuple(ask for ask in item.asks if ask.is_open)
 
 
+def _validate_item_text(item: ListItem) -> None:
+    _line(item.title, "title")
+    if item.needs_me_sentence:
+        _line(item.needs_me_sentence, "Needs me sentence")
+    if item.state is ItemState.CLOSED:
+        _validate_closing_words(item.closing_words)
+    if item.state is ItemState.DELIVERED and isinstance(item.report, ListReport):
+        _line(item.next_step, "how to try the repair")
+    for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
+                        ("evidence", item.evidence), ("done_when", item.done_when)):
+        _ = _field_text(value, name)
+
+
+def require_title_limit(title: str) -> None:
+    """Check a title supplied for a new or changed item."""
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    try:
+        limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
+    except conf.Unusable as error:
+        raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
+    if len(title) > limit:
+        raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
+                        + "A title states the work to do. A Bug title states the fix. "
+                        + "An Enhancement title states the new ability. Put results and details in the status.")
+
+
 def _validate(item: ListItem) -> None:
     if item.number < 1:
         raise ListError("number must be positive")
-    _line(item.title, "title")
+    _validate_item_text(item)
     _ = staff_id(item.owner, "owner")
     _ = staff_id(item.producer, "producer")
     _validate_unit(item.unit)
@@ -2156,8 +2376,6 @@ def _validate(item: ListItem) -> None:
         raise ListError("invalid item state")
     if not item.marks.issubset(ItemMark):
         raise ListError("invalid item mark")
-    if item.needs_me_sentence:
-        _line(item.needs_me_sentence, "Needs me sentence")
     if item.work_group:
         _line(item.work_group, "work group")
     _ = _start_delay(item.start_delay_hours)
@@ -2170,6 +2388,8 @@ def _validate(item: ListItem) -> None:
         _validate_time(moment)
     if not isinstance(item.parked_until, ParkUntilDelivered):
         _validate_time(item.parked_until)
+    if isinstance(item.eta, EtaDescription) and item.eta.text in LegacyEtaWord:
+        raise ListError("Use No ETA yet for the ETA.")
     _ = _read_eta(eta_text(item.eta), _eta_kind(item.eta))
     _ = next_check_value(next_check_text(item.next_check))
     if (item.state == ItemState.CLOSED) != isinstance(item.closed, datetime):
@@ -2183,9 +2403,7 @@ def _validate(item: ListItem) -> None:
         raise ListError("a schedule requires the Scheduled state and a start and words")
     if item.schedule is not NoSchedule.UNSET and item.parked_until is not NoTimestamp.UNSET:
         raise ListError("a Scheduled item cannot be parked")
-    if item.state == ItemState.CLOSED:
-        _validate_closing_words(item.closing_words)
-    elif item.closing_words:
+    if item.state is not ItemState.CLOSED and item.closing_words:
         raise ListError("only a Closed item can have closing words")
     _validate_dependencies(item.blocked_by, item.number)
     _validate_related(item.related_to, item.number)
@@ -2203,12 +2421,7 @@ def _validate(item: ListItem) -> None:
                 item.report.kind is not ReportKind.VALIDATION or item.report.submission_scope
                 or start.first_result_index < 0):
             raise ListError("invalid validation log position")
-    if item.state == ItemState.DELIVERED and isinstance(item.report, ListReport):
-        _line(item.next_step, "how to try the repair")
-    for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
-                        ("evidence", item.evidence), ("done_when", item.done_when),
-                        ("description", item.description)):
-        _ = _field_text(value, name)
+    _ = _field_text(item.description, "description")
     seen_runs: set[str] = set()
     seen_logs: set[int] = set()
     for delivery in item.run_deliveries:
@@ -2237,11 +2450,12 @@ def _validate(item: ListItem) -> None:
                 raise ListError("invalid image answer log")
         elif isinstance(change.what, str):
             _log_line(change.what, "log text")
-        if isinstance(change.what, PageActivity):
+        if isinstance(change.what, PageFeedback):
+            _validate_page_source(change.source, origin=change.what.origin, action=change.what.action)
+        elif isinstance(change.what, PageActivity):
             _validate_page_source(change.source)
-        _log_line(change.source, "source")
-        if " — " in change.source or change.time.utcoffset() is None:
-            raise ListError("a log source cannot contain its separator; its time must have a time zone")
+        _validate_log_source(change.source)
+        _validate_time(change.time)
 
 
 def _dependencies(value: object) -> tuple[ItemDependency, ...]:
@@ -2281,8 +2495,8 @@ def work_type(item: ListItem) -> bool:
     return isinstance(item.item_type, ItemType) and item.item_type is not ItemType.QUESTION
 
 
-def item_type(item: ListItem) -> ItemType | NoItemType:
-    """Read the one type of an item: the producer's pick, its report kind, or a question."""
+def _recorded_item_type(item: ListItem) -> ItemType | NoItemType:
+    """Read the type from the saved choice, report or native question."""
     if isinstance(item.item_type, ItemType):
         return item.item_type
     if isinstance(item.report, ListReport):
@@ -2290,6 +2504,17 @@ def item_type(item: ListItem) -> ItemType | NoItemType:
     if item.question_kind is not NoQuestionItem.ORDINARY:
         return ItemType.QUESTION
     return NoItemType.ABSENT
+
+
+def item_type(item: ListItem | ListSummary) -> ItemType | NoItemType:
+    """Recognize a legacy Bug title when the record supplies no type."""
+    if isinstance(item, ListSummary):
+        return item.kind
+    kind = _recorded_item_type(item)
+    if (kind is NoItemType.ABSENT and item.keyless_question_kind is NoQuestionItem.ORDINARY
+            and title_type(item.title) is ItemType.BUG):
+        return ItemType.BUG
+    return kind
 
 
 def _is_question_type(item: ListItem) -> bool:
@@ -2379,7 +2604,8 @@ def _validate_tags(tags: tuple[Tag, ...]) -> None:
 def _read_tags(value: object) -> tuple[Tag, ...]:
     if not isinstance(value, list):
         raise ListError("tags must be a list")
-    tags = tuple(Tag(_field_text(entry, "tag")) for entry in cast(list[object], value))
+    # An older record can hold '#x' and 'x'. They are now one tag, so keep the first.
+    tags = tuple(dict.fromkeys(Tag(_field_text(entry, "tag")) for entry in cast(list[object], value)))
     _validate_tags(tags)
     return tags
 
@@ -2422,7 +2648,12 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
             text, kind = eta.get("value"), eta.get("kind")
             if not isinstance(text, str) or not isinstance(kind, str):
                 raise ListError("invalid log ETA")
-            values[field] = _read_eta(text, kind)
+            if text in LegacyEtaWord and kind == "time or status":
+                values[field] = LegacyEtaWord(text)
+            elif text in LegacyEtaWord and kind == "text":
+                values[field] = EtaDescription(text)
+            else:
+                values[field] = _read_eta(text, kind)
         elif field == "blocked_by":
             dependencies = _dependencies(value)
             _validate_dependencies(dependencies, number)
@@ -2460,6 +2691,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                         _validate_unit(text)
                     elif field == "closing_words":
                         _validate_closing_words(text)
+                    elif field == "closer_name":
+                        _line(text, field)
                     values[field] = text
     return cast(LogFields, cast(object, values))
 
@@ -2490,6 +2723,8 @@ def _legacy_repr(node: ast.expr) -> object:
 
 def _legacy_log_field(field: str, text: str) -> object:
     if field == "eta":
+        if text in LegacyEtaWord:
+            return _log_fields({"eta": LegacyEtaWord(text)})["eta"]
         if text.startswith(("EtaRange(", "EtaDescription(")):
             eta = _legacy_repr(ast.parse(text, mode="eval").body)
             if isinstance(eta, (EtaRange, EtaDescription)):
@@ -2572,7 +2807,7 @@ def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callab
         return note
 
 
-def _request_id(value: object) -> str:
+def request_id(value: object) -> str:
     if not isinstance(value, str) or not value or any(char.isspace() for char in value):
         raise ListError("enter a request ID without spaces")
     return value
@@ -2584,8 +2819,8 @@ def _question_id(value: object) -> str:
     return value
 
 
-def _request_fields(request: PageRequest) -> dict[str, str]:
-    fields = {"request": _request_id(request.request), "action": request.action, "words": request.words, "form_words": request.form_words}
+def request_fields(request: PageRequest) -> dict[str, str]:
+    fields = {"request": request_id(request.request), "action": request.action, "words": request.words, "form_words": request.form_words}
     if request.parked_until is not NoTimestamp.UNSET:
         fields["parked_until"] = question_path.write_later(later_value(request.parked_until))
     return fields
@@ -2602,7 +2837,9 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, LegacyFieldChange):
         return {"note": content.note}
     if isinstance(content, PageParkingChange):
-        return {"action": content.action, "fields": _log_fields(content.fields), "request": _request_id(content.request)}
+        return {"action": content.action, "fields": _log_fields(content.fields), "request": request_id(content.request)}
+    if isinstance(content, OwnerUpdateChange):
+        return {"action": content.action, "fields": _log_fields(content.fields), "owner_update": True}
     if isinstance(content, FieldChange):
         return {"action": content.action, "fields": _log_fields(content.fields)}
     if isinstance(content, TagsChanged):
@@ -2616,7 +2853,12 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, QuestionClosed):
         return {"action": "Question closed with item", "question": question_record.stored(content.question)}
     if isinstance(content, MarkedRead):
-        return {"action": "Marked read"}
+        receipt: dict[str, object] = {"action": "Marked read"}
+        if isinstance(content, MarkedReadKeepingUpdates):
+            receipt["first_unseen"] = content.first_unseen
+        if isinstance(content.through, datetime):
+            receipt["through"] = content.through.isoformat()
+        return receipt
     if isinstance(content, Reopened):
         return {"action": "Reopened"}
     if isinstance(content, UnparkedForDelivery):
@@ -2641,7 +2883,7 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, GoNotDelivered):
         return {"action": "Go not delivered", "ask": _stored_ask(content.ask), "recipient": content.recipient}
     if isinstance(content, PageFeedback):
-        fields: dict[str, object] = {**_request_fields(content.key())}
+        fields: dict[str, object] = {**request_fields(content.key())}
         fields.update(state=content.state, alerted_to=content.alerted_to)
         if isinstance(content.read_update, UnreadUpdate):
             fields["read_update"] = content.read_update.fingerprint
@@ -2649,7 +2891,7 @@ def _log_content(content: LogContent) -> dict[str, object]:
             fields["recipient"] = staff_id(content.recipient, "feedback recipient")
         if content.additional_recipient is not NoAdditionalRecipient.ABSENT:
             fields["additional_recipient"] = staff_id(content.additional_recipient, "additional feedback recipient")
-        if content.origin is PageNoticeOrigin.STUDIO:
+        if content.origin is not PageNoticeOrigin.LIST_PAGE:
             fields["origin"] = content.origin
         if content.carries_action_words:
             fields["carries_action_words"] = True
@@ -2659,18 +2901,18 @@ def _log_content(content: LogContent) -> dict[str, object]:
             fields["priority"] = {"save": content.priority.save, "delivery_key": content.priority.delivery_key.value}
         return {"feedback": fields}
     if isinstance(content, QuestionRequestReceipt):
-        return {"receipt": {**_request_fields(content.request), "question_id": _question_id(content.question_id),
+        return {"receipt": {**request_fields(content.request), "question_id": _question_id(content.question_id),
                             **({"followup": True} if content.followup else {})}}
     if isinstance(content, UnparkNoChangeReceipt):
-        return {"receipt": {**_request_fields(content.request), "unpark_no_change": content.reason.value}}
-    return {"receipt": _request_fields(content)}
+        return {"receipt": {**request_fields(content.request), "unpark_no_change": content.reason.value}}
+    return {"receipt": request_fields(content)}
 
 
 def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], raw: object, number: int,
                        read_schedule: Callable[[object], Schedule]) -> FieldChange:
     fields = _read_log_fields(raw, number, read_schedule)
     keys = fields.keys() - {"marks", "needs_me_sentence"} if action in ("Parked", "Closed") else fields.keys()
-    item_fields = ItemFieldChanges.__annotations__.keys() | {"state"}
+    item_fields = ItemFieldChanges.__annotations__.keys() | {"state", "eta"}
     match action:
         case "Added":
             valid = {"title", "owner", "producer", "state", "eta", "next_step", "latest_status"} <= fields.keys()
@@ -2682,6 +2924,7 @@ def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], 
             valid = keys in ({"parked_until"}, {"parked_until", "schedule", "state"})
         case "Closed":
             # Works on a Delivered report also writes the fixed Done status.
+            keys -= {"closer_name"}
             valid = keys in ({"closing_words"}, {"closing_words", "schedule"},
                              {"closing_words", "latest_status", "next_step"})
     if not valid:
@@ -2697,13 +2940,16 @@ def _read_tag_note(note: str) -> TagsChanged | str:
         tags = _read_tags(text.split(", "))
     except ListError:
         return note
-    return TagsChanged(tags) if text == ", ".join(tag.text for tag in tags) else note
+    bare = ", ".join(part.removeprefix("#") for part in text.split(", "))
+    return TagsChanged(tags) if bare == ", ".join(tag.text for tag in tags) else note
 
 
 def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Schedule]) -> ItemChange:
     if line.startswith("- {"):
         fields = _json_fields(cast(object, json.loads(line[2:])))
         time, source = fields.pop("time"), fields.pop("source")
+        has_seen_update = "seen_update" in fields
+        seen_update = fields.pop("seen_update", "")
         if not isinstance(time, str) or not isinstance(source, str):
             raise ListError("invalid log time or source")
         content: LogContent
@@ -2712,12 +2958,15 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = _read_tag_note(note)
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number, read_schedule)
-            case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
-                return ImageAnswerChange(_required_time(time), note, source, _request_id(key),
+            case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2 and not has_seen_update:
+                return ImageAnswerChange(_required_time(time), note, source, request_id(key),
                                           staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number, read_schedule)
-                content = PageParkingChange("Parked", parking.fields, _request_id(request))
+                content = PageParkingChange("Parked", parking.fields, request_id(request))
+            case {"action": "Updated", "fields": values, "owner_update": True} if len(fields) == 3:
+                update = _read_field_change("Updated", values, number, read_schedule)
+                content = OwnerUpdateChange("Updated", update.fields)
             case {"action": action, "fields": values} if len(fields) == 2 and action in ("Added", "Updated", "Parked", "Closed"):
                 content = _read_field_change(action, values, number, read_schedule)
             case {"action": "Answered", "question_id": question_id} if len(fields) == 2:
@@ -2736,6 +2985,13 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = QuestionClosed(question)
             case {"action": "Marked read"} if len(fields) == 1:
                 content = MarkedRead()
+            case {"action": "Marked read", "first_unseen": first} if len(fields) == 2 and type(first) is int and first >= 0:
+                content = MarkedReadKeepingUpdates(first_unseen=first)
+            case {"action": "Marked read", "first_unseen": first, "through": str(through)} if (
+                    len(fields) == 3 and type(first) is int and first >= 0):
+                content = MarkedReadKeepingUpdates(first_unseen=first, through=_required_time(through))
+            case {"action": "Marked read", "through": str(through)} if len(fields) == 2:
+                content = MarkedRead(_required_time(through))
             case {"action": "Reopened"} if len(fields) == 1:
                 content = Reopened()
             case {"action": "Unparked", "delivered_change": str(key)} if len(fields) == 2:
@@ -2786,7 +3042,13 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = _read_page_activity(_json_fields(receipt), source, receipt=True)
             case _:
                 raise ListError("invalid List log entry")
-        return ItemChange(_required_time(time), content, source)
+        moment = _required_time(time)
+        if has_seen_update:
+            if not isinstance(seen_update, str) or not re.fullmatch(r"(?:[a-f0-9]{64})?", seen_update):
+                raise ListError("invalid Question update before an ask or park")
+            return QuestionAskOrParkChange(moment, content, source,
+                                            UnreadUpdate(seen_update) if seen_update else NoUnreadUpdate.ABSENT)
+        return ItemChange(moment, content, source)
     if not line.startswith("- "):
         raise ListError("invalid log line")
     dated, source = line[2:].rsplit(" — ", 1)
@@ -2839,6 +3101,11 @@ def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo | N
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
     text = store.text(identity, sources=sources, path=path)
+    return _decode_saved_item(store, identity, path, text, zone)
+
+
+def _decode_saved_item(store: record_store.NumberedRecords, identity: str, path: Path, text: str,
+                       zone: ZoneInfo | None) -> ListItem:
     kept = _decoded_items.get(path)
     if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
         return kept.item
@@ -2865,7 +3132,10 @@ def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
         case _:
             raise ListError("invalid List report")
     if review_key and review_key != report.evidence_key:
+        _line(review_key, "report evidence key")
+        _line(report.evidence_key, "original report evidence key")
         return replace(report, evidence_key=review_key, original_evidence_key=report.evidence_key)
+    _line(report.evidence_key, "report evidence key")
     return report
 
 
@@ -2913,14 +3183,17 @@ def _write_legacy_reply_marks(marks: frozenset[UnreadAnswerId]) -> str:
     return json.dumps([*questions, *exchanges], ensure_ascii=False)
 
 
+_NEXT_STEP_SECTION = "## Next step\n\n"
+_ITEM_SECTIONS = (("next_step", "Latest status"), ("latest_status", "Evidence"),
+                  ("evidence", "Done when"), ("done_when", "Log"))
+
+
 def _item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
-    marker = "## Next step\n\n"
-    if not body.startswith(marker):
+    if not body.startswith(_NEXT_STEP_SECTION):
         raise ListError("missing Next step section")
-    body = body[len(marker):]
+    body = body[len(_NEXT_STEP_SECTION):]
     texts: list[str] = []
-    for key, name in (("next_step", "Latest status"), ("latest_status", "Evidence"),
-                      ("evidence", "Done when"), ("done_when", "Log")):
+    for key, name in _ITEM_SECTIONS:
         text, body = record_store.split_section(body, int(fields[key + "_length"]), name)
         texts.append(text)
     return texts, body
@@ -2941,18 +3214,28 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
         return _read_schedule(raw, lambda: schedule.run_allowance if isinstance(schedule, ScheduledSeries) else legacy_allowance())
 
     changes = tuple(_read_log_line(line.removesuffix("\r"), number, read_log_schedule) for line in log_lines)
+    for index, entry in enumerate(changes):
+        if isinstance(entry, QuestionAskOrParkChange) and not _ask_or_park_change(changes, index):
+            raise ListError("only a Question ask or park can record a previous update")
+        if isinstance(entry.what, MarkedReadKeepingUpdates):
+            first = entry.what.first_unseen
+            if not (0 <= first < index and _ask_or_park_change(changes, first)):
+                raise ListError("a kept Question update must point to an earlier ask or park")
     tags = (_read_tags(cast(object, json.loads(fields["tags"]))) if "tags" in fields
             else next((event.tags for change in reversed(changes) if isinstance(event := change.what, TagsChanged)), ()))
     closed, closing_words = time_value(fields["closed"]), fields["closing_words"]
     if fields["state"] == _LEGACY_DONE:
         closed, closing_words = time_value(fields["updated"]), _LEGACY_DONE
     stored_state = _stored_state(fields["state"])
+    eta, eta_kind = fields["eta"], fields["eta_kind"]
+    retired_eta = (RetiredEta(LegacyEtaWord(eta), "text" if eta_kind == "text" else "time or status")
+                   if eta in LegacyEtaWord else NoRetiredEta.ABSENT)
     item = ListItem(number, fields["title"],
                     UnassignedOwner(fields["owner"]) if fields["owner"] in UnassignedOwner else staff.StaffId(fields["owner"]),
                     staff.StaffId(fields.get("producer", store.owner)),
                     fields["unit"], stored_state if isinstance(stored_state, ItemState) else ItemState.WORKING,
                     next_check_value(fields["next_check"]),
-                    _read_eta(fields["eta"], fields["eta_kind"]),
+                    _read_eta(eta, eta_kind),
                     time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
                     _dependencies(cast(object, json.loads(fields["blocked_by"]))),
                     _related(cast(object, json.loads(fields["related_to"]))), _requester(fields["requested_by"]),
@@ -2969,7 +3252,9 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     work_group=fields.get("work_group", ""),
                     start_delay_hours=_start_delay(int(fields.get("start_delay_hours", "0"))),
                     keyless_question_kind=keyless_kind,
-                    marks=_read_marks(cast(object, json.loads(fields.get("marks", "[]")))))
+                    marks=_read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
+                    retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
+                    closed_by=fields.get("closed_by", ""))
     return _project_wait_state(item, stored_state)
 
 
@@ -2982,17 +3267,21 @@ def _project_wait_state(item: ListItem, state: ItemState | LegacyWaitState) -> L
         marks = item.marks | {ItemMark.NEW_ANSWER} if unread else item.marks
     else:
         return item
-    for entry in reversed(item.log):
+    return _with_marks(replace(item, state=_previous_work_state(reversed(item.log))), marks)
+
+
+def _previous_work_state(log: Iterable[ItemChange]) -> ItemState:
+    for entry in log:
         event = entry.what
         if isinstance(event, Reopened) or event == "Reopened":
-            return _with_marks(replace(item, state=ItemState.NEW), marks)
+            return ItemState.NEW
         if isinstance(event, FieldChange):
             previous = event.fields.get("state")
             if previous in MARKABLE_STATES and isinstance(previous, ItemState):
-                return _with_marks(replace(item, state=previous), marks)
+                return previous
             if event.action == "Closed" or previous in (ItemState.DELIVERED, ItemState.SCHEDULED, ItemState.CLOSED):
                 break
-    return _with_marks(replace(item, state=ItemState.WORKING), marks)
+    return ItemState.WORKING
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -3017,7 +3306,7 @@ def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[
 def _require_active_producers(producers: Iterable[staff.StaffId], record: staff.StaffSnapshot) -> None:
     for identity in dict.fromkeys(producers):
         producer = record.by_id(identity)
-        if producer is None or producer.kind != "producer":
+        if producer is None or base_kind(producer.kind) != "producer":
             raise UnavailableListProducer(f"{identity}: {_NO_CURRENT_PRODUCER_ROW}")
         if producer.awaits_legacy_removal:
             raise RetiredListProducer(f"{producer.name}: retired producer. Choose an active producer.")
@@ -3029,23 +3318,30 @@ def _stored_log_line(entry: ItemChange) -> str:
     fields = _log_content(entry.what)
     if isinstance(entry, ImageAnswerChange):
         fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
+    if isinstance(entry, QuestionAskOrParkChange):
+        seen = entry.seen_update
+        fields["seen_update"] = seen.fingerprint if isinstance(seen, UnreadUpdate) else seen.value
     return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
                               ensure_ascii=False)
 
 
 def _goal_status(item: ListItem) -> goal.ItemStatus:
-    eta = "none recorded" if item.eta is EtaStatus.NOT_ASKED else eta_text(item.eta)
-    return goal.ItemStatus(item.title, _state_with_marks(item), eta)
+    shown_eta = working_eta(item.eta) if item.state is ItemState.WORKING else item.eta
+    eta = "none recorded" if shown_eta is EtaStatus.NOT_ASKED else eta_text(shown_eta)
+    return goal.ItemStatus(item.title, _state_with_marks(item), "—" if ItemMark.PAUSED in item.marks else eta)
 
 
 def _state_with_marks(item: ListItem) -> str:
     return " · ".join((item.state.value, *ordered_marks(item.marks)))
 
 
-def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+def _item_record(item: ListItem) -> record_store.RecordText:
     _validate(item)
     _check_tag_count(item.tags)
-    before = _folder_stamp(store.folder())
+    return _item_text(item)
+
+
+def _item_text(item: ListItem) -> record_store.RecordText:
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
               "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
@@ -3056,9 +3352,15 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
               "related_to": json.dumps(item.related_to), "reviews": json.dumps(item.reviews),
               "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
               "marks": json.dumps(ordered_marks(item.marks)),
-              "requested_by": item.requested_by.value,
+              "requested_by": item.requested_by,
               "opened": _time_text(item.opened), "updated": _time_text(item.updated),
               "closed": _time_text(item.closed), "closing_words": item.closing_words}
+    if item.closed_by:
+        fields["closed_by"] = item.closed_by
+    if item.eta is EtaStatus.NO_ETA_YET and isinstance(retired := item.retired_eta, RetiredEta):
+        fields.update(eta=retired.word, eta_kind=retired.kind)
+    if item.eta_move_request is not EtaMoveRequest.ABSENT:
+        fields["eta_move_request"] = item.eta_move_request
     if item.schedule is not NoSchedule.UNSET:
         fields["schedule"] = json.dumps(_schedule_fields(item.schedule), ensure_ascii=False)
     if item.description:
@@ -3108,41 +3410,145 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
                                           ("done_when", item.done_when, "Log", log)):
         fields[key + "_length"] = str(len(text))
         body += record_store.section(heading) + following
+    return record_store.RecordText(fields, body)
+
+
+@dataclass(frozen=True)
+class _PublishedListWrite:
+    store: record_store.NumberedRecords
+    path: Path
+    original: bytes | None
+    saved: bytes | None
+    added_reviews: tuple[str, ...]
+
+
+_publication_writes: ContextVar[list[_PublishedListWrite] | None] = ContextVar(
+    "change review List writes", default=None)
+_PUBLICATION_ROLLBACK_SOURCE = "change review rollback"
+
+
+def _list_record_bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if record_store.saved_path_exists(path) else None
+
+
+@contextmanager
+def rollback_published_changes() -> Generator[None]:
+    """Restore List records written by a failed Review publication."""
+    parent = _publication_writes.get()
+    writes: list[_PublishedListWrite] = []
+    token = _publication_writes.set(writes)
+    try:
+        yield
+    except BaseException as error:
+        failures: list[str] = []
+        _publication_writes.reset(token)
+        token = _publication_writes.set(None)
+        for write in reversed(writes):
+            path = write.path
+            try:
+                with write.store.locked():
+                    current = _list_record_bytes(path)
+                    if current == write.original:
+                        continue
+                    if current != write.saved:
+                        if current is None:
+                            continue
+                    elif write.original is None:
+                        path.unlink()
+                        sync_folder(path.parent)
+                        continue
+                    else:
+                        write_bytes_atomic(path, write.original)
+                        _publish_list_projection(write.store, path)
+                        continue
+                _ = unlink(write.store.owner, path.stem, write.added_reviews, source=_PUBLICATION_ROLLBACK_SOURCE)
+            except (OSError, ValueError) as failure:
+                failures.append(str(failure))
+        if failures:
+            raise ListError(f"{error}. Could not restore the List items. " + " ".join(failures)) from error
+        raise
+    else:
+        if parent is not None:
+            parent.extend(writes)
+    finally:
+        _publication_writes.reset(token)
+
+
+def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+    before = _folder_stamp(store.folder())
+    _publish_item(store, item, _item_record(item), previous_producer=previous_producer)
+    _record_handoffs(store.owner, item, before)
+
+
+def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: record_store.RecordText, *,
+                  previous_producer: staff.StaffId | None = None) -> None:
     store.record_list_publication()
     with goal.list_item_change(store.owner, item.id, item.producer, _goal_status(item), previous_producer,
                                same_item=_same_list_item):
-        store.write(item.id, fields, body)
-    _record_handoffs(store.owner, item, before)
+        writes = _publication_writes.get()
+        if writes is None:
+            _write_projected_list_item(store, item.id, text.fields, text.body)
+        else:
+            path = store.path(item.id)
+            original = _list_record_bytes(path)
+            original_fields = store.parse_text(item.id, original.decode()).fields if original is not None else {}
+            original_reviews = _review_keys(cast(object, json.loads(original_fields.get("reviews", "[]"))))
+            added_reviews = tuple(key for key in item.reviews if key not in original_reviews)
+            try:
+                _write_projected_list_item(store, item.id, text.fields, text.body)
+            finally:
+                if added_reviews:
+                    writes.append(_PublishedListWrite(store, path, original, _list_record_bytes(path), added_reviews))
 
 
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
-            on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
-    """Read the available rows for display."""
+            on_read_error: Callable[[Path, Exception], None] | None = None,
+            only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+            tolerate_read_errors: bool = False) -> list[ListItem]:
+    """Read the selected List rows. Use the tolerant mode for display."""
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return []
     store = _store(keeper)
     zone = _kept_zone()
 
-    def read(identity: str) -> ListItem | None:
-        try:
-            return _load(store, identity, zone)
-        except (OSError, ListError) as error:
-            if on_read_error is not None:
-                on_read_error(store.folder() / f"{identity}.md", error)
-            if isinstance(error, ListError):
-                raise
-            print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
-            return None
-
-    items = store.records(read, sources=sources)
-    visible: list[ListItem] = []
-    for item in items:
-        if item is None:
+    items: list[ListItem] = []
+    for path in issues.source_paths(store.folder(), "L*.md", sources=sources if sources is not None else []):
+        if sources is not None:
+            sources.append(path)
+        identity = path.stem
+        if not store.valid_id(identity) or (only_items is not AllItems.INCLUDED and identity not in only_items):
             continue
-        if isinstance(item.keyless_question_kind, QuestionItemKind):
+        try:
+            item = _load(store, identity, zone)
+        except (OSError, ListError, RecursionError) as error:
+            if not tolerate_read_errors:
+                if isinstance(error, RecursionError):
+                    raise store.invalid(identity, error) from error
+                raise
+            _report_display_read_error(path, error, sources, on_read_error)
+            continue
+        if tolerate_read_errors and isinstance(item.keyless_question_kind, QuestionItemKind):
             print(f"List question conversion for {keeper}/{item.id}: no saved source key.", file=sys.stderr)
-        if include_closed or item.state != ItemState.CLOSED:
-            visible.append(item)
-    return sorted(visible, key=lambda item: item.number)
+        if include_closed or item.state is not ItemState.CLOSED:
+            items.append(item)
+    return sorted(items, key=lambda item: item.number)
+
+
+def read_records_for_write(keeper: staff.StaffId) -> list[ListItem]:
+    """Read all List rows for a keeper before a batch write."""
+    return records(keeper, include_closed=True)
+
+
+def _report_display_read_error(path: Path, error: Exception, sources: list[Path] | None,
+                               on_read_error: Callable[[Path, Exception], None] | None) -> None:
+    if isinstance(sources, record_store.RecordReadFailures):
+        sources.unavailable.add(path)
+    if on_read_error is not None:
+        on_read_error(path, error)
+    else:
+        detail = " ".join(str(error).splitlines())
+        print(f"List item {path}: {detail}", file=sys.stderr)
 
 
 class IncompleteListScan(OSError):
@@ -3159,11 +3565,33 @@ class ScannedListRow:
         return investigation.ListDestination(self.keeper, self.item.number)
 
 
+@dataclass(frozen=True)
+class ListReviewRow(ScannedListRow):
+    """Keep a List row and the Question link saved when it was added."""
+
+    original_question: str
+
+
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
-                         on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ScannedListRow]:
+                         on_read_error: Callable[[Path, Exception], None] | None = None,
+                         only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
-    found: list[ScannedListRow] = []
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return []
+
+    def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
+        return [ScannedListRow(keeper, item) for item in records(
+            keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error,
+            only_items=only_items, tolerate_read_errors=True)]
+
+    return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
+
+
+def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, sources: list[Path] | None = None,
+                             aliases: dict[Path, list[staff.StaffId]] | None = None,
+                             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
+    found: list[T] = []
     seen: set[Path] = set()
     root = record_store.state_root()
     if sources is not None:
@@ -3195,7 +3623,7 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 aliases.setdefault(physical, []).append(keeper)
             if physical in seen:
                 continue
-            items = records(keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error)
+            items = read(keeper)
         except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
@@ -3204,8 +3632,557 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
                 sources.unavailable.add(path)
             continue
         seen.add(physical)
-        found.extend(ScannedListRow(keeper, item) for item in items)
+        found.extend(items)
     return found
+
+
+@dataclass(frozen=True)
+class ListSummary:
+    """Give the saved fields that identify and describe a List row."""
+
+    keeper: staff.StaffId
+    number: int
+    title: str
+    owner: ItemOwner
+    producer: staff.StaffId
+    state: ItemState
+    next_check: NextCheck
+    eta: Eta
+    unread_since: Timestamp
+    parked_until: Parking
+    marks: frozenset[ItemMark]
+    reviews: tuple[str, ...]
+    kind: ItemType | NoItemType
+    work_group: str
+    has_unread_reply: bool
+    news_time: Timestamp
+    blocked_by: tuple[ItemDependency, ...]
+    start_delay_hours: int
+
+    @property
+    def id(self) -> str:
+        return f"L{self.number}"
+
+    @property
+    def key(self) -> str:
+        return f"{self.keeper}/{self.id}"
+
+
+class ClosedRowDisplay(TypedDict):
+    """Keep the fields visible in a Closed row and the inputs to its version."""
+
+    revision: str
+    opened: str
+    unread_at: str
+    report: str
+    report_since: str
+    question_kind: str
+    question_update: str
+    question_read_updates: list[str]
+    review_keys: tuple[str, ...]
+    feedback: tuple[str, str, str]
+    prose_numbers: list[int]
+    prose_tags: list[str]
+    picture_urls: tuple[str, ...]
+
+
+class StudioRowFacts(TypedDict):
+    """Keep results of log reads that the Studio row uses."""
+
+    revision: str
+    unread_at: str
+    unread_delivery: bool
+    asked_after_park: bool
+    followup: bool
+    answer_seen: bool
+    state_entered: str
+    follow_scheduled: bool
+    repair_step: bool
+    feedback: tuple[str, str, str]
+    review_version: str
+    question_review_key: str
+    prose_numbers: list[int]
+    prose_tags: list[str]
+    picture_urls: tuple[str, ...]
+    question_updates: tuple[tuple[str, str], ...]
+    question_read_updates: list[str]
+    replies: list[tuple[str, str, str, str]]
+
+
+@dataclass(frozen=True)
+class StudioRow:
+    """Give row display fields and results derived from the full record."""
+
+    display: ListItem
+    facts: StudioRowFacts
+
+
+class NoClosedRow(Enum):
+    OPEN = "this item is not Closed"
+
+
+@dataclass(frozen=True)
+class ListProjection:
+    """Keep the fields and row data from one validated List revision."""
+
+    summary: ListSummary
+    related: tuple[int, ...]
+    sources: tuple[tuple[int, NewItemSource], ...]
+    tags: tuple[str, ...]
+    closed: ClosedRowDisplay | NoClosedRow
+    studio: StudioRow
+
+    @property
+    def number(self) -> int:
+        return self.summary.number
+
+    @property
+    def befores(self) -> tuple[int, ...]:
+        return after_numbers(self.summary)
+
+
+class UnindexedListRevision(Enum):
+    MISSING = "this List revision has no projection"
+
+
+class InvalidListRevision(Enum):
+    REJECTED = "the full List reader rejected this revision"
+
+
+@dataclass(frozen=True)
+class ListProjectionScan:
+    rows: tuple[ListProjection, ...]
+    unindexed: bool
+    unreadable: bool
+
+
+class _SavedListProjection(TypedDict):
+    version: int
+    stamp: record_store.FileStamp
+    fields: dict[str, str]
+    allowance_stamp: record_store.FileStamp
+    zone: str
+    has_unread_reply: bool
+    news_time: str
+    sources: list[tuple[int, int, str, str, bool, str]]
+    closed: ClosedRowDisplay | None
+    studio_fields: dict[str, str]
+    studio_next_step: str
+    studio_facts: StudioRowFacts
+
+
+_LIST_PROJECTION_VERSION = 3
+_projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
+
+
+def _projection_path(folder: Path, identity: str) -> Path:
+    return folder.with_name(f".{folder.name}-projection") / f"{identity}.json.z"
+
+
+def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
+                          zone: str, source_stamps: dict[Path, record_store.FileStamp] | None
+                          ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
+    stamp = record_store.file_stamp(path)
+    if source_stamps is not None:
+        _ = source_stamps.setdefault(path, stamp)
+    if stamp == record_store.MISSING_STAMP or not stat.S_ISREG(stamp[0]):
+        return InvalidListRevision.REJECTED, False
+    if _projection_rejections.get(path) == (stamp, allowance_stamp, zone):
+        return InvalidListRevision.REJECTED, False
+    entry = _projection_path(path.parent, path.stem)
+    try:
+        # Record the index read even when the decoded row is in memory.
+        with entry.open("rb") as stream:
+            index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
+            data = _load_list_projection(store, path, index_stamp, stream)
+        pending = (tuple(data.stamp) != stamp
+                   or tuple(data.allowance_stamp) not in (record_store.MISSING_STAMP, allowance_stamp))
+        if data.zone != zone:
+            return UnindexedListRevision.MISSING, True
+        return data.row, pending
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
+        kept = _decoded_projections.get(path)
+        if kept is not None and kept[1].zone == zone and kept[1].row.summary.keeper == store.owner:
+            return kept[1].row, True
+        return UnindexedListRevision.MISSING, True
+
+
+@dataclass(frozen=True)
+class ValidatedListProjection:
+    row: ListProjection
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+
+_decoded_projections: dict[Path, tuple[record_store.FileStamp, ValidatedListProjection]] = {}
+
+
+def _load_list_projection(store: record_store.NumberedRecords, path: Path,
+                          index_stamp: record_store.FileStamp, stream: BinaryIO) -> ValidatedListProjection:
+    kept = _decoded_projections.get(path)
+    if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
+        return kept[1]
+    data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
+    if data["version"] != _LIST_PROJECTION_VERSION:
+        raise ValueError("List projection version changed")
+    keeper = store.owner
+    fields = data["fields"]
+    owner = fields["owner"]
+    summary = ListSummary(
+        keeper, int(fields["number"]), fields["title"],
+        UnassignedOwner(owner) if owner in UnassignedOwner else staff_id(owner, "owner"),
+        staff_id(fields["producer"], "producer"), ItemState(fields["state"]),
+        next_check_value(fields["next_check"]), _read_eta(fields["eta"], fields["eta_kind"]),
+        time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
+        _read_marks(cast(object, json.loads(fields["marks"]))),
+        _review_keys(cast(object, json.loads(fields["reviews"]))),
+        _read_item_type(fields["kind"]) if fields["kind"] else NoItemType.ABSENT,
+        fields["work_group"], data["has_unread_reply"], time_value(data["news_time"]),
+        _dependencies(cast(object, json.loads(fields["blocked_by"]))), int(fields["start_delay_hours"]))
+    sources = tuple((target, NewItemSource(
+        number, question,
+        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
+        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
+        for target, number, question, answerer, recorded, answered in data["sources"])
+    tags = tuple(tag.text for tag in _read_tags(cast(object, json.loads(fields["tags"]))))
+    related = _related(cast(object, json.loads(fields["related_to"])))
+    closed = data["closed"]
+    projected = _studio_display_item(store, data)
+    row = ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
+                         StudioRow(projected, data["studio_facts"]))
+    saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
+    if len(_decoded_projections) >= 8192:
+        _ = _decoded_projections.pop(next(iter(_decoded_projections)), None)
+    _decoded_projections[path] = index_stamp, saved
+    return saved
+
+
+def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListItem:
+    fields = {**data["fields"], **data["studio_fields"]}
+    fields.update(next_step_length=str(len(data["studio_next_step"])), latest_status_length="0",
+                  evidence_length="0", done_when_length="0")
+    body = (_NEXT_STEP_SECTION + data["studio_next_step"] + record_store.section("Latest status")
+            + record_store.section("Evidence") + record_store.section("Done when") + record_store.section("Log"))
+    exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+    origin = _read_native_question(fields, exchanges) if "question_source_key" in fields else NoQuestionItem.ORDINARY
+    item = _decode_item(store, fields, body, exchanges, origin,
+                        keyless_kind=QuestionItemKind(fields["question_kind"])
+                        if "question_kind" in fields and "question_source_key" not in fields else NoQuestionItem.ORDINARY)
+    # The full log determined the state and marks before publication.
+    return replace(item, state=ItemState(fields["state"]),
+                   marks=_read_marks(cast(object, json.loads(fields["marks"]))))
+
+
+
+def _projection_news(item: ListItem, replies: Mapping[UnreadAnswerId, datetime]) -> Timestamp:
+    if isinstance(item.native_question, NativeQuestionItem) and replies:
+        return item.unread_since if isinstance(item.unread_since, datetime) else max(replies.values())
+    if (item.state not in (ItemState.CLOSED, ItemState.SCHEDULED) and isinstance(item.unread_since, datetime)
+            and (item.parked_until is not ParkUntilDelivered.DELIVERED or replies or question_read_kept_updates(item))):
+        return item.unread_since
+    return NoTimestamp.UNSET
+
+
+def _projection_allowance_stamp() -> record_store.FileStamp:
+    return record_store.file_stamp(conf.path("the_list"))
+
+
+def _project_list_revision(store: record_store.NumberedRecords, path: Path,
+                           allowance_stamp: record_store.FileStamp, zone: str) -> None:
+    if not stat.S_ISREG(record_store.file_stamp(path)[0]):
+        return
+    allowance = _AllowanceRead()
+    with path.open(encoding="utf-8", newline="") as stream:
+        stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
+        if not stat.S_ISREG(stamp[0]):
+            return
+        try:
+            text = stream.read()
+            fields, body = store.parse_text(path.stem, text)
+            item = _read_item(store, path.stem, fields, body, allowance=allowance)
+        except (ValueError, RecursionError) as error:
+            _projection_rejections[path] = (stamp, allowance_stamp, zone)
+            print(f"List projection {path}: {error}", file=sys.stderr)
+            return
+        if record_store.stat_stamp(os.fstat(stream.fileno())) != stamp:
+            return
+    replies = unread_reply_times(item)
+    kind = item_type(item)
+    projection = {
+        "number": str(item.number), "title": item.title, "owner": item.owner, "producer": item.producer,
+        "state": item.state.value, "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
+        "eta_kind": _eta_kind(item.eta), "unread_since": _time_text(item.unread_since),
+        "parked_until": question_path.write_later(later_value(item.parked_until)),
+        "marks": json.dumps(ordered_marks(item.marks)), "reviews": json.dumps(item.reviews),
+        "kind": kind.value if isinstance(kind, ItemType) else "", "work_group": item.work_group,
+        "blocked_by": json.dumps([(link.number, link.condition) for link in item.blocked_by], ensure_ascii=False),
+        "related_to": json.dumps(item.related_to), "start_delay_hours": str(item.start_delay_hours),
+        "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
+    }
+    sources = [(target, source.number, source.question,
+                source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
+                isinstance(source.answerer, list_exchange.RecordedAnswerer),
+                source.answered.isoformat() if isinstance(source.answered, datetime) else "")
+               for target, source in new_item_sources(store.owner, item)]
+    revision = hashlib.sha256(text.encode()).hexdigest()
+    project_studio = cast(Callable[[staff.StaffId, ListItem, str], tuple[StudioRowFacts, ClosedRowDisplay | None]],
+                         import_module("scripts.review_links.list_page").project_studio_row)
+    facts, closed = project_studio(store.owner, item, revision)
+    studio_fields = _studio_display_fields(item)
+    data: _SavedListProjection = {
+        "version": _LIST_PROJECTION_VERSION,
+        "stamp": stamp,
+        "allowance_stamp": allowance_stamp if allowance.read else record_store.MISSING_STAMP,
+        "zone": zone,
+        "fields": projection,
+        "has_unread_reply": bool(replies),
+        "news_time": _time_text(_projection_news(item, replies)),
+        "sources": sources,
+        "closed": closed,
+        "studio_fields": studio_fields,
+        "studio_next_step": item.next_step if item.state is not ItemState.CLOSED or bool(replies) else "",
+        "studio_facts": facts,
+    }
+    entry = _projection_path(path.parent, path.stem)
+    entry.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive(entry.parent / ".write.lock"):
+        if (record_store.file_stamp(path) == stamp
+                and (not allowance.read or _projection_allowance_stamp() == allowance_stamp)
+                and user_zone().key == zone):
+            content = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            write_locked_atomic(entry, zlib.compress(content, level=1), mode=0o600)
+            _ = _projection_rejections.pop(path, None)
+
+
+def _studio_display_fields(item: ListItem) -> dict[str, str]:
+    """Encode the fields needed to display a row and check its delivery."""
+    fields = {
+        "unit": "", "requested_by": item.requested_by, "opened": _time_text(item.opened), "updated": _time_text(item.updated),
+        "closed": _time_text(item.closed), "closing_words": "", "needs_me_sentence": item.needs_me_sentence,
+    }
+    if item.schedule is not NoSchedule.UNSET:
+        fields["schedule"] = json.dumps(_schedule_fields(item.schedule), ensure_ascii=False)
+    if unanswered := [question_record.stored(question) for question in item.questions if question.answer is None]:
+        fields["questions"] = json.dumps(unanswered, ensure_ascii=False)
+    if item.filed_exchanges:
+        exchanges = tuple(replace(exchange, question="-", answer=replace(exchange.answer, text="-")
+                                  if isinstance(exchange.answer, list_exchange.ExchangeAnswer) else exchange.answer)
+                          for exchange in item.filed_exchanges)
+        fields["filed_exchanges"] = list_exchange.encode(exchanges)
+    if isinstance(origin := item.native_question, NativeQuestionItem):
+        fields.update(question_kind=origin.kind.value, question_source_key=origin.source_key)
+    elif isinstance(kind := item.keyless_question_kind, QuestionItemKind):
+        fields["question_kind"] = kind.value
+    if asks := open_asks(item):
+        fields["asks"] = json.dumps([_stored_ask(replace(ask, what="-", why="-")) for ask in asks], ensure_ascii=False)
+    if isinstance(item.item_type, ItemType):
+        fields["item_type"] = item.item_type.value
+    if isinstance(report := item.report, ListReport):
+        fields["report"] = _stored_report(replace(report, words="-"))
+        if report.original_evidence_key:
+            fields["report_review_key"] = report.evidence_key
+    return fields
+
+
+def _publish_list_projection(store: record_store.NumberedRecords, path: Path) -> None:
+    try:
+        zone = _kept_zone()
+        if zone is None:
+            return
+        path = record_store.folder_identity(path.parent) / path.name
+        _project_list_revision(store, path, _projection_allowance_stamp(), zone.key)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        print(f"List projection {path}: {error}", file=sys.stderr)
+
+
+def publish_list_replacements(paths: Iterable[Path]) -> None:
+    """Update projections after an atomic Review write replaces List files."""
+    for path in paths:
+        if path.parent.name != "list" or path.suffix != ".md":
+            continue
+        store = _store(staff.StaffId(path.parent.parent.name))
+        if store.valid_id(path.stem) and path.is_file():
+            _publish_list_projection(store, path)
+
+
+def _write_projected_list_item(store: record_store.NumberedRecords, identity: str,
+                               fields: Mapping[str, str], body: str) -> None:
+    try:
+        store.write(identity, fields, body)
+    finally:
+        _publish_list_projection(store, store.path(identity))
+
+
+def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
+                           sources: record_store.RecordReadFailures | None = None,
+                           source_stamps: dict[Path, record_store.FileStamp] | None = None,
+                           stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
+    if stopping():
+        return ListProjectionScan((), True, False)
+    store = _store(keeper)
+    folder = record_store.folder_identity(store.folder())
+    rows: list[ListProjection] = []
+    unindexed = unreadable = False
+    allowance = _projection_allowance_stamp()
+    zone = user_zone().key
+    for path in issues.source_paths(folder, "L*.md", sources=[]):
+        if stopping():
+            return ListProjectionScan(tuple(rows), True, unreadable)
+        if not store.valid_id(path.stem):
+            continue
+        try:
+            row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+            if repair and pending:
+                _project_list_revision(store, path, allowance, zone)
+                row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+            if pending and source_stamps is not None:
+                # Check the row again after the validator accepts or rejects this revision.
+                source_stamps[path] = record_store.MISSING_STAMP
+            unindexed |= pending
+        except (OSError, ValueError, RecursionError) as error:
+            unreadable = True
+            print(f"List projection {path}: {error}", file=sys.stderr)
+            continue
+        match row:
+            case ListProjection():
+                rows.append(row)
+            case UnindexedListRevision.MISSING:
+                unindexed = True
+            case InvalidListRevision.REJECTED:
+                unreadable = True
+                if sources is not None:
+                    sources.unavailable.add(path)
+    return ListProjectionScan(tuple(rows), unindexed, unreadable)
+
+
+def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
+    """Validate missing or changed List entries outside a page request."""
+    return _scan_projections(repair=True, stopping=stopping)
+
+
+def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadFailures | None = None,
+                      aliases: dict[Path, list[staff.StaffId]] | None = None,
+                      source_stamps: dict[Path, record_store.FileStamp] | None = None,
+                      stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
+    failures = record_store.RecordReadFailures() if sources is None else sources
+    folders = _display_list_folders(lambda keeper: [_projected_list_folder(
+                                        keeper, repair=repair, sources=failures, source_stamps=source_stamps,
+                                        stopping=stopping)],
+                                    sources=failures, aliases=aliases)
+    return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
+                              any(folder.unindexed for folder in folders),
+                              bool(failures.unavailable) or any(folder.unreadable for folder in folders))
+
+
+def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
+                     aliases: dict[Path, list[staff.StaffId]] | None = None,
+                     source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
+    """Read published rows and mark revisions that still need validation."""
+    if require_root and not record_store.saved_path_exists(record_store.state_root()):
+        raise IncompleteListScan(f"{record_store.state_root()}: missing List root")
+    return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps)
+
+
+def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[staff.StaffId]],
+                             on_read_error: Callable[[Path, Exception], None]) -> list[ListReviewRow]:
+    """Read Review links from the current List projections."""
+    zone = _kept_zone()
+    allowance = _projection_allowance_stamp()
+    sources.append(conf.path("the_list"))
+
+    def read_folder(keeper: staff.StaffId) -> list[ListReviewRow]:
+        store = _store(keeper)
+        physical = record_store.folder_identity(store.folder())
+
+        def read(identity: str) -> ListReviewRow | None:
+            path = physical / f"{identity}.md"
+            try:
+                if zone is not None:
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, None)
+                    if isinstance(row, ListProjection) and not pending:
+                        return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
+                item = _load(store, identity, zone)
+            except (OSError, ListError, RecursionError) as error:
+                _report_display_read_error(store.folder() / path.name, error, sources, on_read_error)
+                return None
+            return ListReviewRow(keeper, item, original_question_link(item))
+
+        return sorted((row for row in store.records(read, sources=sources) if row is not None),
+                      key=lambda row: row.item.number)
+
+    return _display_list_folders(read_folder, sources=sources, aliases=aliases, on_read_error=on_read_error)
+
+
+@dataclass(frozen=True)
+class ReviewHandoffRow(ScannedListRow):
+    """Keep the revision that supplied the report and exchange fields."""
+
+    revision: record_store.FileStamp
+
+
+def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
+                        exchange_keys: Collection[str] = (), sources: list[Path] | None = None) -> ReviewHandoffRow:
+    """Read exact exchange words only when a Review key needs them."""
+    store = _store(keeper)
+    saved = store.path(identity)
+    if sources is not None:
+        sources.append(saved)
+        sources.append(conf.path("the_list"))
+    path = record_store.folder_identity(saved.parent) / saved.name
+    stamps: dict[Path, record_store.FileStamp] = {}
+    projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, stamps)
+    if not pending and isinstance(projection, ListProjection):
+        revision = stamps[path]
+        item = projection.studio.display
+        if all(exchange.source_key not in exchange_keys for exchange in item.filed_exchanges):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if record_store.stat_stamp(os.fstat(descriptor)) != revision:
+                    raise record_store.ReviewSourceRevisionChanged(str(saved))
+            finally:
+                os.close(descriptor)
+            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=()), revision)
+        if (exchanges := _read_current_exchanges(path, revision, exchange_keys)) is not None:
+            return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision)
+    revision = record_store.file_stamp(saved)
+    item = _load(store, identity, zone, sources=sources)
+    if record_store.file_stamp(saved) != revision:
+        raise record_store.ReviewSourceRevisionChanged(str(saved))
+    report = item.report
+    if isinstance(report, ListReport):
+        report = replace(report, words="-")
+    exchanges = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key in exchange_keys)
+    return ReviewHandoffRow(keeper, replace(item, report=report, filed_exchanges=exchanges), revision)
+
+
+def _read_current_exchanges(path: Path, revision: record_store.FileStamp, keys: Collection[str]
+                            ) -> tuple[list_exchange.FiledExchange, ...] | None:
+    with path.open(encoding="utf-8", newline="\n") as stream:
+        if record_store.stat_stamp(os.fstat(stream.fileno())) != revision:
+            return None
+        fields = issues.numbered_header_fields(issues.read_numbered_header(stream))
+        exchanges = list_exchange.decode(fields["filed_exchanges"].text)
+        if record_store.stat_stamp(os.fstat(stream.fileno())) != revision or record_store.file_stamp(path) != revision:
+            return None
+    return tuple(exchange for exchange in exchanges if exchange.source_key in keys)
+
+
+def list_record_keys() -> frozenset[str]:
+    """Check current List names without reading any records or projections."""
+    if not record_store.saved_path_exists(record_store.state_root()):
+        raise IncompleteListScan("The List folder is unavailable.")
+    failures = record_store.RecordReadFailures()
+
+    def keys(keeper: staff.StaffId) -> list[str]:
+        store = _store(keeper)
+        return [f"{keeper}/{path.stem}" for path in issues.source_paths(store.folder(), "L*.md", sources=[])
+                if store.valid_id(path.stem)]
+
+    current = _display_list_folders(keys, sources=failures)
+    if failures.unavailable:
+        raise IncompleteListScan("The List folder is unavailable.")
+    return frozenset(current)
 
 
 class HandoffIndexRow(TypedDict):
@@ -3295,7 +4272,11 @@ def _write_handoff_stamps(stamps: dict[str, str]) -> None:
 def _index_keeper(keeper: staff.StaffId) -> staff.StaffId:
     # The index names the keeper that display_list_records reads, not an alias folder.
     physical = list_folder_identity(keeper)
-    return staff.StaffId(physical.parent.name) if physical.parent.parent == record_store.state_root().resolve() else keeper
+    if physical.parent.parent != record_store.state_root().resolve():
+        return keeper
+    # A link to a folder with another name, such as legacy/saved-list, has no keeper of its own.
+    derived = staff.StaffId(physical.parent.name)
+    return derived if list_folder_identity(derived) == physical else keeper
 
 
 def _handoff_row(keeper: staff.StaffId, item: ListItem) -> HandoffIndexRow | None:
@@ -3456,6 +4437,40 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     The status line reads and watches the one index file, not every List row (List 391).
     on_read_error gets each failed path, its error, and its match in the index that selected the row.
     """
+    return _handoff_list_records(keys, lambda keeper, identity: ScannedListRow(
+        keeper, load(keeper, identity, sources=sources)), sources=sources, on_read_error=on_read_error)
+
+
+class ReviewHandoffIndex:
+    """Give all Review lookups in one snapshot the same handoff index."""
+
+    @cached_property
+    def _current(self) -> tuple[HandoffIndex, tuple[tuple[Path, Exception, SavedHandoffMatch], ...]]:
+        failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
+        index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)))
+        return index, tuple(failures)
+
+    def read(self, on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
+        index, failures = self._current
+        for path, error, match in failures:
+            on_read_error(path, error, match)
+        return index
+
+
+def review_handoff_list_records(keys: Collection[str], exchange_keys: Collection[str], zone: ZoneInfo, *,
+                                sources: list[Path] | None,
+                                on_read_error: HandoffReadErrorHandler,
+                                index: ReviewHandoffIndex) -> list[ReviewHandoffRow]:
+    return _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
+        keeper, identity, zone, exchange_keys=exchange_keys, sources=sources),
+        sources=sources, on_read_error=on_read_error, read_index=index.read)
+
+
+def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Callable[[staff.StaffId, str], T], *,
+                                           sources: list[Path] | None,
+                                           on_read_error: HandoffReadErrorHandler | None,
+                                           read_index: Callable[[HandoffReadErrorHandler], HandoffIndex]
+                                           = _current_handoff_index) -> list[T]:
     if sources is not None:
         sources.append(handoff_index_path())
     if not record_store.saved_path_exists(record_store.state_root()):
@@ -3466,15 +4481,17 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
             on_read_error(path, error, match)
 
     wanted = set(keys)
-    found: list[ScannedListRow] = []
+    found: list[T] = []
     failures: list[tuple[Path, Exception]] = []
-    index = _current_handoff_index(report_read_error)
+    index = read_index(report_read_error)
     for row in index["rows"].values():
         if wanted.isdisjoint(row["exchange_keys"]) and wanted.isdisjoint(row["report_keys"]):
             continue
         keeper = staff.StaffId(row["keeper"])
         try:
-            found.append(ScannedListRow(keeper, load(keeper, row["id"], sources=sources)))
+            found.append(read_row(keeper, row["id"]))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
         except (OSError, ListError) as error:
             failures.append((folder(keeper) / f"{row['id']}.md", error))
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
@@ -3483,15 +4500,22 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     return found
 
 
-def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None
-                      ) -> tuple[ScannedListRow, ...]:
-    """Read List rows. Raise an error for unreadable rows unless the caller can skip them."""
+def scan_list_records(*, require_root: bool = False,
+                      only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
+                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
+    """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    A missing root is an incomplete scan when the caller requires the root.
+    """
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return ()
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
     location = str(path)
     try:
-        if not record_store.saved_path_exists(path):
+        if not require_root and not record_store.saved_path_exists(path):
             return ()
         for owner in sorted(path.iterdir()):
             location = str(owner)
@@ -3508,17 +4532,20 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
                 continue
             seen.add(physical)
             for row in sorted(path.iterdir()):
-                if row.suffix != ".md" or not store.valid_id(row.stem):
+                if (row.suffix != ".md" or not store.valid_id(row.stem)
+                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
                     continue
                 location = f"{keeper}/{row.stem}"
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
-                except (OSError, ListError) as error:
+                except (OSError, ListError, RecursionError) as error:
+                    if isinstance(error, RecursionError) and not skip_recursive_rows:
+                        raise
                     if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
-    except (OSError, ListError) as error:
+    except (OSError, ListError, RecursionError) as error:
         detail = " ".join(str(error).splitlines())
         raise IncompleteListScan(f"{location}: {detail}") from error
     return tuple(rows)
@@ -3539,7 +4566,7 @@ def rename_unit_references(identity: staff.StaffId, old: str, new: str, *, uniqu
             if fields["unit"] == old and (unique or updated["owner"] == identity):
                 updated["unit"] = new
             if updated != fields:
-                store.write(row.item.id, updated, body)
+                _write_projected_list_item(store, row.item.id, updated, body)
                 changed = True
     return changed
 
@@ -3580,36 +4607,6 @@ def _producer_records(keeper: staff.StaffId, producer: staff.StaffId, *, include
         return ProducerListRead([], incomplete=True)
     items = [item for item in results if isinstance(item, ListItem) and (include_closed or item.state != ItemState.CLOSED)]
     return ProducerListRead(items, incomplete=ProducerRecordOmission.UNREADABLE in results)
-
-
-@dataclass(frozen=True)
-class WaitingForAnswer:
-    """Each unanswered question reached the producer or has a live or scheduled send."""
-
-
-@dataclass(frozen=True)
-class QuestionAttention:
-    failed: frozenset[str] = frozenset()
-
-
-def question_visibility(keeper: staff.StaffId, item: ListItem,
-                        status: change_page.DeliveryStatus) -> WaitingForAnswer | QuestionAttention:
-    """Read the published state of each unanswered question."""
-    from scripts.review_links import change_page
-
-    unanswered = tuple(question for question in item.questions if question.answer is None)
-    if not unanswered:
-        return WaitingForAnswer() if _native_answer_pending(item) else QuestionAttention()
-    waiting = (item.question_kind is NoQuestionItem.ORDINARY
-               or not question_can_mark_read(item, unread_answer_ids(item)))
-    failed: set[str] = set()
-    for question in unanswered:
-        target = list_question_target(keeper, item, question.recipient_id(keeper))
-        delivery = change_page.published_question_delivery_view(status, target.saved(question))
-        waiting &= delivery.state.waits
-        if delivery.state is delivery_state.QuestionSendState.FAILED:
-            failed.add(question.question_id)
-    return WaitingForAnswer() if waiting else QuestionAttention(frozenset(failed))
 
 
 _LINK_CYCLE = "dependencies must not form a cycle"
@@ -3682,7 +4679,7 @@ class _CreationDefaults(TypedDict):
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ListRequester
     closing_words: str
     next_step: str
     latest_status: str
@@ -3734,10 +4731,9 @@ NO_MARK_EDIT = MarkEdit()
 
 
 def working_without_person(item: ListItem) -> bool:
-    """A Working item needs an owner and an ETA: a date, or Waiting for nate (item 941)."""
-    # A Working item can wait for nate, for example on a mockup, so Waiting for nate counts as its ETA.
-    undated = isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.WAITING_FOR_NATE
-    return item.owner is UnassignedOwner.NOT_RECORDED or undated
+    """A Working item needs an owner and an ETA."""
+    return item.owner is UnassignedOwner.NOT_RECORDED or (
+        isinstance(item.eta, EtaStatus) and item.eta is not EtaStatus.NO_ETA_YET)
 
 
 def _require_model_state(before: ItemState, item: ListItem, fields: Collection[str]) -> None:
@@ -3750,16 +4746,16 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
         raise ListError(NEEDS_ME_SENTENCE)
     if ItemMark.BLOCKED in item.marks and ("marks" in fields or "blocked_by" in fields) and not item.blocked_by:
         raise ListError(BLOCKED_NUMBERS)
-    # A wait mark keeps the former wait state's exemption from the Working fields rule.
-    if (item.state is ItemState.WORKING and item.marks.isdisjoint(WAIT_MARKS)
-            and (moved or "owner" in fields or "eta" in fields)
-            and working_without_person(item)):
-        raise ListError(WORKING_FIELDS)
+    if item.state is ItemState.WORKING and (moved or "owner" in fields or "eta" in fields):
+        if item.marks.isdisjoint(WAIT_MARKS) and working_without_person(item):
+            raise ListError(WORKING_FIELDS)
+        if "eta" in fields and working_eta(item.eta) != item.eta:
+            raise ListError(WORKING_FIELDS)
 
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
-        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: RequestedBy = _CREATION_DEFAULTS["requested_by"],
+        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
         assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
@@ -3796,17 +4792,18 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
         # Item 753 (nate, 12-01): no new item is without a type. The title type word or the likely type fills it.
-        if isinstance(item_type(item), NoItemType):
+        if _recorded_item_type(item) is NoItemType.ABSENT:
             item = _new_item(chosen, title, owner, keeper, source, {**changes, "item_type": likely_type(title)},
                              requested_by=requested_by, new_item_draft_id=new_item_draft_id)
         marked = mark_edit.apply(item, item.state, changes)
+        if state_rules is StateRules.MODEL:
+            _require_model_state(ItemState.NEW, marked, changes)
+            marked = _with_working_eta(marked)
         if marked != item:
             added = item.log[0]
             assert isinstance(added.what, FieldChange)
-            event = replace(added.what, fields={**added.what.fields, "marks": marked.marks})
+            event = replace(added.what, fields={**added.what.fields, "marks": marked.marks, "eta": marked.eta})
             item = replace(marked, log=(replace(added, what=event), *item.log[1:]))
-        if state_rules is StateRules.MODEL:
-            _require_model_state(ItemState.NEW, item, changes)
         if isinstance(assignee_copy, ScheduledAssigneeCopy):
             assert isinstance(item.opened, datetime)
             message = new_item_dialog.append_feedback(
@@ -3826,14 +4823,23 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
 
 
 def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, source: str,
-              changes: ItemChanges, *, requested_by: RequestedBy = RequestedBy.NATE,
+              changes: ItemChanges, *, requested_by: ListRequester = RequestedBy.NATE,
               reviews: tuple[str, ...] = (),
               new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT) -> ListItem:
     moment = now()
     defaults = _CREATION_DEFAULTS.copy()
+    filing = new_item_dialog.command_filing_source(source)
+    if isinstance(filing, new_item_dialog.CommandFiling):
+        if filing.words is new_item_dialog.FilingWords.NATE:
+            requested_by = RequestedBy.NATE
+        elif isinstance(filing.filer, new_item_dialog.StaffFiler):
+            if requested_by is RequestedBy.NATE:
+                requested_by = filing.filer.staff_id
+        else:
+            requested_by = SessionRequester(filing.filer.label)
     defaults["requested_by"] = requested_by
     item = ListItem(number, title, owner, keeper, unread_since=moment, opened=moment, updated=moment,
-                    closed=NoTimestamp.UNSET, log=(), reviews=reviews,
+                    closed=NoTimestamp.UNSET, closed_by="", log=(), reviews=reviews,
                     new_item_draft_id=new_item_draft_id, **defaults)
     if changes:
         item = replace(item, **changes)
@@ -3852,15 +4858,23 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
     return item
 
 
+def _change_item(number: int, title: str, owner: staff.StaffId, review_key: str, source: str,
+                 kind: ItemType, route: ReportRoute, *, requested_by: ListRequester) -> ListItem:
+    return _new_item(number, title, owner, route.keeper, source,
+                     {"producer": route.producer, "unit": route.unit, "item_type": kind},
+                     requested_by=requested_by, reviews=(review_key,))
+
+
 def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                    requester: staff.StaffId | list_exchange.Nate = list_exchange.Nate.USER,
                     kind: ItemType = ItemType.TASK) -> str:
     """Create the item and its change review link in one List write. A new change to check is a Task."""
-    route = report_route(owner, staff.authority_snapshot())
+    members = staff.authority_snapshot()
+    route = report_route(owner, members)
+    requested_by = RequestedBy.NATE if requester is list_exchange.Nate.USER else filing_requester(requester, members)
     store = _store(route.keeper)
     with _list_allocation(store):
-        item = _new_item(store.next_number(), title, owner, route.keeper, source,
-                         {"producer": route.producer, "unit": route.unit, "item_type": kind},
-                         reviews=(review_key,))
+        item = _change_item(store.next_number(), title, owner, review_key, source, kind, route, requested_by=requested_by)
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)
@@ -3950,7 +4964,7 @@ class ReviewListUnit:
 
 def _review_unit_name(unit: ReviewListUnit, members: staff.StaffSnapshot) -> str:
     row = members.by_id(unit.id)
-    return row.name if row is not None and row.kind == "unit" else ""
+    return row.name if row is not None and base_kind(row.kind) == "unit" else ""
 
 
 def _resolve_unit_change(changes: ItemChanges, members: staff.StaffSnapshot | None) -> ItemChanges:
@@ -3973,7 +4987,8 @@ def add_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, 
 
 def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
                      unit: str | ReviewListUnit, words: str, evidence: str, review_key: str, source: str,
-                     reservation: Path, item_type: ItemType) -> investigation.ListDestination:
+                     reservation: Path, item_type: ItemType,
+                     requested_by: ListRequester = RequestedBy.NATE) -> investigation.ListDestination:
     """Reserve a number for this Review filing and publish its List row."""
     if review_key.startswith("investigation/"):
         try:
@@ -3988,7 +5003,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
                     report = report_from_investigation(current, report_kind, review_key)
                     unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
                     return file_report(keeper, report, current.title, owner=owner, producer=producer, unit=unit_name,
-                                       source=source, reservation=reservation)
+                                       source=source, reservation=reservation, requested_by=requested_by)
 
                 record = investigation.file_on_list(path, finish_report)
                 assert isinstance(record.list_destination, investigation.ListDestination)
@@ -4027,7 +5042,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
             unit_name = _review_unit_name(unit, staff.authority_snapshot()) if isinstance(unit, ReviewListUnit) else unit
             item = _new_item(destination.number, title, owner, keeper, source,
                              {"producer": producer, "unit": unit_name, "latest_status": words, "evidence": evidence,
-                              "item_type": item_type}, reviews=(review_key,))
+                              "item_type": item_type}, reviews=(review_key,), requested_by=requested_by)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(destination.number)
@@ -4049,7 +5064,9 @@ class QuestionMove(Enum):
     REPLY = "receive a reply"
     FOLLOW_UP = "ask a follow-up"
     READ = "mark read"
-    ASKER_CLOSE = "asker closes"
+    REOPEN = "reopen"
+    CLOSE = "close"
+    CLOSE_WITHOUT_ANSWER = "close without Nate's answer"
     MAKE_WORK_ITEM = "make it a work item"
     OTHER = "ordinary item action"
 
@@ -4060,15 +5077,22 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.NATE_ANSWER, ItemState.WORKING),
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.WITHDRAW, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.WITHDRAW, ItemState.CLOSED),
-    (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.ASKER_CLOSE, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.CLOSE, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.CLOSE, ItemState.CLOSED),
+    *((QuestionItemKind.TO_NATE, state, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED) for state in ItemState),
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
+    # List 2495: Mark read on the last open answer ends the question.
+    (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
+    (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.NEW),
+    (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.ANSWERED),
+    (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.FOLLOW_UP, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.FILE, ItemState.ANSWERED),
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
     *((kind, state, QuestionMove.MAKE_WORK_ITEM, ItemState.WORKING) for kind in QuestionItemKind
-      for state in (ItemState.NEW, ItemState.ANSWERED)),
+      for state in (ItemState.NEW, ItemState.ANSWERED, ItemState.DELIVERED, ItemState.CLOSED)),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.FILE, target)
       for state in (ItemState.NEW, ItemState.WORKING, ItemState.ANSWERED)
       for target in (ItemState.NEW, ItemState.WORKING, ItemState.CLOSED)),
@@ -4083,16 +5107,19 @@ _QUESTION_CLOSE_REFUSAL = "Only the asker can close this question."
 def _require_question_move(item: ListItem, move: QuestionMove, state: ItemState) -> None:
     if state is ItemState.ANSWERED and state is not item.state and not _is_question_type(item):
         raise ListError("Only a question can be Answered.")
-    if _is_question_type(item) and move is QuestionMove.ASKER_CLOSE and ItemMark.NEEDS_ME in item.marks:
-        raise ListError("Close a question only from Working state.")
     if (isinstance(kind := item.question_kind, QuestionItemKind) and state is not item.state
             and (kind, item.state, move, state) not in _QUESTION_TRANSITIONS):
-        raise ListError("Close a question only from Working state." if move is QuestionMove.ASKER_CLOSE
+        raise ListError("Close a question only from New or Working state." if move is QuestionMove.CLOSE
                         else "You cannot set a question's state directly.")
+    if (move in (QuestionMove.CLOSE, QuestionMove.CLOSE_WITHOUT_ANSWER)
+            and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
+            and not (move is QuestionMove.CLOSE_WITHOUT_ANSWER and is_refusal_question(item))
+            and (item.question_kind, item.state) != (QuestionItemKind.TO_NATE, ItemState.NEW)):
+        raise ListError("Clear the Needs me mark before you close this question.")
 
 
 def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment: datetime,
-                   source: str = PAGE_SOURCE, *, closing_words: str = "Question closed.") -> ListItem:
+                   source: str, *, closing_words: str = "Question closed.") -> ListItem:
     _require_question_move(item, move, state)
     if state is item.state:
         return item
@@ -4100,7 +5127,7 @@ def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment:
     replies_unread = move is not QuestionMove.READ and bool(unread_answer_ids(item))
     if state is ItemState.CLOSED:
         event = FieldChange("Closed", {"closing_words": closing_words})
-        item = replace(item, state=state, closed=moment, closing_words=closing_words,
+        item = replace(item, state=state, closed=moment, closing_words=closing_words, closed_by=source,
                        unread_since=item.unread_since if replies_unread else NoTimestamp.UNSET,
                        parked_until=NoTimestamp.UNSET)
     else:
@@ -4109,7 +5136,8 @@ def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment:
                   and not isinstance(item.unread_since, datetime) else item.unread_since)
         if state is ItemState.WORKING and not replies_unread:
             unread = NoTimestamp.UNSET
-        item = replace(item, state=state, closed=NoTimestamp.UNSET, closing_words="", unread_since=unread)
+        item = replace(item, state=state, closed=NoTimestamp.UNSET, closing_words="", closed_by="", unread_since=unread)
+        item = _with_working_eta(item)
     event = replace(event, fields={**event.fields, **_mark_log_fields(before, item)})
     return replace(item, updated=max(moment, item.updated), log=(*item.log, ItemChange(moment, event, source)))
 
@@ -4118,9 +5146,150 @@ def _unread_exchange(exchange: list_exchange.Exchange) -> bool:
     return isinstance(exchange.answer, list_exchange.ExchangeAnswer) and exchange.answer.read is list_exchange.AnswerRead.UNREAD
 
 
-def _native_prompt(exchanges: Sequence[list_exchange.Exchange]) -> list_exchange.Exchange:
+def _native_prompt[Prompt: list_exchange.Exchange](exchanges: Sequence[Prompt]) -> Prompt:
+    for exchange in reversed(exchanges):
+        if is_refusal_reopening(exchange):
+            return exchange
     return next((exchange for exchange in exchanges if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE),
                 exchanges[0])
+
+
+def is_refusal_reopening(exchange: list_exchange.Exchange) -> bool:
+    """Identify a new opening on a saved refusal question."""
+    return (exchange.source is list_exchange.Source.STAFF_QUESTION
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.exchange_id.startswith("refusal:"))
+
+
+def _refusal_prompt(item: ListItem) -> tuple[str, str] | None:
+    native = question_item_exchanges(item)
+    if item.question_kind is not QuestionItemKind.TO_NATE or not native:
+        return None
+    prompt = _native_prompt(native)
+    if not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
+        return None
+    return prompt.source_key, prompt.exchange_id
+
+
+def is_refusal_question(item: ListItem) -> bool:
+    """Identify a Studio refusal from its saved List prompt."""
+    return _refusal_prompt(item) is not None
+
+
+def refusal_studio_item(record: update_registration.QuestionRecord, *, sources: list[Path] | None = None,
+                        require_receipt: bool = True) -> tuple[investigation.ListDestination, ListItem] | None:
+    """Find the Studio item and check its filing receipt."""
+    key = update_registration.staff_question_source_key(record)
+    route = exchange_reservation(key)
+    if not isinstance(route, ExchangeDestination):
+        return None
+    destination = route.destination
+    identity = f"L{destination.number}"
+    path = folder(destination.keeper) / f"{identity}.md"
+    if sources is not None:
+        sources.append(path)
+    if not record_store.saved_path_exists(path):
+        return None
+    item = load(destination.keeper, identity, sources=sources)
+    exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+    if not exchanges or (require_receipt and confirmed_exchanges(key, destination, exchanges, sources=sources) != exchanges):
+        return None
+    return destination, item
+
+
+def refusal_needs_filing(record: update_registration.QuestionRecord) -> bool:
+    """Check for a missing or unfinished Studio filing."""
+    if "permission_refusals" not in record.item:
+        return False
+    if record.status == "open":
+        return refusal_studio_item(record) is None
+    if record.item.get("closed_by") not in (PAGE_SOURCE, list_exchange.Nate.USER):
+        return False
+    linked = refusal_studio_item(record, require_receipt=False)
+    if linked is None:
+        return False
+    destination, item = linked
+    key = update_registration.staff_question_source_key(record)
+    episode = update_registration.staff_question_exchange_id(record.item)
+    prompt = next((exchange for exchange in item.filed_exchanges
+                   if exchange.source_key == key and exchange.exchange_id == episode
+                   and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
+    return prompt is not None and (prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                                   or not confirmed_exchanges(key, destination, (prompt,)))
+
+
+def refusal_still_open_in_studio(record: update_registration.QuestionRecord) -> bool:
+    """Find a resumed refusal that still has an open Studio prompt."""
+    saved = refusal_studio_item(record, require_receipt=False)
+    return saved is not None and has_open_question_to_nate(saved[1])
+
+
+def _read_list_question_source(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+                               ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+    try:
+        return update_registration.read_filed_staff_question(owner, filename, members)
+    except FileNotFoundError:
+        return update_registration.MissingStaffQuestion.ABSENT
+    except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+        raise ListError(f"Cannot read the source question. {error}") from error
+
+
+@contextmanager
+def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
+                    close_moved: bool = False, allow_unreadable: bool = False
+                    ) -> Generator[update_registration.QuestionRecord | None]:
+    prompt = _refusal_prompt(load(keeper, identity)) if enabled else None
+    if prompt is None:
+        yield None
+        return
+    key, episode = prompt
+    _, owner_text, filename = key.split("/", 2)
+    owner = staff_id(owner_text, "question owner")
+    with update_registration.wrap_question_locks(owner):
+        members = staff.snapshot()
+        try:
+            record = _read_list_question_source(owner, filename, members)
+        except ListError as error:
+            if not allow_unreadable:
+                raise
+            print(f"Studio close {identity}: {error}", file=sys.stderr)
+            yield None
+            return
+        if (not isinstance(record, update_registration.QuestionRecord)
+                or "permission_refusals" not in record.item or record.status != "open"
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            yield None
+            return
+        linked = refusal_studio_item(record, require_receipt=False)
+        at_item = (linked is not None and same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
+                   and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
+        if not at_item and not close_moved:
+            yield None
+            return
+        yield record
+        if at_item:
+            update_registration.file_studio_refusal_end(record, members)
+
+
+def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
+    """Close the refusal shown on the card and its Studio item if it has one."""
+    with update_registration.wrap_question_locks(owner):
+        record = _read_list_question_source(owner, filename, staff.snapshot())
+        if (not isinstance(record, update_registration.QuestionRecord) or "permission_refusals" not in record.item
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            raise ListError("The refusal question changed. Refresh For you.")
+        if record.status == "closed":
+            return
+        saved = refusal_studio_item(record, require_receipt=False)
+        prompt = (update_registration.staff_question_source_key(record), episode)
+        if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
+            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE)
+            return
+        try:
+            with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
+                pass
+        except update_registration.RegistrationFailure as error:
+            raise ListError(str(error)) from error
 
 
 _NO_ACKNOWLEDGED_EXCHANGES: frozenset[ReturnedAnswerId] = frozenset()
@@ -4154,12 +5323,18 @@ def _acknowledged_replies(item: ListItem) -> frozenset[UnreadAnswerId]:
     return frozenset(replies - unread_answer_ids(item))
 
 
+def _bind_question_origin(item: ListItem, origin: NativeQuestionItem,
+                          acknowledged: frozenset[UnreadAnswerId]) -> ListItem:
+    return replace(item, native_question=origin, legacy_read_replies=acknowledged,
+                   keyless_question_kind=NoQuestionItem.ORDINARY)
+
+
 def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling,
-                        origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
+                        origin: NativeQuestionItem | NoQuestionItem, *, closing_source: str = "the List") -> ListItem:
     if not isinstance(origin, NativeQuestionItem) or work_type(item):
         return item
     marks = _acknowledged_replies(before)
-    item = replace(item, native_question=origin, legacy_read_replies=marks, keyless_question_kind=NoQuestionItem.ORDINARY)
+    item = _bind_question_origin(item, origin, marks)
     exchanges = question_item_exchanges(item)
     before_exchanges = question_item_exchanges(replace(before, native_question=origin))
     historical = filing is QuestionFiling.HISTORY or bool(
@@ -4174,7 +5349,8 @@ def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling
     moment = now()
     waiting = origin.kind is QuestionItemKind.TO_NATE and state is ItemState.NEW
     target = item.state if waiting and item.state in MARKABLE_STATES else state
-    item = _move_question(item, QuestionMove.FILE, target, moment, closing_words=words)
+    source = closing_source if target is ItemState.CLOSED else PAGE_SOURCE
+    item = _move_question(item, QuestionMove.FILE, target, moment, source, closing_words=words)
     if waiting:
         return _record_marks(item, item.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
     return item
@@ -4197,16 +5373,18 @@ def project_question_migration(item: ListItem, exchanges: tuple[list_exchange.Fi
         return item
     if (origin.kind is QuestionItemKind.FROM_NATE and item.state is ItemState.CLOSED
             and any(isinstance(answer, str) or answer.source_key == origin.source_key for answer in unread_answer_ids(item))):
-        return _move_question(item, QuestionMove.FILE, ItemState.ANSWERED, now())
+        return _move_question(item, QuestionMove.FILE, ItemState.ANSWERED, now(), PAGE_SOURCE)
     return item
 
 
 def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledExchange, ...],
                           filing: QuestionFiling,
-                          submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY) -> ListItem:
+                          submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY, *,
+                          closing_source: str = "the List") -> ListItem:
     saved = {(exchange.source_key, exchange.exchange_id): exchange for exchange in item.filed_exchanges}
     returns: list[ItemChange] = []
     ends_wait = False
+    received_native_reply = False
     for exchange in exchanges:
         key = (exchange.source_key, exchange.exchange_id)
         previous = saved.get(key)
@@ -4219,25 +5397,36 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
             ends_wait = True
         if (current.source in (list_exchange.Source.SCOPED_REPLY, list_exchange.Source.STAFF_QUESTION)
                 and current.direction is list_exchange.Direction.ANSWER_TO_NATE
-                and isinstance(answer, list_exchange.ExchangeAnswer) and answer.read is list_exchange.AnswerRead.UNREAD
-                and isinstance(answer.time, datetime)
+                and isinstance(answer, list_exchange.ExchangeAnswer)
                 and (previous is None or isinstance(previous.answer, list_exchange.QuestionWithoutAnswer))):
-            author = current.answerer
-            source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
-            returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
+            if (current.source is list_exchange.Source.STAFF_QUESTION
+                    and isinstance(origin := item.native_question, NativeQuestionItem)
+                    and origin.source_key == current.source_key
+                    and (previous is not None and previous.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                         or filing is QuestionFiling.LIVE and answer.read in (
+                             list_exchange.AnswerRead.UNREAD, list_exchange.AnswerRead.UNKNOWN))):
+                received_native_reply = True
+            if answer.read is list_exchange.AnswerRead.UNREAD and isinstance(answer.time, datetime):
+                author = current.answerer
+                source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
+                returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
     changed = replace(item, filed_exchanges=tuple(saved.values()))
     if returns:
         returns.sort(key=lambda entry: entry.time)
         latest = returns[-1].time
         unread_since = max(item.unread_since, latest) if isinstance(item.unread_since, datetime) else latest
         changed = replace(changed, log=(*item.log, *returns), updated=max(item.updated, latest), unread_since=unread_since)
+    studio_refusal_close = closing_source == PAGE_SOURCE and any(
+            _is_closed_staff_prompt(exchange)
+            and update_registration.is_refusal_question_file(exchange.source_key.rsplit("/", 1)[-1])
+            for exchange in exchanges) and not has_open_question_to_nate(changed)
+    if studio_refusal_close and ends_wait:
+        changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, now(), PAGE_SOURCE)
     origin = item.native_question
     if not _is_question_type(item) and (work_type(item) or not isinstance(submission_question, NativeQuestionItem)):
         marks = changed.marks
         if changed.state in MARKABLE_STATES:
-            waits = any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
-                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in saved.values())
-            if waits:
+            if has_open_question_to_nate(changed):
                 marks |= {ItemMark.NEEDS_ME}
             elif ends_wait:
                 marks -= {ItemMark.NEEDS_ME}
@@ -4245,35 +5434,65 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
                 marks |= {ItemMark.NEW_ANSWER}
         return _record_marks(changed, marks, now(), PAGE_SOURCE) if marks != changed.marks else changed
     if origin is NoQuestionItem.ORDINARY:
-        return _file_question_kind(changed, item, filing, submission_question)
+        return _file_question_kind(changed, item, filing, submission_question, closing_source=closing_source)
     if work_type(item):
         return changed
     native = question_item_exchanges(changed)
     if not any(exchange.source_key == origin.source_key for exchange in exchanges):
         return changed
-    if ItemMark.NEEDS_ME in item.marks:
+    if origin.kind is QuestionItemKind.TO_NATE:
+        prompt = _native_prompt(native)
+        if (is_refusal_reopening(prompt) and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                and not any(previous.exchange_id == prompt.exchange_id for previous in question_item_exchanges(item))):
+            moment = now()
+            move = QuestionMove.REOPEN if changed.state is ItemState.CLOSED else QuestionMove.FILE
+            changed = _move_question(changed, move, ItemState.NEW, moment, PAGE_SOURCE)
+            return _record_marks(changed, changed.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+        if _waits_for_question_followup(changed):
+            if (changed.state is ItemState.ANSWERED
+                    or changed.state is ItemState.NEW and is_refusal_reopening(prompt)):
+                return _move_question(changed, QuestionMove.FOLLOW_UP, ItemState.WORKING, now(), PAGE_SOURCE)
+            return changed
+        if (received_native_reply or returns) and item.state is ItemState.WORKING:
+            moment = now()
+            changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
+            return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, PAGE_SOURCE)
+    if ItemMark.NEEDS_ME in changed.marks:
         answer = _native_prompt(native).answer
         if isinstance(answer, list_exchange.ExchangeAnswer):
             moment = now()
             changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
-            moved = _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, moment)
-            return _clear_unread(moved) if not unread_answer_ids(moved) else moved
-        if answer is list_exchange.QuestionWithoutAnswer.CLOSED:
-            return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now())
-    if closed_question_left_working(changed):
-        # A closed prompt with nothing open closes the item, the same as a new filing.
-        return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now())
+            moved = _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, moment, PAGE_SOURCE)
+            if unread_answer_ids(moved):
+                return moved
+            return _record_cleared_question_updates(item, _clear_unread(moved), moment)
+        if (answer is list_exchange.QuestionWithoutAnswer.CLOSED and not studio_refusal_close
+                and not _reopened_closed_question(item)):
+            return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now(), closing_source)
     if returns and (item.state is ItemState.WORKING or
                     item.state is ItemState.CLOSED and origin.kind is QuestionItemKind.FROM_NATE):
-        return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now())
+        return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
+    if not studio_refusal_close and closed_question_left_working(changed):
+        return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now(), closing_source)
     return changed
 
 
+def _reopened_closed_question(item: ListItem) -> bool:
+    if item.question_kind is not QuestionItemKind.TO_NATE or item.state is ItemState.CLOSED:
+        return False
+    native = question_item_exchanges(item)
+    return bool(native) and _native_prompt(native).answer is list_exchange.QuestionWithoutAnswer.CLOSED and any(
+        isinstance(change.what, Reopened) for change in item.log)
+
+
 def closed_question_left_working(item: ListItem) -> bool:
-    """Check if a Working question to nate has a closed prompt and no open exchange."""
-    origin = item.native_question
-    if (item.state is not ItemState.WORKING or not isinstance(origin, NativeQuestionItem)
-            or origin.kind is not QuestionItemKind.TO_NATE):
+    """Find a Working question that still needs its source close applied.
+
+    Preserve a reopen, a pending ask, and a recorded reply on the List.
+    """
+    if (item.state is not ItemState.WORKING or item.question_kind is not QuestionItemKind.TO_NATE
+            or _reopened_closed_question(item) or item.questions
+            or any(isinstance(change.what, ReturnedAnswer) for change in item.log)):
         return False
     native = question_item_exchanges(item)
     return (bool(native) and _native_prompt(native).answer is list_exchange.QuestionWithoutAnswer.CLOSED
@@ -4386,7 +5605,11 @@ def _exchange_receipt_line(destination: investigation.ListDestination, exchange:
 
 
 def _exchange_receipts(key: str, sources: list[Path] | None = None) -> tuple[tuple[investigation.ListDestination, str], ...]:
-    path = _exchange_path(key).with_suffix(".saved")
+    return _read_exchange_receipts(_exchange_path(key).with_suffix(".saved"), sources)
+
+
+def _read_exchange_receipts(path: Path, sources: list[Path] | None = None
+                            ) -> tuple[tuple[investigation.ListDestination, str], ...]:
     if sources is not None:
         sources.append(path)
     try:
@@ -4507,6 +5730,78 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
     ))
 
 
+def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
+    def read(first_or_second: str) -> ItemChange:
+        change = _read_log_line(first_or_second.removesuffix("\r"), number,
+                                lambda value: _read_schedule(value, series_run_limit))
+        _validate_log_source(change.source)
+        _validate_time(change.time)
+        return change
+
+    first, _, rest = log.partition("\n")
+    if first.startswith("- {"):
+        entry = _json_fields(cast(object, json.loads(first[2:])))
+        if entry.get("action") == "Added":
+            # The source and evidence determine the route for an Added entry.
+            source = _field_text(entry["source"], "log source")
+            _validate_log_source(source)
+            time = _required_time(_field_text(entry["time"], "log time"))
+            _validate_time(time)
+            fields = _json_fields(entry["fields"])
+            evidence = _field_text(fields.get("evidence", ""), "evidence")
+            yield ItemChange(time, FieldChange("Added", {"evidence": evidence}), source)
+        else:
+            yield read(first)
+    else:
+        yield read(first)
+    if rest:
+        yield read(rest.partition("\n")[0])
+
+
+def scan_exchange_destinations(key: str, *, linked: investigation.ListDestination | NextNumber = NextNumber.AVAILABLE
+                               ) -> tuple[ScannedListRow, ...]:
+    """Read the List. Skip a damaged row only if its saved routes exclude this source."""
+    def unrelated(keeper: staff.StaffId, identity: str) -> bool:
+        try:
+            destination = investigation.ListDestination(keeper, int(identity[1:]))
+            reserved = exchange_reservation(key)
+            if (isinstance(linked, investigation.ListDestination) and same_destination(linked, destination)
+                    or isinstance(reserved, ExchangeDestination) and same_destination(reserved.destination, destination)):
+                return False
+            fields, body = _store(keeper).read(identity)
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if "question_kind" in fields and "question_source_key" not in fields:
+                _ = QuestionItemKind(fields["question_kind"])
+            else:
+                _ = _read_native_question(fields, exchanges)
+            if (int(fields["number"]) != destination.number or key in reviews
+                    or any(exchange.source_key == key for exchange in exchanges)
+                    or fields.get("question_source_key") == key):
+                return False
+            if isinstance(report, ListReport):
+                return key not in (report.evidence_key, report.original_evidence_key)
+            _, log = _item_sections(fields, body)
+            original = _original_question_link(_read_question_route_log(log, destination.number))
+            origin = question_origin_from_link(original)
+            return original != key and (not isinstance(origin, NativeQuestionItem) or origin.source_key != key)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
+
+    return scan_list_records(skip_unreadable=unrelated)
+
+
+class ReservedNewExchangeRow(Enum):
+    CREATE = "create a List row at the reserved number"
+
+
+@dataclass(frozen=True)
+class ExistingExchangeRow:
+    item: ListItem
+
+
 def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.Exchange, ...], title: str, *,
                    linked: investigation.ListDestination | NextNumber,
                    owner: staff.StaffId, members: staff.StaffSnapshot,
@@ -4518,7 +5813,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     if not exchanges or any(exchange.source_key != key for exchange in exchanges):
         raise ListError("File one exchange source at a time.")
     filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in exchanges)
-    rows = scan_list_records()
+    rows = scan_exchange_destinations(key, linked=linked)
     journal = reservation.parent.parent / ".list-exchange-allocation"
     allocation = _read_exchange_allocation(journal)
     if isinstance(allocation, ExchangeAllocation) and allocation.digest == reservation.name:
@@ -4576,55 +5871,129 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     with store.locked():
         identity = f"L{destination.number}"
         new_row = reserved.reserved_new_item and not record_store.saved_path_exists(store.path(identity))
-        item = None if new_row else load(destination.keeper, identity)
-        if item is None:
-            history: tuple[list_exchange.FiledExchange, ...] = ()
-        else:
-            history = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-            if reserved.reserved_new_item and not history:
-                raise ListError(f"{identity} holds a different source.")
-        pending_path = reservation.with_suffix(".pending")
-        pending = _read_pending_exchanges(reservation)
-        candidate = combine_exchange_history(combine_exchange_history(history, pending), filed)
-        conflicts = list_exchange.conflicting_reply_ids(candidate, members) | unresolved_reply_ids
-        candidate = tuple(exchange for exchange in candidate if exchange.exchange_id not in conflicts)
-        if not candidate:
-            raise ConflictingExchangeReplies("The exchanges claim the same reply.")
-        if isinstance(submission_question, NativeQuestionItem):
-            if ((item is not None and item.native_question not in (NoQuestionItem.ORDINARY, submission_question))
-                    or submission_question not in native_question_origins(candidate)):
-                raise ListError(f"{identity}: the filed question does not match the submission source.")
-        disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
-        staged = (*candidate, *disputed_pending)
-        safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
-        if candidate != safe_history and staged != pending:
-            write_text_atomic(pending_path, list_exchange.encode(staged), new_file_mode=0o600)
-            pending = staged
-        if item is None:
-            item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
-                                       candidate, question_filing)
-        else:
-            item = _save_linked_exchanges(store, item, candidate, question_filing, submission_question)
-        saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-        confirmed = confirmed_exchanges(key, destination, saved)
-        receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
-        if frozenset(receipted) != confirmed:
-            receipt = "".join(_exchange_receipt_line(destination, exchange) + "\n" for exchange in receipted)
-            write_text_atomic(reservation.with_suffix(".saved"), receipt, new_file_mode=0o600)
-        if disputed_pending:
-            if disputed_pending != pending:
-                write_text_atomic(pending_path, list_exchange.encode(disputed_pending), new_file_mode=0o600)
-        else:
-            pending_path.unlink(missing_ok=True)
+        filing_row = ReservedNewExchangeRow.CREATE if new_row else ExistingExchangeRow(load(destination.keeper, identity))
+        if (isinstance(filing_row, ExistingExchangeRow) and reserved.reserved_new_item
+                and not any(exchange.source_key == key for exchange in filing_row.item.filed_exchanges)):
+            raise ListError(f"{identity} holds a different source.")
+        record = _closing_staff_question(key, filed, members)
+        withdrawal = (update_registration.list_question_withdrawal(record) if isinstance(
+            record, update_registration.QuestionRecord) else update_registration.NoListQuestionWithdrawal.ABSENT)
+        closing_source = record.item.get("closed_by", "the List") if isinstance(
+            record, update_registration.QuestionRecord) else "the List"
+        item = _file_locked_exchange_row(source, store, destination, filing_row, filed, title, owner, members,
+                                         question_filing=question_filing, unresolved_reply_ids=unresolved_reply_ids,
+                                         submission_question=submission_question, withdrawal=withdrawal,
+                                         closing_source=closing_source)
+    if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        _start_followers(destination.keeper, item)
+        initial = _closed_staff_prompt(item)
+        if initial and confirmed_exchanges(key, destination, initial):
+            _notify_question_asker(item, reservation, withdrawal, initial[0].asker, members)
     return destination
 
 
-def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem,
-                          exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
-                          submission_question: NativeQuestionItem | NoQuestionItem) -> ListItem:
-    changed = _with_filed_exchanges(item, exchanges, filing, submission_question)
+def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.NumberedRecords,
+                              destination: investigation.ListDestination, row: ReservedNewExchangeRow | ExistingExchangeRow,
+                              filed: tuple[list_exchange.FiledExchange, ...], title: str, owner: staff.StaffId,
+                              members: staff.StaffSnapshot, *, question_filing: QuestionFiling,
+                              unresolved_reply_ids: frozenset[str],
+                              submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY,
+                              withdrawal: QuestionCloseOnFiling, closing_source: str = "the List"
+                              ) -> ListItem:
+    """Save the exchange and close under the already held keeper lock."""
+    key, reservation = source.key, source.reservation
+    history = (tuple(exchange for exchange in row.item.filed_exchanges if exchange.source_key == key)
+               if isinstance(row, ExistingExchangeRow) else ())
+    pending_path = reservation.with_suffix(".pending")
+    pending = _read_pending_exchanges(reservation)
+    candidate = combine_exchange_history(combine_exchange_history(history, pending), filed)
+    conflicts = list_exchange.conflicting_reply_ids(candidate, members) | unresolved_reply_ids
+    candidate = tuple(exchange for exchange in candidate if exchange.exchange_id not in conflicts)
+    if not candidate:
+        raise ConflictingExchangeReplies("The exchanges claim the same reply.")
+    if isinstance(submission_question, NativeQuestionItem):
+        if ((isinstance(row, ExistingExchangeRow) and row.item.native_question not in (NoQuestionItem.ORDINARY, submission_question))
+                or submission_question not in native_question_origins(candidate)):
+            raise ListError(f"L{destination.number}: the filed question does not match the submission source.")
+    disputed_pending = tuple(exchange for exchange in pending if exchange.exchange_id in conflicts)
+    staged = (*candidate, *disputed_pending)
+    safe_history = tuple(exchange for exchange in history if exchange.exchange_id not in conflicts)
+    changed = row
+    if isinstance(row, ExistingExchangeRow):
+        before_filing = row.item
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal) and not work_type(before_filing):
+            if before_filing.native_question is NoQuestionItem.ORDINARY:
+                origin = NativeQuestionItem(QuestionItemKind.TO_NATE, key)
+                if (submission_question != origin
+                        or before_filing.keyless_question_kind not in (NoQuestionItem.ORDINARY, origin.kind)):
+                    raise ListError("The List withdrawal does not match the filed question.")
+                before_filing = _bind_question_origin(before_filing, origin, _acknowledged_replies(before_filing))
+            before_filing = _apply_withdrawn_question_close(store.owner, before_filing, candidate, withdrawal, members)
+        changed = ExistingExchangeRow(_with_filed_exchanges(
+            before_filing, candidate, question_filing, submission_question, closing_source=closing_source))
+    elif isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+        raise ListError("The List withdrawal has no matching row.")
+    if staged != pending:
+        closing = (isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow)
+                   and row.item.state is not ItemState.CLOSED and changed.item.state is ItemState.CLOSED)
+        prompt = _native_prompt(candidate)
+        closed_prompts = (prompt,) if _is_closed_staff_prompt(prompt) else ()
+        if (candidate != safe_history or closing
+                or (closed_prompts and not confirmed_exchanges(key, destination, closed_prompts))):
+            write_bytes_atomic(pending_path, list_exchange.encode(staged).encode(), mode=0o600)
+            pending = staged
+    if isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow):
+        item = _save_linked_exchanges(store, row.item, changed.item)
+    else:
+        item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
+                                   candidate, question_filing, members, closing_source=closing_source)
+    saved = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+    confirmed = confirmed_exchanges(key, destination, saved)
+    receipted = tuple(exchange for exchange in saved if exchange.exchange_id not in conflicts or exchange in confirmed)
+    if frozenset(receipted) != confirmed:
+        receipt = "".join(_exchange_receipt_line(destination, exchange) + "\n" for exchange in receipted)
+        write_text_atomic(reservation.with_suffix(".saved"), receipt, new_file_mode=0o600)
+    else:
+        sync_folder(reservation.parent)
+    if disputed_pending:
+        if disputed_pending != pending:
+            write_bytes_atomic(pending_path, list_exchange.encode(disputed_pending).encode(), mode=0o600)
+    else:
+        _clear_exchange_journal(pending_path)
+    return item
+
+
+def _clear_exchange_journal(path: Path) -> None:
+    try:
+        journal = path.read_bytes()
+        path.unlink()
+    except FileNotFoundError:
+        return
+    try:
+        sync_folder(path.parent)
+    except OSError:
+        write_bytes_atomic(path, journal, mode=0o600)
+        raise
+
+
+def _closing_staff_question(key: str, exchanges: tuple[list_exchange.FiledExchange, ...],
+                            members: staff.StaffSnapshot
+                            ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+    parts = key.split("/", 2)
+    if (len(parts) == 3 and parts[0] == "question"
+            and any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                    and native_question_kind(exchange) is QuestionItemKind.TO_NATE
+                    and exchange.answer is not list_exchange.QuestionWithoutAnswer.OPEN for exchange in exchanges)):
+        _, owner, filename = parts
+        record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+        if isinstance(record, update_registration.QuestionRecord) and record.status == "closed":
+            return record
+    return update_registration.MissingStaffQuestion.ABSENT
+
+
+def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, changed: ListItem) -> ListItem:
     if changed != item:
-        with record_store.keep_file_on_error(store.path(item.id)):
+        with _keep_list_projection_on_error(store, store.path(item.id)):
             _save(store, changed)
     else:
         sync_folder(store.folder())
@@ -4632,14 +6001,21 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem,
 
 
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
-                        route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling) -> ListItem:
-    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE, {"producer": route.producer, "unit": route.unit})
-    _require_active_producers((item.producer,), staff.authority_snapshot())
+                        route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
+                        members: staff.StaffSnapshot, *,
+                        closing_source: str) -> ListItem:
     first = exchanges[0]
     kind = native_question_kind(first)
+    requested_by: ListRequester = RequestedBy.NATE
+    if kind is QuestionItemKind.TO_NATE and (asker := _native_prompt(exchanges).asker) is not list_exchange.Nate.USER:
+        requested_by = filing_requester(asker, members)
+    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE,
+                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by)
+    _require_active_producers((item.producer,), staff.authority_snapshot())
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
-    item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin)
-    with record_store.keep_file_on_error(store.path(item.id)):
+    item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,
+                                 closing_source=closing_source)
+    with _keep_list_projection_on_error(store, store.path(item.id)):
         _save(store, item)
     return item
 
@@ -4679,8 +6055,8 @@ def convert_legacy_question_source(keeper: staff.StaffId, identity: str,
         if marks := _acknowledged_replies(row.item):
             fields["legacy_read_replies"] = _write_legacy_reply_marks(marks)
         _ = _read_item(store, identity, fields, body)
-        with record_store.keep_file_on_error(store.path(identity)):
-            store.write(identity, fields, body)
+        with _keep_list_projection_on_error(store, store.path(identity)):
+            _write_projected_list_item(store, identity, fields, body)
         return True
 
 
@@ -4690,7 +6066,7 @@ def migrate_question_item(keeper: staff.StaffId, identity: str, origin: NativeQu
         item = load(keeper, identity)
         changed = project_question_migration(item, submission_question=origin)
         if changed != item:
-            with record_store.keep_file_on_error(store.path(identity)):
+            with _keep_list_projection_on_error(store, store.path(identity)):
                 _save(store, changed)
 
 
@@ -4718,24 +6094,26 @@ def file_investigation_report(
     route: review_submissions.ListFilingRoute | review_submissions.NoListFiling,
     reservation: Path | NextNumber, source: str,
 ) -> investigation.ListDestination:
-    from scripts.review_links import review_items
-
     if isinstance(route, dict):
         keeper, owner, producer, unit = route['keeper'], route['owner'], route['producer'], route['unit']
         source = route['source']
+        requested_by = filing_requester(route["author"], members) if "author" in route else RequestedBy.NATE
     else:
+        requested_by = (filing_requester(record.owner, members)
+                        if record.purpose is investigation.InvestigationPurpose.LIST_INVESTIGATION
+                        and isinstance(record.submission, new_item_dialog.NoReviewSubmission) else RequestedBy.NATE)
         owner = record.owner
         pending = record.list_move
         previous = pending.destination if isinstance(pending, investigation.PendingListMove) else investigation.NoListDestination.ABSENT
         report_recipients = report_route(owner, members, destination=previous)
         keeper, producer, unit = report_recipients.keeper, report_recipients.producer, report_recipients.unit
-    report = report_from_investigation(record, report_kind, review_items.investigation_record_key(record))
+    report = report_from_investigation(record, report_kind, investigation.investigation_record_key(record))
     if isinstance(record.list_move, investigation.PendingListMove):
         return file_report(keeper, report, record.title, owner=owner, producer=producer, unit=unit,
-                           source=source, reservation=record.list_move,
+                           source=source, reservation=record.list_move, requested_by=requested_by,
                            before_write=partial(investigation.reserve_move_destination, record))
     return file_report(keeper, report, record.title, owner=owner, producer=producer,
-                       unit=unit, source=source, reservation=reservation)
+                       unit=unit, source=source, reservation=reservation, requested_by=requested_by)
 
 
 def verify_investigation_move(record: investigation.Investigation, destination: investigation.ListDestination) -> None:
@@ -4765,7 +6143,7 @@ def report_route(owner: staff.StaffId, members: staff.StaffSnapshot, *,
     else:
         raise ListError("The List has no active producer.")
     member = members.by_id(owner)
-    unit = member.name if member is not None and member.kind == "unit" else ""
+    unit = member.name if member is not None and base_kind(member.kind) == "unit" else ""
     mapped = producer_map.producer_for(owner, members)
     producer = mapped.producer.id if isinstance(mapped, producer_map.MappedProducer) else keeper_id
     return ReportRoute(keeper_id, producer, unit)
@@ -4776,7 +6154,7 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 
@@ -4784,9 +6162,12 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
 def finish_cli_investigation(path: Path, members: staff.StaffSnapshot) -> None:
     from scripts.review_links import review_submissions
 
+    owner = investigation.review_owner(path)
+    member = members.by_id(owner)
+    name = member.name if member is not None else owner
     _ = investigation.file_on_list(path, lambda current: file_investigation_report(
         current, ReportKind.INVESTIGATION, members, route=review_submissions.NoListFiling(),
-        reservation=NextNumber.AVAILABLE, source="nate via investigation file"))
+        reservation=NextNumber.AVAILABLE, source=f"{name} via investigation file"))
 
 
 def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDestination]:
@@ -4797,10 +6178,11 @@ def move_review_bugs(members: staff.StaffSnapshot) -> list[investigation.ListDes
     owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
     for owner in sorted(owners):
         for path in investigation.review_record_paths(owner, strict=True):
-            fields = frozenset(('kind', 'state', 'list_destination', 'purpose', 'list_move'))
+            fields = frozenset(('kind', 'state', 'list_destination', 'purpose', 'list_move', 'review_presence'))
             header = record_store.read_header(path, keys=fields, strict=True)
             pending = header.get('list_move')
-            if header.get('kind') != [investigation.InvestigationKind.BUG]:
+            if (header.get('kind') != [investigation.InvestigationKind.BUG]
+                    or header.get('review_presence') == [investigation.InvestigationReviewPresence.REMOVED]):
                 continue
             if pending:
                 if pending != [investigation.ListFilingMode.MOVE_BUG.value]:
@@ -4874,7 +6256,7 @@ def has_legacy_bug_report(evidence_key: str, scope: str) -> bool:
     """Check whether the List write of a legacy Bug move already succeeded."""
     return any(isinstance(report := entry.item.report, ListReport) and report.kind is ReportKind.BUG
                and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)
-               for entry in display_list_records(include_closed=True))
+               for entry in scan_list_records())
 
 
 def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investigation.ListDestination:
@@ -4892,7 +6274,7 @@ def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investig
 def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
     previous = next((saved for entry in reversed(item.log) if isinstance(saved := entry.what, ChangeVerdict)
                      and saved.evidence_key == key), None)
-    if previous is not None and previous.words == words:
+    if previous is not None and picture_links.same_words(previous.words, words):
         return item
     moment = now()
     return replace(item, log=(*item.log, ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE)),
@@ -4945,7 +6327,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
     receipt = PageRequest('change-verdict:' + attempt, ReportVerdict.NOT_FIXED, '')
     with store.locked():
         item = load(keeper, identity)
-        if _previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
+        if previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
             sync_folder(store.folder())
             return
         _open(item)
@@ -4963,13 +6345,14 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
 
 
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
-                producer: staff.StaffId, unit: str, source: str,
+                producer: staff.StaffId, unit: str | ReviewListUnit, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
                              investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
                 before_write: Callable[[investigation.ListDestination], None] | None = None,
-                requires_closed_link: bool = False) -> investigation.ListDestination:
+                requires_closed_link: bool = False,
+                requested_by: ListRequester = RequestedBy.NATE) -> investigation.ListDestination:
     """File a report without moving an existing review link."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
@@ -5033,7 +6416,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             item = previous
             if (not report_elsewhere and retry is ReportRetry.UPDATE and saved.kind is report.kind
                     and saved.evidence_key == report.evidence_key):
-                updated_report = replace(saved, words=report.words, validation_log=report.validation_log)
+                words = saved.words if picture_links.same_words(saved.words, report.words) else report.words
+                updated_report = replace(saved, words=words, validation_log=report.validation_log)
                 if updated_report != saved:
                     item = replace(item, report=updated_report, updated=now())
         elif (previous is not None and isinstance(saved, NoListReport) and not report_elsewhere
@@ -5046,6 +6430,9 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 changes['owner'] = owner
             if previous.state not in (ItemState.NEW, ItemState.QUEUED, ItemState.WORKING, ItemState.CLOSED):
                 changes['state'] = ItemState.WORKING
+                eta = working_eta(previous.eta)
+                if eta != previous.eta:
+                    changes['eta'] = eta
             item = replace(previous, report=report, reviews=reviews, **changes)
             if changes:
                 moment = now()
@@ -5059,10 +6446,14 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
             linked = any(report.evidence_key in row.item.reviews for row in rows)
             reviews = () if linked or report.evidence_key.startswith('investigation/') else (report.evidence_key,)
-            item = replace(_new_item(chosen, title, owner, keeper, source,
-                                     {"producer": producer, "unit": unit, "state": state}, reviews=reviews),
-                           report=report)
-            _require_active_producers((item.producer,), staff.authority_snapshot())
+            members = staff.authority_snapshot()
+            unit_name = _review_unit_name(unit, members) if isinstance(unit, ReviewListUnit) else unit
+            new_fields: ItemChanges = {"producer": producer, "unit": unit_name, "state": state}
+            if state is ItemState.WORKING:
+                new_fields["eta"] = EtaStatus.NO_ETA_YET
+            item = replace(_new_item(chosen, title, owner, keeper, source, new_fields,
+                                     reviews=reviews, requested_by=requested_by), report=report)
+            _require_active_producers((item.producer,), members)
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
         if verdict is not None:
@@ -5084,40 +6475,78 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
             unread: bool | Callable[[ListItem], bool] = True,
             page_action: PageItemNotice | PageRequest | NoPageRequest = NoPageRequest.ABSENT,
-            assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
+            assigned_to: staff.StaffId | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED,
             question_move: QuestionMove = QuestionMove.OTHER,
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
-            review_keys: tuple[str, ...] = ()) -> ListEdit:
+            review_keys: tuple[str, ...] = (),
+            reply_cutoff: Callable[[], Timestamp] | None = None,
+            read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
+            refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys)
+                            follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
+                            read_recipient=read_recipient, refusal=refusal)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
+
+
+class _LockedListStore:
+    """Give access to the store only while its write lock is held."""
+
+    _store: record_store.NumberedRecords | None = None
+
+    def __new__(cls) -> _LockedListStore:
+        raise TypeError("Acquire the List write lock to make a locked store.")
+
+    @staticmethod
+    @contextmanager
+    def hold(keeper: staff.StaffId) -> Generator[_LockedListStore]:
+        store = _store(keeper)
+        with store.locked():
+            locked = object.__new__(_LockedListStore)
+            locked._store = store
+            try:
+                yield locked
+            finally:
+                locked._store = None
+
+    def records(self) -> record_store.NumberedRecords:
+        if self._store is None:
+            raise RuntimeError("The List write lock is not held.")
+        return self._store
 
 
 def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, datetime], ListItem],
                    what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
                    unread: bool | Callable[[ListItem], bool],
                    page_action: PageItemNotice | PageRequest | NoPageRequest,
-                   assigned_to: staff.StaffId | AllItems,
+                   assigned_to: staff.StaffId | AllItems | ListOwnerUpdateCaller,
                    question_move: QuestionMove,
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
-                   review_keys: tuple[str, ...]) -> ListEdit:
-    store = _store(keeper)
+                   review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None = None,
+                   locked_store: _LockedListStore | None = None,
+                   read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
+                   refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
+    store = _store(keeper) if locked_store is None else locked_store.records()
+    if store.owner != keeper:
+        raise RuntimeError("The List write lock is for another keeper.")
     _ = store.path(identity)
-    with store.locked():
+    with (store.locked() if locked_store is None else nullcontext()):
         if assigned_to is AllItems.INCLUDED:
             item = load(keeper, identity)
         else:
             fields, body = store.read(identity)
-            if staff_id(fields.get("producer", keeper), "producer") != assigned_to:
+            if isinstance(assigned_to, ListOwnerUpdateCaller):
+                if fields.get("owner") != assigned_to.member.id:
+                    raise ListError(f"{identity} belongs to another owner. An owner can change only its own items.")
+            elif staff_id(fields.get("producer", keeper), "producer") != assigned_to:
                 raise ListError(f"{identity} is assigned to another producer. "
                                 + "A producer can change only its own items.")
             item = _read_item(store, identity, fields, body)
@@ -5127,26 +6556,32 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 raise ListError("an item notice needs words")
             request = PageRequest(page_action.request, page_action.action, page_action.words, page_action.form_words,
                                   page_action.parked_until)
-        if isinstance(request, PageRequest) and _previous_page_request(item, request) is not NoPageRequest.ABSENT:
+        if isinstance(request, PageRequest) and previous_page_request(item, request) is not NoPageRequest.ABSENT:
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
         _require_question_move(item, question_move, changed.state)
         if changed.state is not item.state:
-            changed = _settle_run_confirmations(changed, moment)
+            changed = _with_working_eta(_settle_run_confirmations(changed, moment))
         entries: list[ItemChange] = []
+        kept_unread_since: Timestamp = NoTimestamp.UNSET
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
         reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
-        if changed != item or schedule_changed or reads_question:
+        cutoff = reply_cutoff() if reply_cutoff is not None else NoTimestamp.UNSET
+        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime) or refusal is not None:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
             # A new type sorts the item and is no news for nate, as a tag is not.
             type_only = (changed.item_type != item.item_type and not schedule_changed and not reads_question
                          and replace(changed, item_type=item.item_type) == item)
             event = TagsChanged(changed.tags) if tags_only else what(changed) if callable(what) else what
+            if isinstance(event, MarkedReadKeepingUpdates):
+                kept_unread_since = item.log[event.first_unseen].time
             mark_fields = _mark_log_fields(item, changed)
             if isinstance(event, FieldChange) and (schedule_changed or mark_fields):
                 log_fields: LogFields = {**event.fields, **mark_fields}
+                if event.action == "Updated" and _left_paused(item, changed) and item.eta != changed.eta:
+                    log_fields["eta"] = changed.eta
                 if schedule_changed:
                     log_fields["schedule"] = changed.schedule
                     if event.action != "Closed" and item.state != changed.state:
@@ -5156,6 +6591,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 event = replace(event, fields=log_fields)
             elif mark_fields:
                 entries.append(ItemChange(moment, FieldChange("Updated", mark_fields), source))
+            # The log keeps the time of the read; a page read also keeps the last reply time it showed.
+            if isinstance(event, MarkedRead) and isinstance(cutoff, datetime) and cutoff != moment:
+                event = replace(event, through=cutoff)
             entries.append(ItemChange(moment, event, source))
             if tags_changed and not tags_only:
                 entries.append(ItemChange(moment, TagsChanged(changed.tags), source))
@@ -5166,7 +6604,14 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
                                  and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
-            unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
+            unpauses_in_studio = isinstance(request, PageRequest) and request.action == "unpause"
+            keep_link_unread = isinstance(event, ReviewLinksChanged) and (
+                item.state is ItemState.CLOSED or source == _PUBLICATION_ROLLBACK_SOURCE)
+            preserve_unread = (tags_only or type_only or unpauses_in_studio or keep_link_unread
+                               or (_is_question_type(changed) and _staff_field_update(event, source))
+                               or keep_reply_update and not stays_unread)
+            unread_since = (changed.unread_since if isinstance(cutoff, datetime)
+                            else item.unread_since if preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -5177,17 +6622,21 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         if isinstance(request, PageRequest):
             notice: PageFeedback | NoPageRequest = NoPageRequest.ABSENT
             if isinstance(page_action, PageItemNotice) and (
-                    entries or page_action.action == "park" and page_action.origin is PageNoticeOrigin.STUDIO):
+                    entries or page_action.action is ReportVerdict.NOT_FIXED
+                    or page_action.action == "park" and page_action.origin is PageNoticeOrigin.STUDIO):
                 notice = PageFeedback(page_action.request, page_action.words, action=page_action.action,
                                        form_words=request.form_words, parked_until=request.parked_until,
                                        recipient=page_action.recipient, origin=page_action.origin)
                 if page_action.action == ReportVerdict.NOT_FIXED:
-                    assert not isinstance(item.owner, UnassignedOwner)
-                    notice = replace(notice, recipient=item.producer, additional_recipient=item.owner)
+                    owner = item.owner
+                    additional = NoAdditionalRecipient.ABSENT if isinstance(owner, UnassignedOwner) else owner
+                    notice = replace(notice, recipient=item.producer, additional_recipient=additional)
             elif request.action == "read" and item.question_kind is not NoQuestionItem.ORDINARY:
-                if request.words and not isinstance(item.owner, UnassignedOwner):
+                if request.words:
+                    recipient = (ListQuestionRouting(staff.snapshot()).item_followup_receiver(keeper, item).identity
+                                 if read_recipient is ReadCurrentRecipient.CURRENT else read_recipient)
                     notice = PageFeedback(request.request, request.words, action="read", form_words=request.words,
-                                          recipient=item.owner,
+                                          recipient=recipient,
                                           origin=PageNoticeOrigin.STUDIO)
                     action_words = ""
                 else:
@@ -5206,20 +6655,43 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                      carries_action_words=True)
                     action_words = ""
                 entries.append(ItemChange(moment, notice, PAGE_SOURCE))
-            if action_words:
-                entries.append(ItemChange(moment, _producer_words(item, request.request, item.producer, action_words),
+            if action_words and not any(isinstance(entry.what, PageFeedback) and entry.what.carries_action_words
+                                        for entry in entries):
+                entries.append(ItemChange(moment, _action_words_feedback(item, request.request, item.producer, action_words),
                                           PAGE_SOURCE))
         with (_assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
             if not entries:
                 return UnchangedEdit(item)
-            changed = replace(changed, log=(*changed.log, *entries))
+            if isinstance(item.question_kind, QuestionItemKind):
+                new_log = tuple(entries)
+                ask_or_park = [index for index in range(len(new_log)) if _ask_or_park_change(new_log, index)]
+                if ask_or_park:
+                    seen_update = unread_update(item)
+                    for index in ask_or_park:
+                        entry = entries[index]
+                        entries[index] = QuestionAskOrParkChange(entry.time, entry.what, entry.source, seen_update)
+            changed = replace(changed, log=(*changed.log, *entries),
+                              unread_since=kept_unread_since if isinstance(kept_unread_since, datetime)
+                              else changed.unread_since)
+            changed = _record_cleared_question_updates(item, changed, moment)
             _validate(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())
-            if isinstance(request, PageRequest):
-                changed = _save_page_request(store, keeper, changed, request)
-            else:
-                _save_ask_changes(store, item, changed)
+            if refusal is not None and _refusal_prompt(item) != (
+                    update_registration.staff_question_source_key(refusal),
+                    update_registration.staff_question_exchange_id(refusal.item)):
+                raise ListError("The refusal question changed. Open the item again.")
+            try:
+                with (update_registration.save_studio_refusal_end(refusal, moment, source) if refusal is not None
+                      else nullcontext()):
+                    if isinstance(request, PageRequest):
+                        changed = _save_page_request(store, keeper, changed, request)
+                    else:
+                        _save_ask_changes(store, item, changed)
+            except update_registration.RegistrationFailure as error:
+                if refusal is None:
+                    raise
+                raise ListError(str(error)) from error
             saved = SavedEdit(item, changed)
     return saved
 
@@ -5248,37 +6720,52 @@ WORKS_CLOSING_WORDS = "Works"
 
 def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, words: str, *,
                  request: str, revision: RepairRevision | NoRepairRevision) -> ListItem:
-    """Save nate's verdict and the pending Not fixed message in one List write."""
+    """Save nate's verdict and any pending message in one List write."""
+    verdict_label = "Works" if verdict is ReportVerdict.WORKS else "Not fixed"
     if verdict is ReportVerdict.NOT_FIXED:
         words = words.strip(REPORT_WORD_WHITESPACE)
         if len(words) > 10000:
             raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
-    state = ItemState.CLOSED if verdict is ReportVerdict.WORKS else ItemState.WORKING
 
     def check(item: ListItem, moment: datetime) -> ListItem:
         if not isinstance(revision, RepairRevision) or revision != item.repair_revision:
             raise RepairCheckRefused(request, "The repair changed. Open the item and check it again.")
-        if verdict is ReportVerdict.NOT_FIXED and isinstance(item.owner, UnassignedOwner):
-            raise RepairCheckRefused(request, "Assign an owner before sending Not fixed.")
+        bug = item_type(item) is ItemType.BUG
+        if not bug and (words or verdict is ReportVerdict.NOT_FIXED) and isinstance(item.owner, UnassignedOwner):
+            raise RepairCheckRefused(request, f"Assign an owner before sending {verdict_label}.")
         if verdict is ReportVerdict.NOT_FIXED:
-            return replace(item, state=state, next_step="")
-        repaired = item.state_entered
-        facts = DeliveryFacts(item.next_step or item.title, "",
-                              f"nate pressed Works on {shown_time(moment, labeled=True)}")
-        live = repaired if isinstance(repaired, datetime) else moment
-        status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
-        return replace(item, state=state, closed=moment, closing_words=WORKS_CLOSING_WORDS, latest_status=status,
-                       next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET)
+            if item.state is not ItemState.DELIVERED:
+                return item
+            return replace(item, state=ItemState.WORKING, next_step="")
+        status = item.latest_status
+        if item.state is ItemState.DELIVERED:
+            repaired = item.state_entered
+            facts = DeliveryFacts(item.next_step or item.title, "",
+                                  f"nate pressed Works on {shown_time(moment, labeled=True)}")
+            live = repaired if isinstance(repaired, datetime) else moment
+            status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
+        schedule = NoSchedule.UNSET if bug else item.schedule
+        if bug:
+            item = _archive_unanswered_questions(item, moment, PAGE_SOURCE)
+        return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=WORKS_CLOSING_WORDS, closed_by=PAGE_SOURCE,
+                       latest_status=status, next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET, schedule=schedule)
 
     def event(item: ListItem) -> FieldChange:
         if verdict is ReportVerdict.NOT_FIXED:
-            return FieldChange("Updated", {"state": state, "next_step": ""})
+            return FieldChange("Updated", {"state": item.state, "next_step": item.next_step, "eta": item.eta})
         return FieldChange("Closed", {"closing_words": item.closing_words, "latest_status": item.latest_status,
                                       "next_step": item.next_step})
 
+    def works_words(before: ListItem, _: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        if verdict is ReportVerdict.NOT_FIXED or not words:
+            return ()
+        recipient = before.producer if isinstance(before.owner, UnassignedOwner) else before.owner
+        notice = _action_words_feedback(before, request, recipient, words, label="Works")
+        return (ItemChange(moment, notice, PAGE_SOURCE),)
+
     action = (PageItemNotice(request, words, ReportVerdict.NOT_FIXED, origin=PageNoticeOrigin.STUDIO)
-              if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, ""))
-    result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action)
+              if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, words))
+    result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action, follow=works_words)
     return result.item
 
 
@@ -5377,7 +6864,7 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
     store = _store(keeper)
     changed = unchanged = 0
     with store.locked():
-        for item in records(keeper, include_closed=True):
+        for item in read_records_for_write(keeper):
             evidence = _without_checkins_copy(item.evidence)
             cleaned = _without_row_copy(evidence, item.number)
             if cleaned == item.evidence:
@@ -5392,6 +6879,160 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
             _save(store, replace(item, evidence=cleaned, updated=moment, log=(*item.log, *entries)))
             changed += 1
     return changed, unchanged
+
+
+@dataclass(frozen=True)
+class ListPictureLinksChanged:
+    keeper: staff.StaffId
+    item: str
+    deleted_pictures: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PictureLinkCleanupFailure:
+    keeper: staff.StaffId
+    item: str
+    reason: str
+
+    def message(self) -> str:
+        return f"{self.item} ({self.keeper}): {self.reason}"
+
+
+@dataclass(frozen=True)
+class PictureLinkCleanup:
+    changes: tuple[ListPictureLinksChanged, ...] = ()
+    failures: tuple[PictureLinkCleanupFailure, ...] = ()
+
+
+_LOG_LINK_REFERENCES = frozenset(("source_key", "exchange_id", "request", "go_id", "keys", "delivered_change"))
+
+
+def _map_legacy_log_text(content: LegacyFieldChange, transform: Callable[[str], str]) -> str:
+    if content.action in ("Added", "Updated"):
+        return picture_links.map_quoted_text(content.note, transform)
+    return transform(content.note)
+
+
+def _map_log_text(value: object, transform: Callable[[str], str]) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if isinstance(value, dict):
+        return {key: text if key in _LOG_LINK_REFERENCES else _map_log_text(text, transform)
+                for key, text in cast(dict[str, object], value).items()}
+    if isinstance(value, tuple):
+        return tuple(_map_log_text(text, transform) for text in cast(tuple[object, ...], value))
+    if isinstance(value, list):
+        return [_map_log_text(text, transform) for text in cast(list[object], value)]
+    return value
+
+
+def _rewrite_item_picture_links(item: ListItem, rewrite: Callable[[str], picture_links.RewrittenPictureLinks]
+                                ) -> tuple[ListItem, tuple[str, ...]]:
+    pictures: list[str] = []
+
+    def clean(text: str) -> str:
+        change = rewrite(text)
+        pictures.extend(change.deleted_pictures)
+        return change.text
+
+    def read_schedule(raw: object) -> Schedule:
+        return _read_schedule(raw, lambda: item.schedule.run_allowance if isinstance(item.schedule, ScheduledSeries)
+                              else series_run_limit())
+
+    def clean_request_words(text: str) -> str:
+        return picture_links.map_request_words(text, clean)
+
+    def clean_log(entry: ItemChange) -> ItemChange:
+        event = entry.what
+        if isinstance(event, LegacyFieldChange):
+            note = _map_legacy_log_text(event, clean)
+            if note == event.note:
+                return entry
+            saved = {"note": note}
+        elif isinstance(event, ChangeVerdict):
+            words = clean(event.words)
+            return replace(entry, what=ChangeVerdict(event.evidence_key, words)) if words != event.words else entry
+        elif isinstance(event, TagsChanged):
+            tags = tuple(dict.fromkeys(Tag(clean(tag.text)) for tag in event.tags))
+            return replace(entry, what=TagsChanged(tags)) if tags != event.tags else entry
+        elif isinstance(event, str):
+            text = clean(event)
+            if text != event and not isinstance(entry, ImageAnswerChange):
+                _log_line(text, "log text")
+            return replace(entry, what=text) if text != event else entry
+        else:
+            fields = _log_content(event)
+            transform = clean_request_words if isinstance(event, PageActivity) else clean
+            saved = cast(dict[str, object], _map_log_text(fields, transform))
+            if saved == fields:
+                return entry
+        line = "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **saved}, ensure_ascii=False)
+        changed = _read_log_line(line, item.number, read_schedule)
+        if type(changed.what) is not type(event):
+            raise ListError("picture link cleanup changed the Log entry type")
+        return changed
+
+    report = item.report
+    changed = replace(item, title=clean(item.title), next_step=clean(item.next_step),
+                      latest_status=clean(item.latest_status), evidence=clean(item.evidence),
+                      done_when=clean(item.done_when), needs_me_sentence=clean(item.needs_me_sentence),
+                      closing_words=clean(item.closing_words), description=clean(item.description),
+                      report=replace(report, words=clean(report.words)) if isinstance(report, ListReport) else report,
+                      log=tuple(clean_log(entry) for entry in item.log))
+    return changed, tuple(pictures)
+
+
+def _save_picture_link_cleanup(store: record_store.NumberedRecords, item: ListItem) -> None:
+    _validate_item_text(item)
+    # The handoff keys stay the same. A later index read can refresh the folder stamp.
+    _publish_item(store, item, _item_text(item))
+
+
+def clean_picture_links(candidate: Callable[[bytes], bool], rewrite: Callable[[str], picture_links.RewrittenPictureLinks],
+                        *, write: bool) -> PictureLinkCleanup:
+    """Find and clean picture links in every List folder."""
+    root = record_store.state_root()
+    if not record_store.saved_path_exists(root):
+        return PictureLinkCleanup()
+    changes: list[ListPictureLinksChanged] = []
+    failures: list[PictureLinkCleanupFailure] = []
+    seen: set[Path] = set()
+    with record_store.list_destination_lock() if write else nullcontext():
+        for owner in sorted(root.iterdir()):
+            if owner.is_symlink() or not owner.is_dir():
+                continue
+            store = _store(staff.StaffId(owner.name))
+            folder = store.folder()
+            if not folder.is_dir() or (physical := record_store.folder_identity(folder)) in seen:
+                continue
+            seen.add(physical)
+            with store.locked() if write else nullcontext():
+                with os.scandir(folder) as scan:
+                    entries = sorted(scan, key=lambda entry: entry.name)
+                for entry in entries:
+                    identity = entry.name.removesuffix(".md")
+                    if identity == entry.name or not store.valid_id(identity):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        with open(entry.path, "rb") as stream:
+                            text = stream.read()
+                        if not candidate(text):
+                            continue
+                        fields, body = store.parse_text(identity, text.decode())
+                        item = _read_item(store, identity, fields, body)
+                        changed, pictures = _rewrite_item_picture_links(item, rewrite)
+                        if not pictures:
+                            continue
+                        if write:
+                            _save_picture_link_cleanup(store, changed)
+                        changes.append(ListPictureLinksChanged(store.owner, identity, pictures))
+                    except (OSError, ValueError, KeyError, TypeError, RecursionError, staff.StaffRefused) as error:
+                        reason = " ".join(str(error).removeprefix(f"{identity}: ").splitlines())
+                        failures.append(PictureLinkCleanupFailure(store.owner, identity, reason))
+    return PictureLinkCleanup(tuple(sorted(changes, key=lambda row: (row.keeper, int(row.item[1:])))),
+                              tuple(sorted(failures, key=lambda row: (row.keeper, int(row.item[1:])))))
 
 
 def schedule_revision(schedule: Schedule) -> str:
@@ -5675,7 +7316,7 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
         return item
     missed = tuple(ItemChange(moment, f"Scheduled run due {_schedule_time_text(run.start)}. Missed.", "the List")
                    for run in due.missed)
-    item = replace(item, state=ItemState.WORKING, schedule=due.remaining, log=(*item.log, *missed))
+    item = _with_working_eta(replace(item, state=ItemState.WORKING, schedule=due.remaining, log=(*item.log, *missed)))
     for run in due.starts:
         delivery = RunDelivery(secrets.token_hex(16), run, item.title, owner, item.producer, len(item.log),
                                AwaitingInstruction.OWNER, tuple(ScheduledNotice(kind) for kind in _START_NOTICES))
@@ -5736,7 +7377,7 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         message = f"{heading}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message)
+                                  "--to", f"staff:{recipient}", "--text", message, urgent=False)
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -6022,6 +7663,144 @@ def fire_scheduled(interval: timedelta) -> None:
         resume_after = deferred_after or resume_after
         if resume_after != previous:
             write_text_atomic(cursor, resume_after + "\n")
+        with suppress(TimeoutError):
+            remind_unanswered_questions(store, staff.snapshot())
+
+
+class QuestionReminder(StrEnum):
+    """The two orders for a question of nate with no answer (List 2495)."""
+    OWNER = "owner"
+    PRODUCER = "producer"
+
+
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "state"})
+
+
+def _question_receipts(keeper_folder: Path) -> Path:
+    return keeper_folder / ".question-reminders"
+
+
+def _question_receipt(receipts: Path, item: ListItem, question: question_record.Question,
+                      reminder: QuestionReminder) -> Path:
+    return receipts / f"{item.id}-{question.question_id}-{reminder.value}"
+
+
+def _stored_moment(text: str) -> datetime | None:
+    """Read a stored time. A time with no offset is UTC; a bad time gives None."""
+    try:
+        moment = datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def question_wait_minutes() -> tuple[int, int]:
+    """Return the owner wait and the producer wait of a question of nate, in minutes."""
+    settings = conf.read("the_list")
+    return settings.whole("question_answer.owner_minutes"), settings.whole("question_answer.producer_minutes")
+
+
+def _question_reminder_due(item: ListItem, question: question_record.Question, receipts: Path,
+                           moment: datetime) -> QuestionReminder | None:
+    """Return the next order that is due, or None.
+
+    The owner order comes first. The producer wait starts at the owner order's receipt,
+    so the owner always gets its full wait.
+    """
+    owner_minutes, producer_minutes = question_wait_minutes()
+    owner_receipt = _question_receipt(receipts, item, question, QuestionReminder.OWNER)
+    try:
+        owner_sent = _stored_moment(owner_receipt.read_text())
+    except FileNotFoundError:
+        asked = _stored_moment(question.asked_at)
+        if asked is None or moment < asked + timedelta(minutes=owner_minutes):
+            return None
+        return QuestionReminder.OWNER
+    if _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists():
+        return None
+    if owner_sent is None:
+        # An unreadable receipt starts the wait at its file time.
+        owner_sent = datetime.fromtimestamp(owner_receipt.stat().st_mtime, UTC)
+    if moment < owner_sent + timedelta(minutes=producer_minutes):
+        return None
+    return QuestionReminder.PRODUCER
+
+
+def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
+    """List 2495: a question of nate is Late after its producer order was sent, until it has an answer."""
+    if item.state is ItemState.CLOSED or not any(question.answer is None for question in item.questions):
+        return False
+    receipts = _question_receipts(folder(keeper))
+    return any(question.answer is None
+               and _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists()
+               for question in item.questions)
+
+
+def _question_reminder_target(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
+                              keeper: staff.StaffId) -> staff.StaffId:
+    if reminder is QuestionReminder.PRODUCER:
+        return item.producer or keeper
+    recipient = question.recipient_id(keeper)
+    if recipient == keeper and not isinstance(item.owner, UnassignedOwner):
+        return item.owner
+    return recipient
+
+
+def _question_reminder_text(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
+                            asked: datetime, owner_name: str, keeper: staff.StaffId) -> str:
+    waited = "has no answer" if reminder is QuestionReminder.OWNER else f"still has no answer from {owner_name}"
+    return (f"URGENT: nate asked question {question.question_id} on List item {item.number} at "
+            f"{shown_time(asked, labeled=True)}, and it {waited}. Answer it now. Run this command:\n"
+            f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L{item.number} "
+            f"--keeper {keeper} --question {question.question_id} --text '<your answer>'\n"
+            f"nate's question: {question.words}")
+
+
+def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
+                           ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
+    """Return the orders that are due now. A Closed or Parked item gets no order."""
+    receipts = _question_receipts(store.folder())
+    due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
+    for path in sorted(store.folder().glob("L*.md")):
+        operation_deadline.check()
+        try:
+            fields = record_store.read_header(path, keys=_QUESTION_WATCH_FIELDS)
+            if fields.get("state") == [ItemState.CLOSED.value] or "null" not in "".join(fields.get("questions", [])):
+                continue
+            item = load(store.owner, path.stem)
+            if item.parked_until is not NoTimestamp.UNSET:
+                continue
+            due.extend((item, question, reminder) for question in item.questions if question.answer is None
+                       for reminder in (_question_reminder_due(item, question, receipts, moment),)
+                       if reminder is not None)
+        except (ListError, ValueError, OSError) as error:
+            print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
+    return due
+
+
+def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
+    """Send the urgent orders for a question of nate with no answer (List 2495).
+
+    The owner gets an order after the first wait. The producer gets one after the second wait,
+    measured from the owner order. A receipt file keeps each order to one send.
+    """
+    receipts = _question_receipts(store.folder())
+    moment = now()
+    for item, question, reminder in due_question_reminders(store, moment):
+        try:
+            target = members.by_id(_question_reminder_target(item, question, reminder, store.owner))
+            if target is None:
+                continue
+            owner = members.by_id(_question_reminder_target(item, question, QuestionReminder.OWNER, store.owner))
+            asked = _stored_moment(question.asked_at) or moment
+            receipt = _question_receipt(receipts, item, question, reminder)
+            text = _question_reminder_text(item, question, reminder, asked,
+                                           owner.name if owner is not None else "its owner", store.owner)
+            _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
+        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
 
 
 def start_scheduled_job(interval: timedelta) -> None:
@@ -6219,7 +7998,7 @@ def not_fixed(keeper: staff.StaffId, identity: str, words: str, reason: str, *, 
         _open(item)
         if not isinstance(item.report, ListReport) or item.state is not ItemState.DELIVERED:
             raise ListError(NOT_FIXED_STATES)
-        eta = EtaStatus.NO_TIME_YET if item.eta == EtaStatus.DELIVERED else item.eta
+        eta = EtaStatus.NO_ETA_YET if item.eta == EtaStatus.DELIVERED else item.eta
         return replace(item, state=ItemState.WORKING, latest_status=f'Not fixed: "{words}" {reason}', next_step="",
                        eta=eta)
 
@@ -6245,16 +8024,22 @@ def added_words(item: ListItem) -> str:
 
 
 def item_description(item: ListItem) -> str:
-    """Give the saved description; until nate saves one, give the report words or the words that filed the item."""
+    """Give the saved description, the report words, or the words that filed the item."""
     if item.description:
         return item.description
     return item.report.words if isinstance(item.report, ListReport) else added_words(item)
 
 
+def _description_text(description: str) -> str:
+    text = description.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise ListError("Write a description before you save it.")
+    return text
+
+
 def save_description(keeper: staff.StaffId, identity: str, request: str, before: str, description: str) -> ListItem:
     """Save the description at the shown value and keep a receipt for retries."""
-    if not description.strip():
-        raise ListError("Write a description before you save it.")
+    description = _description_text(description)
     receipt = PageRequest(request, "edit-description", description, before)
     return _update(keeper, identity, {"description": description}, source="nate", schedule_edits={},
                    page_edit=receipt).item
@@ -6278,12 +8063,12 @@ _BEFORE_DONE_STATES = _ON_MAIN_STATES | {ItemState.CLOSED}
 FOLLOW_SOURCE = "the List"
 
 
-def after_numbers(item: ListItem) -> tuple[int, ...]:
+def after_numbers(item: ListItem | ListSummary) -> tuple[int, ...]:
     """Give the numbers of the items that this item follows."""
     return tuple(dependency.number for dependency in item.blocked_by if dependency.condition == AFTER_CONDITION)
 
 
-def before_done(item: ListItem) -> bool:
+def before_done(item: ListItem | ListSummary) -> bool:
     """Tell if an item before ends its wait: it is Delivered or Closed."""
     return item.state in _BEFORE_DONE_STATES
 
@@ -6312,7 +8097,7 @@ def follow_start(item: ListItem, moment: datetime) -> ListItem:
     item = _with_marks(item, item.marks - {ItemMark.BLOCKED})
     if (not item.start_delay_hours or item.parked_until is not NoTimestamp.UNSET
             or item.schedule is not NoSchedule.UNSET):
-        return replace(item, state=ItemState.WORKING)
+        return _with_working_eta(replace(item, state=ItemState.WORKING))
     run = ScheduledRun(moment + timedelta(hours=item.start_delay_hours), item.next_step.strip() or item.title)
     return replace(item, state=ItemState.SCHEDULED, schedule=run)
 
@@ -6397,18 +8182,23 @@ class NewItemSource:
 
 def new_item_sources(keeper: staff.StaffId, item: ListItem) -> Iterator[tuple[int, NewItemSource]]:
     """Give each new item that an answer on this item names, with the question that it answers."""
-    for question in item.questions:
+    return _new_item_sources(keeper, item.number, item.questions, item.filed_exchanges)
+
+
+def _new_item_sources(keeper: staff.StaffId, source_number: int, questions: tuple[question_record.Question, ...],
+                      exchanges: tuple[list_exchange.FiledExchange, ...]) -> Iterator[tuple[int, NewItemSource]]:
+    for question in questions:
         answer = question.answer
         if answer is not None:
             for number in new_item_answer.numbers(answer.text):
-                yield number, NewItemSource(item.number, question.words, question.recipient_id(keeper),
+                yield number, NewItemSource(source_number, question.words, question.recipient_id(keeper),
                                             datetime.fromisoformat(answer.answered_at))
-    for exchange in item.filed_exchanges:
+    for exchange in exchanges:
         answer = exchange.answer
         if isinstance(answer, list_exchange.ExchangeAnswer):
             for number in new_item_answer.numbers(answer.text):
                 answerer = exchange.answerer
-                yield number, NewItemSource(item.number, exchange.question,
+                yield number, NewItemSource(source_number, exchange.question,
                                             answerer if isinstance(answerer, list_exchange.RecordedAnswerer)
                                             else staff.StaffId(answerer), answer.time)
 
@@ -6436,7 +8226,9 @@ class _FolderRow:
     stamp: record_store.FileStamp
     number: int
     befores: tuple[int, ...]
+    related: tuple[int, ...]
     sources: tuple[tuple[int, NewItemSource], ...]
+    tags: tuple[str, ...]
 
 
 _after_index_lock = threading.Lock()
@@ -6456,12 +8248,18 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             if row is None or row.stamp != stamp:
                 try:
                     item = load(keeper, path.stem)
-                except (OSError, ListError):
+                except (OSError, ListError, UnicodeError):
                     continue
-                row = _FolderRow(stamp, item.number, after_numbers(item), tuple(new_item_sources(keeper, item)))
+                row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
+                                 tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
             rows[path] = row
         _after_indexes[folder] = rows
     return rows.values()
+
+
+def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
+    """Give each tag in one List folder."""
+    return frozenset(tag for row in _folder_rows(keeper) for tag in row.tags)
 
 
 def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
@@ -6477,40 +8275,197 @@ def folder_links(keeper: staff.StaffId) -> tuple[dict[int, tuple[int, ...]], dic
              for number, source in row.sources})
 
 
+def folder_sequence_links(keeper: staff.StaffId) -> tuple[SequenceLinkIndex, dict[int, NewItemSource]]:
+    """Read the links for the Sequence and the sources of new items."""
+    rows = tuple(_folder_rows(keeper))
+    return _folder_sequence_links(rows)
+
+
+def _folder_sequence_links(rows: tuple[ListProjection | _FolderRow, ...]) -> tuple[SequenceLinkIndex, dict[int, NewItemSource]]:
+    links = SequenceLinkIndex(
+        SequenceLink(row.number, target, order)
+        for row in rows for order, targets in ((LinkOrder.AFTER, row.befores), (LinkOrder.RELATED, row.related))
+        for target in targets)
+    return links, {number: source for row in sorted(rows, key=lambda row: row.number, reverse=True)
+                   for number, source in row.sources}
+
+
+@dataclass(frozen=True)
+class ListProjectionLinks:
+    """Give the references and Sequence from the same projected rows."""
+
+    references: Mapping[int, ListSummary]
+    sequence: SequenceLinkIndex
+    sources: Mapping[int, NewItemSource]
+    tags: frozenset[str]
+
+
+def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
+    sequence, sources = _folder_sequence_links(rows)
+    return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
+                               frozenset(tag for row in rows for tag in row.tags))
+
+
+def list_folder_projections(keeper: staff.StaffId) -> ListProjectionScan:
+    """Read the projections for one List folder."""
+    return _projected_list_folder(keeper)
+
+
 def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:
     """Give the steps of the sequence through one item, from each item's After numbers.
 
     A step holds the items that run in parallel. An item sits in the latest step it can,
     so the items just before one item share its step before.
     """
-    followers: dict[int, list[int]] = {}
-    for follower, numbers in befores.items():
-        for before in numbers:
-            followers.setdefault(before, []).append(follower)
-    part, waiting = {number}, [number]
-    while waiting:
-        current = waiting.pop()
-        for neighbour in (*befores.get(current, ()), *followers.get(current, ())):
-            if neighbour not in part:
-                part.add(neighbour)
-                waiting.append(neighbour)
-    if len(part) == 1:
-        return ()
-    heights: dict[int, int] = {}
-
-    def height(current: int, path: frozenset[int]) -> int:
-        if current not in heights:
-            later = [after for after in followers.get(current, ()) if after not in path]
-            heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
-        return heights[current]
-
-    top = max(height(member, frozenset()) for member in part)
-    return tuple(tuple(sorted(member for member in part if heights[member] == level)) for level in range(top, -1, -1))
+    index = SequenceLinkIndex(SequenceLink(item, before, LinkOrder.AFTER)
+                              for item, numbers in befores.items() for before in numbers)
+    return index.after_steps(number)
 
 
 class LinkOrder(StrEnum):
     RELATED = "related"
     AFTER = "after"
+
+
+@dataclass(frozen=True, order=True)
+class SequenceLink:
+    """A link stored on one List item."""
+
+    item: int
+    target: int
+    order: LinkOrder
+
+    @staticmethod
+    def of(item: ListItem) -> Iterator[SequenceLink]:
+        for order, targets in ((LinkOrder.AFTER, after_numbers(item)), (LinkOrder.RELATED, item.related_to)):
+            yield from (SequenceLink(item.number, target, order) for target in targets)
+
+    def involves(self, number: int) -> bool:
+        return number == self.item or number == self.target
+
+    def fields(self) -> tuple[int, int, LinkOrder]:
+        return self.item, self.target, self.order
+
+    @staticmethod
+    def read(value: object) -> SequenceLink:
+        fields = cast(list[object], value) if isinstance(value, list) else []
+        if (len(fields) != 3 or type(fields[0]) is not int or type(fields[1]) is not int
+                or not isinstance(fields[2], str) or fields[2] not in tuple(LinkOrder)):
+            raise ListError("Use the Sequence shown on this page.")
+        return SequenceLink(fields[0], fields[1], LinkOrder(fields[2]))
+
+
+class SequenceLinkIndex:
+    """Index direct links and share each After group among its members."""
+
+    def __init__(self, links: Iterable[SequenceLink]) -> None:
+        self._by_member: dict[int, set[SequenceLink]] = {}
+        self._after_groups: dict[int, tuple[SequenceLink, ...]] = {}
+        self._steps: dict[int, tuple[tuple[int, ...], ...]] = {}
+        for link in links:
+            self._by_member.setdefault(link.item, set()).add(link)
+            self._by_member.setdefault(link.target, set()).add(link)
+
+    def _after_group(self, number: int) -> tuple[SequenceLink, ...]:
+        if number in self._after_groups:
+            return self._after_groups[number]
+        members, links, pending = {number}, set[SequenceLink](), [number]
+        while pending:
+            for link in self._by_member.get(pending.pop(), ()):
+                if link.order is not LinkOrder.AFTER:
+                    continue
+                links.add(link)
+                for member in (link.item, link.target):
+                    if member not in members:
+                        members.add(member)
+                        pending.append(member)
+        group = tuple(sorted(links))
+        self._after_groups.update(dict.fromkeys(members, group))
+        return group
+
+    def group(self, number: int) -> tuple[SequenceLink, ...]:
+        """Follow the full After chain and include the Related links on this item."""
+        after = self._after_group(number)
+        related = tuple(link for link in self._by_member.get(number, ())
+                        if link.order is LinkOrder.RELATED and link.item == number)
+        return tuple(sorted((*after, *related))) if related else after
+
+    def members(self, number: int) -> set[int]:
+        return {number, *(member for link in self.group(number) for member in (link.item, link.target))}
+
+    def after_steps(self, number: int) -> tuple[tuple[int, ...], ...]:
+        group = self._after_group(number)
+        if not group:
+            return ()
+        followers: dict[int, list[int]] = {}
+        for link in group:
+            followers.setdefault(link.target, []).append(link.item)
+        members = {member for link in group for member in (link.item, link.target)}
+        heights: dict[int, int] = {}
+
+        def height(current: int, path: frozenset[int]) -> int:
+            if current not in heights:
+                later = [after for after in followers.get(current, ()) if after not in path]
+                heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
+            return heights[current]
+
+        top = max(height(member, frozenset()) for member in sorted(members))
+        return tuple(tuple(sorted(member for member in members if heights[member] == level))
+                     for level in range(top, -1, -1))
+
+    def steps(self, number: int) -> tuple[tuple[int, ...], ...]:
+        if number in self._steps:
+            return self._steps[number]
+        group = self.group(number)
+        steps = _sequence_layout(group, number, self.after_steps)
+        self._steps[number] = steps
+        return steps
+
+    def touching(self, members: Iterable[int]) -> set[SequenceLink]:
+        return {link for member in members for link in self._by_member.get(member, ())}
+
+    def with_links(self, links: Iterable[SequenceLink]) -> SequenceLinkIndex:
+        return SequenceLinkIndex(self.touching(self._by_member).union(links))
+
+
+def _sequence_layout(group: Sequence[SequenceLink], number: int,
+                     after_steps: Callable[[int], tuple[tuple[int, ...], ...]]) -> tuple[tuple[int, ...], ...]:
+    if not group:
+        return ((number,),)
+    members = {member for link in group for member in (link.item, link.target)}
+    befores: dict[int, list[int]] = {}
+    related: dict[int, set[int]] = {}
+    followed: set[int] = set()
+    for link in group:
+        if link.order is LinkOrder.AFTER:
+            befores.setdefault(link.item, []).append(link.target)
+            followed.add(link.target)
+        else:
+            related.setdefault(link.item, set()).add(link.target)
+            related.setdefault(link.target, set()).add(link.item)
+    levels: dict[int, int] = {}
+    # Put an item with no followers in its first available step.
+    for member in sorted(followed):
+        if member not in levels:
+            for level, step in enumerate(after_steps(member)):
+                levels.update(dict.fromkeys(step, level))
+    for member, prior in befores.items():
+        if member not in followed:
+            levels[member] = 1 + max(levels.get(before, 0) for before in prior)
+    # A Related item with no After links takes its neighbour's step.
+    pending = sorted(levels)
+    if not pending:
+        pending = [min(members)]
+        levels[pending[0]] = 0
+    for member in pending:
+        for neighbour in sorted(related.get(member, ())):
+            if neighbour not in levels:
+                levels[neighbour] = levels[member]
+                pending.append(neighbour)
+    columns: dict[int, list[int]] = {}
+    for member in sorted(members):
+        columns.setdefault(levels[member], []).append(member)
+    return tuple(tuple(columns[level]) for level in sorted(columns))
 
 
 def _shown_link(words: str) -> tuple[int, list[object]]:
@@ -6665,7 +8620,7 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
 
 
 def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
-    """Item 1089: link another item from the linked items table, as Related or After.
+    """Link another item as Related or After.
 
     The words name the item number and the order.
     """
@@ -6692,10 +8647,178 @@ def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
+def _save_sequence_links(store: _LockedListStore, item: ListItem, request: PageRequest) -> None:
+    change, event = _link_edit(lambda _: item)
+    _ = _change_locked(store.records().owner, item.id, change, event, PAGE_SOURCE, unread=True, page_action=request,
+                       assigned_to=AllItems.INCLUDED, question_move=QuestionMove.OTHER, action_words="",
+                       follow=None, review_keys=(), locked_store=store)
+
+
+def _readable_sequence_members(keeper: staff.StaffId, numbers: Iterable[int]) -> Iterator[ListItem]:
+    for number in numbers:
+        try:
+            yield load(keeper, f"L{number}")
+        except (ListError, OSError, UnicodeError):
+            continue
+
+
+def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Add an item after a shown step or in parallel with it."""
+    number, rest = _shown_link(request.words)
+    if len(rest) != 2 or not isinstance(rest[0], str) or rest[0] not in tuple(LinkOrder):
+        raise ListError("Use the Sequence shown on this page.")
+    order, column = LinkOrder(rest[0]), _related(rest[1])
+    with _LockedListStore.hold(keeper) as store:
+        item = load(keeper, identity)
+        try:
+            added = load(keeper, f"L{number}")
+        except (ListError, OSError, UnicodeError):
+            raise ListError(f"Item {number} does not exist.") from None
+        if previous_page_request(added, request) is not NoPageRequest.ABSENT:
+            return item
+        anchor = None
+        if order is LinkOrder.RELATED:
+            readable = tuple(_readable_sequence_members(keeper, sorted(column, key=lambda member: member != item.number)))
+            if any(previous_page_request(member, request) is not NoPageRequest.ABSENT for member in readable):
+                return item
+            anchor = next(iter(readable), None)
+        links, _ = folder_sequence_links(keeper)
+        steps = links.steps(item.number)
+        if column not in steps:
+            raise ListError("The Sequence changed. Open the item again.")
+        if any(number in step for step in steps):
+            raise ListError(f"Item {number} is already in the Sequence.")
+        if order is LinkOrder.AFTER:
+            changed = added
+            for before in column:
+                changed = _wait_after(keeper, changed, before)
+        else:
+            if anchor is None:
+                raise ListError("This step has no readable item to link to.")
+            if number in anchor.related_to:
+                raise ListError(f"Item {number} is already linked.")
+            link = SequenceLink(anchor.number, number, LinkOrder.RELATED)
+            proposed = SequenceLinkIndex((*links.group(anchor.number), link)).steps(anchor.number)
+            step = steps.index(column)
+            if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
+                raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
+            changed = replace(anchor, related_to=(*anchor.related_to, number))
+        _save_sequence_links(store, changed, request)
+        return load(keeper, identity) if changed.number == item.number else item
+
+
+def sequence_links_after_unlink(keeper: staff.StaffId, group: tuple[SequenceLink, ...],
+                                source: int, number: int) -> set[SequenceLink]:
+    """Drop the shown links to the member and reconnect the remaining members."""
+    kept = {link for link in group if not link.involves(number)}
+    remaining = {member for link in group for member in (link.item, link.target)} - {number}
+    if len(remaining) < 2:
+        return kept
+    anchor = next(_readable_sequence_members(keeper, sorted(remaining, key=lambda member: (member != source, member))), None)
+    if anchor is None:
+        return kept
+    index = SequenceLinkIndex(kept)
+    kept.update(SequenceLink(anchor.number, member, LinkOrder.RELATED)
+                for member in remaining - index.members(anchor.number))
+    return kept
+
+
+class SequenceRestoreFailed(OSError):
+    """The List could not restore every record after an unlink failed."""
+
+
+def shown_sequence_unlink(identity: str, words: str) -> tuple[int, tuple[SequenceLink, ...]]:
+    number, rest = _shown_link(words)
+    if len(rest) != 1 or not isinstance(rest[0], list):
+        raise ListError("Use the Sequence shown on this page.")
+    group = tuple(sorted(set(SequenceLink.read(value) for value in cast(list[object], rest[0]))))
+    before = SequenceLinkIndex(group)
+    source = int(identity.removeprefix("L"))
+    if not group or group != before.group(source) or not any(link.involves(number) for link in group):
+        raise ListError("Use the Sequence shown on this page.")
+    return number, group
+
+
+def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Remove the shown member and keep a receipt on each record that changes."""
+    number, group = shown_sequence_unlink(identity, request.words)
+    before = SequenceLinkIndex(group)
+    source = int(identity.removeprefix("L"))
+    with _LockedListStore.hold(keeper) as store:
+        current, _ = folder_sequence_links(keeper)
+        kept = sequence_links_after_unlink(keeper, group, source, number)
+        changed_links = kept.symmetric_difference(group)
+        owners = {link.item for link in changed_links}
+        items = {owner: load(keeper, f"L{owner}") for owner in sorted(owners)}
+        saved = {owner for owner, item in items.items()
+                 if previous_page_request(item, request) is not NoPageRequest.ABSENT}
+        if saved:
+            # Check saved changes, then restore the previous view for the stale request check.
+            saved_links = {link for link in changed_links if link.item in saved}
+            actual = current.touching(before.members(source))
+            if actual & saved_links != kept & saved_links:
+                raise ListError("The Sequence changed. Open the item again.")
+            current = SequenceLinkIndex((actual - saved_links) | (set(group) & saved_links))
+        if current.group(source) != group:
+            raise ListError("The Sequence changed. Open the item again.")
+        new_links = kept.difference(group)
+        edits: list[ListItem] = []
+        for owner, item in items.items():
+            if owner in saved:
+                continue
+            dropped = tuple(link for link in group if link.item == owner and link not in kept)
+            changed = item
+            related = {link.target for link in dropped if link.order is LinkOrder.RELATED}
+            changed = replace(changed, related_to=tuple(target for target in item.related_to if target not in related))
+            for link in dropped:
+                if link.order is LinkOrder.AFTER:
+                    changed = _drop_after(keeper, changed, link.target)
+            added = tuple(sorted(link.target for link in new_links
+                                 if link.item == owner and link.target not in changed.related_to))
+            changed = replace(changed, related_to=(*changed.related_to, *added))
+            _require_question_move(item, QuestionMove.OTHER, changed.state)
+            _validate(changed)
+            edits.append(changed)
+        records = store.records()
+        with ExitStack() as backups:
+            copies: dict[Path, Path] = {}
+            for item in edits:
+                path = records.path(item.id)
+                copies[path] = backups.enter_context(prepared_replacement(
+                    path, path.read_bytes(), mode=stat.S_IMODE(path.stat().st_mode)))
+            attempted: list[Path] = []
+            try:
+                for changed in edits:
+                    attempted.append(records.path(changed.id))
+                    _save_sequence_links(store, changed, request)
+            except BaseException as error:
+                failed: list[str] = []
+                for path in reversed(attempted):
+                    try:
+                        _ = copies[path].replace(path)
+                        _publish_list_projection(records, path)
+                    except OSError:
+                        failed.append(path.stem)
+                try:
+                    sync_folder(records.folder())
+                except OSError:
+                    failed = [path.stem for path in attempted]
+                if failed:
+                    raise SequenceRestoreFailed(f"The unlink failed. The List could not restore {', '.join(failed)}.") from error
+                raise
+        return load(keeper, identity)
+
+
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
+
+
+def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
+    """Give the ETA command that an owner can run from a staff session."""
+    return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
-                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
-                           "item_type")
+                           "owner", "producer", "related_to", "blocked_by", "evidence", "add_evidence",
+                           "needs_me_sentence",
+                           "item_type", "description")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
 _PRODUCER_UPDATE_OPTIONS = tuple("--" + field.replace("_", "-") for field in (
@@ -6704,11 +8827,19 @@ PRODUCER_SCHEDULE_UPDATE_OPTIONS = (*_PRODUCER_UPDATE_OPTIONS, *("--" + field fo
 
 
 def _check_producer_update_fields(fields: Iterable[str]) -> None:
-    refused_fields = set(fields).difference(_PRODUCER_UPDATE_FIELDS, _PRODUCER_SCHEDULE_FIELDS, _PRODUCER_MARK_OPTIONS)
+    refused_fields = set(fields).difference(_PRODUCER_UPDATE_FIELDS, _PRODUCER_SCHEDULE_FIELDS,
+                                           _PRODUCER_MARK_OPTIONS)
     refused = sorted("--" + field.replace("_", "-") for field in refused_fields)
     if refused:
         raise ListError(f"producers can update only {', '.join(_PRODUCER_UPDATE_OPTIONS)}. "
                         + f"Refused options: {', '.join(refused)}")
+
+
+def _check_owner_update_fields(fields: Iterable[str]) -> None:
+    refused = sorted("--" + field.replace("_", "-") for field in set(fields) - {"latest_status", "next_step", "eta"})
+    if refused:
+        raise ListError("An owner can use only --latest-status, --next-step and --eta. "
+                        + f"The List refuses {', '.join(refused)}.")
 
 
 def _append_evidence(evidence: str, line: str) -> str:
@@ -6773,17 +8904,26 @@ def log_field_changes(item: ListItem, *, include_tags: bool = False) -> Generato
         yield shown
 
 
+def _with_item_changes(item: ListItem, changes: ItemChanges) -> ListItem:
+    retired_eta = NoRetiredEta.ABSENT if "eta" in changes else item.retired_eta
+    return replace(item, **changes, retired_eta=retired_eta)
+
+
 def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
             schedule_edits: ScheduleChanges, add_evidence: str = "",
-            assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
+            assigned_to: staff.StaffRow | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
             say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             delivery: DeliveryRule = DeliveryRule.FREE, state_rules: StateRules = StateRules.FREE,
             mark_edit: MarkEdit = NO_MARK_EDIT, members: staff.StaffSnapshot | None = None) -> ListEdit:
-    scope: staff.StaffId | AllItems = AllItems.INCLUDED
-    if assigned_to is not AllItems.INCLUDED:
+    scope: staff.StaffId | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED
+    if isinstance(assigned_to, ListOwnerUpdateCaller):
+        _check_owner_update_fields(changes)
+        source = assigned_to.member.name
+        scope = assigned_to
+    elif assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
-        if assigned_to.kind != "producer":
+        if base_kind(assigned_to.kind) != "producer":
             raise ListError("the assigned producer has no producer staff row")
         if assigned_to.awaits_legacy_removal:
             raise ListError(f"{assigned_to.name}: retired producer. Choose an active producer.")
@@ -6800,6 +8940,11 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     # A type is a label, not work: a Closed item takes a new type and stays Closed (morty, 12-01).
     type_only = (set(changes) == {"item_type"} and mark_edit == NO_MARK_EDIT and not schedule_edits and not add_evidence
                  and isinstance(page_edit, NoPageRequest))
+    sets_work_type = isinstance(kind := changes.get("item_type"), ItemType) and kind is not ItemType.QUESTION
+    if isinstance(page_edit, PageRequest) and page_edit.action == "unpause":
+        studio_unpause, unpause_words = True, page_edit.form_words
+    else:
+        studio_unpause, unpause_words = False, ""
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if mark_edit.set_marks and changes.get("state", item.state) not in MARKABLE_STATES:
@@ -6808,10 +8953,15 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             _open(item)
         if isinstance(page_edit, PageRequest):
             if page_edit.action == "edit-description":
-                if item_description(item) != page_edit.form_words:
+                if not picture_links.same_words(item_description(item), page_edit.form_words):
                     raise ListError("The description changed. Check the current description before saving.")
-            elif item.title != page_edit.form_words:
+            elif page_edit.action == "edit-title" and not picture_links.same_words(item.title, page_edit.form_words):
                 raise ListError("The title changed. Check the current title before saving.")
+        elif "description" in changes and any(
+                isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
+            raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
+        if "title" in changes and changes["title"] != item.title:
+            require_title_limit(changes["title"])
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -6826,7 +8976,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             if (changes.get("latest_status", item.latest_status) != item.latest_status
                     or changes.get("next_step", item.next_step) != item.next_step):
                 raise ListError(FIXED_DELIVERY)
-        changed = replace(item, **changes)
+        changed = _with_item_changes(item, changes)
+        if sets_work_type:
+            _require_filed_close_before_conversion(keeper, item, question_source)
         if schedule_edits:
             if state is not ItemState.SCHEDULED:
                 raise ListError("use --state Scheduled with schedule fields")
@@ -6859,6 +9011,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         changed = mark_edit.apply(changed, changed.state, changes)
         if _cleared_needs_me(item, changed):
             changed = _with_marks(changed, changed.marks)
+        reset_eta = "eta" not in changes and _left_paused(item, changed)
+        if reset_eta:
+            changed = _with_item_changes(changed, {"eta": EtaStatus.NO_ETA_YET})
         if state_rules is StateRules.MODEL:
             _require_model_state(item.state, changed, changes)
         _validate(changed)
@@ -6878,8 +9033,46 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             fields["state"] = changed.state
         if add_evidence:
             fields["evidence"] = changed.evidence
+        if isinstance(scope, ListOwnerUpdateCaller):
+            return OwnerUpdateChange("Updated", fields)
         return FieldChange("Updated", fields)
-    return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit))
+    def unpause_notice(before: ListItem, after: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        if "eta" in changes or not _left_paused(before, after) or isinstance(after.owner, UnassignedOwner):
+            return ()
+        request = page_edit.request if isinstance(page_edit, PageRequest) else secrets.token_hex(16)
+        names = members if members is not None else staff.snapshot()
+        owner = names.page_name(after.owner, unavailable=after.owner)
+        producer = shlex.quote(names.page_name(after.producer, unavailable=after.producer))
+        words = (f"{after.id} left Paused. Ask {owner} for the new ETA. "
+                 + f'`{_LAUNCHER} update --keeper {shlex.quote(keeper)} --id {after.id} '
+                 + f'--eta "<Mon D HH:MM ZONE>" --source {producer}`')
+        origin = PageNoticeOrigin.STUDIO if studio_unpause else PageNoticeOrigin.CLI
+        notice = PageFeedback(request, new_item_dialog.append_feedback(words, unpause_words), action="unpause",
+                              recipient=after.producer, origin=origin, form_words=unpause_words,
+                              carries_action_words=bool(unpause_words))
+        return (ItemChange(moment, notice, source),)
+
+    with (_lock_question_for_conversion(keeper, identity) if sets_work_type
+          else nullcontext(ConversionSourceLock.NOT_REQUIRED)) as question_source:
+        return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit,
+                                        follow=unpause_notice, action_words=unpause_words))
+
+
+def unpause_item(keeper: staff.StaffId, identity: str, request: str, words: str = "") -> ListItem:
+    page = PageRequest(request, "unpause", "Unpause", form_words=words)
+    return _update(keeper, identity, {}, source=PAGE_SOURCE, schedule_edits={}, page_edit=page,
+                   mark_edit=MarkEdit(clear_marks=frozenset({ItemMark.PAUSED})), state_rules=StateRules.MODEL).item
+
+
+def _send_unpause_notice(keeper: staff.StaffId, edit: ListEdit) -> None:
+    if not isinstance(edit, SavedEdit):
+        return
+    for entry in edit.item.log[len(edit.before.log):]:
+        notice = entry.what
+        if isinstance(notice, PageFeedback) and notice.action == "unpause":
+            deliver = cast(Callable[[staff.StaffId, str, str], None],
+                           import_module("scripts.review_links.list_page").deliver_studio_notice)
+            deliver(keeper, edit.item.id, notice.request)
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -6903,7 +9096,7 @@ def move_owner(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
             return False
         fields["owner"] = owner
         event = ItemChange(now(), FieldChange("Updated", {"owner": owner}), source)
-        store.write(identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
+        _write_projected_list_item(store, identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
     return True
 
 
@@ -6932,15 +9125,374 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
                        review_keys=chosen).item
 
 
+def link_published_change(destination: investigation.ListDestination, key: str) -> None:
+    """Attach a published change to the work item and keep its state."""
+    keys = (key,)
+    _validate_review_keys(keys)
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *keys))))
+
+    with record_store.list_destination_lock():
+        identity = f"L{destination.number}"
+        if any(key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, destination.keeper, identity)
+               for row in _scan_change_links(keys)):
+            raise ListError(f"{identity}: another List item already holds {key}")
+        _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
+
+
+def unlink_published_change(destination: investigation.ListDestination, key: str) -> None:
+    """List 2607 point 7: a withdrawn change leaves its work item and keeps the item state."""
+    _ = _unlink_reviews(destination.keeper, f"L{destination.number}", (key,), source="change review", open_only=False)
+
+
+def change_item_records() -> dict[str, ScannedListRow]:
+    """Read each List number once and reject duplicate numbers."""
+    result: dict[str, ScannedListRow] = {}
+    for row in scan_list_records():
+        identity = row.item.id
+        if identity in result:
+            raise ListError(f"{identity}: this List number exists in two List folders.")
+        result[identity] = row
+    return result
+
+
+def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
+    item = row.item
+    if _has_change_move_answer(item, key):
+        raise ListError(f"{item.id}: the item keeps nate's answer and stays.")
+    path = change_backfill_item_path(row.keeper, item.id)
+    if not isinstance(item.owner, UnassignedOwner) and isinstance(item.opened, datetime):
+        route = ReportRoute(row.keeper, item.producer, item.unit)
+        initial = _change_item(item.number, item.title, item.owner, key, "change review", ItemType.TASK, route,
+                               requested_by=item.requested_by)
+        initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
+                          log=tuple(replace(entry, time=item.opened) for entry in initial.log))
+        if item.log[:2] == initial.log:
+            expected = initial if item.reviews else replace(initial, reviews=())
+            for entry in item.log[2:]:
+                event = entry.what
+                if isinstance(event, MarkedRead):
+                    expected = replace(expected, unread_since=NoTimestamp.UNSET)
+                elif not (isinstance(event, (PageRequest, PageFeedback)) and event.action == "read"):
+                    _refuse_change_move(item.id, ", ".join(event.fields) if isinstance(event, FieldChange)
+                                        else _stored_log_line(entry))
+                expected = replace(expected, log=(*expected.log, entry), updated=entry.time)
+            if path.read_bytes() == change_backfill_item_text(expected).encode():
+                return path
+            differences = [field.name for field in data_fields(item)
+                           if getattr(item, field.name) != getattr(expected, field.name)]
+            _refuse_change_move(item.id, ", ".join(differences) or "record text")
+    _refuse_change_move(item.id, "the original publication")
+
+
+def _refuse_change_move(identity: str, difference: str) -> Never:
+    raise ListError(f"{identity}: the separate item has work or saved activity. Check {difference}.")
+
+
+def _has_change_move_answer(item: ListItem, key: str) -> bool:
+    if (item.closing_words == WORKS_CLOSING_WORDS or _IMAGE_ANSWER_NEXT_STEP in item.next_step
+            or isinstance(item.report, ListReport) and item.report.kind is ReportKind.CHANGE
+            and item.report.evidence_key == key):
+        return True
+    for entry in item.log:
+        event = entry.what
+        if (isinstance(entry, ImageAnswerChange)
+                or entry.source == _IMAGE_ANSWER_SOURCE and not isinstance(event, MarkedRead)
+                or isinstance(event, ChangeVerdict)
+                or isinstance(event, (PageRequest, PageFeedback)) and event.action in (
+                    ReportVerdict.WORKS, ReportVerdict.NOT_FIXED)):
+            return True
+        if (entry.source == "nate" or is_page_source(entry.source)) and (
+                isinstance(event, (QuestionAnswered, GoGiven))
+                or isinstance(event, (PageRequest, PageFeedback)) and event.action == "read"
+                and bool(event.form_words.strip())):
+            return True
+    return False
+
+
+def _moved_change_text(work: ScannedListRow, separate: ListItem, key: str) -> bytes:
+    current = work.item
+    path = change_backfill_item_path(work.keeper, current.id)
+    before = path.read_bytes() if key in current.reviews else change_backfill_reverse_text(
+        work, (key,), "change review move", restore=False)
+    activity = tuple(replace(entry, what=f"Read change {key}") if isinstance(entry.what, MarkedRead) else entry
+                     for entry in separate.log[2:])
+    additions = tuple(entry for entry in activity if entry not in current.log)
+    text = before.decode()
+    if additions:
+        text = text.removesuffix("\n") + "\n" + "".join(_stored_log_line(entry) + "\n" for entry in additions)
+    return text.encode()
+
+
+@dataclass(frozen=True)
+class PublishedChangeMove:
+    destination_writes: dict[Path, bytes]
+    source_removals: tuple[Path, ...]
+    read_times: tuple[datetime, ...] = ()
+
+
+def prepare_published_change_move(key: str, separate_id: str, work_id: str) -> PublishedChangeMove:
+    """Prepare List changes while the caller holds the List folder locks."""
+    _validate_review_keys((key,))
+    rows = change_item_records()
+    if (work := rows.get(work_id)) is None:
+        raise ListError(f"{work_id}: the work item is unavailable")
+    holders = {identity for identity, row in rows.items() if key in row.item.reviews}
+    if unexpected := holders - {separate_id, work_id}:
+        others = ", ".join(sorted(unexpected))
+        fixes = ". ".join(f"Run the_list.py unlink {identity} --review-key {key} --source 'List move'"
+                          for identity in sorted(unexpected))
+        raise ListError(f"{key}: cannot move {separate_id} to {work_id}. Unexpected link holders: {others}. "
+                        + f"{fixes}. Then run change_review.py move-item --row {key} --from {separate_id} --item {work_id}.")
+    separate = rows.get(separate_id)
+    if separate is None:
+        if work_id in holders:
+            return PublishedChangeMove({}, ())
+        raise ListError(f"{separate_id}: the separate item is unavailable")
+    separate_path = _require_separate_change_item(separate, key)
+    if separate.item.number in change_backfill_referenced_numbers(rows.values()):
+        raise ListError(f"{separate_id}: another record refers to the separate item")
+    destination_writes: dict[Path, bytes] = {}
+    work_path = change_backfill_item_path(work.keeper, work_id)
+    work_text = _moved_change_text(work, separate.item, key)
+    if work_text != work_path.read_bytes():
+        destination_writes[work_path] = work_text
+    read_times = tuple(_read_through(entry) for entry in separate.item.log[2:] if isinstance(entry.what, MarkedRead))
+    return PublishedChangeMove(destination_writes, (separate_path,), read_times)
+
+
 def change_item_links() -> dict[str, tuple[str, ...]]:
     """Index the List numbers and their existing review links."""
-    result: dict[str, tuple[str, ...]] = {}
-    for row in scan_list_records():
-        item = row.item
-        if item.id in result:
-            raise ListError(f"{item.id}: this List number exists in two List folders.")
-        result[item.id] = item.reviews
-    return result
+    return {identity: row.item.reviews for identity, row in change_item_records().items()}
+
+
+@contextmanager
+def lock_change_backfill() -> Generator[None]:
+    """Hold the number allocator and the existing List folder locks."""
+    with record_store.list_destination_lock(), ExitStack() as locks:
+        folders = {path.resolve() for path in record_store.state_root().glob("*/list") if path.is_dir()}
+        keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
+        if keeper is not None:
+            folders.add(_store(keeper.id).folder().resolve())
+        for path in sorted(folders):
+            path.mkdir(parents=True, exist_ok=True)
+            _ = locks.enter_context(exclusive(path / ".lock"))
+        yield
+
+
+def change_backfill_keeper() -> staff.StaffId:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
+    if keeper is None:
+        raise ListError("The List keeper is unavailable.")
+    journal = record_store.state_root() / ".list-exchange-allocation"
+    if record_store.saved_path_exists(journal):
+        raise ListError(f"{journal}: finish the pending List allocation before backfill")
+    return keeper.id
+
+
+def reserve_change_backfill_numbers(keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]:
+    """Reserve current numbers under the List locks."""
+    store = _store(keeper)
+    number = store.next_number()
+    numbers: list[int] = []
+    while len(numbers) < count:
+        if f"L{number}" not in occupied and not os.path.lexists(store.path(f"L{number}")):
+            numbers.append(number)
+        number += 1
+    store.reserve_number(numbers[-1])
+    return numbers
+
+
+class _PreparedChangeBackfillItem(TypedDict):
+    identity: str
+    created: str
+    text: str
+
+
+def change_backfill_item_builders(owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                                  members: staff.StaffSnapshot
+                                  ) -> dict[staff.StaffId, Callable[[int, str, str, str, str], _PreparedChangeBackfillItem]]:
+    """Check each route before reserving List numbers."""
+    routes = {owner: report_route(owner, members) for owner in owners}
+    if any(route.keeper != keeper for route in routes.values()):
+        raise ListError("The List keeper changed during backfill.")
+    _require_active_producers((route.producer for route in routes.values()), members)
+    return {owner: partial(_prepare_change_backfill_item, owner=owner, route=route) for owner, route in routes.items()}
+
+
+def _prepare_change_backfill_item(number: int, title: str, key: str, kind: str, source: str, *,
+                                  owner: staff.StaffId, route: ReportRoute) -> _PreparedChangeBackfillItem:
+    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route,
+                                requested_by=RequestedBy.NATE), unread_since=NoTimestamp.UNSET)
+    return {"identity": item.id, "created": _time_text(item.opened), "text": change_backfill_item_text(item)}
+
+
+def change_backfill_item_text(item: ListItem) -> str:
+    fields, body = _item_record(item)
+    header = "\n".join(f"{name}: {json.dumps(value, ensure_ascii=False)}" for name, value in fields.items())
+    return f"---\n{header}\n---\n\n{body}"
+
+
+def change_backfill_item_path(keeper: staff.StaffId, identity: str) -> Path:
+    path = _store(keeper).path(identity)
+    if path.is_symlink():
+        raise ListError(f"{path}: expected a regular List item")
+    return path
+
+
+@dataclass(frozen=True)
+class ChangeBackfillLinkStamp:
+    history: str
+    linked_by: str
+
+
+def change_backfill_link_stamp(item: ListItem, key: str) -> ChangeBackfillLinkStamp:
+    """Identify the last saved change to this reverse link."""
+    for entry in reversed(item.log):
+        if isinstance(entry.what, ReviewLinksChanged) and key in entry.what.keys:
+            return ChangeBackfillLinkStamp(_stored_log_line(entry),
+                                           entry.source if entry.what.action == "Linked reviews" else "")
+    return ChangeBackfillLinkStamp("", "")
+
+
+def change_backfill_reverse_text(row: ScannedListRow, keys: Sequence[str], source: str, *, restore: bool) -> bytes:
+    """Change only the selected reverse keys and their backfill log events."""
+    path = change_backfill_item_path(row.keeper, row.item.id)
+    before = path.read_bytes().decode()
+    note = issues.located_numbered_note(before)
+    if restore:
+        reviews = tuple(key for key in row.item.reviews if key not in keys)
+        _, log = _item_sections(note.decoded_fields(), note.body)
+        restored = set(keys)
+        removed = {_stored_log_line(entry) for entry in row.item.log
+                   if entry.source == source and isinstance(entry.what, ReviewLinksChanged)
+                   and restored.issuperset(entry.what.keys)}
+        after = before.removesuffix(log) + "".join(line for line in log.splitlines(keepends=True)
+                                                  if line.rstrip("\r\n") not in removed)
+    else:
+        reviews = (*row.item.reviews, *keys)
+        moment = now()
+        after = before.removesuffix("\n") + "\n" + "".join(
+            _stored_log_line(ItemChange(moment, ReviewLinksChanged("Linked reviews", (key,)), source)) + "\n"
+            for key in keys)
+    _validate_review_keys(reviews)
+    return _replace_list_fields(after, note, {"reviews": json.dumps(reviews, ensure_ascii=False)}).encode()
+
+
+@dataclass(frozen=True)
+class ChangeBackfillRecord:
+    """Give Review the fields and operations for one saved List item."""
+
+    row: ScannedListRow
+
+    @property
+    def destination(self) -> investigation.ListDestination:
+        return self.row.destination
+
+    @property
+    def keeper(self) -> staff.StaffId:
+        return self.row.keeper
+
+    @property
+    def reviews(self) -> tuple[str, ...]:
+        return self.row.item.reviews
+
+    @property
+    def created(self) -> str:
+        return _time_text(self.row.item.opened)
+
+    def link_stamp(self, key: str) -> ChangeBackfillLinkStamp:
+        return change_backfill_link_stamp(self.row.item, key)
+
+    def reverse_text(self, keys: Sequence[str], source: str, *, restore: bool) -> bytes:
+        return change_backfill_reverse_text(self.row, keys, source, restore=restore)
+
+
+@dataclass(frozen=True)
+class ChangeBackfillRecords:
+    items: Mapping[str, ChangeBackfillRecord]
+
+    def referenced_numbers(self) -> set[int]:
+        return change_backfill_referenced_numbers(record.row for record in self.items.values())
+
+
+def change_backfill_records() -> ChangeBackfillRecords:
+    return ChangeBackfillRecords({identity: ChangeBackfillRecord(row) for identity, row in change_item_records().items()})
+
+
+def _picture_referenced_numbers() -> set[int]:
+    """Find List destinations in picture records and saved answers."""
+    from scripts.production import change_routing
+    from scripts.review_links import image_store
+
+    folder = change_routing.review_root() / image_store.IMAGES_FOLDER
+    try:
+        entries = tuple(folder.iterdir())
+    except FileNotFoundError:
+        return set()
+    numbers: set[int] = set()
+    missing_records: dict[str, FileNotFoundError] = {}
+    for entry in entries:
+        if image_store.IDENTITY.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
+            try:
+                record = image_store.read_record(entry)
+            except FileNotFoundError as error:
+                missing_records[entry.name] = error
+                continue
+            if "list_item" in record:
+                numbers.add(int(record["list_item"][1:]))
+    for identity in image_store.deleted_answer_ids(folder):
+        answers = image_store.read_answers(folder, identity)
+        if "list_item" in answers:
+            numbers.add(int(answers["list_item"][1:]))
+        _ = missing_records.pop(identity, None)
+    if missing_records:
+        raise next(iter(missing_records.values()))
+    return numbers
+
+
+def change_backfill_referenced_numbers(records: Iterable[ScannedListRow]) -> set[int]:
+    """Find the List numbers that saved records refer to."""
+    from scripts.review_links import review_submissions
+
+    numbers = {number for row in records
+               for number in (*row.item.related_to, *(edge.number for edge in row.item.blocked_by))}
+    root = record_store.state_root()
+    for path in record_store.owner_state_paths(root, "main-goal.json", strict=True):
+        saved = goal.load(staff.StaffId(path.parent.name))
+        if saved is not goal.NoGoal.UNSET and re.fullmatch(r"L[1-9][0-9]*", saved["item"]):
+            numbers.add(int(saved["item"][1:]))
+    for owner in record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True):
+        for path in investigation.review_record_paths(owner, strict=True):
+            fields = issues.located_numbered_note(path.read_text(encoding="utf-8")).decoded_fields()
+            for field in ("list_destination", "list_move_destination"):
+                if value := fields.get(field):
+                    numbers.add(investigation.ListDestination.decode(value).number)
+    reservations = root / ".list-exchanges"
+    for path in reservations.iterdir() if reservations.is_dir() else ():
+        if re.fullmatch(r"[0-9a-f]{64}", path.name):
+            destination = _exchange_reservation(path)
+            if isinstance(destination, ExchangeDestination):
+                numbers.add(destination.destination.number)
+        elif re.fullmatch(r"[0-9a-f]{64}\.saved", path.name):
+            numbers.update(destination.number for destination, _ in _read_exchange_receipts(path))
+    allocation = _read_exchange_allocation(root / ".list-exchange-allocation")
+    if isinstance(allocation, ExchangeAllocation):
+        numbers.add(allocation.destination.number)
+    attachments = review_submissions._attachment_root()  # pyright: ignore[reportPrivateUsage]
+    for path in record_store.owner_state_paths(attachments, "list-number", strict=True):
+        value = path.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[1-9][0-9]*", value):
+            numbers.add(int(value))
+        else:
+            numbers.add(investigation.ListDestination.decode(value).number)
+    numbers.update(_picture_referenced_numbers())
+    return numbers
+
+
+def mark_change_backfill_publication(keeper: staff.StaffId) -> None:
+    _store(keeper).record_list_publication()
 
 
 def closed_item_ids() -> frozenset[str]:
@@ -6952,7 +9504,7 @@ def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
     """Name the change keys that a List report holds as its evidence."""
     wanted = frozenset(keys)
     reported: set[str] = set()
-    for row in _scan_change_links(wanted):
+    for row in _scan_change_links(wanted, include_report_and_log=True):
         if isinstance(report := row.item.report, ListReport):
             reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
     return frozenset(reported)
@@ -6972,32 +9524,53 @@ def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[
     return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
 
 
-def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
-    """Skip damaged items unless their headers name a key in this write."""
+def _scan_change_links(keys: Collection[str], *, include_report_and_log: bool = False) -> tuple[ScannedListRow, ...]:
+    """Skip a damaged row only if its saved fields exclude the affected keys."""
+    def check_key(key: str) -> str:
+        _line(key, "change key")
+        return "" if key in keys else key
+
     def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
         try:
-            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
-                header = issues.read_numbered_header(stream)
-        except (OSError, ValueError):
-            return True
-        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
-        for value in fields.get("reviews", []):
-            with suppress(ValueError):
-                reviews = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
-                if any(review in keys for review in reviews):
+            store = _store(keeper)
+            data = store.path(identity).read_bytes()
+            if not data.decode("utf-8", errors="ignore").strip():
+                # A file with no readable text holds no List fields.
+                return True
+            fields, body = store.parse_text(identity, data.decode("utf-8", errors="surrogateescape"))
+            number = int(fields["number"])
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            _ = "".join(reviews).encode()
+            if number != int(identity[1:]) or any(key in keys for key in reviews):
+                return False
+            if not include_report_and_log:
+                return True
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if isinstance(report, ListReport):
+                _ = (report.evidence_key + report.original_evidence_key).encode()
+                if report.evidence_key in keys or report.original_evidence_key in keys:
                     return False
-        return True
+            _, log = _item_sections(fields, body)
+            _ = log.encode()
+            for line in log.removesuffix("\n").split("\n"):
+                entry = _read_log_line(line.removesuffix("\r"), number, lambda value: _read_schedule(value, series_run_limit))
+                _validate_log_source(entry.source)
+                _validate_time(entry.time)
+                if _remap_change_log(entry, check_key) != entry:
+                    return False
+            return True
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
 
-    return scan_list_records(skip_unreadable=skip_unreadable)
+    return scan_list_records(skip_unreadable=skip_unreadable, skip_recursive_rows=False)
 
 
 @contextmanager
 def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys: tuple[str, ...],
                         rows: tuple[ScannedListRow, ...] | None = None) -> Generator[None]:
     """Move change review keys while the caller holds the destination and item locks."""
-    from scripts.review_links import change_page
-
-    assigned = dict.fromkeys(key for key in keys if change_page.change_review.split_row_key(key) is not None)
+    assigned = dict.fromkeys(key for key in keys if change_keys.split_row_key(key) is not None)
     if not assigned:
         yield
         return
@@ -7010,16 +9583,28 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
         for keeper in sorted({row.keeper for row in displaced}):
             if list_folder_identity(keeper) != target_folder:
                 _ = changes.enter_context(_store(keeper).locked())
-        _ = changes.enter_context(record_store.keep_file_on_error(store.path(identity)))
+        _ = changes.enter_context(_keep_list_projection_on_error(store, store.path(identity)))
         for row in displaced:
-            path = _store(row.keeper).path(row.item.id)
-            _ = changes.enter_context(record_store.keep_file_on_error(path))
+            previous = _store(row.keeper)
+            path = previous.path(row.item.id)
+            _ = changes.enter_context(_keep_list_projection_on_error(previous, path))
             before = path.read_bytes().decode()
             remaining = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
             updated = _replace_list_fields(before, issues.located_numbered_note(before),
                                            {"reviews": json.dumps(remaining, ensure_ascii=False)})
             write_bytes_atomic(path, updated.encode())
+            _publish_list_projection(previous, path)
         yield
+
+
+@contextmanager
+def _keep_list_projection_on_error(store: record_store.NumberedRecords, path: Path) -> Generator[None]:
+    try:
+        with record_store.keep_file_on_error(path):
+            yield
+    except Exception:
+        _publish_list_projection(store, path)
+        raise
 
 
 def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
@@ -7041,17 +9626,15 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
                            original_keys: Mapping[str, str],
                            locks: ExitStack | None) -> dict[Path, bytes]:
     """Prepare List updates for the same write that moves the change rows."""
-    from scripts.review_links import change_page
-
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
     # Check every old key, including a dropped duplicate that has no retained holder.
     required_keys = original_keys.keys() | {
-        f"{path.stem.removeprefix(change_page.change_review.PREFIX)}/{row}"
+        f"{path.stem.removeprefix(change_keys.CHANGE_LIST_PREFIX)}/{row}"
         for path, rows in names.rows.items() for row in rows
     }
-    records = _scan_change_links(required_keys)
+    records = _scan_change_links(required_keys, include_report_and_log=True)
     linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:
@@ -7111,10 +9694,22 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
 
 def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Remove review keys while retaining the order of the other keys."""
+    return _unlink_reviews(keeper, identity, reviews, source=source, open_only=False)
+
+
+def _require_open_for_shown_unlink(item: ListItem) -> None:
+    if item.state is ItemState.CLOSED:
+        raise ListError(f"{item.id}: reopen the Closed item before changing it. "
+                        + "Use --review-key to remove a review link.")
+
+
+def _unlink_reviews(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
+                    open_only: bool) -> ListItem:
     chosen = tuple(dict.fromkeys(reviews))
     _validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
-        _open(item)
+        if open_only:
+            _require_open_for_shown_unlink(item)
         return replace(item, reviews=tuple(review for review in item.reviews if review not in chosen))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source).item
@@ -7168,22 +9763,89 @@ def work_item_title(title: str, kind: WorkItemKind) -> str:
     return f"{kind.value}: {words}" if kind in WORK_ITEM_TITLE_KINDS else words
 
 
+class ConversionSourceLock(Enum):
+    NOT_REQUIRED = "no source lock required for the type edit"
+
+
+@contextmanager
+def _lock_question_for_conversion(keeper: staff.StaffId, identity: str
+                                  ) -> Generator[LockedExchangeSource | ConversionSourceLock]:
+    item = load(keeper, identity)
+    origin = item.native_question
+    if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
+        yield ConversionSourceLock.NOT_REQUIRED
+        return
+    _, owner, filename = origin.source_key.split("/", 2)
+    with (update_registration.filed_staff_question_lock(staff_id(owner, "question owner"), filename),
+          lock_exchange_source(origin.source_key) as source):
+        yield source
+
+
+def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem,
+                                           source: LockedExchangeSource | ConversionSourceLock) -> None:
+    origin = item.native_question
+    if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
+        return
+    if not isinstance(source, LockedExchangeSource) or source.key != origin.source_key:
+        raise ListError("The source question changed. Try the edit again.")
+    destination = investigation.ListDestination(keeper, item.number)
+    closed_initial = _closed_staff_prompt(item)
+    refusal = "Finish the saved question close before you change the question type."
+    if closed_initial and not confirmed_exchanges(source.key, destination, closed_initial):
+        raise ListError(refusal)
+    _, owner, filename = source.key.split("/", 2)
+    members = staff.snapshot()
+    record = _read_list_question_source(staff_id(owner, "question owner"), filename, members)
+    if isinstance(record, update_registration.QuestionRecord):
+        withdrawal = update_registration.list_question_withdrawal(record)
+        if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+            if (not closed_initial or item.closing_words != withdrawal.words
+                    or not same_destination(withdrawal.destination, destination)):
+                raise ListError(refusal)
+            if _question_close_notice_pending(item, source.reservation, withdrawal, record.asker, members):
+                raise ListError(refusal)
+    if closed_initial:
+        sync_folder(source.reservation.parent)
+        pending = frozenset(_read_pending_exchanges(source.reservation))
+        if (pending and pending.issubset(item.filed_exchanges)
+                and confirmed_exchanges(source.key, destination, pending) == pending):
+            _clear_exchange_journal(source.reservation.with_suffix(".pending"))
+
+
 def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
-    """Make an open question item a Working item of the kind; it keeps its number, words and log."""
+    """Make a question a Working item and keep its number, words and log."""
+    item_type = ItemType.PROPOSAL if kind is WorkItemKind.EFFICIENCY else ItemType(kind.value)
+
     def edit(item: ListItem, _: datetime) -> ListItem:
         if not isinstance(item.question_kind, QuestionItemKind):
             raise ListError("Only a question item can become a work item.")
-        if item.state is ItemState.CLOSED:
-            raise ListError("This question is closed.")
+        _require_filed_close_before_conversion(keeper, item, question_source)
         tag = WORK_ITEM_TAGS.get(kind)
         tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
-        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
-                       native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+        # An answered question converts in each state, Closed included (List 1677).
+        converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING, item_type=item_type,
+                            closed=NoTimestamp.UNSET, closing_words="",
+                            native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+        refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
+        if refusal_prompt is not None:
+            converted = _with_marks(converted, converted.marks - {ItemMark.NEEDS_ME})
+            if refusal is None:
+                exchanges = tuple(
+                    replace(exchange, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+                    if (exchange.source_key, exchange.exchange_id) == refusal_prompt
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN else exchange
+                    for exchange in converted.filed_exchanges)
+                converted = replace(converted, filed_exchanges=exchanges)
+        return converted
+
+    def event(item: ListItem) -> FieldChange:
+        return FieldChange("Updated", {"title": item.title, "state": item.state, "item_type": item_type})
 
     # The edit logs the tag change after this entry.
-    return _change(keeper, identity, edit,
-                   lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
-                   unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
+    with (_studio_refusal(keeper, identity, source == PAGE_SOURCE) as refusal,
+          _lock_question_for_conversion(keeper, identity) as question_source):
+        return _change(keeper, identity, edit, event, source,
+                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM, refusal=refusal).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
@@ -7209,8 +9871,11 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
         elif isinstance(notice, PageItemNotice):
             require_active_parking(until, moment)
         _open(item)
-        if until is ParkUntilDelivered.DELIVERED and item.state is ItemState.DELIVERED:
-            raise ListError("This item is already delivered.")
+        if until is ParkUntilDelivered.DELIVERED:
+            if is_refusal_question(item):
+                raise ListError("Choose a time for this question.")
+            if item.state is ItemState.DELIVERED:
+                raise ListError("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -7264,49 +9929,392 @@ class ListCloseCaller:
     all_items: bool
 
 
+def _archive_unanswered_questions(item: ListItem, moment: datetime, source: str) -> ListItem:
+    answered = tuple(question for question in item.questions if question.answer is not None)
+    closed = tuple(ItemChange(moment, QuestionClosed(question), source)
+                   for question in item.questions if question.answer is None)
+    return replace(item, questions=answered, log=(*item.log, *closed))
+
+
+def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, caller: ListCloseCaller,
+                             members: staff.StaffSnapshot,
+                             *, producer_may_close: bool = False) -> None:
+    member = caller.member
+    if prompt.asker == member.id:
+        return
+    roles = ["the asker"]
+    if producer_may_close:
+        if base_kind(member.kind) == "producer" and item.producer == member.id:
+            return
+        roles.append("the item's producer")
+    asker = None if isinstance(prompt.asker, list_exchange.Nate) else members.by_id(prompt.asker)
+    if asker is not None and base_kind(asker.kind) == "unit" and isinstance(asker.parent, staff.ReportsTo):
+        parent = members.by_id(asker.parent.id)
+        if parent is not None and base_kind(parent.kind) == "showrunner":
+            if parent.id == member.id:
+                return
+            roles.append("the asker's parent showrunner")
+    closers = ", ".join(roles[:-1]) + " or " + roles[-1] if len(roles) > 1 else roles[0]
+    question = "New question" if producer_may_close and item.state is ItemState.NEW else "question"
+    raise ListError(f"Only {closers} can close this {question}.")
+
+
+def _closed_item(item: ListItem, moment: datetime, words: str, source: str, schedule: Schedule) -> ListItem:
+    if isinstance(schedule, ScheduledSeries):
+        return replace(item, schedule=schedule)
+    if item.state is ItemState.CLOSED:
+        if item.closing_words == words:
+            return item
+        raise ListError("the item is already Closed with different closing words")
+    item = _archive_unanswered_questions(item, moment, source)
+    return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=words, closed_by=source,
+                   parked_until=NoTimestamp.UNSET, schedule=schedule)
+
+
+type QuestionCloseOnFiling = update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal
+
+
+def _withdrawal_source(withdrawal: update_registration.ListQuestionWithdrawal, members: staff.StaffSnapshot) -> str:
+    if withdrawal.source in (*PAGE_SOURCES, "nate"):
+        caller = members.by_id(withdrawal.caller)
+        return caller.name if caller is not None else "the List"
+    return withdrawal.source
+
+
+def _withdrawal_predates_reopen(item: ListItem, withdrawal: update_registration.ListQuestionWithdrawal) -> bool:
+    return any(isinstance(entry.what, Reopened) and entry.time >= withdrawal.closed_at for entry in item.log)
+
+
+def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
+                                    exchanges: tuple[list_exchange.FiledExchange, ...],
+                                    withdrawal: update_registration.ListQuestionWithdrawal, members: staff.StaffSnapshot
+                                    ) -> ListItem:
+    if _withdrawal_predates_reopen(item, withdrawal):
+        return item
+    prompt = _native_prompt(exchanges)
+    if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
+            or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, prompt.source_key)
+            or not _is_closed_staff_prompt(prompt)):
+        raise ListError("The List withdrawal does not match the filed question.")
+    if item.state is ItemState.CLOSED and item.closing_words == withdrawal.words:
+        return item
+    _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
+    moment = withdrawal.closed_at
+    source = _withdrawal_source(withdrawal, members)
+    changed = _closed_item(item, moment, withdrawal.words, source, NoSchedule.UNSET)
+    changed = _settle_run_confirmations(changed, moment)
+    fields: LogFields = {"closing_words": withdrawal.words, **_mark_log_fields(item, changed)}
+    if isinstance(withdrawal.closer_name, str):
+        fields["closer_name"] = withdrawal.closer_name
+    if item.schedule is not NoSchedule.UNSET:
+        fields["schedule"] = changed.schedule
+    event = ItemChange(moment, FieldChange("Closed", fields), source)
+    return replace(changed, updated=max(item.updated, moment), log=(*changed.log, event),
+                   unread_since=item.unread_since if unread_answer_ids(item) else NoTimestamp.UNSET)
+
+
+def _is_closed_staff_prompt(exchange: list_exchange.FiledExchange) -> bool:
+    return ((exchange.exchange_id == "initial" or is_refusal_reopening(exchange))
+            and native_question_kind(exchange) is QuestionItemKind.TO_NATE
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
+
+
+def _closed_staff_prompt(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
+    native = question_item_exchanges(item)
+    if item.state is not ItemState.CLOSED or not native:
+        return ()
+    prompt = _native_prompt(native)
+    return (prompt,) if _is_closed_staff_prompt(prompt) else ()
+
+
+def _withdrawal_allows_producer_retry(item: ListItem, withdrawal: update_registration.ListQuestionWithdrawal,
+                                     producer: staff.StaffId, members: staff.StaffSnapshot) -> bool:
+    """Check the saved close before the producer retries it."""
+    if item.closed != withdrawal.closed_at or item.closing_words != withdrawal.words:
+        return False
+    history = reversed(item.log)
+    for entry in history:
+        event = entry.what
+        if isinstance(event, FieldChange) and event.action == "Closed":
+            if (entry.time != withdrawal.closed_at
+                    or entry.source not in (withdrawal.source, _withdrawal_source(withdrawal, members))
+                    or event.fields.get("closing_words") != withdrawal.words):
+                return False
+            break
+    else:
+        return False
+    if withdrawal.caller == producer:
+        return True
+    if withdrawal.from_legacy_withdrawal:
+        return False
+    if withdrawal.list_state is not update_registration.WithdrawalListState.CHECK_LOG:
+        return withdrawal.list_state is update_registration.WithdrawalListState.NEW
+    for entry in history:
+        event = entry.what
+        if isinstance(event, Reopened) or event == "Reopened":
+            return True
+        if isinstance(event, FieldChange):
+            if event.action == "Closed":
+                return False
+            if "state" in event.fields:
+                return event.fields["state"] is ItemState.NEW
+    return False
+
+
+class CloseWithoutRunSkip(Enum):
+    ORDINARY = "close without permission to skip an unanswered question's run"
+
+
+@dataclass(frozen=True)
+class SkipScheduledQuestionRun:
+    source_key: str
+
+
+class _StaffQuestionExchangeReading(Protocol):
+    @property
+    def exchanges(self) -> tuple[list_exchange.Exchange, ...]: ...
+
+    @property
+    def conflicting_ids(self) -> frozenset[str]: ...
+
+
+class _StaffQuestionExchangeReader(Protocol):
+    def resolve(self, key: str, links: tuple[()], /) -> _StaffQuestionExchangeReading: ...
+
+
+def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words: str, source: str,
+                          caller: ListCloseCaller, schedule_scope: ScheduleScope,
+                          expected_schedule: ScheduleExpectation | UseCurrentSchedule,
+                          save_close: Callable[[CloseWithoutRunSkip | SkipScheduledQuestionRun], ListItem]) -> ListItem:
+    requested_words = words
+    verifier = cast(Callable[[update_registration.QuestionRecord, ZoneInfo, staff.StaffSnapshot,
+                             tuple[list_exchange.FiledExchange, ...]], _StaffQuestionExchangeReader],
+                    import_module("scripts.review_links.answer_sources").ExchangeVerifier)
+    _, owner_text, filename = key.split("/", 2)
+    owner = staff_id(owner_text, "question owner")
+    store = _store(keeper)
+    with update_registration.filed_staff_question_lock(owner, filename), lock_exchange_source(key) as locked:
+        with store.locked():
+            members = staff.snapshot()
+            member = members.by_current_session(caller.member.current_session)
+            if member is None or member.id != caller.member.id:
+                raise ListError("The current session no longer has the same staff row.")
+            caller = replace(caller, member=member)
+            item = load(keeper, identity)
+            native = question_item_exchanges(item)
+            if item.question_kind is not QuestionItemKind.TO_NATE or not native or _native_prompt(native).source_key != key:
+                raise ListError("The source question changed. Try the close again.")
+            cached = _native_prompt(native)
+            destination = investigation.ListDestination(keeper, item.number)
+            reserved = exchange_reservation(key)
+            linked = [row.destination for row in scan_list_records()
+                      if any(exchange.source_key == key for exchange in row.item.filed_exchanges)]
+            if (isinstance(reserved, ExchangeDestination) and not same_destination(reserved.destination, destination)
+                    or any(not same_destination(link, destination) for link in linked)):
+                raise ListError("The source question has a different List destination.")
+            record = update_registration.read_filed_staff_question(owner, filename, members)
+            if not isinstance(record, update_registration.QuestionRecord):
+                raise ListError(f"Cannot find one source question for {owner}/{filename}.")
+            history = exchange_history(key)
+            accepted = verifier(record, user_zone(), members, history).resolve(key, ())
+            initial = next((exchange for exchange in accepted.exchanges
+                            if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
+            if initial is None:
+                if "initial" in accepted.conflicting_ids:
+                    raise ListError("The initial answer conflicts with another saved reply. "
+                                    + "Ask the List keeper to resolve which question the reply answers.")
+                raise ListError("The source has no question to Nate. Ask the List keeper to check the source link.")
+            if initial.exchange_id != cached.exchange_id:
+                raise ListError("The source exchange ID differs from the List exchange ID. "
+                                + "Ask the List keeper to check the linked exchange.")
+            if initial.asker != cached.asker:
+                raise ListError("The source asker differs from the List asker. "
+                                + "Ask the List keeper to verify the asker on both records.")
+            withdrawal = update_registration.list_question_withdrawal(record)
+            previous = None
+            if isinstance(withdrawal, update_registration.ListQuestionWithdrawal) and _withdrawal_predates_reopen(item, withdrawal):
+                previous = withdrawal
+                withdrawal = update_registration.NoListQuestionWithdrawal.ABSENT
+            answer = (initial.answer if isinstance(initial.answer, list_exchange.ExchangeAnswer)
+                      else cached.updated(initial).answer)
+            if history and (saved := _native_prompt(history)).exchange_id == cached.exchange_id:
+                if isinstance(saved.answer, list_exchange.ExchangeAnswer):
+                    answer = saved.answer
+            unanswered = answer is list_exchange.QuestionWithoutAnswer.OPEN
+            saved_close = item.state is ItemState.CLOSED and item.closing_words == words
+            legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                                and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
+            closed_initial = _closed_staff_prompt(item)
+            close_filed = bool(closed_initial and confirmed_exchanges(key, destination, closed_initial))
+            receipt_complete = close_filed and not any(
+                exchange.exchange_id == cached.exchange_id and _is_closed_staff_prompt(exchange)
+                for exchange in _read_pending_exchanges(locked.reservation))
+            ordinary_close = (bool(closed_initial) and answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                              and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT)
+            producer_may_close = isinstance(answer, list_exchange.QuestionWithoutAnswer) and (
+                item.state is not ItemState.CLOSED or (saved_close and close_filed) or (ordinary_close and not receipt_complete)
+                or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+                    and same_destination(withdrawal.destination, destination)
+                    and _withdrawal_allows_producer_retry(item, withdrawal, item.producer, members)))
+            _require_question_closer(item, initial, caller, members, producer_may_close=producer_may_close)
+            if isinstance(answer, list_exchange.ExchangeAnswer):
+                if item.state is ItemState.CLOSED:
+                    raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
+                projected = _with_filed_exchanges(item, tuple(list_exchange.FiledExchange.from_exchange(exchange)
+                                                             for exchange in accepted.exchanges), QuestionFiling.LIVE)
+                _require_question_move(projected, QuestionMove.CLOSE, ItemState.CLOSED)
+            else:
+                _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
+            if ordinary_close:
+                words = item.closing_words
+            elif legacy_withdrawn and item.state is ItemState.CLOSED:
+                raise ListError("The source question was already withdrawn.")
+            filing_close: QuestionCloseOnFiling
+            if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+                words = withdrawal.words
+            schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+            skip_run = isinstance(schedule, ScheduledSeries) and (unanswered or legacy_withdrawn)
+            if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
+                filing_close = withdrawal
+                if item.state is not ItemState.CLOSED and caller.member.id != withdrawal.caller:
+                    filing_close = replace(withdrawal, closer_name=caller.member.name)
+            elif (unanswered or legacy_withdrawn and not ordinary_close) and not skip_run:
+                moment = now()
+                _ = _closed_item(item, moment, words, source, schedule)
+                list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
+                              else update_registration.WithdrawalListState.OTHER)
+                closer_name = (update_registration.NoCloserName.ABSENT if base_kind(caller.member.kind) == "producer"
+                               else caller.member.name)
+                filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source,
+                    words, moment, list_state, closer_name=closer_name,
+                    from_legacy_withdrawal=legacy_withdrawn and caller.member.id == initial.asker)
+                record = update_registration.save_list_question_withdrawal(record, filing_close, replaces=previous)
+                if unanswered:
+                    accepted = verifier(record, user_zone(), members, history).resolve(key, ())
+            else:
+                filing_close = withdrawal
+            if skip_run:
+                changed = item
+            else:
+                if isinstance(reserved, NextNumber):
+                    _save_exchange_reservation(locked.reservation, destination, "linked")
+                filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in accepted.exchanges)
+                _ = _file_locked_exchange_row(locked, store, destination, ExistingExchangeRow(item), filed,
+                                              item.title, owner, members,
+                                              question_filing=QuestionFiling.LIVE,
+                                              unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close)
+                changed = load(keeper, identity)
+        if skip_run:
+            return save_close(SkipScheduledQuestionRun(key))
+        if isinstance(answer, list_exchange.ExchangeAnswer):
+            return save_close(CloseWithoutRunSkip.ORDINARY)
+        if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_staff_prompt(changed)):
+            raise ListError("Cannot confirm the source question withdrawal. Repeat the close.")
+        _start_followers(keeper, changed)
+        reservation = locked.reservation
+        notice_pending = isinstance(filing_close, update_registration.ListQuestionWithdrawal) and (
+            _question_close_notice_pending(changed, reservation, filing_close, record.asker, members))
+    if isinstance(filing_close, update_registration.ListQuestionWithdrawal):
+        _notify_question_asker(changed, reservation, filing_close, record.asker, members)
+    if requested_words != words and receipt_complete and not notice_pending:
+        if ordinary_close or (isinstance(filing_close, update_registration.ListQuestionWithdrawal)
+                              and filing_close.from_legacy_withdrawal):
+            raise ListError("The source question was already withdrawn.")
+        raise ListError("The source question is already withdrawn with different closing words.")
+    return changed
+
+
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           notice: PageItemNotice | NoPageRequest = NoPageRequest.ABSENT,
           assigned_to: staff.StaffId | AllItems | ListCloseCaller = AllItems.INCLUDED,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
           expected_schedule: ScheduleExpectation | UseCurrentSchedule = UseCurrentSchedule.AT_WRITE) -> ListItem:
     _validate_closing_words(words)
-    def edit(item: ListItem, moment: datetime) -> ListItem:
-        if isinstance(item.question_kind, QuestionItemKind):
-            if isinstance(notice, PageItemNotice) and notice.action == "remove":
-                raise ListError("You cannot close a question from the Studio.")
-            native = question_item_exchanges(item)
-            if (item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(assigned_to, ListCloseCaller)
-                    or not native or _native_prompt(native).asker != assigned_to.member.id):
-                raise ListError(_QUESTION_CLOSE_REFUSAL)
-            _require_question_move(item, QuestionMove.ASKER_CLOSE, ItemState.CLOSED)
-        elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
-            caller = assigned_to.member
-            if caller.kind != "producer" or item.producer != caller.id:
-                if caller.kind != "producer":
-                    raise ListError("the current session must be a producer")
-                raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
-        schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-        if isinstance(schedule, ScheduledSeries):
-            return replace(item, schedule=schedule)
-        if item.state == ItemState.CLOSED:
-            if item.closing_words == words:
-                return item
-            raise ListError("the item is already Closed with different closing words")
-        answered = tuple(question for question in item.questions if question.answer is not None)
-        closed_questions = tuple(ItemChange(moment, QuestionClosed(question), source)
-                                 for question in item.questions if question.answer is None)
-        return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=words,
-                       parked_until=NoTimestamp.UNSET, questions=answered, log=(*item.log, *closed_questions),
-                       schedule=schedule)
+    _validate_log_source(source)
+    studio_remove = isinstance(notice, PageItemNotice) and notice.action == "remove"
+    if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
+        if source in PAGE_SOURCES or load(keeper, identity).question_kind is QuestionItemKind.TO_NATE:
+            source = assigned_to.member.name
 
-    def close_event(changed: ListItem) -> FieldChange:
-        if changed.state is not ItemState.CLOSED:
-            return FieldChange("Updated", {})
-        return FieldChange("Closed", {"closing_words": words})
+    def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
+        refusal_prompt = _refusal_prompt(load(keeper, identity)) if source == PAGE_SOURCE else None
+        studio_refusal = refusal_prompt is not None
 
-    producer_access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-    return _record_decision(_change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
-                                    assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE)).item
+        def edit(item: ListItem, moment: datetime) -> ListItem:
+            skips_run = isinstance(action, SkipScheduledQuestionRun)
+            if studio_refusal and _refusal_prompt(item) != refusal_prompt:
+                raise ListError("The refusal question changed. Open the item again.")
+            if isinstance(action, SkipScheduledQuestionRun):
+                if (item.question_kind is not QuestionItemKind.TO_NATE
+                        or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, action.source_key)):
+                    raise ListError("The source question changed. Try the close again.")
+            if isinstance(item.question_kind, QuestionItemKind):
+                if studio_refusal:
+                    _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
+                    schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+                    closed = _closed_item(item, moment, words, source, schedule)
+                    if studio_remove and refusal is None and closed.state is ItemState.CLOSED:
+                        closed = _with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+                    return closed
+                if studio_remove:
+                    raise ListError("You cannot close a question from the Studio.")
+                if item.question_kind is QuestionItemKind.FROM_NATE:
+                    raise ListError("A question from nate cannot be closed this way.")
+                native = question_item_exchanges(item)
+                if not native or not isinstance(assigned_to, ListCloseCaller):
+                    raise ListError(_QUESTION_CLOSE_REFUSAL)
+                prompt = _native_prompt(native)
+                _require_question_closer(item, prompt, assigned_to, staff.snapshot(),
+                                         producer_may_close=skips_run and isinstance(
+                                             prompt.answer, list_exchange.QuestionWithoutAnswer))
+                move = QuestionMove.CLOSE_WITHOUT_ANSWER if skips_run else QuestionMove.CLOSE
+                _require_question_move(item, move, ItemState.CLOSED)
+                if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN and not skips_run:
+                    raise ListError("The source question changed. Try the close again.")
+                if (isinstance(prompt.answer, list_exchange.ExchangeAnswer) and item.state is ItemState.CLOSED
+                        and isinstance(item.closed, datetime) and isinstance(prompt.answer.time, datetime)
+                        and prompt.answer.time > item.closed):
+                    raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
+            elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
+                caller = assigned_to.member
+                if base_kind(caller.kind) != "producer" or item.producer != caller.id:
+                    if base_kind(caller.kind) != "producer":
+                        raise ListError("the current session must be a producer")
+                    raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
+            schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+            if skips_run and not isinstance(schedule, ScheduledSeries):
+                raise ListError("The source question changed. Try the close again.")
+            return _closed_item(item, moment, words, source, schedule)
+
+        def close_event(changed: ListItem) -> FieldChange:
+            if changed.state is not ItemState.CLOSED:
+                return FieldChange("Updated", {})
+            fields: LogFields = {"closing_words": words}
+            if isinstance(assigned_to, ListCloseCaller) and base_kind(assigned_to.member.kind) != "producer":
+                fields["closer_name"] = assigned_to.member.name
+            return FieldChange("Closed", fields)
+
+        access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
+        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True,
+                             allow_unreadable=studio_remove) as refusal:
+            result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
+                             assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
+                                 else QuestionMove.CLOSE), refusal=refusal)
+        return _record_decision(result).item
+
+    if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
+        current = load(keeper, identity)
+        native = question_item_exchanges(current)
+        if current.question_kind is QuestionItemKind.TO_NATE and native:
+            prompt = _native_prompt(native)
+            if isinstance(prompt.answer, list_exchange.QuestionWithoutAnswer):
+                try:
+                    return _close_staff_question(keeper, identity, prompt.source_key, words, source, assigned_to,
+                                                 schedule_scope, expected_schedule, save_close)
+                except update_registration.RegistrationFailure as error:
+                    raise ListError(str(error)) from error
+    return save_close()
 
 
 def _record_decision(edit: ListEdit) -> ListEdit:
@@ -7333,12 +10341,22 @@ def _record_decision(edit: ListEdit) -> ListEdit:
     return edit
 
 
+def prepare_report_closure(kind: ReportKind, evidence_key: str, *, source: str) -> Callable[[str], None]:
+    """Check the List before preparing to close the open items for a report."""
+    destinations = tuple(entry.destination for entry in scan_list_records()
+                         if entry.item.state is not ItemState.CLOSED and isinstance(report := entry.item.report, ListReport)
+                         and report.kind is kind and report.evidence_key == evidence_key)
+
+    def close_items(words: str) -> None:
+        for destination in destinations:
+            _ = close(destination.keeper, f"L{destination.number}", words, source=source)
+
+    return close_items
+
+
 def close_reports(kind: ReportKind, evidence_key: str, words: str, *, source: str) -> None:
     """Close each open List item that holds this report."""
-    for entry in display_list_records(include_closed=False):
-        report = entry.item.report
-        if isinstance(report, ListReport) and report.kind is kind and report.evidence_key == evidence_key:
-            _ = close(entry.keeper, entry.item.id, words, source=source)
+    prepare_report_closure(kind, evidence_key, source=source)(words)
 
 
 def reopen(keeper: staff.StaffId, identity: str, *, source: str,
@@ -7346,8 +10364,16 @@ def reopen(keeper: staff.StaffId, identity: str, *, source: str,
     def edit(item: ListItem, _: datetime) -> ListItem:
         if item.state != ItemState.CLOSED:
             return item
-        return replace(item, state=ItemState.NEW, closed=NoTimestamp.UNSET, closing_words="", parked_until=NoTimestamp.UNSET)
-    return _change(keeper, identity, edit, Reopened(), source, assigned_to=assigned_to).item
+        native = question_item_exchanges(item)
+        answered = item.question_kind is QuestionItemKind.TO_NATE and (
+            any(question.answer is not None for question in item.questions)
+            or any(isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+                   and (exchange.source is list_exchange.Source.LIST or exchange in native)
+                   for exchange in item.filed_exchanges))
+        state = ItemState.ANSWERED if answered else ItemState.NEW
+        return replace(item, state=state, closed=NoTimestamp.UNSET, closing_words="", closed_by="", parked_until=NoTimestamp.UNSET)
+    return _change(keeper, identity, edit, Reopened(), source, assigned_to=assigned_to,
+                   question_move=QuestionMove.REOPEN).item
 
 
 # List 1103: each owner has one queue in one order. queue_order keeps the order; the item keeps its state.
@@ -7398,10 +10424,8 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         _open(item)
         if item.state not in _QUEUE_FROM:
             raise ListError(f"Only a New, Queued or Working item can start. {item.id} is {item.state}.")
-        changed = replace(item, **fields)
-        # The queue starts an item with no date ETA as No time yet (List 1103, morty 12-01). Update keeps its rule.
-        if changed.eta is not EtaStatus.NO_TIME_YET or changed.owner is UnassignedOwner.NOT_RECORDED:
-            _require_model_state(item.state, changed, fields)
+        changed = _with_item_changes(item, fields)
+        _require_model_state(item.state, changed, fields)
         _validate(changed)
         return changed
 
@@ -7416,17 +10440,19 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
 
 
 @dataclass(frozen=True)
-class QueueRow:
+class QueueRow[QueueEntry: (ListItem, ListSummary)]:
     """One item of an owner's queue read: its part, its place in the Queued part and its mark."""
 
-    item: ListItem
+    item: QueueEntry
     part: ItemState
     place: int | None
     mark: str | None
     top: bool
 
 
-def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.StaffSnapshot) -> tuple[QueueRow, ...]:
+def owner_queue[QueueEntry: (ListItem, ListSummary)](
+    owner: staff.StaffId, items: Iterable[QueueEntry], members: staff.StaffSnapshot,
+) -> tuple[QueueRow[QueueEntry], ...]:
     """Read the owner's Working, Queued and New items in that order (List 1103).
 
     A Question item has no work, so the queue and its counts leave it out (morty, 12-01).
@@ -7434,14 +10460,14 @@ def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.
     mine = {item.id: item for item in items if item.owner == owner and item_type(item) is not ItemType.QUESTION}
     order = {identity: index for index, identity in enumerate(queue_order.read(owner))}
 
-    def top(item: ListItem) -> bool:
+    def top(item: QueueEntry) -> bool:
         producer = members.by_id(item.producer)
         return producer is not None and isinstance(producer.top_item, staff.TopItem) and producer.top_item.number == item.number
 
-    def rows(state: ItemState) -> list[ListItem]:
+    def rows(state: ItemState) -> list[QueueEntry]:
         return sorted((item for item in mine.values() if item.state is state), key=lambda item: item.number)
 
-    def row(item: ListItem, place: int | None = None) -> QueueRow:
+    def row(item: QueueEntry, place: int | None = None) -> QueueRow[QueueEntry]:
         mark = next((mark for mark in ItemMark if mark in item.marks), None)
         return QueueRow(item, item.state, place, mark, top(item))
 
@@ -7451,7 +10477,7 @@ def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.
             *(row(item) for item in rows(ItemState.NEW)))
 
 
-def queue_json(owner: staff.StaffId, rows: Iterable[QueueRow]) -> str:
+def queue_json[QueueEntry: (ListItem, ListSummary)](owner: staff.StaffId, rows: Iterable[QueueRow[QueueEntry]]) -> str:
     """The fixed read format of the plan: the view and the org chart counts read it."""
     return json.dumps({"owner": owner, "items": [
         {"id": row.item.id, "title": row.item.title, "state": row.part.value, "place": row.place,
@@ -7459,7 +10485,7 @@ def queue_json(owner: staff.StaffId, rows: Iterable[QueueRow]) -> str:
         ensure_ascii=False)
 
 
-def queue_text(rows: Iterable[QueueRow]) -> str:
+def queue_text(rows: Iterable[QueueRow[ListItem]]) -> str:
     lines = ["\t".join((row.part.value, str(row.place or ""), row.item.id, row.mark or "", row.item.work_group,
                         row.item.title)) for row in rows]
     return "\n".join(lines) + "\n" if lines else "The queue is empty.\n"
@@ -7476,7 +10502,7 @@ _WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})
 
 def _start_working(item: ListItem, moment: datetime, source: str) -> ListItem:
     entry = ItemChange(moment, _WORKING_CHANGE, source)
-    return replace(item, state=ItemState.WORKING, log=(*item.log, entry))
+    return _with_working_eta(replace(item, state=ItemState.WORKING, log=(*item.log, entry)))
 
 
 def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
@@ -7494,18 +10520,49 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
 _NO_LINKED_CHANGES: frozenset[str] = frozenset()
 
 
-def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES
-                ) -> list[tuple[int, str, str | dict[str, object], str]]:
-    log = tuple(entry for entry in item.log if not isinstance(entry.what, TagsChanged)
-                and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
-    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source) for index, entry in enumerate(log)
-            if not (_own_page_entry(entry) or _is_tell_move(log, index))]
+def _staff_field_update(event: LogContent, source: str) -> bool:
+    """Find a field update from an owner or producer."""
+    # Producer entries store the fields and the source.
+    return (isinstance(event, OwnerUpdateChange)
+            or (isinstance(event, FieldChange) and event.action == "Updated"
+                and source.split(maxsplit=1)[:1] != ["nate"] and not event.fields.keys() <= {"state"}))
+
+
+def _indexed_update_log(item: ListItem, linked_changes: frozenset[str], *,
+                        include_question_field_updates: bool = False) -> Iterator[tuple[int, int, ItemChange]]:
+    ignore_field_updates = not include_question_field_updates and _is_question_type(item)
+    positions = tuple(index for index, entry in enumerate(item.log) if not isinstance(entry.what, TagsChanged)
+                      and not (ignore_field_updates and _staff_field_update(entry.what, entry.source))
+                      and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
+    log = tuple(item.log[position] for position in positions)
+    for index, entry in enumerate(log):
+        if not (_own_page_entry(entry) or _is_tell_move(log, index)):
+            yield positions[index], index, entry
+
+
+def _update_log(item: ListItem, linked_changes: frozenset[str] = _NO_LINKED_CHANGES, *,
+                include_question_field_updates: bool = False) -> list[tuple[int, str, str | dict[str, object], str]]:
+    return [(index, entry.time.isoformat(), _unread_log_content(entry.what), entry.source)
+            for _, index, entry in _indexed_update_log(item, linked_changes,
+                                                       include_question_field_updates=include_question_field_updates)]
+
+
+def question_row_updates(item: ListItem) -> tuple[tuple[str, str], ...]:
+    """Name the visible log entries and the Change replies the row can omit."""
+    return tuple((entry.what.identity.source_key if isinstance(entry.what, ReturnedAnswer) else "",
+                  hashlib.sha256(json.dumps((entry.time.isoformat(), _unread_log_content(entry.what), entry.source),
+                                            ensure_ascii=False).encode()).hexdigest())
+                 for _, _, entry in _indexed_update_log(item, _NO_LINKED_CHANGES,
+                                                        include_question_field_updates=True))
+
+
+def question_row_revision(updates: Iterable[tuple[str, str]], linked_changes: frozenset[str]) -> str:
+    return hashlib.sha256("".join(digest for key, digest in updates if key not in linked_changes).encode()).hexdigest()
 
 
 def question_update_fingerprint(item: ListItem, linked_changes: frozenset[str]) -> str:
     """Find List updates that the open Question must show on request."""
-    text = json.dumps(_update_log(item, linked_changes), ensure_ascii=False)
-    return hashlib.sha256(text.encode()).hexdigest()
+    return question_row_revision(question_row_updates(item), linked_changes)
 
 
 def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
@@ -7525,6 +10582,67 @@ def _own_page_entry(entry: ItemChange) -> bool:
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
+def _ask_or_park_change(log: tuple[ItemChange, ...], index: int) -> bool:
+    change = log[index]
+    event = change.what
+    if isinstance(event, (AskOpened, AskWithdrawn, Unparked)) or isinstance(event, FieldChange) and event.action == "Parked":
+        return True
+    if index and isinstance(event, str) and event.startswith("Later: ") and is_page_source(change.source):
+        park_entry = log[index - 1]
+        return (park_entry.time == change.time and park_entry.source == change.source
+                and isinstance(park_entry.what, FieldChange) and park_entry.what.action == "Parked")
+    return False
+
+
+def _question_ask_or_park_updates(item: ListItem) -> Iterator[tuple[int, UnreadUpdate | NoUnreadUpdate]]:
+    for position, _, entry in reversed(tuple(_indexed_update_log(item, _NO_LINKED_CHANGES))):
+        if not isinstance(entry, QuestionAskOrParkChange):
+            break
+        yield position, entry.seen_update
+
+
+def question_read_updates(item: ListItem) -> tuple[UnreadUpdate | NoUnreadUpdate, ...]:
+    """Give Studio the update fingerprints the server accepts for Mark read."""
+    return tuple(dict.fromkeys((unread_update(item), *(seen for _, seen in _question_ask_or_park_updates(item)))))
+
+
+def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) -> Iterator[ItemChange]:
+    for index in range(end - 1, start - 1, -1):
+        if _ask_or_park_change(log, index):
+            yield log[index]
+
+
+def _ends_kept_question_updates(event: LogContent) -> bool:
+    return (isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened")
+            or isinstance(event, FieldChange) and event.action == "Closed")
+
+
+def question_read_kept_updates(item: ListItem) -> bool:
+    """Check if a Question read kept an ask or park unread."""
+    if item.question_kind is NoQuestionItem.ORDINARY or not isinstance(item.unread_since, datetime):
+        return False
+    return _log_kept_question_updates(reversed(item.log))
+
+
+def _log_kept_question_updates(log: Iterable[ItemChange]) -> bool:
+    for change in log:
+        event = change.what
+        if isinstance(event, MarkedReadKeepingUpdates):
+            return True
+        if _ends_kept_question_updates(event):
+            break
+    return False
+
+
+def _record_cleared_question_updates(before: ListItem, after: ListItem, moment: datetime) -> ListItem:
+    """Record when an edit reads the updates that Mark read kept unread."""
+    if (after.unread_since is NoTimestamp.UNSET and question_read_kept_updates(before)
+            and after.unread_at is NoTimestamp.UNSET
+            and not any(_ends_kept_question_updates(change.what) for change in after.log[len(before.log):])):
+        return replace(after, log=(*after.log, ItemChange(moment, MarkedRead(), PAGE_SOURCE)))
+    return after
+
+
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
     """Give unread changes in reverse order. Exclude page feedback and its Tell state change.
 
@@ -7532,14 +10650,23 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
     """
     if not isinstance(item.unread_since, datetime):
         return
+    question = _is_question_type(item)
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if (isinstance(content, MarkedRead) or content == "Marked read"
-                or isinstance(content, FieldChange) and content.action == "Closed"):
+        if question and isinstance(content, MarkedReadKeepingUpdates):
+            yield from _kept_question_changes(item.log, content.first_unseen, index)
+            return
+        if isinstance(content, MarkedRead) or content == "Marked read":
+            if not include_park_receipts:
+                return
+            yield change
+            continue
+        if isinstance(content, FieldChange) and content.action == "Closed":
             return
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
         if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
+                                or (question and _staff_field_update(content, change.source))
                                 or _is_tell_move(item.log, index)):
             yield change
         if isinstance(content, Reopened) or content == "Reopened":
@@ -7547,34 +10674,51 @@ def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> G
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
-    for change in reversed(item.log):
+    return _question_reply_changes(reversed(item.log), item.legacy_read_replies)
+
+
+def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[UnreadAnswerId]) -> Iterator[ItemChange]:
+    read_times: list[datetime] = []
+    for change in log:
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
-        if isinstance(change.what, MarkedRead) or change.what == "Marked read":
-            return
         content = change.what
-        if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
+        if (isinstance(content, MarkedRead) or content == "Marked read"
+                or isinstance(content, QuestionRequestReceipt) and content.followup):
+            read_times.append(_read_through(change))
+        elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
-            if identity not in item.legacy_read_replies:
+            if identity not in legacy_marks and question_path.answer_is_unread(change.time, read_times):
                 yield change
 
 
-def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
-    """Find replies that still need acknowledgment."""
+def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
+    """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
-    read_times: list[datetime] = []
-    answers = set(linked_answers)
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
+    return _reply_times(changes)
+
+
+def _reply_times(changes: Iterable[ItemChange]) -> dict[UnreadAnswerId, datetime]:
+    read_times: list[datetime] = []
+    answers: dict[UnreadAnswerId, datetime] = {}
     for change in changes:
         content = change.what
         if isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             if question_path.answer_is_unread(change.time, read_times):
-                answers.add(content.question_id if isinstance(content, QuestionAnswered) else content.identity)
-        elif (isinstance(content, FieldChange) and content.action == "Parked"
+                identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
+                _ = answers.setdefault(identity, change.time)
+        elif (isinstance(content, MarkedRead) or content == "Marked read"
+              or isinstance(content, FieldChange) and content.action == "Parked"
               and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
               or isinstance(content, PageRequest) and content.action == "park"):
-            read_times.append(change.time)
-    return frozenset(answers)
+            read_times.append(_read_through(change))
+    return answers
+
+
+def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
+    """Find replies that still need acknowledgment."""
+    return frozenset(unread_reply_times(item)).union(linked_answers)
 
 
 def _clear_unread(item: ListItem) -> ListItem:
@@ -7582,6 +10726,16 @@ def _clear_unread(item: ListItem) -> ListItem:
 
 
 NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again."
+QUESTION_CHANGED_REFUSAL = "The question changed. Read it, then press Mark read again."
+
+
+def _question_read_after_update(item: ListItem, seen: UnreadUpdate | NoUnreadUpdate) -> MarkedReadKeepingUpdates:
+    """Keep the asks and parks that followed the signed Question update."""
+    first_unseen = min((position for position, update in _question_ask_or_park_updates(item) if update == seen),
+                       default=len(item.log))
+    if first_unseen < len(item.log):
+        return MarkedReadKeepingUpdates(first_unseen=first_unseen)
+    raise ListError(QUESTION_CHANGED_REFUSAL)
 
 
 def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
@@ -7591,51 +10745,130 @@ def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswe
             and (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer))
 
 
+def question_can_ask_followup(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
+                              shown_linked_answer: bool = False) -> bool:
+    if item.question_kind is QuestionItemKind.TO_NATE and (
+            item.state is ItemState.WORKING and not has_open_question_to_nate(item)
+            or item.state is ItemState.NEW and _reopened_closed_question(item)):
+        return True
+    return (item.state in (ItemState.ANSWERED, ItemState.WORKING)
+            and question_can_mark_read(item, unread_answers, shown_linked_answer=shown_linked_answer))
+
+
+def feedback_recipient(item: ListItem) -> staff.StaffId:
+    """Send words with a question action to the owner when assigned."""
+    if item.question_kind is not NoQuestionItem.ORDINARY and not isinstance(item.owner, UnassignedOwner):
+        return item.owner
+    return item.producer
+
+
+def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem) -> ListItem | None:
+    """Mark the answers and changes that the page showed as read after an action of nate.
+
+    `shown` is the item as the page showed it. The question state does not move.
+    An answer or change that the page did not show keeps the item unread.
+    """
+    current = load(keeper, identity)
+    if not (isinstance(current.unread_at, datetime) or unread_reply_times(current)
+            or ItemMark.NEW_ANSWER in current.marks):
+        return None
+    seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET)
+    cutoff: Timestamp = NoTimestamp.UNSET
+
+    def edit(item: ListItem, _moment: datetime) -> ListItem:
+        nonlocal cutoff
+        if set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
+                change not in shown.log and not is_page_source(change.source) for change in _unread_changes(item)):
+            return item
+        cutoff = seen
+        return _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
+
+    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
+
+
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
               update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate = ReadCurrentUpdate.CURRENT,
               page_request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
     return mark_read_edit(keeper, identity, source=source, update=update, page_request=page_request).item
 
 
+@dataclass(frozen=True)
+class PreparedReplyRead:
+    """Describe the replies at the cutoff and the Change receipts to save."""
+
+    cutoff: Timestamp
+    shown: bool
+    later: bool
+    save_changes: Callable[[], None]
+
+
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
-                   prepare_linked_read: Callable[[ListItem], Callable[[], frozenset[ReturnedAnswerId]]] | None = None
+                   signed_recipient: FeedbackRecipient | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
+                   prepare_reply_read: Callable[[ListItem], PreparedReplyRead] | None = None
                    ) -> ListEdit:
-    """Return the result and the item read under the write lock.
+    """Mark replies through the shown time while the List write lock is held."""
+    cutoff: Timestamp = NoTimestamp.UNSET
 
-    Mark read of an unread answer keeps the state of an ordinary item.
-    A page read clears the Needs me mark when no question or ask waits for nate.
-    """
+    recipient = keeper if signed_recipient is LegacyFeedbackRecipient.KEEPER else signed_recipient
+    read_event = MarkedRead()
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        nonlocal cutoff, read_event
         question = question_item(item) is not NoQuestionItem.ORDINARY
         changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
-        save_linked_read = prepare_linked_read(item) if prepare_linked_read is not None else None
+        prepared = prepare_reply_read(item) if prepare_reply_read is not None else None
+        current = unread_reply_times(item) if prepared is None else {}
+        shown = prepared.shown if prepared is not None else bool(current)
+        later = prepared is not None and prepared.later
         if question:
-            if changed:
+            if later:
                 raise ListError(NEW_ANSWER_REFUSAL)
+            if changed and update is not ReadCurrentUpdate.CURRENT:
+                read_event = _question_read_after_update(item, update)
+            if not question_can_mark_read(item, frozenset(), shown_linked_answer=shown):
+                raise ListError(QUESTION_CHANGED_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
-                if isinstance(item.owner, UnassignedOwner):
-                    raise ListError("The question has no owner for your words.")
-                console_text.require(page_request.words, "list field", refusal=ListError)
-        linked_answers: frozenset[ReturnedAnswerId] = save_linked_read() if save_linked_read is not None else frozenset()
-        unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
+                if recipient is not ReadCurrentRecipient.CURRENT and recipient not in (
+                        item.owner, keeper, feedback_recipient(item)):
+                    raise ListError("The question recipient changed. Check it again before sending.")
+                console_text.require_fast(page_request.words, "list field", refusal=ListError)
+        if prepared is not None:
+            prepared.save_changes()
+            if shown:
+                cutoff = prepared.cutoff
+        elif shown and (question or not changed):
+            cutoff = max(moment, max(current.values()))
         if question:
-            if not question_can_mark_read(item, unread_answers):
-                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
-            state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
+            # List 2495: a question to nate stays Working only while work is open: an agent's
+            # question waits for nate, or Mark read sends words to the agent.
+            # A follow-up of nate that still waits for its answer also keeps the item open.
+            work_open = (has_open_question_to_nate(item)
+                         or any(question.answer is None for question in item.questions)
+                         or any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                                for exchange in item.filed_exchanges)
+                         or (isinstance(read_event, MarkedReadKeepingUpdates)
+                             and (item.parked_until is not NoTimestamp.UNSET or bool(open_asks(item))))
+                         or (isinstance(page_request, PageRequest) and bool(page_request.words)))
+            state = (ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE and work_open
+                     else ItemState.CLOSED)
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if changed:
+        if later or (changed and (prepared is None or not shown)):
             return item
+        if changed:
+            return _with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         read = _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
-        if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
+        if shown or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _with_marks(read, read.marks - {ItemMark.NEEDS_ME})
-    return _change(keeper, identity, edit, MarkedRead(), source, unread=False, page_action=page_request,
-                   question_move=QuestionMove.READ,
-                   action_words=page_request.words if isinstance(page_request, PageRequest) else "")
+    return _change(keeper, identity, edit, lambda read: MarkedRead() if read.state is ItemState.CLOSED else read_event,
+                   source, unread=False, page_action=page_request, question_move=QuestionMove.READ, reply_cutoff=lambda: cutoff,
+                   action_words=page_request.words if isinstance(page_request, PageRequest) else "",
+                   read_recipient=recipient)
 
 
 def _save_ask_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem) -> None:
@@ -7732,7 +10965,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def stays_unread(changed: ListItem) -> bool:
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
-        if isinstance(changed.question_kind, QuestionItemKind) and unread_answer_ids(changed):
+        if unread_reply_times(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
             not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in _unread_changes(changed))
@@ -7857,9 +11090,41 @@ def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recip
     return _change(keeper, identity, edit, event, "the List").item
 
 
+def reply_chip(*, open_question: bool = False, open_followup: bool = False, unread_answer: bool = False,
+               parked: bool = False, open_ask: bool = False, question_to_nate: bool = False,
+               question_state: ItemState | NoQuestionItem = NoQuestionItem.ORDINARY) -> ReplyChip:
+    """Find the Show chip for a question, an ask or an unread reply."""
+    if question_state is ItemState.CLOSED:
+        return ListChip.ANSWERED if unread_answer else ListChip.CLOSED
+    if open_ask:
+        return ListChip.ANSWERED if unread_answer else ListChip.NEEDS_ME
+    if question_to_nate and not parked:
+        return ListChip.QUESTION
+    if unread_answer and (parked or not open_followup):
+        return ListChip.ANSWERED
+    if open_question and not parked:
+        return ListChip.ANSWERING
+    if question_state is NoQuestionItem.ORDINARY or question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
+        return OrdinaryStateChip.FROM_ITEM_STATE
+    return ListChip.PARKED if parked else ListChip.ANSWERING
+
+
 def has_open_question(item: ListItem) -> bool:
     """Check if a List question or a native question item waits for an answer to nate."""
-    return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
+    return any(question.answer is None for question in item.questions) or native_answer_pending(item)
+
+
+def has_open_question_to_nate(item: ListItem) -> bool:
+    """Check if an agent's question waits for nate's answer."""
+    return any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in item.filed_exchanges)
+
+
+def answered_question_to_nate(item: ListItem) -> bool:
+    """Check if nate answered the item's native question."""
+    return question_item(item) is QuestionItemKind.TO_NATE and any(
+        exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+        and isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in question_item_exchanges(item))
 
 
 def asked_after_park(item: ListItem) -> bool:
@@ -7885,27 +11150,90 @@ def asked_after_park(item: ListItem) -> bool:
                for question in item.questions)
 
 
-def _native_answer_pending(item: ListItem) -> bool:
+def native_answer_pending(item: ListItem) -> bool:
     """Check if a working native question item waits for a producer answer to nate."""
     return item.state is ItemState.WORKING and any(
         exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
         and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in question_item_exchanges(item))
 
 
+def _pending_question_followups(item: ListItem) -> Iterator[list_exchange.FiledExchange | question_record.Question]:
+    if item.question_kind is QuestionItemKind.TO_NATE:
+        yield from (exchange for exchange in question_item_exchanges(item)
+                    if exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN)
+    followup_ids = {entry.what.question_id for entry in item.log
+                    if isinstance(entry.what, QuestionRequestReceipt) and entry.what.followup}
+    yield from (question for question in item.questions
+                if question.answer is None and question.question_id in followup_ids)
+
+
+def _waits_for_question_followup(item: ListItem) -> bool:
+    return next(_pending_question_followups(item), None) is not None
+
+
 def has_open_followup(item: ListItem) -> bool:
-    if item.state is not ItemState.WORKING or item.question_kind is NoQuestionItem.ORDINARY:
-        return False
-    pending = {question.question_id for question in item.questions if question.answer is None}
-    return bool(pending) and any(isinstance(entry.what, QuestionRequestReceipt)
-                                 and entry.what.followup and entry.what.question_id in pending for entry in item.log)
+    return (item.state is ItemState.WORKING and item.question_kind is not NoQuestionItem.ORDINARY
+            and _waits_for_question_followup(item))
+
+
+def _followup_refusal(words: str, *recipients: str) -> str:
+    members = staff.snapshot()
+    names = tuple(dict.fromkeys(member.name if (member := members.by_member_reference(recipient)) else recipient
+                                for recipient in recipients))
+    who = " or ".join(names)
+    question = " ".join(words.split())
+    return f"You cannot close this question while nate waits for a follow-up answer. Ask {who} to answer “{question}”."
+
+
+def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffId,
+                                     source: update_registration.QuestionRecord) -> str:
+    pending = source.item.get("followup")
+    if item is None:
+        return _followup_refusal(pending["text"], pending.get("recipient", source.owner)) if pending is not None else ""
+    # The List files native follow-ups in the order of the source pairs.
+    replies = {f"followup:{index}": pair["followup"].split()
+               for index, pair in enumerate(source.item.get("followups", []), 1)}
+    if pending is not None:
+        identity = f"followup:{len(replies) + 1}"
+        words = pending["text"].split()
+        if not any(exchange.exchange_id == identity and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                   and exchange.question.split() == words and isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+                   for exchange in question_item_exchanges(item)):
+            return _followup_refusal(pending["text"], pending.get("recipient", source.owner))
+    # Studio saves its own follow-ups and their replies on the List row.
+    for ask in _pending_question_followups(item):
+        if isinstance(ask, question_record.Question):
+            return _followup_refusal(ask.words, ask.recipient_id(keeper), keeper, "morty")
+        if replies.get(ask.exchange_id) != ask.question.split():
+            recipient = ask.answerer
+            return _followup_refusal(ask.question, recipient.name if isinstance(recipient, list_exchange.RecordedAnswerer)
+                                      else recipient)
+    return ""
+
+
+@contextmanager
+def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[[update_registration.QuestionRecord], str]]:
+    """Check follow-ups under the lock for the saved List row."""
+    reserved = exchange_reservation(source_key)
+    if not isinstance(reserved, ExchangeDestination):
+        yield partial(_staff_question_followup_refusal, None, staff.StaffId(""))
+        return
+    keeper = reserved.destination.keeper
+    identity = f"L{reserved.destination.number}"
+    store = _store(keeper)
+    with store.locked():
+        item = None
+        if record_store.saved_path_exists(store.path(identity)):
+            saved = load(keeper, identity)
+            if saved.native_question == NativeQuestionItem(QuestionItemKind.TO_NATE, source_key):
+                item = saved
+        yield partial(_staff_question_followup_refusal, item, keeper)
 
 
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open asks that nate can answer: the item is open and the ask's target has a staff row.
-
-    The page shows only these asks, so only these asks keep an item waiting for nate.
-    """
-    if item.state == ItemState.CLOSED:
+    """Find the asks nate can answer on an open item with a staff target for each ask."""
+    if item.state is ItemState.CLOSED:
         return ()
     return tuple(ask for ask in open_asks(item) if members.by_id(ask.target) is not None)
 
@@ -7913,9 +11241,7 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:
     """Return True for an unparked item that waits for nate with no open question and no ask that nate can answer."""
     return (ItemMark.NEEDS_ME in item.marks and not has_open_question(item)
-            and not any(exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
-                        and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                        for exchange in item.filed_exchanges)
+            and not has_open_question_to_nate(item)
             and not answerable_asks(item, staff.snapshot()) and not parking_active(item.parked_until, moment))
 
 
@@ -7965,14 +11291,15 @@ def is_page_source(source: str) -> bool:
     return source in PAGE_SOURCES
 
 
-def _validate_page_source(source: str) -> None:
+def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
+    if origin is PageNoticeOrigin.CLI and action == "unpause":
+        return
     if not is_page_source(source):
         raise ListError("a Studio request must use the Studio source")
 
 
 def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool) -> PageActivity:
-    _validate_page_source(source)
-    request = _request_id(fields.get("request"))
+    request = request_id(fields.get("request"))
     words, form_words = fields.get("words"), fields.get("form_words", "")
     action = fields.get("action")
     if not isinstance(words, str) or not isinstance(form_words, str):
@@ -7984,11 +11311,12 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
         raise ListError("invalid Unpark receipt")
     if receipt:
+        _validate_page_source(source)
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
-                          "edit-description"):
+                          "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
+                          "start-delay", "edit-title", "edit-description", "unpause"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
@@ -8008,12 +11336,13 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "scheduled-assignee", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "action-words", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = _field_text(fields.get("recipient", ""), "feedback recipient")
     additional = _field_text(fields.get("additional_recipient", ""), "additional feedback recipient")
     origin = PageNoticeOrigin(_field_text(fields.get("origin", PageNoticeOrigin.LIST_PAGE), "feedback origin"))
+    _validate_page_source(source, origin=origin, action=action)
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
     if "priority" in fields:
         value = fields["priority"]
@@ -8043,7 +11372,7 @@ def _page_requests(item: ListItem) -> dict[str, PageActivity]:
     requests: dict[str, PageActivity] = {}
     for entry in item.log:
         content = entry.what
-        if is_page_source(entry.source) and isinstance(content, PageActivity):
+        if isinstance(content, PageActivity):
             identity = content.request if isinstance(content, (PageRequest, PageFeedback)) else content.request.request
             requests[identity] = content
     return requests
@@ -8058,18 +11387,18 @@ def feedback_requests(item: ListItem) -> dict[str, PageFeedback]:
 
 def has_park_receipt(item: ListItem, request: str) -> bool:
     """Check whether this exact Park request saved."""
-    saved = _page_requests(item).get(_request_id(request))
+    saved = _page_requests(item).get(request_id(request))
     return isinstance(saved, (PageRequest, PageFeedback)) and saved.action == "park"
 
 
 def has_mark_read_receipt(item: ListItem, request: str, words: str) -> bool:
     """Check the saved action and words for this Mark read."""
-    return _previous_page_request(item, PageRequest(request, "read", words)) is not NoPageRequest.ABSENT
+    return previous_page_request(item, PageRequest(request, "read", words)) is not NoPageRequest.ABSENT
 
 
 def remove_receipt(item: ListItem, request: str) -> PageRequest | PageFeedback | NoPageRequest:
     """Find the receipt even if Remove saved without a notice."""
-    saved = _page_requests(item).get(_request_id(request))
+    saved = _page_requests(item).get(request_id(request))
     if isinstance(saved, (PageRequest, PageFeedback)) and saved.action == "remove":
         return saved
     return NoPageRequest.ABSENT
@@ -8077,7 +11406,7 @@ def remove_receipt(item: ListItem, request: str) -> PageRequest | PageFeedback |
 
 def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReason:
     """Read the original reason from an Unpark receipt."""
-    saved = _page_requests(item).get(_request_id(request))
+    saved = _page_requests(item).get(request_id(request))
     if isinstance(saved, UnparkNoChangeReceipt):
         return saved.reason
     if isinstance(saved, PageRequest) and saved.action == "unpark":
@@ -8086,9 +11415,10 @@ def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReaso
     raise ListError("the List item has no Unpark receipt for this request")
 
 
-def _producer_words(item: ListItem, request: str, producer: staff.StaffId, words: str) -> PageFeedback:
-    message = new_item_dialog.append_feedback(f"Studio: feedback for item {item.number}.", words)
-    return PageFeedback(request + "-words", message, action="action-words", recipient=producer, form_words=words)
+def _action_words_feedback(item: ListItem, request: str, recipient: staff.StaffId, words: str, *,
+                           label: str = "feedback") -> PageFeedback:
+    message = new_item_dialog.append_feedback(f"Studio: {label} for item {item.number}.", words)
+    return PageFeedback(request + "-words", message, action="action-words", recipient=recipient, form_words=words)
 
 
 def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRequest:
@@ -8123,10 +11453,8 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
 
 def _prepare_priority_words(store: record_store.NumberedRecords, item: ListItem,
                             request: str, words: str) -> tuple[ListItem, PageFeedback]:
-    from scripts.review_links import change_page
-
-    notice = _producer_words(item, request, item.producer, words)
-    key = staff.PriorityRequestKey(change_page.review_delivery_key(store.path(item.id), item.id, notice.request))
+    notice = _action_words_feedback(item, request, item.producer, words)
+    key = staff.PriorityRequestKey(change_keys.review_delivery_key(store.path(item.id), item.id, notice.request))
     prepared = replace(notice, priority=PriorityWordsRequest(PriorityWordsSave.PREPARED, key))
     return _publish_priority_words(store, item, prepared, NoPageRequest.ABSENT), prepared
 
@@ -8158,7 +11486,7 @@ def save_priority_words(keeper: staff.StaffId, identity: str, request: str, word
         item = load(keeper, identity)
         previous = action_words_notice(item, request)
         if isinstance(previous, PageFeedback):
-            if previous.form_words != words:
+            if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
             settled = _settle_priority_words(store, item, previous, staff.RefuseUnappliedPriority.REQUEST)
             return PriorityWordsSubmission(settled, new_request=False)
@@ -8192,9 +11520,9 @@ def recover_priority_words(keeper: staff.StaffId, identity: str, request: str, *
         return _settle_priority_words(store, item, notice, staff.RefuseUnappliedPriority.REQUEST)
 
 
-def _previous_page_request(
+def previous_page_request(
         item: ListItem, request: PageRequest) -> PageActivity | NoPageRequest:
-    previous = _page_requests(item).get(_request_id(request.request), NoPageRequest.ABSENT)
+    previous = _page_requests(item).get(request_id(request.request), NoPageRequest.ABSENT)
     if previous is not NoPageRequest.ABSENT:
         if isinstance(previous, PageFeedback) and previous.action == "read":
             # A Mark read notice keeps the page words in form_words.
@@ -8214,12 +11542,12 @@ def _previous_page_request(
                     target = _request_parking(recorded[0])
             if target != request.parked_until:
                 raise ListError("this request already has a different parking time")
-            if key.form_words != request.form_words:
+            if not picture_links.same_request_words((key.form_words, request.form_words)):
                 raise ListError("this request already has a different action or words")
-        elif key.action == request.action and request.action == "unpark":
-            if key.form_words != request.form_words:
+        elif key.action == request.action and request.action in ("unpark", "unpause"):
+            if not picture_links.same_request_words((key.form_words, request.form_words)):
                 raise ListError("this request already has a different action or words")
-        elif key != request:
+        elif not key.matches(request):
             raise ListError("this request already has a different action or words")
     return previous
 
@@ -8230,7 +11558,7 @@ def _save_page_request(store: record_store.NumberedRecords, keeper: staff.StaffI
         _save(store, item)
     except AtomicDurabilityUnconfirmed:
         published = load(keeper, item.id)
-        if _previous_page_request(published, request) is NoPageRequest.ABSENT:
+        if previous_page_request(published, request) is NoPageRequest.ABSENT:
             raise
         return published
     return item
@@ -8277,7 +11605,7 @@ class ListQuestionReceiver:
 
 
 @dataclass(frozen=True)
-class _ListQuestionStore:
+class ListQuestionStore:
     keeper: staff.StaffId
     ask_request: PageRequest | NoPageRequest = NoPageRequest.ABSENT
     answerer: _QuestionAnswerer | NoQuestionAnswerer = NoQuestionAnswerer.ABSENT
@@ -8309,8 +11637,10 @@ class _ListQuestionStore:
 
     def save_request(self, item: ListItem, request: PageRequest, question: question_record.Question) -> None:
         moment = now()
-        if self.followup and item.state is ItemState.ANSWERED:
-            item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment)
+        if self.followup and item.state in (ItemState.NEW, ItemState.ANSWERED):
+            item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
+        if self.followup:
+            item = _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
         receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
         _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
 
@@ -8326,8 +11656,9 @@ class _ListQuestionStore:
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         _ = self.require_answerer(load(self.keeper, item), question_id)
-        console_text.require(answer.text, "reply", identity=f"list/{self.keeper}/{item}/{question_id}",
-                             refusal=question_record.AnswerRefused)
+        key = console_text.key_for_identity("reply", f"list/{self.keeper}/{item}/{question_id}")
+        # List 2495: an answer to a question of nate is never refused. A failed text saves in its simple form.
+        answer = replace(answer, text=console_text.settle(answer.text, "reply", key=key).words)
         store = _store(self.keeper)
         with store.locked():
             current = load(self.keeper, item)
@@ -8338,7 +11669,10 @@ class _ListQuestionStore:
             entry = ItemChange(moment, QuestionAnswered(question_id), answerer.member.name)
             changed = replace(current, questions=questions, updated=moment, unread_since=moment, log=(*current.log, entry))
             if isinstance(current.question_kind, QuestionItemKind):
-                changed = _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, answerer.member.name)
+                if current.question_kind is not QuestionItemKind.TO_NATE or not _waits_for_question_followup(changed):
+                    if current.question_kind is QuestionItemKind.TO_NATE:
+                        changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, answerer.member.name)
+                    changed = _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, answerer.member.name)
             elif changed.state in MARKABLE_STATES:
                 changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, answerer.member.name)
             try:
@@ -8346,6 +11680,7 @@ class _ListQuestionStore:
             except AtomicDurabilityUnconfirmed:
                 if load(self.keeper, item) != changed:
                     raise
+        console_text.clear_refusal(key)
         file_exchange = cast(Callable[[staff.StaffId, ListItem], None],
                              import_module("scripts.review_links.answer_sources").file_saved_list)
         file_exchange(self.keeper, changed)
@@ -8407,7 +11742,7 @@ class ListQuestionRouting:
         self.producers: dict[staff.StaffId, staff.StaffRow] = {
             row.id: row for row in staff.active(members, "producer")
         }
-        self.available: dict[staff.StaffId, bool] = {}
+        self.available: dict[tuple[staff.StaffId, bool], bool] = {}
         self._check_available: Callable[[staff.StaffRow], bool] = check_available
 
     def receiver(self, keeper: staff.StaffId, producer: staff.StaffId) -> ListQuestionReceiver:
@@ -8416,21 +11751,37 @@ class ListQuestionRouting:
     def followup_receiver(self, keeper: staff.StaffId, producer: staff.StaffId) -> ListQuestionReceiver:
         return replace(self.receiver(keeper, producer), followup=True)
 
+    def item_followup_receiver(self, keeper: staff.StaffId, item: ListItem) -> ListQuestionReceiver:
+        owner = keeper if isinstance(item.owner, UnassignedOwner) else item.owner
+        return replace(self.name_recipient(self._recipient(keeper, owner, owner=True)), followup=True)
+
+    def ask_receiver(self, keeper: staff.StaffId, item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
+                     shown_linked_answer: bool = False) -> ListQuestionReceiver:
+        if question_can_ask_followup(item, unread_answers, shown_linked_answer=shown_linked_answer):
+            return self.item_followup_receiver(keeper, item)
+        return self.receiver(keeper, item.producer)
+
     def name_recipient(self, recipient: staff.StaffId | question_record.KeeperForUnavailableProducer
                        ) -> ListQuestionReceiver:
         identity = recipient.keeper if isinstance(recipient, question_record.KeeperForUnavailableProducer) else recipient
         member = self.members.by_id(identity)
         return ListQuestionReceiver(recipient, member.name if member is not None else str(identity))
 
-    def _recipient(self, keeper: staff.StaffId, producer: staff.StaffId
+    def _recipient(self, keeper: staff.StaffId, member: staff.StaffId, *, owner: bool = False
                   ) -> staff.StaffId | question_record.KeeperForUnavailableProducer:
-        if producer == keeper:
+        if member == keeper:
             return keeper
-        if producer not in self.available:
-            self.available[producer] = self._available(producer)
-        if self.available[producer]:
-            return producer
-        return question_record.KeeperForUnavailableProducer(keeper, producer)
+        key = (member, owner)
+        if key not in self.available:
+            self.available[key] = self._owner_available(member) if owner else self._available(member)
+        if self.available[key]:
+            return member
+        return question_record.KeeperForUnavailableProducer(keeper, member)
+
+    def _owner_available(self, identity: staff.StaffId) -> bool:
+        member = self.members.by_id(identity)
+        return (member is not None and not isinstance(member.exited, staff.Exited)
+                and member in staff.active(self.members, member.kind) and self._check_available(member))
 
     def _available(self, producer: staff.StaffId) -> bool:
         member = self.producers.get(producer)
@@ -8439,122 +11790,24 @@ class ListQuestionRouting:
         return self._check_available(member)
 
 
-def _require_question_receiver(shown: ListQuestionSignature | ListQuestionRoute, receiver: ListQuestionReceiver) -> None:
-    if shown is not ListQuestionRoute.CURRENT and shown != receiver.signature:
-        raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
-
-
-def _prepared_question_receiver(path: Path, request: PageRequest, routing: ListQuestionRouting
-                                ) -> ListQuestionReceiver | ListQuestionRoute:
-    try:
-        saved = delivery_state.read_fields(path)
-    except FileNotFoundError:
-        return ListQuestionRoute.CURRENT
-    if saved.get("request") != _request_fields(request):
-        raise ListError("this request already has a different action or words")
-    recipient = question_record.read_recipient(saved)
-    if recipient is question_record.DefaultQuestionRecipient.PAGE:
-        raise ListError("the prepared question has no recipient")
-    receiver = routing.name_recipient(recipient)
-    name = saved.get("receiver_name")
-    return replace(receiver, name=name) if isinstance(name, str) else receiver
-
-
-def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
-                 status: change_page.DeliveryStatus, *,
-                 shown: ListQuestionSignature | ListQuestionRoute = ListQuestionRoute.CURRENT,
-                 seen: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate = ReadCurrentUpdate.CURRENT
-                 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
-    """Check the shown recipient and save the question before delivery."""
-    from scripts.review_links import change_page
-
-    if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
-        raise question_record.AnswerRefused("Enter a question first.")
-    request = replace(request, words=request.words.strip())
-    store = _store(keeper)
-    with status.locked(), store.locked():
-        item = load(keeper, identity)
-        previous = _previous_page_request(item, request)
-        if item.state == ItemState.CLOSED:
-            if isinstance(previous, QuestionRequestReceipt):
-                return change_page.NoMessageDelivery()
-            raise question_record.AnswerRefused("This item is Closed.")
-        request_key = json.dumps([str(store.path(item.id).resolve()), _request_id(request.request)]).encode()
-        preparation = status.root / (".review-link-list-ask-" + hashlib.sha256(request_key).hexdigest())
-        if isinstance(previous, QuestionRequestReceipt):
-            question = next((saved for saved in item.questions
-                             if saved.question_id == previous.question_id and saved.answer is None), None)
-            if question is None:
-                return change_page.NoMessageDelivery()
-            recipient = question.recipient_id(keeper)
-            delivery = _claim_question(_ListQuestionStore(keeper, request, ask_recipient=recipient),
-                                       item, request.words, recipient, status)
-            with suppress(OSError):
-                preparation.unlink()
-            return delivery
-        routing = ListQuestionRouting(staff.snapshot())
-        prepared = _prepared_question_receiver(preparation, request, routing)
-        followup = isinstance(item.question_kind, QuestionItemKind) and item.state is ItemState.ANSWERED
-        if followup:
-            if isinstance(item.owner, UnassignedOwner):
-                raise question_record.AnswerRefused("The question has no owner for your words.")
-            if seen is not ReadCurrentUpdate.CURRENT and unread_update(item) != seen:
-                raise question_record.AnswerRefused("The question changed. Check it again before sending.")
-            current = routing.followup_receiver(keeper, item.producer)
-        else:
-            current = routing.receiver(keeper, item.producer)
-        receiver = current if prepared is ListQuestionRoute.CURRENT else replace(prepared, followup=followup)
-        if followup and receiver.identity != current.identity:
-            raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
-        _require_question_receiver(shown, receiver)
-        questions = _ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
-        open_question = next((question for question in item.questions if question.answer is None
-                              and question.words == request.words and question.recipient_id(keeper) == receiver.identity), None)
-        if open_question is not None:
-            questions.save_request(item, request, open_question)
-        elif item.question_kind is not NoQuestionItem.ORDINARY and item.state is not ItemState.WORKING and not followup:
-            raise ListError("Ask the question while the item is Working.")
-        elif prepared is ListQuestionRoute.CURRENT:
-            record = {"request": _request_fields(request), "receiver_name": receiver.name,
-                      **question_record.recipient_fields(receiver.recipient)}
-            write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
-        delivery = _claim_question(questions, item, request.words, receiver.recipient, status)
-        with suppress(OSError):
-            preparation.unlink()
-        return delivery
-
-
-def _claim_question(questions: _ListQuestionStore, item: ListItem, words: str,
-                    recipient: staff.StaffId | question_record.KeeperForUnavailableProducer,
-                    status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
-    from scripts.review_links import page_question
-
-    recipient_id = recipient.keeper if isinstance(recipient, question_record.KeeperForUnavailableProducer) else recipient
-    target = list_question_target(questions.keeper, item, recipient_id)
-    return page_question.ask(questions, replace(target, initial_recipient=recipient), words, status)
-
-
-def list_question_target(keeper: staff.StaffId, item: ListItem,
-                         recipient: staff.StaffId) -> change_page.QuestionDeliveryTarget:
-    """Use the saved keeper and recipient for a List question."""
-    from scripts.review_links import change_page
-
-    owner = None if isinstance(item.owner, UnassignedOwner) else item.owner
-    return change_page.list_question_target(_store(keeper).path(item.id), item.id, item.number, item.title,
-                                           recipient, keeper=keeper, alert_owner=owner)
-
-
 def image_list_folder_keeper(identity: str) -> staff.StaffId:
     """Find the List folder that holds this item, including old folders."""
     if re.fullmatch(r"L[1-9][0-9]*", identity) is None:
         raise ListError("Use a List item id such as L324.")
-    candidates = tuple(record_store.owner_state_paths(
-        record_store.state_root(), f"list/{identity}.md", strict=True))
-    if not candidates:
+    return _single_list_folder_keeper(identity, tuple(_list_folder_keepers(identity)))
+
+
+def _list_folder_keepers(identity: str) -> Iterator[staff.StaffId]:
+    for path in record_store.owner_state_paths(record_store.state_root(), f"list/{identity}.md", strict=True):
+        yield staff.StaffId(path.parent.parent.name)
+
+
+def _single_list_folder_keeper(identity: str, keepers: Collection[staff.StaffId]) -> staff.StaffId:
+    if not keepers:
         raise ListError(f"No List item {identity}.")
-    if len(candidates) != 1:
+    if len(keepers) != 1:
         raise ListError(f"More than one List folder holds {identity}.")
-    return staff.StaffId(candidates[0].parent.parent.name)
+    return next(iter(keepers))
 
 
 def image_list_keeper(identity: str) -> staff.StaffId:
@@ -8579,7 +11832,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
                       image_id: str, approved: bool,
                       prepare: Callable[[staff.StaffId], None] | None = None) -> staff.StaffId:
     """Save the answer before delivery. Return the producer for this answer."""
-    _ = _request_id(key)
+    _ = request_id(key)
     store = _store(keeper)
     with store.locked():
         item = load(keeper, identity)
@@ -8596,28 +11849,33 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         # A Delivered report waits for Works or Not fixed, so a picture answer keeps it as it is.
         awaits_check = item.state is ItemState.DELIVERED and isinstance(item.report, ListReport)
         if not awaits_check:
-            changes["next_step"] = f"{producer_name}: act on nate's answer to picture {image_id}"
+            changes["next_step"] = f"{producer_name}: {_IMAGE_ANSWER_NEXT_STEP}{image_id}"
         keeps_delivery = item.state is ItemState.DELIVERED and (approved or awaits_check)
         if item.state is ItemState.DELIVERED and not keeps_delivery:
             changes["state"] = ItemState.WORKING
+            if (eta := working_eta(item.eta)) != item.eta:
+                changes["eta"] = eta
         _require_question_move(item, QuestionMove.OTHER, changes.get("state", item.state))
-        if item.eta is EtaStatus.WAITING_FOR_NATE and not keeps_delivery:
-            changes["eta"] = EtaStatus.NO_TIME_YET
         picture = re.compile(r"(?<![a-z0-9])" + re.escape(image_id) + r"(?![a-z0-9])", re.IGNORECASE)
         closed_go = GoClosedInTab(moment) if approved else GoClosedNo(moment)
         asks = tuple(replace(ask, status=closed_go if isinstance(ask.details, GoRequestDetails) else AskGiven(moment, key))
                      if ask.is_open and (picture.search(ask.what) or picture.search(ask.why)) else ask
                      for ask in item.asks)
-        changed = replace(_clear_unread(item), asks=asks)
-        changed = _with_marks(changed, changed.marks - {ItemMark.NEEDS_ME, ItemMark.NEW_ANSWER})
+        # A picture answer has no List reply cutoff.
+        has_unread_replies = bool(unread_reply_times(item))
+        changed = replace(item if has_unread_replies else _clear_unread(item), asks=asks)
+        marks = changed.marks - {ItemMark.NEEDS_ME}
+        if not has_unread_replies:
+            marks -= {ItemMark.NEW_ANSWER}
+        changed = _with_marks(changed, marks)
         log = item.log
         fields: LogFields = {**changes, **_mark_log_fields(item, changed)}
         if fields:
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), _IMAGE_ANSWER_SOURCE))
-        if item.unread_since is not NoTimestamp.UNSET:
+        if not has_unread_replies and item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
         answer = ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
-        _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
+        _save_ask_changes(store, item, replace(_with_item_changes(changed, changes), updated=moment, log=(*log, answer)))
         return answer.producer
 
 
@@ -8629,7 +11887,7 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
     with store.locked():
         item = load(keeper, identity)
         request = feedback.key()
-        previous = _previous_page_request(item, request)
+        previous = previous_page_request(item, request)
         if isinstance(previous, PageFeedback):
             return previous
         if isinstance(previous, PageRequest):
@@ -8673,10 +11931,14 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
         with store.locked():
             current = load(keeper, identity)
             latest = feedback_requests(current).get(request)
-            if latest is None or latest != feedback:
+            if latest is None:
                 return
+            # The delivery result keeps the latest words after cleanup.
+            if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
+                return
+            result = replace(result, words=latest.words, form_words=latest.form_words)
             moment = now()
-            if latest.action is ReportVerdict.NOT_FIXED or latest.studio_save_notice:
+            if latest.action in (ReportVerdict.NOT_FIXED, "unpause") or latest.studio_save_notice:
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)
             else:
                 log = (*current.log, ItemChange(moment, result, PAGE_SOURCE))
@@ -8696,7 +11958,7 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     return NoTimestamp.UNSET
 
 
-def order(item: ListItem) -> tuple[bool, bool, float, int]:
+def order(item: ListItem | ListSummary) -> tuple[bool, bool, float, int]:
     """Put user decisions first, unread updates next, and early checks before late checks."""
     return (ItemMark.NEEDS_ME not in item.marks, not isinstance(item.unread_since, datetime),
             item.next_check.timestamp() if isinstance(item.next_check, datetime) else float("inf"), item.number)
@@ -8765,7 +12027,7 @@ def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: boo
     moves: list[tuple[ListItem, ItemType]] = []
     for identity in _item_identities(_store(keeper)):
         item = load(keeper, identity)
-        if isinstance(item_type(item), NoItemType):
+        if _recorded_item_type(item) is NoItemType.ABSENT:
             moves.append((item, likely_type(item.title)))
     for item, kind in moves if write else ():
         def pick(current: ListItem, _moment: datetime, kind: ItemType = kind) -> ListItem:
@@ -8831,12 +12093,138 @@ def mark_move(keeper: staff.StaffId, *, write: bool) -> str:
                 if words := item.needs_me_sentence:
                     log_fields["needs_me_sentence"] = words
                 event = ItemChange(now(), FieldChange("Updated", log_fields), "mark-move")
-                store.write(identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
+                _write_projected_list_item(store, identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
     return "\n".join(lines) + "\n" if lines else "unchanged\n"
 
 
+def _cli_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> int:
+    """Run one ETA move at a time. A preview takes no write lock."""
+    root = record_store.state_root()
+    with exclusive(root / ".list-eta-move.lock") if write and root.is_dir() else nullcontext():
+        return _run_eta_move(keeper, members, root, write=write)
+
+
+def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Path, *, write: bool) -> int:
+    keepers = [keeper]
+    if root.is_dir():
+        keepers.extend(staff.StaffId(path.name) for path in sorted(root.iterdir())
+                       if path.is_dir() and not path.is_symlink())
+    requests: dict[staff.StaffId, list[tuple[ScannedListRow, EtaMoveRequest]]] = {}
+    changes: list[str] = []
+    failed = False
+    seen: set[Path] = set()
+
+    def scan(store: record_store.NumberedRecords, identity: str) -> None:
+        fields, body = store.read(identity)
+        old = fields.get("eta", "")
+        may_need_eta = (old in (EtaStatus.NOT_ASKED, EtaStatus.PENDING, EtaStatus.DELIVERED)
+                        and _stored_state(fields.get("state", "")) in
+                        (ItemState.WORKING, ItemState.ANSWERED, *LegacyWaitState))
+        if old not in LegacyEtaWord and not may_need_eta and "eta_move_request" not in fields:
+            return
+        item = _read_item(store, identity, fields, body)
+        eligible = (item.state is ItemState.WORKING and isinstance(item.eta, EtaStatus)
+                    and ItemMark.PAUSED not in item.marks)
+        request = item.eta_move_request if eligible else EtaMoveRequest.ABSENT
+        needs_eta = item.state is ItemState.WORKING and working_eta(item.eta) != item.eta
+        convert = (old in LegacyEtaWord and item.state is not ItemState.CLOSED) or needs_eta
+        if convert and eligible:
+            request = (EtaMoveRequest.CHECK_WAIT
+                       if old == LegacyEtaWord.WAITING_FOR_NATE and ItemMark.NEEDS_ME not in item.marks
+                       else EtaMoveRequest.NAME_ETA)
+        if convert:
+            fields.update(eta=EtaStatus.NO_ETA_YET, eta_kind="time or status")
+            event = ItemChange(now(), FieldChange("Updated", {"eta": EtaStatus.NO_ETA_YET}), "List 2233 ETA move")
+            body = body.removesuffix("\n") + "\n" + _stored_log_line(event)
+        if write and (convert or request != item.eta_move_request):
+            if request is EtaMoveRequest.ABSENT:
+                _ = fields.pop("eta_move_request", None)
+            else:
+                fields["eta_move_request"] = request
+            _write_projected_list_item(store, identity, fields, body)
+        if convert:
+            label = identity if store.owner == keeper else f"{store.owner}/{identity}"
+            changes.append(f"{label}  {old} -> {EtaStatus.NO_ETA_YET}")
+        if request is not EtaMoveRequest.ABSENT:
+            owner = members.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
+            recipient = item.producer if owner is None or owner.awaits_legacy_removal else owner.id
+            requests.setdefault(recipient, []).append((ScannedListRow(store.owner, item), request))
+
+    for current in keepers:
+        store = _store(current)
+        physical = list_folder_identity(current)
+        if physical in seen or not physical.is_dir():
+            continue
+        seen.add(physical)
+        try:
+            with store.locked() if write else nullcontext():
+                for identity in _item_identities(store):
+                    try:
+                        scan(store, identity)
+                    except (OSError, ListError) as error:
+                        print(f"the_list: ETA move skipped {current}/{identity}. {error}", file=sys.stderr)
+                        failed = True
+        except (OSError, ListError) as error:
+            print(f"the_list: ETA move for {current} stopped. {error}", file=sys.stderr)
+            failed = True
+    print("ETA move." if write else "ETA move: dry run. No record changes or messages.")
+    print("\n".join(changes) or "unchanged")
+    for recipient, items in requests.items():
+        member = members.by_id(recipient)
+        name = member.name if member is not None else str(recipient)
+        name_eta: list[str] = []
+        check_wait: list[str] = []
+        for row, request in items:
+            item = row.item
+            labels = check_wait if request is EtaMoveRequest.CHECK_WAIT else name_eta
+            label = item.id if row.keeper == keeper else f"{row.keeper}/{item.id}"
+            command = start_eta_command(row.keeper, item.id)
+            assign = "\nAssign an owner first." if item.owner is UnassignedOwner.NOT_RECORDED else ""
+            labels.append(f"{label} {item.title}{assign}\n`{command}`")
+        lines: list[str] = []
+        if name_eta:
+            lines.extend(("name an ETA", *name_eta))
+        if check_wait:
+            lines.extend(("this item said Waiting for nate: if it waits for a word of nate, "
+                          + "file the question on the item; if not, name an ETA", *check_wait))
+        words = "\n".join(lines)
+        print(f"\nRequest for {name}\n{words}", flush=True)
+        if not write:
+            continue
+        if member is None or member.awaits_legacy_removal:
+            print(f"the_list: ETA move request for {name} remains pending. No active staff row can receive it.",
+                  file=sys.stderr)
+            continue
+        try:
+            _send_assignment_notice(member, words, accept_deferred=True)
+        except (OSError, ListError, subprocess.SubprocessError) as error:
+            print(f"the_list: ETA move request for {name} failed. {error}", file=sys.stderr)
+            failed = True
+            continue
+        for row, request in items:
+            store = _store(row.keeper)
+            try:
+                with store.locked():
+                    fields, body = store.read(row.item.id)
+                    if fields.get("eta_move_request") == request:
+                        del fields["eta_move_request"]
+                        _write_projected_list_item(store, row.item.id, fields, body)
+            except (OSError, ListError) as error:
+                print(f"the_list: could not clear the ETA move request for {row.keeper}/{row.item.id}. {error}",
+                      file=sys.stderr)
+                failed = True
+    return int(failed)
+
+
+def _cli_item_eta(item: ListItem) -> str:
+    if ItemMark.PAUSED in item.marks:
+        return "—"
+    return eta_text(working_eta(item.eta) if item.state is ItemState.WORKING else item.eta)
+
+
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
-    return _format_table(records(keeper, include_closed=include_closed), staff.snapshot(), include_parked=include_parked)
+    return _format_table(records(keeper, include_closed=include_closed, tolerate_read_errors=True),
+                         staff.snapshot(), include_parked=include_parked)
 
 
 def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, include_parked: bool,
@@ -8870,7 +12258,7 @@ def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, inc
         producer = record.by_id(item.producer)
         cells = (str(item.number), owner.name if owner is not None else item.owner,
                  producer.name if producer is not None else item.producer, item.title, state,
-                 item.next_step, eta_text(item.eta), "●" if isinstance(item.unread_since, datetime) else "—")
+                 item.next_step, _cli_item_eta(item), "●" if isinstance(item.unread_since, datetime) else "—")
         if show_latest_status:
             status = item.latest_status
             status_time = item.latest_status_time
@@ -8894,6 +12282,8 @@ def _check_cli_text_limits(changes: ItemChanges, add_evidence: str | None) -> No
     for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step"))):
         if value is not None:
             lengths.append((f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
+    if "description" in changes:
+        lengths.append(("max_chars.latest_status", "--description", len(changes["description"])))
     if "evidence" in changes:
         longest = max(map(len, changes["evidence"].splitlines()), default=0)
         lengths.append(("max_chars.evidence_line", "--evidence", longest))
@@ -8928,6 +12318,46 @@ OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
 OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
+def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
+    def field_size(value: str) -> int:
+        # Match the form encoding of URLSearchParams.
+        return len(quote_plus(value, safe="*").replace("~", "%7E"))
+
+    def form_size(old_words: str) -> int:
+        words = json.dumps([old_words, "x"], ensure_ascii=False, separators=(",", ":"))
+        return form_overhead + field_size(words)
+
+    form_overhead = len(urlencode({"keeper": "", "id": "", "request": "0" * 32 + "." + "0" * 32,
+                                   "token": "0" * 64, "action": "edit-description", "words": "", "until": ""}))
+    form_overhead += field_size(identity)
+    keeper_size = field_size(keeper)
+    root = record_store.state_root()
+    try:
+        name_max = os.pathconf(root, "PC_NAME_MAX")
+    except OSError:
+        name_max = -1
+    if name_max > 0:
+        # A character uses at most four UTF-8 bytes. The form can triple each byte.
+        longest_words = 12 * len(description)
+        longest_keeper = max(keeper_size, 3 * name_max)
+        if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
+            return
+
+    physical = list_folder_identity(keeper)
+    # Studio can use another keeper for the same List folder.
+    for path in root.glob("*/list"):
+        if record_store.folder_identity(path) != physical:
+            continue
+        try:
+            alias_size = field_size(path.parent.name)
+        except UnicodeEncodeError:
+            continue
+        keeper_size = max(keeper_size, alias_size)
+    if form_size(description) + keeper_size > LIST_POST_MAX_BYTES:
+        byte_limit = f"{LIST_POST_MAX_BYTES:,}"
+        raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
+
+
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -8938,6 +12368,9 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
         value = options.get(key)
         if isinstance(value, str):
             changes[key] = value
+    description = options.get("description")
+    if isinstance(description, str):
+        changes["description"] = _description_text(description)
     owner_id = options.get("owner")
     if isinstance(owner_id, str):
         if owner_id in UnassignedOwner:
@@ -8961,7 +12394,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     if isinstance(eta, str):
         changes["eta"] = _cli_eta(eta)
     if isinstance(requested, str):
-        changes["requested_by"] = RequestedBy(requested)
+        changes["requested_by"] = _requester(requested)
     blocked_by, related_to = options.get("blocked_by"), options.get("related_to")
     if isinstance(blocked_by, list):
         dependencies: list[ItemDependency] = []
@@ -8972,14 +12405,39 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     if isinstance(related_to, list):
         changes["related_to"] = tuple(int(text.removeprefix("L").removeprefix("#")) for text in cast(list[str], related_to))
     _check_cli_text_limits(changes, add_evidence)
-    descriptions = (value.text for value in (changes.get("eta"), changes.get("next_check"))
-                    if isinstance(value, (EtaDescription, CheckCondition)))
-    console_text.require((changes.get("title", ""), changes.get("next_step", ""), changes.get("latest_status", ""),
-                          changes.get("evidence", ""), changes.get("done_when", ""), add_evidence or "",
-                          changes.get("needs_me_sentence", ""),
-                          *descriptions, *(dependency.condition for dependency in changes.get("blocked_by", ()))),
-                         "list field", refusal=ListError)
     return changes
+
+
+def _review_cli_fields(identity: tuple[str, ...] | review.QuestionKey, changes: ItemChanges,
+                       add_evidence: str = "") -> list[review.QuestionKey]:
+    """Check the fields before filing and retain the refused fields for retry."""
+    fields = [
+        ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
+        ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
+        ("done_when", changes.get("done_when", "")), ("add_evidence", add_evidence),
+        ("needs_me_sentence", changes.get("needs_me_sentence", "")), ("description", changes.get("description", "")),
+    ]
+    eta, next_check = changes.get("eta"), changes.get("next_check")
+    if isinstance(eta, EtaDescription):
+        fields.append(("eta", eta.text))
+    if isinstance(next_check, CheckCondition):
+        fields.append(("next_check", next_check.text))
+    fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
+    console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
+    keys: list[review.QuestionKey] = []
+    reasons: list[str] = []
+    for name, words in fields:
+        if not words.strip():
+            continue
+        key = (console_text.draft_key("list-field", *identity, name) if isinstance(identity, tuple)
+               else console_text.draft_field_key(identity, name))
+        keys.append(key)
+        outcome = console_text.check(words, "list field", key=key)
+        if reason := console_text.refusal_reason(outcome, "list field"):
+            reasons.append(f"{name}: {reason}")
+    if reasons:
+        raise ListError("\n".join(reasons))
+    return keys
 
 
 def _cli_schedule_edits(args: argparse.Namespace) -> ScheduleChanges:
@@ -9005,7 +12463,7 @@ def _cli_queue(args: argparse.Namespace, record: staff.StaffSnapshot, caller: st
         raise ListError("The List keeper is unavailable.")
     identity = _cli_item_id(cast(str, args.id))
     keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                            policy=_KeeperRouting.UPDATE)
+                            policy=_KeeperRouting.CONFIGURED)
     command = cast(str, args.command)
     if command == "queue":
         item = queue_item(keeper, identity, top=cast(bool, args.top), source=caller.name)
@@ -9030,18 +12488,87 @@ def _cli_item_id(text: str) -> str:
     return f"L{text}" if text.isascii() and text.isdecimal() else text
 
 
-def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
+def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
+                            accept_deferred: bool = False, once_key: str = "") -> None:
     """An urgent notice passes the recipient's review hold at once."""
+    delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ()))
+                                     "--from", "morty", "--text", text, *delivery, urgent=urgent)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
-    if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    if (isinstance(outcome, send_result.ConfirmedSendOutcome)
+            and (outcome.header.outcome in ("sent", "kept", "skipped")
+                 or accept_deferred and outcome.header.outcome in ("queued", "held", "pending"))):
         return
     raise ListError((result.stderr or result.stdout).strip() or "message delivery failed")
 
 
+def _question_close_notice_due(item: ListItem,
+                               close: update_registration.ListQuestionWithdrawal,
+                               asker: staff.StaffId) -> bool:
+    return asker != close.caller and item.closed == close.closed_at
+
+
+def _question_close_notice_receipt(reservation: Path, closed_at: datetime) -> tuple[Path, str]:
+    return reservation.with_suffix(".close-notice"), f"list-question-close:{reservation.name}:{closed_at.isoformat()}"
+
+
+def _saved_question_close_notice(receipt: Path, once_key: str) -> bool:
+    with suppress(FileNotFoundError):
+        return receipt.read_text(encoding="utf-8").strip() == once_key
+    return False
+
+
+def _question_close_notice_pending(item: ListItem, reservation: Path, close: update_registration.ListQuestionWithdrawal,
+                                   asker: staff.StaffId, members: staff.StaffSnapshot) -> bool:
+    if not _question_close_notice_due(item, close, asker) or members.by_id(asker) is None:
+        return False
+    receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
+    with suppress(FileNotFoundError):
+        _ = receipt.with_suffix(".close-notice-pending").stat()
+        return True
+    return not _saved_question_close_notice(receipt, once_key)
+
+
+def _notify_question_asker(item: ListItem, reservation: Path,
+                           close: update_registration.ListQuestionWithdrawal,
+                           asker: staff.StaffId | list_exchange.Nate, members: staff.StaffSnapshot) -> None:
+    if isinstance(asker, list_exchange.Nate) or not _question_close_notice_due(item, close, asker):
+        return
+    recipient = members.by_id(asker)
+    if recipient is None:
+        return
+    asker_name = recipient.name
+    caller = members.by_id(close.caller)
+    caller_name = caller.name if caller is not None else close.caller
+    receipt, once_key = _question_close_notice_receipt(reservation, close.closed_at)
+    pending = receipt.with_suffix(".close-notice-pending")
+    with ExitStack() as locks:
+        try:
+            _ = locks.enter_context(exclusive(receipt.with_suffix(".close-notice.lock")))
+            sent = _saved_question_close_notice(receipt, once_key)
+            if not sent:
+                # Keep the journal until the notice receipt directory is durable.
+                write_bytes_atomic(pending, (once_key + "\n").encode(), mode=0o600)
+                message = (f"{caller_name} withdrew the question on List item {item.number}: {item.title}\n"
+                           f"{_withdrawal_source(close, members)}'s closing words:\n{item.closing_words}")
+                _send_assignment_notice(recipient, message, once_key=once_key)
+        except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
+            details = " ".join(str(error).splitlines())
+            raise ListError(f"{item.id} close is saved. Repeat the close to send only the notice to {asker_name}. "
+                            + details) from error
+        try:
+            if sent:
+                sync_folder(receipt.parent)
+            else:
+                write_text_atomic(receipt, once_key + "\n", new_file_mode=0o600)
+            _clear_exchange_journal(pending)
+        except OSError as error:
+            raise ListError(f"{item.id} was closed. Could not save the notice receipt for {asker_name}. {error}") from error
+
+
 def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
-                               caller: staff.StaffId) -> int:
+                               caller: staff.StaffId | list_exchange.Nate) -> int:
     """Send the notices for a saved producer assignment."""
     if item.producer in (keeper, previous_producer):
         return 0
@@ -9056,7 +12583,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                  None)
     producer_owner = any(row.id == item.owner for row in staff.active(members, "producer"))
     showrunner = ("The item has no assigned showrunner." if owner is None
-                  else f"Its showrunner is {owner.name}." if owner.kind == "showrunner" else f"Its owner is {owner.name}.")
+                  else f"Its showrunner is {owner.name}." if base_kind(owner.kind) == "showrunner" else f"Its owner is {owner.name}.")
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
@@ -9171,7 +12698,7 @@ _CALLER_FIRST_HELP = " (defaults to your folder if it holds the item, else morty
 
 class _KeeperRouting(StrEnum):
     CALLER_FIRST = "caller-first"
-    UPDATE = "update"
+    CONFIGURED = "configured"
 
 
 def _active_morty(members: staff.StaffSnapshot) -> staff.StaffId | _NoActiveMorty:
@@ -9244,12 +12771,14 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = owner_move_command.add_argument("--write", action="store_true", help="move the items that have a target")
     marks_move_command = commands.add_parser("mark-move", help="convert old wait states to marks")
     _ = marks_move_command.add_argument("--write", action="store_true", help="save the marks")
+    eta_move_command = commands.add_parser("eta-move", help="convert retired ETA words to No ETA yet")
+    _ = eta_move_command.add_argument("--write", action="store_true", help="save the ETAs and send the requests")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
     _ = withdrawal.add_argument("--reason", required=True, help="why the ask is no longer needed")
-    top = commands.add_parser("top-priority", help="set or clear the top priority item of its producer")
-    _ = top.add_argument("--id", required=True, help="the List item ID, such as L1")
+    top = commands.add_parser("top-priority", help="show, set, or clear a producer's top priority item")
+    _ = top.add_argument("--id", help="the List item ID, such as L1")
     _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
     tag = commands.add_parser("tag", help="add or remove a tag")
     _ = tag.add_argument("--id", required=True)
@@ -9280,10 +12809,16 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         if name in ("link", "unlink"):
             _ = command.add_argument("id")
             _ = command.add_argument("--review", dest="reviews", action="append", type=ReviewByShownId, default=[])
-            _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[])
+            _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[],
+                                     help="use exact keys to remove links from a Closed item" if name == "unlink" else None)
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
-        if name in ("update", "deliver", "not-fixed"):
+        if name == "update":
+            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP
+                                     + ". Producers and Morty must supply --keeper for a legacy item. "
+                                     + "Owner updates refuse --keeper. They try a unique legacy folder "
+                                     + "if the item is absent from the configured List folder.")
+        elif name in ("deliver", "not-fixed"):
             _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
         if name == "not-fixed":
             _ = command.add_argument("--words", required=True, help="nate's words, quoted as he said them")
@@ -9310,13 +12845,15 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
             _ = command.add_argument("--do", help="At that time, do this")
             _ = command.add_argument("--repeat", help="RFC 5545 rule, or empty to remove the repeat")
-            _ = command.add_argument("--requested-by", choices=list(RequestedBy))
+            _ = command.add_argument("--requested-by", metavar="nate|dwight|STAFF_ID")
             _ = command.add_argument("--blocked-by", nargs="*")
             _ = command.add_argument("--related-to", nargs="*")
         if name in ("update", "park", "close"):
             _ = command.add_argument("--scope", type=ScheduleScope,
                                      choices=(ScheduleScope.THIS, ScheduleScope.FOLLOWING, ScheduleScope.ALL),
                                      default=ScheduleScope.UNSPECIFIED)
+        if name == "update":
+            _ = command.add_argument("--description", help="the description shown in Studio")
         if name == "add":
             _ = command.add_argument("--number", type=int)
         elif name == "park":
@@ -9353,27 +12890,183 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     if record.by_id(target) is None:
         raise ListError("--target must name a staff id")
     what, why = cast(str, args.what), cast(str, args.why)
-    console_text.require((what, why), "list field", refusal=ListError)
+    key = console_text.draft_key("list-ask", keeper, identity, caller.id, kind, target)
+    context = f"{why}\n\nChoices:\n- Wait: {details.stops}" if isinstance(details, GoRequestDetails) else why
+    console_text.require(context, "question", identity=key, title=what, refusal=ListError,
+                         keep_title=True)
     opened = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
                      requester=caller.id, source=caller.name, details=details)
+    console_text.clear_refusal(key)
     print(f"{identity} {opened.ask_id}")
 
 
-def main(argv: list[str] | None = None) -> int:
-    from scripts.review_links import page_question
+def _check_cli_source_and_evidence(source: str | None, add_evidence: str | None) -> None:
+    if source is not None and source_without_clock(source) != source:
+        raise ListError("Omit the clock time from --source because the tool adds the time.")
+    if add_evidence is not None:
+        _line(add_evidence, "evidence to add")
 
+
+def _cli_list_keeper(record: staff.StaffSnapshot) -> staff.StaffRow:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
+    if keeper is None:
+        raise ListError("The List keeper is unavailable.")
+    return keeper
+
+
+def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, caller: ListOwnerUpdateCaller) -> None:
+    options = cast(dict[str, object], vars(args))
+    _check_owner_update_fields(key for key, value in options.items()
+                               if key not in {"command", "id"} and value is not None
+                               and value is not ScheduleScope.UNSPECIFIED)
+    identity = _cli_item_id(cast(str, args.id))
+    keeper = _cli_list_keeper(record).id
+    if not record_store.saved_path_exists(_store(keeper).path(identity)):
+        keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
+        keeper = _single_list_folder_keeper(identity, keepers.values())
+    keeper = _index_keeper(keeper)
+    changes = _cli_changes(args, record, None)
+    review_keys = _review_cli_fields((keeper, identity), changes)
+    _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
+                schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
+    for key in review_keys:
+        console_text.clear_refusal(key)
+
+
+def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
+    owner = record.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
+    status = " ".join(item.latest_status.splitlines()) or "—"
+    print(f"{item.id} {item.title}", f"State: {item.state.value}", f"ETA: {_cli_item_eta(item)}",
+          f"Owner: {owner.name if owner is not None else item.owner}", f"Latest status: {status}", sep="\n")
+
+
+class _NoReadableTopPriorityItem(Enum):
+    ABSENT = "no readable row for the saved top priority number"
+
+
+def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem | _NoReadableTopPriorityItem:
+    """Find the producer's row or return the first row with the saved number."""
+    first: ListItem | _NoReadableTopPriorityItem = _NoReadableTopPriorityItem.ABSENT
+    try:
+        owners = sorted(record_store.state_root().iterdir())
+    except OSError:
+        return first
+    seen: set[Path] = set()
+    zone = _kept_zone()
+    for owner in owners:
+        try:
+            if not stat.S_ISDIR(owner.lstat().st_mode):
+                continue
+            keeper = staff.StaffId(owner.name)
+            physical = list_folder_identity(keeper)
+            if physical in seen:
+                continue
+            seen.add(physical)
+            item = _load(_store(keeper), identity, zone)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if item.producer == producer:
+            return item
+        if isinstance(first, _NoReadableTopPriorityItem):
+            first = item
+    return first
+
+
+def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot) -> None:
+    if isinstance(priority := caller.top_item, staff.NoTopItem):
+        print(f"{caller.name} has no top priority item.")
+        return
+    identity = f"L{priority.number}"
+    item = _find_saved_top_priority(identity, caller.id)
+    if isinstance(item, _NoReadableTopPriorityItem):
+        print(f"Cannot load {caller.name}'s top priority item {identity}.")
+        return
+    if item.producer != caller.id:
+        producer = record.by_id(item.producer)
+        name = producer.name if producer is not None else item.producer
+        print(f"{caller.name}'s top priority item {identity} now belongs to {name}.")
+        return
+    if item.state is ItemState.CLOSED:
+        print(f"{caller.name}'s top priority item {identity} is Closed.")
+        return
+    _print_top_priority(item, record)
+
+
+def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str, *,
+             source: str, add_evidence: str | None) -> int:
+    filer: staff.StaffRow | list_exchange.Nate = list_exchange.Nate.USER
+    if session:
+        if record.by_current_session(session) is None:
+            raise ListError("the current session has no staff row")
+        caller = staff.resolve_native_owner(record, session)
+        family = "codex" if os.environ.get("CODEX_THREAD_ID") else "claude"
+        if not (isinstance(caller, staff.LegacyOwner)
+                or isinstance(caller, staff.StaffOwner) and caller.family == family):
+            raise ListError("the current session has no current owner proof")
+        filer = caller.row
+
+    morty = producer_id(record, "morty")
+    caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
+    assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED
+    keeper = _cli_list_keeper(record).id
+    changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+    title = cast(str, args.title)
+    require_title_limit(title)
+    if changes.get("state") is ItemState.DELIVERED:
+        raise ListError(DELIVER_COMMAND)
+    number = cast(int | None, args.number)
+    if isinstance(filer, staff.StaffRow) and base_kind(filer.kind) == "producer" and filer.id != morty:
+        if changes.get("producer", filer.id) != filer.id:
+            raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
+        assigned_to = filer.id
+        changes["producer"] = filer.id
+        source = filer.name
+    if number is not None and caller_id != morty:
+        raise ListError("only morty can choose an item number")
+    owner = changes.get("owner")
+    if owner is None:
+        raise ListError(OWNER_REFUSAL)
+    draft = console_text.draft_key("list-field", keeper, "new", caller_id)
+    review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+    if add_evidence is not None:
+        changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
+    schedule_edits = _cli_schedule_edits(args)
+    if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
+        if changes.get("state") is not ItemState.SCHEDULED:
+            raise ListError("use --state Scheduled with schedule fields")
+        schedule = _schedule_edit(NoSchedule.UNSET, schedule_edits, ScheduleScope.UNSPECIFIED, now(),
+                                  repeat_zone=RepeatInSelectedRunZone.KEEP)
+        _validate_schedule(schedule)
+        _check_series_limit(schedule)
+        changes["schedule"] = schedule
+        _say_schedule(schedule)
+    default_requester = (RequestedBy.NATE if caller_id is list_exchange.Nate.USER
+                         else filing_requester(caller_id, record))
+    item = add(keeper, title, owner=owner, source=source,
+               number=number if number is not None else NextNumber.AVAILABLE, changes=changes,
+               assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
+               requested_by=changes.pop("requested_by", default_requester))
+    for key in review_keys:
+        console_text.clear_refusal(key)
+    console_text.clear_draft_field_refusals(draft)
+    print(item.id)
+    return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
     name = cast(str, args.command)
+    top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
     if name in ("link", "unlink") and not cast(list[ReviewByShownId | ReviewByKey], args.reviews):
         parser.error("use --review or --review-key")
+    if name == "top-priority" and cast(bool, args.clear) and top_priority_id is None:
+        parser.error("top-priority --clear requires --id")
     try:
         source = cast(str | None, getattr(args, "source", None))
-        if source is not None and source_without_clock(source) != source:
-            raise ListError("Omit the clock time from --source because the tool adds the time.")
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
-        if add_evidence is not None:
-            _line(add_evidence, "evidence to add")
+        if name != "update":
+            _check_cli_source_and_evidence(source, add_evidence)
         if name == "confirm" and sys.platform == "darwin":
             return _confirm_on_natedev(cast(str, args.id), cast(str, args.run))
         if name == "fire-scheduled":
@@ -9396,6 +13089,9 @@ def main(argv: list[str] | None = None) -> int:
             if item_id is None or as_json:
                 parser.error("queue takes an item ID, or --owner to read a queue")
         session = staff.runtime_id() if name == "withdraw-ask" else staff.caller_identity()
+        if name == "add":
+            assert source is not None
+            return _cli_add(args, record, session, source=source, add_evidence=add_evidence)
         caller = record.by_current_session(session) if session or name != "withdraw-ask" else None
         if caller is None:
             raise ListError("the current session has no staff row")
@@ -9407,8 +13103,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if name in ("queue", "move", "start"):
             return _cli_queue(args, record, caller)
-        if caller.kind != "producer" and name not in ("ask", "close", "go-result", "go-close-in-tab"):
+        if name == "update":
+            if base_kind(caller.kind) in ("showrunner", "unit"):
+                _cli_owner_update(args, record, ListOwnerUpdateCaller(caller))
+                return 0
+            _check_cli_source_and_evidence(source, add_evidence)
+        if base_kind(caller.kind) != "producer" and name not in ("answer", "ask", "close", "go-result", "go-close-in-tab"):
             raise ListError("the current session must be a producer")
+        if name == "top-priority" and top_priority_id is None:
+            _show_saved_top_priority(caller, record)
+            return 0
         if name == "answer":
             identity, question = cast(str, args.id), cast(str, args.question)
             answer_morty = _active_morty(record)
@@ -9416,20 +13120,18 @@ def main(argv: list[str] | None = None) -> int:
                                     policy=_KeeperRouting.CALLER_FIRST)
             answerer = _QuestionAnswerer(caller, answer_morty)
             text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
-            result = page_question.answer(_ListQuestionStore(keeper, answerer=answerer), identity, question, text)
-            if isinstance(result, page_question.AnswerRefused):
+            result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
+            if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {identity} {question}")
             return 0
         morty = producer_id(record, "morty")
-        list_keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
-        if list_keeper is None:
-            raise ListError("The List keeper is unavailable.")
+        list_keeper = _cli_list_keeper(record)
         keeper = list_keeper.id
         if name == "ask":
             kind = AskKind(cast(str, args.kind))
             details = _cli_go_details(args, kind, record)
-            if caller.kind != "producer" and not isinstance(details, GoRequestDetails):
+            if base_kind(caller.kind) != "producer" and not isinstance(details, GoRequestDetails):
                 raise ListError("the current session must be a producer")
             _cli_open_ask(args, record, keeper, caller, kind, details)
             return 0
@@ -9464,6 +13166,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise ListError(f"only morty can run {name}")
             print(mark_move(keeper, write=cast(bool, args.write)), end="")
             return 0
+        if name == "eta-move":
+            if caller.id != morty:
+                raise ListError(f"only morty can run {name}")
+            return _cli_eta_move(keeper, record, write=cast(bool, args.write))
         if name in ("move-review-bugs", "move-review-waits"):
             if caller.id != morty:
                 raise ListError(f"only morty can run {name}")
@@ -9479,7 +13185,7 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("list", "tags"):
             include_closed = name == "list" and cast(bool, args.all)
             if assigned_to is AllItems.INCLUDED:
-                items = records(keeper, include_closed=include_closed)
+                items = records(keeper, include_closed=include_closed, tolerate_read_errors=True)
                 incomplete = False
             else:
                 read = _producer_records(keeper, assigned_to, include_closed=include_closed)
@@ -9515,7 +13221,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "update":
             identity = _cli_item_id(cast(str, args.id))
             keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                                    policy=_KeeperRouting.UPDATE)
+                                    policy=_KeeperRouting.CONFIGURED)
             if assigned_to is not AllItems.INCLUDED:
                 options = cast(dict[str, object], vars(args))
                 _check_producer_update_fields(key for key, value in options.items()
@@ -9524,26 +13230,32 @@ def main(argv: list[str] | None = None) -> int:
             reassigns = cast(str | None, args.producer) is not None or cast(str | None, args.owner) is not None
             if keeper != list_keeper.id and reassigns:
                 raise ListError("move the item to morty's List before you change its producer or owner")
-            if assigned_to is not AllItems.INCLUDED:
-                _ = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source or "",
-                            add_evidence=add_evidence or "", assigned_to=caller,
-                            schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True,
-                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
-                            members=record)
-                return 0
-            if source is None:
+            if assigned_to is AllItems.INCLUDED and source is None:
                 parser.error("update requires --source for morty")
-            changed = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source,
-                              add_evidence=add_evidence or "", schedule_edits=_cli_schedule_edits(args),
+            mark_edit = _cli_mark_edit(args)
+            if ItemMark.PAUSED in mark_edit.clear_marks:
+                source = caller.name
+            changes = _cli_changes(args, record, add_evidence)
+            if (title := changes.get("title")) is not None and title != load(keeper, identity).title:
+                require_title_limit(title)
+            if "description" in changes:
+                _check_cli_description_size(keeper, identity, changes["description"])
+            review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")
+            scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
+            changed = _update(keeper, identity, changes, source=source or "",
+                              add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
-                              state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args), members=record)
+                              state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
+            for key in review_keys:
+                console_text.clear_refusal(key)
+            _send_unpause_notice(keeper, changed)
             if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "deliver":
             identity = _cli_item_id(cast(str, args.id))
             keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                                    policy=_KeeperRouting.UPDATE)
+                                    policy=_KeeperRouting.CONFIGURED)
             facts = DeliveryFacts(cast(str, args.how), cast(str, args.where), cast(str, args.proof))
             if assigned_to is not AllItems.INCLUDED:
                 delivered = deliver(keeper, identity, facts, source=source or "", assigned_to=caller)
@@ -9556,7 +13268,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "not-fixed":
             identity = _cli_item_id(cast(str, args.id))
             keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
-                                    policy=_KeeperRouting.UPDATE)
+                                    policy=_KeeperRouting.CONFIGURED)
             words, reason = cast(str, args.words), cast(str, args.reason)
             if assigned_to is not AllItems.INCLUDED:
                 reopened = not_fixed(keeper, identity, words, reason, source=source or "", assigned_to=caller)
@@ -9566,18 +13278,17 @@ def main(argv: list[str] | None = None) -> int:
                 reopened = not_fixed(keeper, identity, words, reason, source=source)
             print(f"{identity} {reopened.state.value}")
             return 0
-        if name == "top-priority":
-            clear = cast(bool, args.clear)
-            write_top_item = clear_top_priority if clear else make_top_priority
-            item = write_top_item(keeper, _cli_item_id(cast(str, args.id)), assigned_to=assigned_to)
-            producer = record.by_id(item.producer)
-            producer_name = producer.name if producer is not None else item.producer
-            if clear:
+        if top_priority_id is not None:
+            identity = _cli_item_id(top_priority_id)
+            if cast(bool, args.clear):
+                item = clear_top_priority(keeper, identity, assigned_to=assigned_to)
+                producer = record.by_id(item.producer)
+                producer_name = producer.name if producer is not None else item.producer
                 print(f"{producer_name} has no top priority item.")
             else:
-                print(f"{item.id} is the top priority item of {producer_name}")
+                _print_top_priority(make_top_priority(keeper, identity, assigned_to=assigned_to), record)
             return 0
-        if assigned_to is not AllItems.INCLUDED and name not in ("add", "park", "unpark", "close", "reopen"):
+        if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")
         assert source is not None
         if name == "clean-evidence":
@@ -9587,11 +13298,15 @@ def main(argv: list[str] | None = None) -> int:
             identity = cast(str, args.id)
             selections = cast(list[ReviewByShownId | ReviewByKey], args.reviews)
             current = load(keeper, identity)
-            _open(current)
+            uses_shown_id = any(isinstance(selection, ReviewByShownId) for selection in selections)
+            if name == "link":
+                _open(current)
+            elif uses_shown_id:
+                _require_open_for_shown_unlink(current)
             from scripts.review_links import review_items, review_link
 
-            needs_read = any(isinstance(selection, ReviewByShownId)
-                             or (name == "link" and selection.value not in current.reviews) for selection in selections)
+            needs_read = uses_shown_id or (name == "link" and any(selection.value not in current.reviews
+                                                                 for selection in selections))
             known = ({item.key: item for item in review_items.read(review_link.review_root(), members=record)}
                      if needs_read else {})
             resolved: list[str] = []
@@ -9605,43 +13320,18 @@ def main(argv: list[str] | None = None) -> int:
                 if len(matches) > 1:
                     choices = ", ".join(f"{item.key} ({item.type.value})" for item in matches)
                     raise ListError(f"ambiguous review id: {selection.value}; {choices}")
-                if not matches and name == "link":
-                    raise ListError("unknown review id: " + selection.value)
-                resolved.extend(item.key for item in matches)
-            edit_reviews = link if name == "link" else unlink
-            _ = edit_reviews(keeper, identity, resolved, source=source)
-        elif name == "add":
-            changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
-            if changes.get("state") is ItemState.DELIVERED:
-                raise ListError(DELIVER_COMMAND)
-            number = cast(dict[str, object], vars(args)).get("number")
-            if assigned_to is not AllItems.INCLUDED:
-                if changes.get("producer", caller.id) != caller.id:
-                    raise ListError(f"To add an item, use --producer {caller.name} or your staff ID.")
-                if number is not None:
-                    raise ListError("only morty can choose an item number")
-                changes["producer"] = caller.id
-                source = caller.name
-            if add_evidence is not None:
-                changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
-            owner = changes.get("owner")
-            if owner is None:
-                raise ListError(OWNER_REFUSAL)
-            schedule_edits = _cli_schedule_edits(args)
-            if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
-                if changes.get("state") is not ItemState.SCHEDULED:
-                    raise ListError("use --state Scheduled with schedule fields")
-                schedule = _schedule_edit(NoSchedule.UNSET, schedule_edits, ScheduleScope.UNSPECIFIED, now(),
-                                          repeat_zone=RepeatInSelectedRunZone.KEEP)
-                _validate_schedule(schedule)
-                _check_series_limit(schedule)
-                changes["schedule"] = schedule
-                _say_schedule(schedule)
-            item = add(keeper, cast(str, args.title), owner=owner, source=source,
-                       number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
-                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
-            print(item.id)
-            return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
+                if not matches:
+                    hint = (f"; use --review-key {selection.value}"
+                            if name == "unlink" and selection.value in current.reviews else "")
+                    raise ListError(f"unknown review id: {selection.value}{hint}")
+                match, = matches
+                if name == "unlink" and match.key not in current.reviews:
+                    raise ListError(f"review id is not linked to this item: {selection.value}")
+                resolved.append(match.key)
+            if name == "link":
+                _ = link(keeper, identity, resolved, source=source)
+            else:
+                _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
         elif name == "park":
             _ = park(keeper, cast(str, args.id), parking_value(cast(str, args.until)), source=source,
                      assigned_to=assigned_to, schedule_scope=schedule_scope)
@@ -9651,10 +13341,15 @@ def main(argv: list[str] | None = None) -> int:
             words = cast(str, args.words)
             console_text.require(words, "list field", refusal=ListError)
             close_access = ListCloseCaller(caller, all_items=assigned_to is AllItems.INCLUDED)
-            _ = close(keeper, cast(str, args.id), words, source=source if caller.kind == "producer" else caller.name,
-                      assigned_to=close_access, schedule_scope=schedule_scope)
+            closed = close(keeper, cast(str, args.id), words, source=source,
+                           assigned_to=close_access, schedule_scope=schedule_scope)
+            if closed.state is ItemState.CLOSED and closed.closing_words != words:
+                print(f"{closed.id} closed with saved words:\n{closed.closing_words}")
         elif name == "reopen":
-            _ = reopen(keeper, cast(str, args.id), source=source, assigned_to=assigned_to)
+            identity = cast(str, args.id)
+            current = load(keeper, identity)
+            _ = reopen(keeper, identity, source=caller.name if _is_question_type(current) else source,
+                       assigned_to=assigned_to)
         else:
             _ = mark_read(keeper, cast(str, args.id), source=source)
         return 0

@@ -38,7 +38,8 @@ class VerifySshTargetsTests(VerifySshTargetsFixture):
         self.enable_mac()
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text()
-                                + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n")
+                                + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n"
+                                + "enabled.mac2=on\nlanes.mac2.case=1\n")
         _ = write_config_fixture(self.root / "mac2.conf", (self.root / "mac_test.conf").read_text(),
                                  template="mac_test")
         self.write_executable(self.runner, self.runner.read_text().replace(

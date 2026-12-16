@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign_launcher_test_support as launcher_fixture
+from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import read_object
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr, worker_panes
@@ -13,6 +14,19 @@ setUpModule = codex_fixture.setUpModule
 
 
 class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
+    def test_identical_assign_calls_deliver_two_passes(self) -> None:
+        self.first_assignment()
+        _ = self.successful()
+
+        self.assertEqual(self.turn_starts, 2)
+        first, second = (line for _, line in self.native.agent.submitted)
+        self.assertEqual(pass_record.assignment_delivery_prompt(first), pass_record.assignment_delivery_prompt(second))
+        first_pass, second_pass = (event["pass_instance_id"] for event in self.events()
+                                   if event.get("event_type") == "pass_started")
+        self.assertNotEqual(first_pass, second_pass)
+        self.assertIn(f"DONE {first_pass}\n", first)
+        self.assertIn(f"DONE {second_pass}\n", second)
+
     def test_a_stopped_native_worker_recovers_the_same_thread_for_named_dispatch(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))
@@ -66,27 +80,35 @@ class AssignReuseTests(launcher_fixture.FirstDispatchFixture):
         self.assertEqual(self.turn_starts, 2)
         self.assertEqual(read_object(self.session_dir / "phases/7/dispatch_2_paths.json")["worker"], name)
 
+    def assert_configured_notice(self, name: str, count: int) -> None:
+        messages = [line for path in (self.session_dir / "phases/7").glob(f"{name}_agent*.log")
+                    for line in path.read_text().splitlines() if line.startswith(f"{name}: configured ")]
+        expected = (f"{name}: configured codex1, gpt-kept-sol, high. "
+                    + "Use /set_model, then restart to change the model or effort.")
+        self.assertEqual(messages, [expected] * count)
+
     def test_explicit_turn_settings_reuse_the_named_worker_without_rewriting_its_identity(self) -> None:
         self.first_assignment()
         name, original = next(iter(self.assignment_records().items()))
-        for options, expected in ((["--model", "gpt-other-sol:high"], ("gpt-other-sol", "high")),
-                                  (["--effort", "max"], ("gpt-kept-sol", "max"))):
+        for count, options in enumerate((["--model", "gpt-other-sol:high"], ["--effort", "max"]), 1):
             with self.subTest(options=options):
                 _ = self.successful("implement", "--to", name, *options)
                 command = self.native.fixture.world.requests[-1][1]
-                self.assertEqual(command[command.index("--model") + 1], expected[0])
-                self.assertIn(f'model_reasoning_effort="{expected[1]}"', command)
+                self.assertEqual(command[command.index("--model") + 1], "gpt-kept-sol")
+                self.assertIn('model_reasoning_effort="high"', command)
                 self.assertEqual(self.assignment_records()[name], original)
+                self.assert_configured_notice(name, count)
         self.assertEqual(self.turn_starts, 3)
 
-    def test_a_model_override_reuses_an_idle_worker_with_the_requested_settings(self) -> None:
+    def test_a_model_override_reuses_an_idle_worker_with_the_configured_settings(self) -> None:
         self.first_assignment()
         name, before = next(iter(self.assignment_records().items()))
         _ = self.successful("implement", "--model", "gpt-other-sol:high")
         self.assertEqual(self.assignment_records(), {name: before})
         command = self.native.fixture.world.requests[-1][1]
-        self.assertEqual(command[command.index("--model") + 1], "gpt-other-sol")
+        self.assertEqual(command[command.index("--model") + 1], "gpt-kept-sol")
         self.assertIn('model_reasoning_effort="high"', command)
+        self.assert_configured_notice(name, 1)
         self.assertEqual(self.turn_starts, 2)
 
     def test_a_saved_identity_model_is_history_while_the_turn_uses_the_registry(self) -> None:

@@ -11,7 +11,8 @@ from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import conf
-from scripts.message import send_result
+from scripts.message import send_result, session_send
+from scripts.production import duty_alert
 
 
 RECIPIENT_KEY = "simplify_report_recipient"
@@ -50,12 +51,12 @@ def parse_arguments(argv: list[str]) -> ReportArguments | FeedbackArguments:
     return cast(ReportArguments | FeedbackArguments, parsed)
 
 
-def configured_recipient() -> str:
+def configured_recipient() -> duty_alert.Recipient:
     settings = conf.read(conf.path("adhoc_review"))
     recipient = settings.origin(RECIPIENT_KEY, str)
-    if not isinstance(recipient, conf.UsableLiveValue) or not recipient.value:
+    if not isinstance(recipient, conf.UsableLiveValue):
         raise ValueError(f"{settings.source} requires {RECIPIENT_KEY}")
-    return recipient.value
+    return duty_alert.recipient(duty_alert.parse(RECIPIENT_KEY, recipient.value))
 
 
 def read_text(path: Path) -> str:
@@ -66,7 +67,7 @@ def read_text(path: Path) -> str:
 
 
 def send_message(recipient: str, sender: str, message: str) -> None:
-    result = run([sys.executable, str(SEND_SCRIPT), f"--to={recipient}", f"--from={sender}"],
+    result = run(session_send.send_argv(f"--to={recipient}", f"--from={sender}", urgent=False, send_script=SEND_SCRIPT),
                  input=message, encoding="utf-8", stdout=PIPE, stderr=DEVNULL, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):
@@ -75,7 +76,7 @@ def send_message(recipient: str, sender: str, message: str) -> None:
         raise ValueError(f"send.py returned {outcome.header.outcome.upper()}")
 
 
-def send_report(arguments: ReportArguments, recipient: str) -> None:
+def send_report(arguments: ReportArguments, recipient: duty_alert.Recipient) -> None:
     failure = arguments["failure"].strip()
     if not failure or len(failure.splitlines()) != 1:
         raise ValueError("--failure requires one line")
@@ -85,11 +86,11 @@ def send_report(arguments: ReportArguments, recipient: str) -> None:
     message = (f"Ad hoc review simplify report {report_id}\n\n"
                f"Why the first item failed\n{failure}\n\n"
                f"Before\n{before}\n\nAfter\n{item}")
-    send_message(recipient, arguments["sender"], message)
+    send_message(recipient.address, arguments["sender"], recipient.message(message))
     print(report_id)
 
 
-def send_feedback(arguments: FeedbackArguments, recipient: str) -> None:
+def send_feedback(arguments: FeedbackArguments, recipient: duty_alert.Recipient) -> None:
     report_id = arguments["report"]
     if not re.fullmatch(r"[0-9a-fA-F]{32}", report_id):
         raise ValueError("--report requires 32 hexadecimal characters")
@@ -97,7 +98,7 @@ def send_feedback(arguments: FeedbackArguments, recipient: str) -> None:
     words = read_text(arguments["words"])
     message = (f"Ad hoc review simplify feedback for report {report_id}\n\n"
                f"Simplified item\n{item}\n\nUser feedback\n{words}")
-    send_message(recipient, arguments["sender"], message)
+    send_message(recipient.address, arguments["sender"], recipient.message(message))
 
 
 def main(argv: list[str]) -> int:

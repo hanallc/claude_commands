@@ -6,6 +6,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
 import fcntl
 from io import StringIO
 from itertools import count
@@ -26,9 +27,12 @@ from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
-from scripts.aws_target import cloud_gate
+from scripts.agents import detached_wait_test_support as waiter_fixture
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
-from scripts.build_queue import admission_client, admission_records as records, admission_wire, kill_action
+from scripts.build_hold.owning_session import OwningSession
+from scripts.build_queue import admission_client, admission_records as records, admission_wire
+from scripts.build_queue import execution_identity, kill_action, placement
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
@@ -44,6 +48,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test import claim_state
 from scripts.message import send, send_budget
 from scripts.production import staff
 
@@ -55,6 +60,10 @@ def wait_for_zombie(process: Path) -> None:
         if time.monotonic() > deadline:
             raise AssertionError(f"{process.name} did not end")
         time.sleep(0.01)
+
+
+LEGACY_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
+               '(read -r end) <&0 & exec 0</dev/null; exec "$@"')
 
 
 class KillActionTests(unittest.TestCase):
@@ -80,7 +89,7 @@ class KillActionTests(unittest.TestCase):
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:
-            if len(argv) == 4 and Path(argv[1]).name == "detached_runs.py" and argv[2] == "supervise":
+            if len(argv) == 3 and Path(argv[0]).name == "detached_wait.sh":
                 return launch_supervisor(argv, cast(IO[bytes], options["stdout"]))
             return popen(argv, **options)
 
@@ -133,13 +142,12 @@ class KillActionTests(unittest.TestCase):
                 atomic_file.write_text_atomic(record_path, json.dumps(current))
             return 0
 
-        with (patch.object(detached_runs, "_run", return_value=143),
-              patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
+        with (patch.object(detached_runs, "_finish_without_owner", return_value=False),
               patch.object(detached_runs, "_finish_command_slice"),
               patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
               patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
               patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
-            self.assertEqual(detached_runs.command_supervise(Namespace(record=str(path))), 0)
+            self.assertEqual(waiter_fixture.finish(path, 143), 0)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
 
     def saved_action(self, target: kill_action.KillTarget) -> kill_action.SavedKillAction:
@@ -1001,14 +1009,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         def waiting_shell(script: str) -> ManagedProcess[bytes]:
             read_end, write_end = os.pipe()
             try:
-                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command"], stdin=read_end))
+                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command", sys.executable, "detached_runs.py"], stdin=read_end))
             finally:
                 os.close(read_end)
             self.addCleanup(process.wait, TEST_HANG_GUARD_SECS)
             self.addCleanup(os.close, write_end)
             return process
 
-        shell = waiting_shell(detached_runs.COMMAND_GATE)
+        shell = waiting_shell(LEGACY_GATE)
         other = waiting_shell("read -r line")
         processes = memory_admit.process_table(kill_action.PROC)
         self.assertTrue(kill_action.detached_watcher(shell.pid, processes))
@@ -1041,8 +1049,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             # The fixture kill ends the watcher before the pipe closes, so it never runs supervisor-gone.
             read_end, write_end = os.pipe()
             try:
-                copies = self.enterContext(launch(["/bin/sh", "-c", detached_runs.COMMAND_GATE, "detached-command",
-                                                   sys.executable, str(folder / "unused-watcher.py"), *command],
+                copies = self.enterContext(launch(["/bin/sh", "-c", LEGACY_GATE, "detached-command",
+                                                   sys.executable, str(folder / "detached_runs.py"), *command],
                                                   stdin=read_end))
             finally:
                 os.close(read_end)
@@ -1164,6 +1172,123 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertEqual(saved.result["stop"], kill_action.StopState.STOPPED)
         self.assertIn('"verify.sh"', saved.message)
         deliver.assert_called_once()
+
+    def test_remote_verify_kill_stops_its_copies_run(self) -> None:
+        caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        for machine, booked in (("hana-gpu", True), ("hana-gpu", False), ("mac", False)):
+            case_root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+            with self.subTest(machine=machine, booked=booked), patch.object(self, "root", case_root):
+                copies = self.gate_run("verify.sh", detached=machine == "mac")
+                processes = memory_admit.process_table(kill_action.PROC)
+                child, = (pid for pid, process in processes.items()
+                          if process.parent == copies.pid and kill_action.program(pid, processes) == "verify.sh")
+                run = LiveBuildRun(child, processes[child].start, 0)
+                start = captured_reading().explanation.now - 30
+                scope = claim_state.WHOLE_MAC if machine == "mac" else claim_state.RepositoryScope("hana")
+                claim = placement.ProviderClaimReference(
+                    "mac" if machine == "mac" else "ssh", machine, scope,
+                    execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
+                step = replace(self.gate_step(run), step="nextest", job=StepJob("test"),
+                               assignment_target=machine, assignment_host=machine, started_at=start,
+                               mac_placement="episode/attempt" if machine == "mac" else "",
+                               remote_claim=claim,
+                               verify=VerifyCall("test", "verify test hana", 1, 1))
+                reading = captured_reading(running=(step,))
+                actions = kill_action.KillActions(self.root)
+                paths = claim_state.StatePaths(self.root / "mac-claims")
+                paths.directory.mkdir(exist_ok=True)
+                paths.lock.touch()
+                gpu_paths = claim_state.StatePaths(self.root / "hana-gpu", "hana-gpu", platform="linux")
+                gpu_paths.directory.mkdir(exist_ok=True)
+                gpu_paths.lock.touch()
+                if not booked:
+                    claim_path = paths.run if machine == "mac" else gpu_paths.run
+                    _ = claim_path.write_text(json.dumps({
+                        "claim_id": claim.claim_id, "episode": claim.episode, "attempt": claim.attempt,
+                        "remote_host": machine, "submitting_session": "session", "pid": run.pid,
+                        "proc_start": run.start_time, "what": "hana", "worktree": str(self.root),
+                        "since": datetime.now(timezone.utc).isoformat(),
+                    }))
+                expected_unit = gpu_size_trial.gpu_service_name(claim.claim_id) + ".service"
+                unit_state = process_stop.UserUnitState.LIVE
+                aws_state = self.root / "aws"
+                book = ledger.CostLedger(aws_state)
+                booking = ledger.GateReservation(
+                    "fixture-box", 100, 200, Decimal(1), Decimal(1), state=ledger.GateRunning("i-fixture"),
+                    trial=ledger.GateTrialBudget(claim.claim_id, Decimal(10)), region="us-east-1")
+                if booked:
+                    with book.transaction() as state:
+                        state.gate_reservations.append(booking)
+                assignment = placement.PlacementAssignment(
+                    claim.episode, claim.attempt, placement.PlacementDestination(claim.provider, machine, machine, scope, 1),
+                    execution_identity.SourceKeyKnown("tree"), placement.SubmittingOwner("natedev", run.pid, run.start_time),
+                    OwningSession("session"), start)
+                active = admission_wire.KnownPlacementStatus(assignment, placement.CurrentAssignment(), claim)
+
+                def read_user_unit(unit: str, _timeout: float) -> process_stop.UserUnitReading:
+                    self.assertEqual(unit, expected_unit)
+                    return process_stop.UserUnitReading(unit_state, "", "")
+
+                with (patch.object(admission_client, "view", return_value=reading),
+                      patch.object(store, "host_name", return_value="natedev"),
+                      patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
+                      patch.object(claim_state, "state_paths", return_value=paths),
+                      patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root)}),
+                      patch.object(gpu_size_trial, "trial_root", return_value=self.root / "trials"),
+                      patch.object(admission_client, "placement_status",
+                                   return_value=admission_wire.PlacementStatusReply(active)) as read_status,
+                      patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),
+                      patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+                    offers, _ = actions.options(15)
+                    self.assertEqual(len(offers), 1)
+                    reference, = offers
+                    offer = offers[reference]
+                    self.assertEqual((offer["pid"], offer["recipient_name"]), (copies.pid, "report"))
+                    result = actions.stop(reference, offer["handle"], "")
+                    assert not isinstance(result, kill_action.NoStopRoute)
+                    self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+                    self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
+                    resumed = kill_action.KillActions(self.root)
+                    resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                    saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(saved.result["stop"], kill_action.StopState.UNCONFIRMED)
+                    deliver.assert_not_called()
+                    unit_state = process_stop.UserUnitState.GONE
+                    if machine == "hana-gpu":
+                        closed = replace(active, state=placement.ClosedAssignment("lost"))
+                        read_status.return_value = admission_wire.PlacementStatusReply(closed)
+                        resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
+                                         kill_action.StopState.UNCONFIRMED)
+                        deliver.assert_not_called()
+                        if booked:
+                            with book.transaction() as state:
+                                state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(180, "i-fixture"))
+                        else:
+                            gpu_paths.run.unlink()
+                            other = replace(assignment, attempt="other")
+                            read_status.return_value = admission_wire.PlacementStatusReply(
+                                replace(closed, assignment=other, claim=placement.assigned_claim_reference(other)))
+                            resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                            deliver.assert_not_called()
+                            read_status.return_value = admission_wire.PlacementStatusReply(closed)
+                    if machine == "mac":
+                        pending = claim_state.pending_start_path(paths,
+                            claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt))
+                        pending.parent.mkdir()
+                        pending.touch()
+                        paths.run.unlink()
+                        resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
+                                         kill_action.StopState.UNCONFIRMED)
+                        deliver.assert_not_called()
+                        pending.unlink()
+                    resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+                    saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual((saved.result["stop"], saved.result["delivery"]),
+                                     (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                    deliver.assert_called_once()
 
     def test_a_verify_call_outside_copies_has_no_copies_route(self) -> None:
         run = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
@@ -1423,16 +1548,16 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
               patch.object(kill_action, "in_detached_scope", return_value=False),
               patch.object(kill_action, "detached_record", return_value=kill_action.NoDetachedRecord()),
               patch.object(kill_action, "resolved_target", return_value=kill_action.NoStopRoute())):
-            target = kill_action.between_steps_target(run, "session", members, table)
+            target = kill_action.verify_owner_target(run, "session", members, table)
             self.assertEqual(target, expected)
             # The step row below the same verify.sh has the same reference, so the row keeps one Kill.
             step = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
             table[43] = memory_admit.ProcessIdentity(42, "103")
             programs[43] = "cargo"
             self.assertEqual(kill_action.queued_target(step, members, table), expected)
-            self.assertIsInstance(kill_action.between_steps_target(run, "", members, table), kill_action.NoStopRoute)
+            self.assertIsInstance(kill_action.verify_owner_target(run, "", members, table), kill_action.NoStopRoute)
             programs[42] = "copies.py"
-            self.assertIsInstance(kill_action.between_steps_target(run, "session", members, table),
+            self.assertIsInstance(kill_action.verify_owner_target(run, "session", members, table),
                                   kill_action.NoStopRoute)
         self.assertEqual(kill_action.staff_session(members, "unit"), "session")
         self.assertEqual(kill_action.staff_session(members, "other"), "")
@@ -1652,7 +1777,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_launcher_record_without_a_published_supervisor_has_no_kill_offer(self) -> None:
         target, _, _ = self.scoped_target(published=False)
         record = worker_lifecycle.read_json_object(target.route.record)
-        self.assertNotIn("supervisor_started", record)
+        self.assertNotIn("command_started", record)
         self.assertNotIn("completion_after_slice_cleanup", record)
 
         with patch.object(detached_runs, "command_group") as group:
@@ -1748,7 +1873,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         folder = self.root / ("a" * 32)
-        unit = cloud_gate.gate_unit(folder)
+        unit = cloud_gate_run.gate_unit(folder)
         invocation = "b" * 32
 
         def abandoned_submission() -> int:
@@ -1759,13 +1884,13 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 environment = dict(argument.removeprefix("--setenv=").split("=", 1)
                                    for argument in command if argument.startswith("--setenv="))
                 with (patch.dict(os.environ, {**environment, "INVOCATION_ID": invocation}),
-                      patch.object(sys, "argv", command[command.index("-m") + 1:]),
+                      patch.object(sys, "argv", command[command.index("scripts.aws_target.cloud_gate"):]),
                       patch.object(cloud_gate, "cleanup_folder", side_effect=interrupted_cleanup)):
                     return cloud_gate.main()
 
             with (patch("scripts.lib.process_stop._cgroup_path", return_value=member_scope),
                   patch.object(process_stop, "read_user_unit", side_effect=AssertionError("The client died"))):
-                return int(not cloud_gate.submit_attempt_cleanup(folder, self.root, client))
+                return int(not cloud_gate_run.submit_attempt_cleanup(folder, self.root, client))
 
         environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
                        process_stop.DETACHED_SLICE_ENV: run_slice["unit"],
@@ -1806,8 +1931,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         if receipt:
             send.assert_called_once()
         else:
-            self.assertIn(f"{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.",
-                          errors.getvalue())
+            self.assertIn(f"Its cause is in the cleanup log: {unit}.", errors.getvalue())
             self.assertNotIn("ExecStopPost", errors.getvalue())
             send.assert_not_called()
 
@@ -1836,6 +1960,44 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
             stop.assert_called_once_with(target.route.run_slice, 2, 5)
             send.assert_not_called()
+
+    def test_a_detached_verify_accepts_its_kill_offer_with_a_remote_claim(self) -> None:
+        target, _, scope = self.scoped_target(verify=True, kind="unit")
+        route = target.route
+        events = process_stop.CGROUP_ROOT / scope.parent.relative_to("/") / "cgroup.events"
+        _ = events.write_text("populated 1\n")
+        _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
+        actions = kill_action.KillActions(self.root)
+        claim = placement.ProviderClaimReference(
+            "ssh", "hana-gpu", claim_state.RepositoryScope("hana"),
+            execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
+        owner = LiveBuildRun(route.group, route.started, 0)
+        step = replace(self.gate_step(owner), step="nextest", job=StepJob("test"),
+                       assignment_target="hana-gpu", started_at=captured_reading().explanation.now - 30,
+                       session_id=target.candidate.session, remote_claim=claim,
+                       verify=VerifyCall("test", "verify test hana", 1, 1))
+        remote = captured_reading(running=(step,))
+
+        with (patch.object(admission_client, "view", return_value=remote) as view,
+              patch.object(detached_runs, "stop_builds_slice",
+                           side_effect=process_stop.SliceStopFailed("The verify step is still stopping")) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+            offers, _ = actions.options(15)
+            reference, = offers
+            handle = offers[reference]["handle"]
+            replacement = replace(claim, attempt="next", claim_id=execution_identity.assigned_claim_id("episode", "next"))
+            view.return_value = captured_reading(running=(replace(step, remote_claim=replacement),))
+            self.assertIsInstance(actions.stop(reference, handle, ""), kill_action.NoStopRoute)
+            stop.assert_not_called()
+            view.return_value = remote
+            pending = actions.stop(reference, handle, "")
+            assert not isinstance(pending, kill_action.NoStopRoute), "The offered remote claim is still current."
+            self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
+            stop.assert_called_once_with(route.run_slice, 2, 5)
+            send.assert_not_called()
+            current = kill_action.live_targets()[reference]
+            assert isinstance(current, kill_action.KillTarget)
+            self.assertEqual(self.saved_action(current).remote_claims, (claim,))
 
     def test_verify_kill_waits_for_the_later_step_in_the_same_run_slice(self) -> None:
         target, table, first_scope = self.scoped_target(verify=True)
@@ -1932,29 +2094,28 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), {TEST_HANG_GUARD_
         supervisors: list[subprocess.Popen[bytes]] = []
 
         def supervise(argv: list[str], log: IO[bytes]) -> subprocess.Popen[bytes]:
-            # Keep delivery and the independent pipe watcher outside this fixture.
-            process = popen([sys.executable, "-c", """
+            source = """
 import sys
-from argparse import Namespace
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.lib import process_stop
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.command_deliver(Namespace(record=str(path)))
+def deliver_result(path):
+    return detached_runs.main(["deliver", str(path)])
 
-with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; shift 2; exec "$@"'),
-      patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[-1]).parent.parent / "cgroups"),
+with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent / "cgroups"),
+      patch.object(detached_runs, "_finish_without_owner", return_value=False),
       patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
-      patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
       patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
       patch.object(detached_runs, "deliver", return_value="sent: fixture"),
       patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
-    sys.exit(detached_runs.main(sys.argv[2:]))
-""", *argv[-3:]], stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True)
+    status = detached_runs.main(sys.argv[1:])
+    sys.exit(detached_runs.FINISH_FAILED if sys.argv[1] == "finish" and status == 1 else status)
+"""
+            waiter = waiter_fixture.private_waiter(self.root / "waiter-tools", source)
+            process = popen([str(waiter), *argv[1:]], stdin=subprocess.DEVNULL, stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True)
             supervisors.append(process)
             self.addCleanup(self.reap_fixture_supervisor, process)
             return process

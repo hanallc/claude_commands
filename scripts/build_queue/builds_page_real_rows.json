@@ -420,9 +420,9 @@
     "total": 1,
     "step": "nextest"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -695,9 +695,9 @@
     "total": 1,
     "step": "nextest"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -751,9 +751,9 @@
     "total": 1,
     "step": "nextest"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -930,9 +930,9 @@
     "total": 2,
     "step": "mend"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -1085,7 +1085,7 @@
     "natedev",
     "mac-linux"
    ],
-   "because": "aws: cloud gates are off (cloud_gate.conf enabled=off)",
+   "because": "aws: cloud gates are off (check the switch and lane in build_targets.conf)",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
    "changes": "",

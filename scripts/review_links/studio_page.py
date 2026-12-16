@@ -78,8 +78,10 @@ def tab_label(root: Path, chip: record_table.Chip) -> record_table.Chip:
 def producer_ids(members: staff.StaffSnapshot, with_items: Iterable[the_list.ItemOwner]) -> set[the_list.ItemOwner]:
     """Include active producers that have no items."""
     producers = set(with_items)
-    producers.update(row.id for row in staff.active(members, "producer")
-                     if not isinstance(row.retirement, staff.RetiredProducer))
+    for producer in staff.active(members, "producer"):
+        row = page_frame.owner_row(members, producer.id)
+        if row is not None and not isinstance(row.retirement, staff.RetiredProducer):
+            producers.add(row.id)
     return producers
 
 
@@ -319,7 +321,7 @@ if(orgSwitch && orgView){{
   try{{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
    if(!response.ok) throw new Error('HTTP '+response.status);
-   const markup=await response.text();
+   const markup=await readCompleteDetail(response);
    if(read===orgRead && !orgDrag && !orgSaves && orgShown()) applyOrgChart(markup);
   }}catch(_){{
    if(read===orgRead && !orgView.firstElementChild)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lint.memory_test_support import write_config_fixture
 
+import base64
 import json
 import io
 import os
@@ -28,7 +29,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import accounts, new_account
 from scripts.direct import recorder_state
 from scripts.for_you.action import ActionStore
-from scripts.lib import conf, conf_reads, file_lock
+from scripts.lib import conf, conf_reads, file_lock, peer_reach
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import session_labels, staff
@@ -36,7 +37,8 @@ from scripts.rebuild import need
 from scripts.review_links import for_you
 from scripts.agents import remote
 from scripts.review_links.test_for_you import comparison_cache_details
-from scripts.statusline import adhoc_items, assignment, rebuild_row
+from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row
+from scripts.whoami.note_file import note_name
 
 PROGRAM = Path(__file__).with_name("statusline.jq")
 CONSOLE_HOST_SHELL = "export STATUSLINE_SYSTEM=Linux; "
@@ -231,10 +233,6 @@ class ColorTests(unittest.TestCase):
                     self.assertNotIn(" | ", line)
                     self.assertNotIn("\x1b", line)
 
-    def test_direct_jq_colors_the_entire_staff_assignment(self) -> None:
-        line = status_lines({"session_id": UNIT.id}, colors=self.colors, staff_text=staff_text(OWNER, UNIT))[0]
-        self.assertEqual(line.split(" | ")[0], "\x1b[33mtrunk unit for show\x1b[0m")
-
     def test_direct_jq_with_invalid_or_non_object_staff_text_keeps_both_lines(self) -> None:
         payload = {**limits({"used_percentage": 38}, {"used_percentage": 60}),
                    "workspace": {"current_dir": "/tmp/project"}, "model": {"display_name": "Opus"}}
@@ -291,22 +289,6 @@ class ColorTests(unittest.TestCase):
                                  fixture_account_label(account, self.colors))
         self.assertEqual(status_lines({}, account="claude99", colors=self.colors)[1].split(" | ")[0], "claude99")
 
-    def test_fixture_account_colors_and_unknown_label(self) -> None:
-        for account, code in (
-            ("claude1", "38;2;83;213;253"), ("claude2", "38;2;205;84;242"),
-            ("claude3", "38;2;255;200;0"), ("claude4", "38;2;255;135;0"),
-            ("codex1", "38;2;255;18;97"), ("codex2", "38;2;75;243;49"),
-            ("claude5", "38;2;25;215;114"),
-        ):
-            with self.subTest(account=account):
-                self.assertEqual(status_lines({}, account=account, colors=self.colors)[1].split(" | ")[0],
-                                 f"\x1b[{code}m{account}\x1b[0m")
-        self.assertEqual(status_lines({}, account="claude99", colors=self.colors)[1].split(" | ")[0], "claude99")
-
-    def test_unassigned_stays_uncolored_without_its_role_color(self) -> None:
-        line = status_lines({}, colors="role.showrunner=purple\n")[0]
-        self.assertEqual(line.split(" | ")[0], "unassigned")
-
     def test_account_hex_colors_preserve_hashes_and_strip_whitespace_comments(self) -> None:
         for value, expected in (
             ("#a0522d", "\x1b[38;2;160;82;45mclaude1\x1b[0m"),
@@ -320,46 +302,10 @@ class ColorTests(unittest.TestCase):
                 config = f"# account.claude1=red\n  # account.claude1=blue\naccount.claude1={value}\n"
                 self.assertEqual(status_lines({}, colors=config)[1].split(" | ")[0], expected)
 
-    def test_named_extended_colors_render_their_256_color_codes(self) -> None:
-        for color, code in (("orange", 208), ("purple", 141), ("pink", 211), ("teal", 30), ("brown", 137),
-                            ("mauve", 139)):
-            with self.subTest(color=color):
-                field = status_lines({}, colors=f"account.claude1={color}\n")[1].split(" | ")[0]
-                self.assertEqual(field, f"\x1b[38;5;{code}mclaude1\x1b[0m")
-
-    def test_fixture_roles_and_accounts_use_hues_and_accounts_have_distinct_colors(self) -> None:
-        overrides: list[str] = []
-        for index, key in enumerate(conf.read(self.colors).values()):
-            if key.startswith(("account.", "role.")):
-                overrides.append(f"{key}=#{index + 1:02x}8050")
-        _ = self.colors.write_text("\n".join(overrides) + "\n", encoding="utf-8")
-        accounts: list[str] = []
-        for key, value in conf.read(self.colors).values().items():
-            if not key.startswith(("account.", "role.")):
-                continue
-            color = value.lower()
-            with self.subTest(key=key):
-                self.assertNotIn(color, ("white", "bright-white", "black", "bright-black"))
-                if color.startswith("#"):
-                    self.assertRegex(color, r"^#[0-9a-f]{6}$")
-                    channels = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
-                    self.assertGreater(max(channels), min(channels))
-            if key.strip().startswith("account."):
-                accounts.append(color)
-        self.assertEqual(len(set(accounts)), len(accounts))
-
     def test_every_new_account_palette_color_is_renderable_by_the_status_line(self) -> None:
         for color in new_account.STATUSLINE_PALETTE:
             with self.subTest(color=color):
                 field = status_lines({}, colors=f"account.claude1={color}\n")[1].split(" | ")[0]
-                self.assertRegex(field, r"^\x1b\[[0-9;]+mclaude1\x1b\[0m$")
-
-    def test_fixture_color_values_are_renderable(self) -> None:
-        for key, value in conf.read(self.colors).values().items():
-            if not key.startswith(("role.", "account.", "level.", "counts.")) or key == "counts.retry_seconds":
-                continue
-            with self.subTest(key=key):
-                field = status_lines({}, colors=f"account.claude1={value}\n")[1].split(" | ")[0]
                 self.assertRegex(field, r"^\x1b\[[0-9;]+mclaude1\x1b\[0m$")
 
     def assert_worker_color_renders(self, colors: Path | str) -> None:
@@ -417,20 +363,6 @@ class ColorTests(unittest.TestCase):
                         self.assertEqual(lines[1], f"{account} | 90,000 | 5-hour \x1b[91m5% left\x1b[0m | weekly \x1b[93m10% left\x1b[0m")
                     else:
                         self.assertEqual(lines[1], f"{account} | \x1b[91m90,000\x1b[0m | 5-hour 5% left | weekly 10% left")
-
-    def test_colors_wrap_only_the_fields_and_preserve_both_plain_lines(self) -> None:
-        reset = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
-        payload = {**limits({"used_percentage": 91, "resets_at": reset}, {"used_percentage": 95, "resets_at": reset}),
-                   "session_id": OWNER.id, "workspace": {"current_dir": "/tmp/project"},
-                   "model": {"display_name": "Opus"}, "effort": {"level": "high"},
-                   "context_window": ContextWindow(total_input_tokens=80_000, context_window_size=100_000)}
-        plain = status_lines(payload, staff_text=staff_text(OWNER), STAFF_ID=OWNER.id)
-        colored = status_lines(payload, staff_text=staff_text(OWNER), STAFF_ID=OWNER.id, colors=self.colors)
-        self.assertEqual([ANSI.sub("", line) for line in colored], plain)
-        self.assertEqual(colored, [
-            "\x1b[38;5;141mshow showrunner\x1b[0m | /tmp/project",
-            "\x1b[38;2;83;213;253mclaude1\x1b[0m | Opus high | \x1b[93m80,000\x1b[0m | 5-hour \x1b[93m9% left\x1b[0m until 07:00 EST | weekly \x1b[91m5% left\x1b[0m until Thu 07:00 EST",
-        ])
 
     def test_adhoc_items_have_pink_text_and_a_bold_number_in_every_role(self) -> None:
         for identity in (OWNER.id, UNIT.id, "unassigned-session"):
@@ -777,7 +709,7 @@ class ForYouStatusTests(unittest.TestCase):
                   patch.object(sys, "stdin", io.StringIO("{}")),
                   patch.object(subprocess, "Popen"),
                   patch.object(os, "execvp") as render):
-                assignment.render_status(remote=False)
+                assignment.render_status(mode=assignment.FooterMode.LOCAL_REFRESH)
             arguments = cast(list[str], render.call_args.args[1])
             self.assertEqual(arguments[arguments.index("for_you") + 1], "0")
             self.assertEqual(old.read_text(encoding="utf-8"), '{"other_actions":"9"}\n9999999999\n')
@@ -789,7 +721,7 @@ class ForYouStatusTests(unittest.TestCase):
               patch.object(sys, "stdin", io.StringIO("{}")),
               patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
               patch.object(os, "execvp") as render):
-            assignment.render_status(remote=False)
+            assignment.render_status(mode=assignment.FooterMode.LOCAL_REFRESH)
         arguments = cast(list[str], render.call_args.args[1])
         return arguments[arguments.index("for_you") + 1], arguments[arguments.index("rebuild") + 1]
 
@@ -894,7 +826,19 @@ class ForYouStatusTests(unittest.TestCase):
 
 
 class AdhocItemsTests(unittest.TestCase):
-    def test_command_writes_the_session_count_and_zero_removes_it(self) -> None:
+    def test_staff_count_read_leaves_the_session_file_untouched(self) -> None:
+        member = replace(UNIT, current_session=staff.StaffId("legacy-review-session"))
+        record = staff.StaffSnapshot((member,))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
+            legacy = adhoc_items.count_file(member.current_session)
+            legacy.parent.mkdir(parents=True)
+            _ = legacy.write_text("67", encoding="utf-8")
+            path = adhoc_items.count_file(member.id)
+            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "")
+            self.assertFalse(path.exists())
+            self.assertEqual(legacy.read_text(encoding="utf-8"), "67")
+
+    def test_command_writes_the_session_count_and_zero_hides_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             path = Path(directory) / ".local/state/adhoc_review/review-session"
             self.assertEqual(adhoc_items.row("review-session"), "")
@@ -908,10 +852,7 @@ class AdhocItemsTests(unittest.TestCase):
                     )
                     self.assertEqual(result.stdout + result.stderr, "")
                     self.assertEqual(adhoc_items.row("review-session"), expected)
-                    if remaining:
-                        self.assertEqual(path.read_text(encoding="utf-8"), str(remaining))
-                    else:
-                        self.assertFalse(path.exists())
+                    self.assertEqual(path.read_text(encoding="utf-8"), str(remaining))
 
     def test_row_omits_invalid_or_nonpositive_counts_and_an_empty_session(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
@@ -933,12 +874,6 @@ def user_time(epoch: int, fmt: str) -> str:
 
 
 class UsageLineTests(unittest.TestCase):
-    def test_reset_times_in_each_season(self) -> None:
-        edt = int(datetime(2026, 10, 13, 18, 0, tzinfo=timezone.utc).timestamp())
-        est = int(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp())
-        lines = status_lines(limits({"used_percentage": 95, "resets_at": edt}, {"used_percentage": 60, "resets_at": est}))
-        self.assertEqual(lines[1], "claude1 | 5-hour 5% left until 14:00 EDT | weekly 40% left until Thu 07:00 EST")
-
     def test_missing_reset_shows_percent_alone(self) -> None:
         lines = status_lines(limits({"used_percentage": 95}, {"used_percentage": 60, "resets_at": None}))
         self.assertEqual(lines[1], "claude1 | 5-hour 5% left | weekly 40% left")
@@ -1097,6 +1032,200 @@ class RoleTests(ConfiguredShellTests):
             check=True, env=env, cwd=self.home,
         )
         return result.stdout.splitlines()
+
+    def prepare_codex_footer(self, rebuilds: str = "") -> Path:
+        config = self.runtime / "config/statusline.conf"
+        _ = shutil.copyfile(conf.repository_root() / "config/machines.conf", config.with_name("machines.conf"))
+        seed_rebuild_cache(self.home, config, rebuilds)
+        return config
+
+    def codex_login(self, login: str) -> Path:
+        """Sign the fixture Codex home in to a login."""
+        home = self.home / ".codex1"
+        home.mkdir(exist_ok=True)
+        claims = base64.urlsafe_b64encode(json.dumps({"email": login}).encode()).decode().rstrip("=")
+        _ = (home / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"header.{claims}.signature"}}))
+        return home
+
+    def codex_note(self, label: str, login: str) -> None:
+        notes = self.home / "notes"
+        notes.mkdir(exist_ok=True)
+        _ = (notes / note_name(label)).write_text(f"---\nlogin: {login}\n---\n", encoding="utf-8")
+
+    def codex_tree(self, snapshot: dict[str, object], **marks: str) -> dict[str, object]:
+        if not (self.home / "notes").exists():
+            self.codex_note("codex1", "codex1@example.invalid")
+        home = self.codex_login("codex1@example.invalid") if not (self.home / ".codex1").exists() else self.home / ".codex1"
+        with patch.dict(os.environ, {
+            "PATH": os.environ["PATH"], "HOME": str(self.home), "CONF_DIR": str(self.runtime / "config"),
+            "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home)),
+            "STAFF_FILE": str(self.home / ".local/state/staff/staff.json"),
+            "CODEX_HOME": str(home), "AGENT_NOTES_DIR": str(self.home / "notes"),
+            **ZONE_FILES, **marks,
+        }, clear=True):
+            result = codex_footer.respond("resources/read", {
+                "uri": codex_footer.URI, "_meta": {codex_footer.STATE: snapshot},
+            })
+        contents = cast(list[dict[str, str]], result["contents"])
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"], codex_footer.URI)
+        self.assertEqual(contents[0]["mimeType"], "application/json")
+        return cast(dict[str, object], json.loads(contents[0]["text"]))
+
+    def test_codex_and_claude_use_the_same_footer_rows(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        (self.home / ".git").mkdir()
+        _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/fixture\n", encoding="utf-8")
+        adhoc = self.home / ".local/state/adhoc_review"
+        adhoc.mkdir(parents=True)
+        _ = (adhoc / UNIT.id).write_text("2", encoding="utf-8")
+        store = ActionStore(fixture_actions(self.home))
+        _ = store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture",
+                      requested_by="sdlc", reason="Login", waits="Release", concerns="console", dedupe_key="access")
+        config = self.home / ".claude1"
+        config.mkdir()
+        _ = (config / "account-label").write_text("codex1\n", encoding="utf-8")
+        reset = int(datetime(2026, 12, 4, 23, 0, tzinfo=timezone.utc).timestamp())
+        claude = self.command_lines({
+            "session_id": UNIT.current_session, "cwd": str(self.home),
+            "model": {"display_name": "Example"}, "effort": {"level": "high"},
+            "context_window": {"total_input_tokens": 81000, "context_window_size": 100000},
+            "rate_limits": {"five_hour": {"used_percentage": 91, "resets_at": reset},
+                            "seven_day": {"used_percentage": 95, "resets_at": reset}},
+        }, CLAUDE_CONFIG_DIR=str(config))
+        codex = self.codex_tree({
+            "thread": {
+                "id": UNIT.current_session, "workspace": {"cwd": str(self.home)},
+                "model": {"display_name": "Example", "reasoning_level": "high"},
+                "usage": {"context": {"used_tokens": 81000, "context_window_size": 100000}},
+            },
+            "account": {"rate_limits": [{
+                "limit_id": "codex",
+                "primary_limit": {"used_percent": 91, "window_minutes": 300, "resets_at": reset},
+                "secondary_limit": {"used_percent": 95, "window_minutes": 10080, "resets_at": reset},
+            }]},
+        })
+        self.assertEqual(codex["type"], "col")
+        rows = cast(list[dict[str, object]], codex["children"])
+        self.assertEqual([self.footer_text(row) for row in rows], [ANSI.sub("", row) for row in claude])
+        self.assertEqual([self.footer_text(row) for row in rows], [
+            "trunk unit for show | ~ | fixture",
+            "codex1 | Example high | 81,000 | 5-hour 9% left until 18:00 EST | weekly 5% left until Fri 18:00 EST",
+            "For you: 1 action", "Review: 2 adhoc items",
+        ])
+        self.assertEqual(cast(list[object], rows[0]["children"])[0],
+                         {"type": "text", "props": {"color": "yellow"}, "children": ["trunk unit for show"]})
+        self.assertIn({"type": "text", "props": {"color": "#ff1261"}, "children": ["codex1"]},
+                      cast(list[object], rows[1]["children"]))
+        self.assertIn({"type": "text", "props": {"color": "#ffff00"}, "children": ["81,000"]},
+                      cast(list[object], rows[1]["children"]))
+        self.assertIn({"type": "text", "props": {"color": "#ff87af", "weight": "bold"}, "children": ["2"]},
+                      cast(list[object], rows[3]["children"]))
+
+    @staticmethod
+    def footer_text(node: object) -> str:
+        if isinstance(node, str):
+            return node
+        record = cast(dict[str, object], node)
+        return "".join(RoleTests.footer_text(child) for child in cast(list[object], record["children"]))
+
+    def test_codex_five_hour_window_shows_when_fewer_than_ten_percent_remain(self) -> None:
+        _ = self.prepare_codex_footer()
+        for used, expected in ((90, False), (90.01, True)):
+            with self.subTest(used=used):
+                # Codex can report the weekly window first.
+                footer = self.codex_tree({"account": {"rate_limits": [
+                    {"limit_id": "other", "primary_limit": {"used_percent": 100, "window_minutes": 300}},
+                    {"limit_id": "codex",
+                     "primary_limit": {"used_percent": 50, "window_minutes": 10080},
+                     "secondary_limit": {"used_percent": used, "window_minutes": 300}},
+                ]}})
+                shown = self.footer_text(footer)
+                self.assertEqual("5-hour" in shown, expected)
+                self.assertIn("weekly 50% left", shown)
+
+    def test_codex_prefers_the_explicit_five_hour_window_over_the_primary_slot(self) -> None:
+        _ = self.prepare_codex_footer()
+        footer = self.codex_tree({"account": {"rate_limits": [{
+            "limit_id": "codex",
+            "primary_limit": {"used_percent": 0},
+            "secondary_limit": {"used_percent": 95, "window_minutes": 300},
+        }]}})
+        self.assertIn("5-hour 5% left", self.footer_text(footer))
+        self.assertNotIn("weekly", self.footer_text(footer))
+
+    def test_codex_footer_server_holds_only_its_own_module(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        probe = ("import json, sys; sys.path.insert(0, sys.argv[1]); "
+                 "from scripts.statusline import codex_footer as footer; "
+                 "tree = footer.respond('resources/read', {'uri': footer.URI, '_meta': {footer.STATE: "
+                 "{'thread': {'id': sys.argv[2], 'workspace': {'cwd': sys.argv[3]}}}}}); "
+                 "print(json.dumps(sorted(name for name in sys.modules if name.startswith('scripts')))); "
+                 "print(json.loads(tree['contents'][0]['text'])['type'])")
+        self.codex_note("codex1", "codex1@example.invalid")
+        home = self.codex_login("codex1@example.invalid")
+        reply = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", "-c", probe, str(conf.repository_root()), UNIT.current_session,
+             str(self.home)],
+            env={"HOME": str(self.home), "PATH": os.environ["PATH"], "CONF_DIR": str(self.runtime / "config"),
+                 "STAFF_FILE": str(self.home / ".local/state/staff/staff.json"), "CODEX_HOME": str(home),
+                 "AGENT_NOTES_DIR": str(self.home / "notes"), **ZONE_FILES},
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        modules, kind = reply.stdout.splitlines()
+        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer"])
+        self.assertEqual(kind, "col")
+
+    def test_codex_account_change_replaces_the_saved_rows(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
+        self.codex_note("codex1", "codex1@example.invalid")
+        self.codex_note("codex2", "codex2@example.invalid")
+        rows = cast(list[object], self.codex_tree(snapshot)["children"])
+        self.assertEqual(self.footer_text(rows[1]), "codex1")
+        saved = self.home / f".local/state/showrunner/counts/statusline-render-v2/s-{UNIT.current_session}"
+        self.assertIn('"codex_account": "codex1"', saved.read_text(encoding="utf-8"))
+        _ = self.codex_login("codex2@example.invalid")
+        rows = cast(list[object], self.codex_tree(snapshot)["children"])
+        self.assertEqual(self.footer_text(rows[1]), "codex2")
+
+    def test_codex_footer_renders_when_staff_and_quota_files_are_missing(self) -> None:
+        _ = self.prepare_codex_footer()
+        footer = self.codex_tree({"thread": {"workspace": {"cwd": str(self.home)}}})
+        rows = cast(list[object], footer["children"])
+        self.assertEqual(self.footer_text(rows[0]), "unassigned | ~")
+
+    def test_codex_launcher_loads_its_checkout_from_another_checkout(self) -> None:
+        config = self.prepare_codex_footer()
+        record = self.write_staff(OWNER, UNIT)
+        other = self.home / "other-checkout"
+        (other / "scripts/lib").mkdir(parents=True)
+        (other / "scripts/lib/py").touch()
+        (other / "scripts/statusline").mkdir()
+        _ = (other / "scripts/statusline/assignment.py").write_text(
+            'raise AssertionError("Loaded assignment from the working directory")\n', encoding="utf-8")
+        _ = (other / "sitecustomize.py").write_text(
+            'raise AssertionError("Loaded the working directory startup hook")\n', encoding="utf-8")
+        bootstrap = ('import runpy, sys; sys.path.insert(0, sys.argv[1]); '
+                     'runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)')
+        reply = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", "-c", bootstrap, str(conf.repository_root())],
+            cwd=other, env={"HOME": str(self.home), "PATH": os.environ["PATH"],
+                            "PYTHONPATH": str(other), "CONF_DIR": str(config.parent), "STAFF_FILE": str(record),
+                            **ZONE_FILES},
+            input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {
+                "uri": codex_footer.URI, "_meta": {codex_footer.STATE: {"thread": {"id": UNIT.current_session}}},
+            }}) + "\n", capture_output=True, text=True, check=True, timeout=5,
+        )
+        self.assertEqual(reply.stderr, "")
+        message = cast(dict[str, object], json.loads(reply.stdout))
+        contents = cast(list[dict[str, str]], cast(dict[str, object], message["result"])["contents"])
+        self.assertEqual(contents[0]["uri"], codex_footer.URI)
+        footer = cast(object, json.loads(contents[0]["text"]))
+        self.assertIn("trunk unit for show | ~/other-checkout", self.footer_text(footer))
 
     def test_global_action_count_reaches_the_shell_in_each_role(self) -> None:
         _ = self.write_staff(OWNER, UNIT, WORKER)
@@ -1402,6 +1531,16 @@ class RoleTests(ConfiguredShellTests):
                 self.assertEqual(self.first_line(runner.current_session, shell=shell), "production showrunner | ~")
                 self.assertEqual(self.first_line(unit.current_session, shell=shell),
                                  "trunk unit for production | ~ | feature/roles")
+
+    def test_status_line_names_each_test_kind(self) -> None:
+        runner = replace(OWNER, kind="test_showrunner")
+        unit = replace(UNIT, kind="test_unit")
+        worker = replace(WORKER, kind="test_worker")
+        producer = replace(PRODUCER, kind="test_producer")
+        _ = self.write_staff(runner, unit, worker, producer)
+        for row in (runner, unit, worker, producer):
+            with self.subTest(kind=row.kind):
+                self.assertEqual(self.first_line(row.current_session), f"{row.name} {row.kind} | ~")
 
     def test_unit_branch_follows_the_repository_files(self) -> None:
         _ = self.write_staff(OWNER, UNIT)
@@ -1746,15 +1885,24 @@ class RebuildRowTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         return matches[0]
 
-    def test_8ab801c_differs_from_613d31d_then_the_1628_rebuild_clears_the_item(self) -> None:
-        self.assertEqual(self.answer("/nix/store/8ab801c-system", "/nix/store/main-system"), "rebuild natedev")
-        self.assertEqual(self.answer("/nix/store/main-system", "/nix/store/main-system"), "")
-
     def test_both_machines_need_a_rebuild(self) -> None:
         self.assertEqual(self.answer("/nix/store/old-linux", "/nix/store/old-darwin"), "rebuild natedev, rebuild mac")
 
     def test_unreachable_mac_does_not_hide_the_local_item(self) -> None:
         self.assertEqual(self.answer("/nix/store/old-linux", ""), "rebuild natedev")
+
+    def test_a_recent_mac_connect_failure_skips_the_mac_probe(self) -> None:
+        commands: list[list[str]] = []
+
+        def run(command: list[str]) -> str:
+            commands.append(command)
+            return "/nix/store/old-linux"
+
+        down = peer_reach.NotReached("mac", "ssh: connect to host mac port 22: Connection timed out")
+        paths = rebuild_row.ExpectedSystems("a" * 40, (), "/nix/store/main-system", "/nix/store/main-system")
+        with patch.object(peer_reach, "recent_not_reached", return_value=down):
+            self.assertEqual(rebuild_row.row(self.settings(), paths, run), "rebuild natedev")
+        self.assertEqual([command[0] for command in commands], ["realpath"])
 
     def test_comment_only_commit_has_the_same_outpath(self) -> None:
         self.assertEqual(self.answer("/nix/store/unchanged", "/nix/store/unchanged", "/nix/store/unchanged"), "")

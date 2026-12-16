@@ -1284,6 +1284,24 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(form["title"], ["Power is back on natedev"])
         self.assertEqual(form["message"], ["Sent by: ups · Template: nixos.ups_power_back"])
 
+    def test_aws_refused_read_posts_the_approved_text_with_one_empty_line(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        code, form = self.run_send([
+            "--text-id", "aws.snapshot_failed",
+            "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+            "--value", f"for_you_url={url}",
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual(form["title"], ["AWS refused a price read"])
+        self.assertEqual(form["message"], [footed(
+            "Action: Do the step under For you on the console.\n\n"
+            + "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+            + "The step adds the permission. After 2 hours without the read, "
+            + "test runs on AWS can pick a region that costs more.\n"
+            + f"For you: {url}",
+            "buildlog", "aws.snapshot_failed",
+        )])
+
     def test_emergency_repeats_until_acknowledged(self) -> None:
         code, form = self.run_send(["--priority", "2", "--action", "run github-warmup", "Hana: blocked",
                                     "GitHub credentials are cold."], body=b'{"status":1,"receipt":"r1"}')
@@ -1491,8 +1509,9 @@ class PushoverTests(unittest.TestCase):
         for text_id, example_name, sender, priority, title, message in (
                 ("github.keys_cold", "typical", "hana", "2", "GitHub keys locked on natedev",
                  "Action: Run github-warmup in a terminal on natedev"),
-                ("nightly.assigned", "tests_failed", "sdlc", "0", "Nightly check failed", "Fix assigned to: staff."),
-                ("nightly.assigned", "types_failed", "sdlc", "0", "Nightly check failed", "Fix assigned to: types."),
+                ("nightly.unassigned", "types_failed", "nightly", "0", "Nightly check failed: no fix assigned",
+                 "No unit took the fix in 30 minutes.\nType check: failed with 3 errors, 0 warnings, 0 notes.\n"
+                 + "Tests: passed."),
                 ("nightly.not_run", "fetch_failed", "nightly", "0", "Nightly check did not run",
                  "Why: git fetch of main failed: ssh connection timed out.\nNext run: Tue 11-24 00:53 PST."),
                 ("nightly.not_run", "cold_credentials", "nightly", "0", "Nightly check did not run",
@@ -1506,7 +1525,7 @@ class PushoverTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(form["priority"], [priority])
                 self.assertEqual(form["title"], [title])
-                self.assertEqual(form["message"], [footed(message, sender, text_id)])
+                self.assertEqual(form["message"], [footed(message, sender, text_id).lstrip("\n")])
 
     def test_action_only_templates_keep_their_approved_text(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}

@@ -124,6 +124,27 @@ class RunOutTests(unittest.TestCase):
         })
         self.assertEqual(read_readings(path.with_name("missing.jsonl")), {})
 
+    def test_history_cache_preserves_all_series_and_tracks_log_replacement(self) -> None:
+        path = self.credit_history([])
+        record = {"account": "claude 1", "at": START.isoformat(), "remaining": 50, "credits": 21,
+                  "fable_remaining": 10, "fable_reset": (START + timedelta(days=2)).isoformat(),
+                  "claude_spend": {"limit_usd": 20, "spent_usd": 5}}
+        _ = path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        uncached = run_out.read_account_history(path)
+        with patch.object(run_out, "READINGS_LOG", path):
+            self.assertEqual(run_out.read_account_history(path), uncached)
+            with patch.object(run_out, "_decode_readings", side_effect=AssertionError("redecoded the log")):
+                self.assertEqual(run_out.read_account_history(path), uncached)
+            record["remaining"] = 40
+            replacement = path.with_suffix(".tmp")
+            _ = replacement.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            _ = replacement.replace(path)
+            self.assertEqual(run_out.read_account_history(path).weekly, {"claude1": [Reading(START, 60)]})
+            _ = path.with_suffix(".history-v1.json").write_text("{", encoding="utf-8")
+            self.assertEqual(run_out.read_account_history(path).weekly, {"claude1": [Reading(START, 60)]})
+            path.unlink()
+            self.assertEqual(run_out.read_account_history(path).weekly, {})
+
     def test_legacy_and_canonical_lines_form_one_credit_and_usage_history(self) -> None:
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "readings.jsonl"
         original = "".join(json.dumps({"account": label, "at": at.isoformat(),

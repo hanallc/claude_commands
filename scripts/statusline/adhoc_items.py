@@ -1,4 +1,4 @@
-"""Store the open review count for one Claude session."""
+"""Store the open review count under the current staff ID."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 
+from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 
@@ -24,7 +25,7 @@ def _session_count_file(session_id: str) -> Path:
         member = staff.local_by_current_session(session_id)
     except staff.StaffAbsent:
         member = None
-    return count_file(session_id if member is None else str(member.id))
+    return count_file(session_id if member is None else member.id)
 
 
 def row(session_id: str) -> str:
@@ -50,12 +51,10 @@ def format_count(remaining: int) -> str:
 
 def main() -> None:
     path = _session_count_file(os.environ["CLAUDE_CODE_SESSION_ID"])
-    remaining = int(sys.argv[1])
-    if remaining > 0:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    remaining = max(0, int(sys.argv[1]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.parent / ".counts.lock"):
         write_text_atomic(path, str(remaining))
-    else:
-        path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

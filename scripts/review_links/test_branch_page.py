@@ -10,21 +10,21 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 from pathlib import Path
 from queue import Queue
 from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from scripts.accounts import accounts
 from scripts.agents import remote
-from scripts.lib import file_lock
+from scripts.lib import atomic_file, file_lock
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
@@ -210,6 +210,123 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
 
 
 class BranchPageTests(unittest.TestCase):
+    def test_live_branch_deletion_propagates_a_finish_error(self) -> None:
+        with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            page = fixture.page()
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": "TEST-merged"})
+            with started_review_server(("127.0.0.1", 0), page.folder.parent) as server:
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
+                try:
+                    with (patch.object(branch_page, "finish_deletion", side_effect=OSError("Cannot finish.")) as finish,
+                          patch.object(server, "handle_error") as handle_error,
+                          closing(HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                        connection.request("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded"})
+                        with self.assertRaises(RemoteDisconnected):
+                            _ = connection.getresponse()
+                    finish.assert_called_once()
+                    handle_error.assert_called_once()
+                finally:
+                    server.shutdown()
+
+    def test_branch_result_write_failure_keeps_the_selection_for_delivery_retry(self) -> None:
+        with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            publisher = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
+            page = branch_page.publish_for(fixture.repository, publisher.id).page
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            branch = "TEST-merged"
+            fields = {"token": page.token, "branch": branch}
+            result_file = branch_page.result_path(page.folder, branch_page.result_key(page.token, (branch,)))
+            write_text = atomic_file.write_text_atomic
+            result_writes = 0
+
+            def write(file: Path, text: str, *, new_file_mode: int | None = None,
+                      before_replace: Callable[[], None] | None = None) -> None:
+                nonlocal result_writes
+                if file == result_file:
+                    result_writes += 1
+                    if result_writes == 1:
+                        raise OSError("Cannot save the branch result.")
+                write_text(file, text, new_file_mode=new_file_mode, before_replace=before_replace)
+
+            outcomes = [change_page.DeliveryUnconfirmed(needs_staff_receipt=True), change_page.DeliveryConfirmed()]
+            with (patch.object(atomic_file, "write_text_atomic", side_effect=write),
+                  patch.object(change_page, "send_to_staff", side_effect=outcomes) as send,
+                  patch.object(branch_page, "delete_selected", wraps=branch_page.delete_selected) as delete,
+                  started_review_server(("127.0.0.1", 0), page.folder.parent) as server,
+                  patch.object(server, "handle_error") as handle_error):
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
+                try:
+                    with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                        connection.request("POST", path, urlencode(fields),
+                                           {"Content-Type": "application/x-www-form-urlencoded"})
+                        with self.assertRaises(RemoteDisconnected):
+                            _ = connection.getresponse()
+                        handle_error.assert_called_once()
+                        self.assertIn(branch, [row.name for row in branch_page.page_at(page.folder.parent, path).rows])
+                        self.assertNotIn(branch, fixture.remote_names())
+                        send.assert_not_called()
+                        for pending in (True, False):
+                            connection.request("POST", path, urlencode(fields),
+                                               {"Content-Type": "application/x-www-form-urlencoded"})
+                            reply = connection.getresponse()
+                            body = reply.read()
+                            self.assertEqual(reply.status, 200, body)
+                            self.assertEqual(b"Delivery of the branch results is pending." in body, pending)
+                            self.assertEqual(b"Check delivery" in body, pending)
+                finally:
+                    server.shutdown()
+            self.assertEqual(result_writes, 2)
+            self.assertEqual(delete.call_count, 2)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+            self.assertTrue(send.call_args.kwargs["action_key"])
+            self.assertNotIn(branch, fixture.remote_names())
+
+    def test_branch_replay_finishes_the_manifest_and_successor_after_result_is_saved(self) -> None:
+        with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            publisher = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
+            page = branch_page.publish_for(fixture.repository, publisher.id).page
+            root = page.folder.parent
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            branch = "TEST-merged"
+            body = urlencode({"token": page.token, "branch": branch})
+            key = branch_page.result_key(page.token, (branch,))
+            result_file = branch_page.result_path(page.folder, key)
+            marker = page.folder / branch_page.USED
+            with (patch.object(branch_page, "delete_selected", wraps=branch_page.delete_selected) as delete,
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send):
+                with (patch.object(branch_page, "finish_saved_branch_page", side_effect=OSError("Request stopped.")),
+                      self.assertRaisesRegex(OSError, "Request stopped")):
+                    _ = branch_page.finish_deletion(branch_page.submit(page, body))
+                saved = cast(dict[str, str], json.loads(result_file.read_text(encoding="utf-8")))
+                self.assertTrue(saved["successor"])
+                self.assertFalse(marker.exists())
+                self.assertIn(branch, [row.name for row in branch_page.read_manifest(page.folder).rows])
+                send.assert_not_called()
+                with started_review_server(("127.0.0.1", 0), root) as server:
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                    thread.start()
+                    self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
+                    try:
+                        with closing(HTTPConnection("127.0.0.1", server.server_port,
+                                                    timeout=TEST_HANG_GUARD_SECS)) as connection:
+                            connection.request("POST", path, body,
+                                               {"Content-Type": "application/x-www-form-urlencoded"})
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, 200, response.read())
+                    finally:
+                        server.shutdown()
+                delete.assert_called_once()
+                send.assert_called_once_with(publisher.id, change_page.SENDER, saved["message"], action_key=key)
+            self.assertNotIn(branch, [row.name for row in branch_page.read_manifest(page.folder).rows])
+            self.assertEqual(marker.read_text(encoding="utf-8"), saved["successor"] + "\n")
+            self.assertEqual(branch_page.page_at(root, path).folder.name, saved["successor"])
+
     def test_post_hides_deleted_rows_if_both_saves_fail(self) -> None:
         with (scratch_branches() as fixture,
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -259,6 +376,27 @@ class BranchPageTests(unittest.TestCase):
         prefix = '<span class="staff-name" data-color-text="role.unit-director" style="color:#ffaf02">Unit:</span>'
         self.assertEqual(body.count(prefix), 2)
         self.assertIn(prefix + ' nate — not active', body)
+
+    def test_merged_test_unit_branches_stay_out_of_the_deletion_page(self) -> None:
+        with scratch_branches() as fixture:
+            tree = fixture.root / "test-tree"
+            _ = fixture.command("worktree", "add", str(tree), "TEST-no-unit")
+            record = staff.snapshot()
+            unit = next(row for row in record.rows if row.name == "TEST-live")
+            test = replace(unit, id=staff.StaffId(str(uuid4())), kind="test_unit",
+                           current_session=staff.StaffId(str(uuid4())),
+                           worktree=staff.PresentWorktree("natedev", tree))
+            event = {"event_type": "run_started", "skill": "unit-history", "branch": "TEST-foreign-unit",
+                     "working_dir": str(tree), "owner_staff_id": test.id, "run_started_at": 100}
+            _ = (fixture.history / "runs" / f"{test.id}.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+            listing = branch_page.list_branches(fixture.repository, replace(record, rows=(*record.rows, test)),
+                                                (fixture.history,))
+            page = branch_page.BranchPage(fixture.repository, listing.rows, "token", fixture.publisher, fixture.root)
+            form = BranchForm()
+            form.feed(branch_page.render(page).decode())
+            self.assertIn("TEST-merged", form.offered)
+            self.assertNotIn("TEST-no-unit", form.offered)
+            self.assertNotIn("TEST-foreign-unit", form.offered)
 
     def test_lists_only_merged_recorded_natedev_unit_branches_and_checks_each_row(self) -> None:
         for live_directory in ("present", "missing", "pruned", "newest-run", "unrecorded", "remote-main", "enrolled"):

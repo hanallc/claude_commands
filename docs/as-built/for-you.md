@@ -2,7 +2,7 @@
 
 The action store holds steps that only the user can perform now.
 Questions and changes remain ordinary Review items.
-The console shell shows the global action notifier on each page.
+The console navigation shows **For you** when the open count is positive.
 
 `UserAction` is the typed record in `scripts/for_you/action.py`.
 Each action uses `~/.local/state/for-you/actions/<uuid>.json` on the console host.
@@ -10,20 +10,117 @@ Each action uses `~/.local/state/for-you/actions/<uuid>.json` on the console hos
 One lock covers deduplication and each atomic file replacement.
 Done and withdrawn records remain on disk.
 
-File an action with the following command:
+File an action with this command.
 
 ```sh
 scripts/lib/py -m scripts.for_you.action add \
-  --title "Restore GitHub access" --command github-warmup \
+  --title "The release needs your go" --command Go --tab Release \
+  --you-approve "The team can publish the approved image changes." \
+  --after-go "The team runs the release checks and publishes the changes if the checks pass." \
+  --if-nothing "The release waits while other work continues." \
   --machine natedev --cwd /home/natepiano --requested-by sdlc \
-  --reason "The login requires your browser." --waits "The release check" \
-  --concerns admin-console --dedupe-key github-access
+  --reason "Only you can give the release the go." --waits "The release" \
+  --concerns admin-console --dedupe-key release-go
 ```
 
-The filer prints the action key and its Review URL.
-The URL selects `type=for-you`, `show=open`, and `item=<key>`.
+The add refuses tab directions in the command and sentences that fail the text check.
+The For you page shows the three sentences above Clear.
+When the action names a tab, the page shows its name above the command.
+Older actions without the three sentences show their reason.
+
+The filer prints the action key and the For you page URL.
 The filer never executes the stored command.
-A repeated requester and dedupe key returns the existing open action.
+The filer uses the requester and dedupe key to find an open action.
+A requester alias can match a stored requester.
+The filer updates a changed card and keeps its key, requester, and creation time.
+An identical request keeps the existing record.
+
+The refusal scan runs every minute on natedev.
+It sends one message per refusal to the unit and its showrunner.
+The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+A Tool line names the tool when it is not Bash.
+A cut line follows the command when the command is cut.
+The scan releases its locks before it sends messages.
+The stall watch also reports unresolved permission stops through its existing report.
+
+Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
+The unit uses `resumed <refusal-id>` when work continues.
+This closes each open card that has that refusal ID and records "work resumed".
+Use `resumed --all` to close all the unit's refusal cards.
+That command also covers refusals through the current time that the scan has yet to read.
+
+The unit files a card when the refusal stops work and it needs Nate.
+Run the following command from the staff session.
+
+```sh
+env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
+  --question "<question?>" --action "<action>" --why "<why>" \
+  --answer "<answer>: <effect>" --answer "<answer>: <effect>"
+```
+
+The card title asks one question. The paragraph below it gives why the unit tried the action, then the action.
+Each answer button sends its label to the unit. The text below the button gives the effect.
+Write the question, the action, the why and each effect as plain sentences.
+Refused command is closed by default. Open it to see the permission check reason, the tool and the command.
+Copy copies the command. The command and the reason show nowhere else on the card.
+A card filed before the card fields keeps its command in the same closed detail.
+Review and the Studio question card, log row and answered card also keep the command in the closed detail.
+`--stopped` and `--cause` are older names of `--action` and `--why`. Filing accepts both names.
+The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
+The defaults are 2000 characters and 40 lines.
+A cut command shows "The command is cut. N more characters are not shown." below Refused command (with "1 more character is" for one), also when the section is closed.
+Below the card, For you shows the time of the request and the Close item.
+Ask question and Later open the right control on the Studio card.
+Escape closes the dialog and restores focus to the control in For you.
+The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+
+Filing refuses a second card while a card for the refusal is open.
+Filing refuses a card after a card for the refusal has an answer, or after nate closed it.
+After a withdrawal by the unit or its producer, the unit can file a new card.
+
+### Refusal answer index
+
+The For you page and count polls read `.refusal-answer-deliveries` in the Review store.
+Each entry belongs to one question and delivery. It stores the format version, the `sending` or `failed` state, and the delivery and closeout revisions.
+The polls check both revisions from file metadata and leave both records unopened.
+A failed card stays visible and requests its error text separately. The server checks the revisions and reads that card's closeout.
+
+Studio updates the index when it saves a refusal answer or changes its delivery or closeout. It removes the entry when delivery completes.
+The server clears the scan marker at startup and sets it after it checks existing deliveries and records any repairs.
+It logs unreadable records, queues repairs, and continues the scan.
+A missing marker or a pending repair makes the refusal count partial.
+Background repair retries pending work and checks for restored records and stale or missing entries.
+
+A pending answer restored while the server runs appears after the next background repair pass.
+
+### Unreadable refusal questions
+
+Filing stops when it cannot read the saved question or an older question that can cover the refusal.
+The showrunner gets a refusal notice with the file path.
+The filing command also prints the path and the read error to stderr.
+
+On natedev, the default folder is `~/.local/state/showrunner/<owner-id>/questions/`.
+If set, `SHOWRUNNER_STATE_DIR` replaces `~/.local/state/showrunner/`.
+Check `questions/archive/` and `<owner-id>/archive/` for archived questions.
+The file name starts with `question-<asker-id>-refusal-`.
+
+1. Use the path and read error to identify the file.
+2. Check that the file is a regular file or has a readable link target.
+3. Restore read access to the file and search access to its parent directories if permissions are the cause.
+4. Restore a damaged file from backup, or move a known obsolete file outside the question and archive folders.
+5. Run the same `refused_actions file` command again from the staff session.
+
+### Refusal scan state
+
+The watch starts when the job or a command first reads a member state without a cutoff.
+The scan reads local Claude main and helper transcripts.
+It saves each refusal by staff ID, session ID, and tool-use ID.
+The staff registry retains the outgoing session at each handoff until the scan saves it.
+The unit can use refusal IDs from its earlier sessions.
+The archive decoder keeps its output between passes while the scan rotates through transcripts.
+The decoder releases its slot after two minutes without new bytes.
+Later tool results and status messages leave the refusal pending.
+`config/stall_watch.conf` sets the scan budget.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:
@@ -35,8 +132,10 @@ scripts/lib/py -m scripts.for_you.action withdraw \
 
 Withdrawal checks the supplied requester against the stored requester.
 This local command uses the same trust boundary as other local filers.
-`ActionStore.mark_done(key, evidence=...)` records manual completion.
-The later signed page route must authorize the user before it calls this method.
+The Clear route checks Tailscale access and validates the signed request.
+Clear rejects an action if its saved revision differs from the card the user saw.
+An update to the decision or tab gives the card a new revision.
+The Clear route returns its result in JSON.
 The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
@@ -55,6 +154,8 @@ Staff names replace known staff IDs for display.
 The reader preserves `~/` for expansion on the target machine.
 `rebuild.repo` remains the evaluation repository.
 The reader creates no second rebuild store.
+Clear hides a rebuild card for its current expected system path.
+A change to that path can show a new card.
 
 A stale comparison or failed machine probe cannot prove completion.
 The cache records each machine's probe outcome, last running path, and last evaluated path.
@@ -67,54 +168,28 @@ The card says `The running revision is unknown.` when it cannot identify the run
 `UnavailableOpenCount` has no count.
 If the action store read fails and there is no saved action count, the server returns `available: false` and omits the count.
 
-
 The shell reads `/console/for-you.json` through the shared reader.
 The response contains the complete count and at most two open action entries.
-The desktop button uses the approved amber style.
-The collapsed rail keeps the icon and badge.
-The phone header keeps the button visible.
-
-The button opens a nonmodal panel with machine names, copy buttons, and card links.
-Each entry line names the machine and its requester; an entry with no requester names the machine alone.
-Each card link selects Review with `type=for-you`, `show=open`, and the action key.
-The footer opens Review with the reserved parameters and no action key.
-Both links keep other pages’ saved locations.
-The foryou-page phase adds the For you filter and card expansion.
-Escape closes the panel and focuses the visible For you button.
-Copy writes the command to the clipboard.
-Copy does not complete the action.
+The desktop rail and phone header show the open count.
+The collapsed desktop rail keeps the icon and badge.
+The navigation link and the response entries open the For you page with `?page=for-you`.
+The phone header link opens the same page.
+The navigation link keeps the saved locations of other pages.
+The For you page shows each open card.
+Copy writes the command to the clipboard and leaves the action open.
+The page names unavailable sources and shows Retry.
+The shell keeps the For you frame until a pending Clear resolves.
 
 The shell uses `page_refresh_seconds` for timed reads.
 It pauses the timer while the tab is hidden.
-It also reads on visibility, window focus, and panel opening.
-A same-origin framed page can send `for-you-completed` after a successful completion.
-The shell accepts that message only from one of its page frames.
+It reads when the tab becomes visible or the window gains focus.
+A same-origin page frame can send `for-you-completed` after completion.
+The shell accepts that message from its page frames.
 If a read is in progress, the shell reads again when it ends.
-A refresh keeps focused commands and text selections until the user releases them.
+A refresh preserves focused commands and text selections.
 
 Before the first count, the badge shows no number.
-When a probe fails and the machine has no usable comparison, the count uses the other comparisons and the readable requests.
-A comparison-only result shows the count without a state word or outline.
-The panel shows the entries without stale text.
-A transport failure keeps the newest complete count and entries and marks them stale.
-For a transport failure, the phone badge shows a dotted outline in both navigation states.
-A response without a count also keeps the newest complete count, including with HTTP 503.
-A partial count shows only until the next read result.
-A confirmed or comparison-only zero uses the quiet `For you 0` button.
-The panel says `No actions required.`
-
-The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
-With no adhoc item, the row is absent.
-A separate `For you:` row names each waiting rebuild and counts the other open actions.
-On Linux, the shell checks the source stamps and deadline before it passes saved session fields to jq.
-These fields include the assignment, branch, adhoc count, and For you row.
-On a miss, `assignment.py` reads the current sources.
-It saves the session fields only after a complete read with unchanged sources and a valid deadline.
-The Mac requests the rebuild machines and counts from the console host without command text.
-The Mac resolves the peer in `console.conf` setting `for_you.host` with `tailscale --socket=/var/run/tailscaled.socket ip -4` (`scripts/lib/tailscale.py`).
-The status line omits a known zero count.
-When only the needs scan is incomplete, the status line keeps the valid rebuild names and shows a count such as `1+ actions`.
-For other incomplete reads, it shows `Unavailable`.
-It keeps the known rebuild names when the count is unavailable.
-The status line no longer inserts rebuild text into review counts.
-The Rebuilds page remains available at `?page=rebuilds` for commit details.
+An unknown comparison leaves each readable request and usable comparison in the count.
+A transport failure keeps the latest complete count and marks it stale.
+A confirmed zero hides the For you entry.
+An open For you page shows **Nothing needs you now.**

@@ -7,12 +7,10 @@ import logging
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlencode
 
-from scripts.for_you.action import REVIEW_PATH
 from scripts.lib import atomic_file
 from scripts.production import investigation, record_store, staff, the_list
-from scripts.review_links import list_draft, new_item_dialog, review_submissions
+from scripts.review_links import list_draft, new_item_dialog, review_actions, review_submissions
 from scripts.review_links.review_items import investigation_record_key
 
 
@@ -40,7 +38,7 @@ def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.Li
 def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
                       reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
     key = investigation_record_key(bug)
-    evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
+    evidence = review_actions.studio_card_place(key)
     _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
                                  evidence=evidence, review_key=key, source="nate via Review", reservation=reservation,
                                  item_type=the_list.ItemType.BUG)
