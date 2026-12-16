@@ -404,7 +404,7 @@ def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> 
                 continue
             if not retry or not _received(record.route, key, notice):
                 result = _send(path.parent, record.route, key, notice)
-                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped"):
+                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped", "queued"):
                     if result.outcome == "held" and notice.kind == NoticeKind.DIAGNOSTIC:
                         continue
                     raise ValueError(result.detail)

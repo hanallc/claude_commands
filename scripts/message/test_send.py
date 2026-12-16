@@ -10940,6 +10940,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             ("buffered-timeout", "relay timed out after 3 s"),
             ("confirmed-timeout", "queued there (msg_id m1)"),
             ("forwarded-timeout", "relay timed out after 3 s"),
+            ("worker-forwarded-timeout", "relay timed out after 3 s"),
+            ("legacy-worker-forwarded-timeout", "relay timed out after 3 s"),
             ("review-rejection-timeout", "recipient rejected the review"),
             ("exit", "relay exit 1: the relay made no SendMessage call: no output"),
             ("proxy", "fixture proxy error"),
@@ -10980,6 +10982,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         listener.settimeout(3)
         address = f"session:{recipient}"
         review_rejection = fault == "review-rejection-timeout"
+        worker_notice = fault in ("worker-forwarded-timeout", "legacy-worker-forwarded-timeout")
+        notice_key = f"worker-completion:{fault}:done"
         stopped = fault.startswith("exit-")
         delayed_receipt = fault == "exit-before-batch-receipt"
         director_fault = fault.startswith("director-")
@@ -10991,7 +10995,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         arguments = ["--to", address, "--timeout", "3", "--from", "fixture", "--summary", "Notice",
                      "--text", f"Notice for {fault}"]
         if not unkeyed:
-            arguments.extend(["--key", fault])
+            arguments.extend(["--key", notice_key if worker_notice else fault])
+            if worker_notice:
+                arguments.extend(["--recipient-key", send.staff_queue_key(staff.StaffId(recipient))])
             if review_rejection or reviewed_zero_write:
                 arguments.append("--review-delivery")
             if reviewed_zero_write:
@@ -11074,7 +11080,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     if not prefix_only:
                         accepted.append(expected)
                     return None, "", ""
-                if fault in ("", "confirmed-timeout", "forwarded-timeout", "review-rejection-timeout"):
+                if worker_notice or fault in ("", "confirmed-timeout", "forwarded-timeout", "review-rejection-timeout"):
                     peer.settimeout(3)
                     with peer.makefile("rb") as request:
                         accepted.append(request.read())
@@ -11084,10 +11090,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         store = inbox if delayed_receipt else transcript
                         with store.open("a", encoding="utf-8") as output:
                             _ = output.write(json.dumps(record) + "\n")
+                    if worker_notice:
+                        record = cast(dict[str, object], json.loads(wire))
+                        record["timestamp"] = send.now().isoformat()
+                        _ = transcript.write_text(stream(record), encoding="utf-8")
                     peer.sendall(b"k")
                     self.assertEqual(client.recv(1), b"k")
                     request_call = call(STAND_IN, target=target, summary=summary)
-                    if fault == "forwarded-timeout":
+                    if worker_notice or fault == "forwarded-timeout":
                         return None, stream(INIT, request_call), ""
                     if fault == "review-rejection-timeout":
                         refusal = answer('{"success":false,"message":"recipient rejected the review"}')
@@ -11383,6 +11393,27 @@ with open(sys.argv[1], "a") as lock:
                     self.assertEqual(send.read_queue(queue), [])
                     return
             self.assertIn(detail, first.detail)
+            if worker_notice:
+                self.assertIsInstance(first, send.UncertainRelayDelivery)
+                with send.key_states(changed_keys=(notice_key,)) as states:
+                    marker, = send.pending_deliveries(states[notice_key]).values()
+                    claim = marker.get("postmaster")
+                    assert claim is not None and claim["stage"] == "relay-unconfirmed"
+                    assert "transcript_receipt" in claim
+                    self.assertIn("body_sha256", claim["transcript_receipt"])
+                    if fault.startswith("legacy-"):
+                        del claim["transcript_receipt"]
+                with (mock.patch.object(sessions, "transcript_locations", side_effect=transcript_locations),
+                      mock.patch.object(send, "run") as blocked,
+                      mock.patch.object(review_hold, "pause_lock", side_effect=AssertionError("conversation lock wait"))):
+                    self.assertEqual(send.send(options).outcome, "skipped")
+                    self.assertEqual(send.send(options).outcome, "skipped")
+                blocked.assert_not_called()
+                self.assertEqual(len(accepted), 1)
+                self.assertEqual(send.read_queue(queue), [])
+                marker, = send.pending_deliveries(send.read_key_states()[notice_key]).values()
+                self.assertEqual(marker["postmaster"]["stage"], "resolved")
+                return
             initial_writes = 1 if review_rejection or fault in ("confirmed-timeout", "forwarded-timeout") else 0
             self.assertEqual(len(accepted), initial_writes)
             if fault == "confirmed-timeout":
@@ -13546,6 +13577,37 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         [message] = self.relayed
         self.assertEqual(message.text, "Kept and urgent.")
         self.assertTrue(message.urgent)
+
+    def test_a_keyed_notice_retried_during_a_busy_lock_delivers_one_kept_copy(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        args = ("--key", "worker-completion:pass:done", "--recipient-key", send.staff_queue_key(member.id),
+                "--repeat-minutes", "30")
+        held, release = Event(), Event()
+
+        def hold() -> None:
+            with review_hold.pause_lock(member.id):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+
+        notice = local_options(["--to", f"session:{member.current_session}", "--from", "fixture",
+                                "--text", "The work is complete.", "--timeout", "0.2", *args])
+        with (mock.patch.object(review_hold, "start_kept_delivery"), ThreadPoolExecutor(1) as pool):
+            holder = pool.submit(hold)
+            try:
+                self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(send.send(notice).outcome, "queued")
+                self.assertEqual(send.send(notice).outcome, "skipped")
+                entry, = self.kept_entries(member)
+                self.assertEqual(entry["key"], notice.key)
+                self.assertEqual(self.relayed, [])
+            finally:
+                release.set()
+            holder.result()
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(send.send(notice).outcome, "skipped")
+        self.assertEqual(self.kept_entries(member), [])
+        self.assertEqual([message.key for message in self.relayed], [notice.key])
 
     def test_a_kept_message_arrives_as_a_direct_send_with_one_header(self) -> None:
         member = self.staff_rows["recipient"]
