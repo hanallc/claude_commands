@@ -2047,33 +2047,29 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertNotIn("Steps for you", markup)
         self.assertNotIn("fixture read warning", markup)
 
-    def test_faults_dialog_shows_each_fault_with_its_bug_or_the_time_of_its_bug(self) -> None:
+    def test_faults_dialog_shows_the_alert_time_or_the_hold(self) -> None:
         from scripts.accounts import account_faults
 
         zone = timezone.utc
-        filed = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214, 901,
-                                           AT - timedelta(days=2) + timedelta(minutes=10))
-        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, 0,
+        sent = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214,
+                                          AT - timedelta(minutes=2), AT - timedelta(days=2) + timedelta(minutes=10))
+        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, None,
                                           AT + timedelta(minutes=5))
-        unread = account_faults.ActiveFault("Mac status read timed out", "Mac", AT, AT, 1, 902, AT)
+        pending = account_faults.ActiveFault("Mac status read timed out", "Mac", AT - timedelta(minutes=10), AT, 6, None, AT)
 
-        def listed(number: int) -> account_faults.ListedBug | None:
-            return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
-
-        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
+        markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
         self.assertIn('<dialog id="accounts-faults-dialog"', markup)
         self.assertIn('<table aria-label="Active faults">', markup)
         self.assertIn("read warning: &lt;pane&gt;", markup)
         self.assertIn('<td class="right">214</td>', markup)
         self.assertIn(f">{(AT - timedelta(days=2)):%a %H:%M}<", markup)
-        self.assertIn('#901 Pane evidence reads warn</a> · accounts', markup)
-        self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
-        self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
-        self.assertIn("<td class=\"left\">#902</td>", markup)
-        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
+        self.assertIn(f"alert sent {(AT - timedelta(minutes=2)):%H:%M}", markup)
+        self.assertIn(f"Alert at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
+        self.assertIn("Alert pending", markup)
+        self.assertIn("A fault that stays 10 minutes sends an alert to the account-faults duty holder.", markup)
 
     def test_faults_dialog_without_a_fault_says_so(self) -> None:
-        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
+        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7))
         self.assertIn("<p>No active faults.</p>", markup)
         self.assertNotIn("<table", markup)
         self.assertIn("A fault that stays 7 minutes", markup)

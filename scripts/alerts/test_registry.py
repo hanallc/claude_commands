@@ -103,6 +103,19 @@ class RegistryTests(unittest.TestCase):
         memory_stop, = (alert for alert in registry.alerts() if alert.number == 60)
         self.assertEqual(memory_stop.repeats, (registry.Fixed("Each stop"),))
 
+    def test_accounts_fault_uses_the_hold_and_repeat_settings(self) -> None:
+        accounts = next(section for section in registry.SECTIONS if section.title == "Accounts and keys")
+        alert, = (alert for alert in accounts.alerts if alert.number == 75)
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "accounts.conf", "fault_bug.after_minutes=12\nfault_bug.repeat_hours=36\n")
+        configs = registry.Configs()
+        self.assertEqual(alert.name, "Accounts fault")
+        self.assertEqual(alert.goes_to, "account-faults duty")
+        self.assertEqual(registry.parts_text(alert.threshold, configs), "12 min")
+        self.assertEqual(registry.parts_text(alert.repeats, configs), "Every 36 h while the fault stays")
+        self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
+        self.assertIs(alert.switch, registry.Switch.ON)
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]
