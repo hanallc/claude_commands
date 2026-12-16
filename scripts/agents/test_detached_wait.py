@@ -377,6 +377,8 @@ raise SystemExit(2)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
             old = queue.with_name("detached-runs")
             old.mkdir(parents=True)
+            index = old / "failed-slice-stops.json"
+            write_text_atomic(index, "[]\n")
             entry = self.delivery_fixture(root, "pass")
             path = self.queue_exit(root, old, entry, "moved")
             note = old / f"{path.stem}.signaled"
@@ -396,7 +398,7 @@ with (runs / '.finish.lock').open('a') as lock:
     print('ready', flush=True)
     if sys.stdin.readline() == 'moved\\n':
         old = Path({str(old)!r})
-        print(sorted(file.suffix for file in old.iterdir()), flush=True)
+        print(sorted(file.name for file in old.iterdir()), flush=True)
         if Path({str(note)!r}).is_file():
             print('would send SIGTERM', flush=True)
         raise SystemExit(subprocess.run([sys.executable, {str(entry)!r}, 'finish-folder', str(runs),
@@ -413,7 +415,8 @@ with (runs / '.finish.lock').open('a') as lock:
                 detached_runs._move_finish_queue()  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual([file.lstat().st_ino for file in (queue / entry.name for entry in entries)], inodes)
                 self.assertEqual((queue / path.name).readlink(), path)
-                self.assertEqual(child.communicate("moved\n", timeout=20)[0], "[]\n")
+                self.assertEqual(child.communicate("moved\n", timeout=20)[0], "['failed-slice-stops.json']\n")
+                self.assertEqual(index.read_text(), "[]\n")
                 self.assertEqual(child.returncode, 0)
                 self.assertEqual(path.read_bytes(), before)
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)

@@ -411,7 +411,8 @@ def _move_finish_queue() -> None:
     with (queue / ".move.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for entry in old.iterdir():
-            if entry.suffix not in (".json", ".signaled", DELIVERY_JOB_SUFFIX):
+            # The failed slice stop index shares the old folder. Only queue links and signal notes move.
+            if entry.suffix != ".signaled" and not (entry.suffix in (".json", DELIVERY_JOB_SUFFIX) and entry.is_symlink()):
                 continue
             try:
                 destination = queue / entry.name
