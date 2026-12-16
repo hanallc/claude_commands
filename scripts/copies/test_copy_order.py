@@ -29,7 +29,7 @@ import warnings
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
-from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
+from scripts.build_queue import admission_records, admission_service, first_step, named_machines, placement, queue_place
 from scripts.buildlog import repository, treekey
 from scripts.build_queue.admission_test_support import AdmissionFixture, private_caller_provider
 from scripts.build_targets import target_config
@@ -198,7 +198,7 @@ os.chdir(source)
 assignment = Path(os.environ["TMPDIR"]) / "assignment.json"
 status = client.main(["place-step", "--pid", str(os.getpid()), "--episode", f"capacity-{os.getpid()}",
     "--since", str(time.time()), "--repo-root", str(source), "--source-key", source_key,
-    "--kind", "test", "--package", "sample", "--local-only", "--assignment-file", str(assignment),
+    "--kind", "test", "--package", "sample", "--needs", "linux-only", "--assignment-file", str(assignment),
     "--", "cargo", "nextest", "run"])
 if status:
     raise SystemExit(status)
@@ -266,8 +266,7 @@ class CopyOrderTests(unittest.TestCase):
         # Reuse child imports in a private cache outside the checkout.
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
-        # An outer copies.py run --targets gives BUILDLOG_GATE_TARGETS: the launcher then takes a copy
-        # before admission, and the peer gets the next copy.
+        # Clear the run variables of an outer run, so that each launcher asks for its own admission.
         for key in CALLER_RUN_VARIABLES:
             _ = os.environ.pop(key, None)
         self.queue = self.enterContext(AdmissionFixture(root=Path(environment["CONF_DIR"])))
@@ -996,7 +995,16 @@ placement_once
             """))
         _ = copies.git(self.source, "add", "scripts/production/gate.py")
         _ = copies.git(self.source, "commit", "-qm", "Add the fixture gate")
-        process = self.start((sys.executable, "scripts/production/gate.py", "--tests-only"), "--targets", "natedev", real=True)
+        # No caller names the gate's machines (L2602 part a): the fixture's configuration gives natedev.
+        natedev_only = dedent("""\
+            from unittest import mock
+            from scripts.build_queue import first_step, placement
+            from scripts.copies import copies
+
+            _ = mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('natedev',), ())).start()
+            raise SystemExit(copies.main())
+            """)
+        process = self.start((sys.executable, "scripts/production/gate.py", "--tests-only"), real=True, exec_gap=natedev_only)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         checkout = self.copy_root / "origin/copy-order/1"
@@ -1911,8 +1919,8 @@ placement_once
             (("check", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             # List 2602: the fixture's producer pin stands in for each old machine flag; a Mac pin is a Mac-only run.
             (("build", "sample", "--target", "mac"), placement.MacOnlyHost(), target_config.MAC_ONLY),
-            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(),
-                target_config.LocalRequired("producer fixture producer: requires Linux eventfd")),
+            # A natedev pin sends no fact; the queue takes the pin at the assignment (L2602 part a).
+            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             (("test", "sample", "--mac", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("lint", "sample"), placement.ConfiguredOrder(), target_config.WRITES_TREE),
             (("doc", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
@@ -1940,7 +1948,9 @@ placement_once
                 self.assertEqual(request.constraints.repository, str(tools.root))
                 self.assertEqual(request.constraints.source_key, execution_identity.SourceKeyKnown(source_key))
                 self.assertEqual(request.constraints.selection, selection)
-                self.assertEqual(request.route, route)
+                # The request sends no route; the queue makes the route from the request's fields (L2918).
+                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(named_machines.field_route(request), route)
                 self.assertIsInstance(request.local, wire.LocalAdmissionContext)
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 self.assertEqual(request.local.argv, request.constraints.command)

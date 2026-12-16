@@ -235,7 +235,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         _ = stub.write_text(stub.read_text().replace('exit "${pull_status:-0}"',
             'printf "Total bytes sent: 72\\nTotal bytes received: 128\\n"; exit "${pull_status:-0}"'))
         answer = self.command(
-            "--workspace", runner_options=("--fetch", "target/shots/", "--target", "mac"), call_id="call-forward",
+            "--workspace", runner_options=("--fetch", "target/shots/"), call_id="call-forward",
             subprocess_cli=True, separate_stderr=True, assigned_adapter=True,
         )
         self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
