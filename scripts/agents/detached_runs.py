@@ -47,6 +47,8 @@ from typing import IO, TYPE_CHECKING, BinaryIO, Final, Literal, Protocol, TypedD
 
 from scripts.production.development_roles import base_kind
 from scripts.agents import detached_run_process, worker_lifecycle
+from scripts.agents import detached_run_record
+from scripts.lib.build_steps import command_requires_own_stop
 from scripts.agents.detached_run_record import (
     CONFIRMED_STOP_SUFFIX, RunRecord as CommandRunRecord,
     is_detached_run_record, read_detached_record_if_present,
@@ -789,7 +791,7 @@ def _write_staged_stop(path: Path, stopping: Mapping[str, object]) -> None:
 
 
 def stop_with_reason(
-    path: Path, reason: str, *, verify_group: Callable[[], CommandGroup | CommandGroupUnverified],
+    path: Path, reason: str, *, verify_group: Callable[[], detached_run_record.CommandGroup | CommandGroupUnverified],
     signal_group: Callable[[int, int], None], stop_pass: bool = False, self_stop: bool = False,
     unconfirmed: str = "",
     hold_request_id: str = "",
@@ -849,31 +851,11 @@ def stop_with_reason(
 
 
 @dataclass(frozen=True)
-class CommandGroup:
-    """The recorded process group of a running command and the start identity of its leader."""
-    group: int
-    started: str
-
-
-@dataclass(frozen=True)
 class CommandGroupUnverified:
     """The current command group could not be confirmed."""
 
 
-def command_group(path: Path) -> CommandGroup | None:
-    """Read the command group of a running record, or None before the supervisor publishes it."""
-    record = worker_lifecycle.read_json_object(path)
-    return _recorded_group(record) if record.get("status") == "running" else None
-
-
-def _recorded_group(record: Mapping[str, object]) -> CommandGroup | None:
-    group, started = record.get("command_group"), record.get("command_started")
-    if isinstance(group, int) and group > 0 and isinstance(started, str) and started:
-        return CommandGroup(group, started)
-    return None
-
-
-def _signal_stopped_command(command: CommandGroup, number: int) -> None:
+def _signal_stopped_command(command: detached_run_record.CommandGroup, number: int) -> None:
     process_stop.stop_group(process_stop.ProcessLifetime(command.group, command.started), number)
 
 
@@ -893,17 +875,6 @@ class BuildsSliceStopRefused(process_stop.SliceStopFailed):
 
 class BuildsSliceProcessSurvived(process_stop.SliceStopFailed):
     """A process outside the checked set kept the run slice populated."""
-
-
-def command_requires_own_stop(arguments: Sequence[str]) -> bool:
-    """Protect gates and the copies that require their own cleanup."""
-    from scripts.lib.build_steps import OtherCommand, parse_command_program
-
-    command = parse_command_program(arguments)
-    if isinstance(command, OtherCommand):
-        return False
-    name, words = command
-    return name == "gate.py" or (name == "copies.py" and bool(words) and words[0] in {"run", "gate-step"})
 
 
 def _slice_member_pids(directory: int) -> set[int]:
@@ -1243,12 +1214,12 @@ def stop_command(
                                    hold_request_id=hold_request_id)
     if stop_notice_id:
         return False
-    starting_command = _recorded_group(record)
+    starting_command = detached_run_record.recorded_group(record)
     if starting_command is None or record.get("status") != "running":
         return False
 
-    def verify_group() -> CommandGroup | CommandGroupUnverified:
-        command = command_group(path)
+    def verify_group() -> detached_run_record.CommandGroup | CommandGroupUnverified:
+        command = detached_run_record.command_group(path)
         if (command is None or command != starting_command
                 or _has_saved_cgroup(worker_lifecycle.read_json_object(path))
                 or not check()
@@ -3299,7 +3270,7 @@ def _run_is_pending(path: Path, raw: dict[str, object], supervisor_owns: Callabl
 def recorded_command_in_use(path: Path, record: dict[str, object]) -> bool:
     """Keep the command's checkout while its waiter or saved process group lives."""
     return (_run_is_pending(path, record, lambda pid: detached_run_process.supervises(pid, path))
-            or (record.get("status") == "running" and _recorded_group(record) is not None
+            or (record.get("status") == "running" and detached_run_record.recorded_group(record) is not None
                 and not _command_has_ended(record, _integer(record.get("pid")))))
 
 
@@ -5467,7 +5438,7 @@ def command_escalate_stop(args: argparse.Namespace) -> int:
         record = _read_record_if_present(path)
         if record is None or record.get("command_pid") != child:
             return 0
-        group = _recorded_group(record)
+        group = detached_run_record.recorded_group(record)
         if group is None or group.group != child or not _group_is_live(child):
             return 0
         identity = _saved_process(child, group.started)
@@ -5849,7 +5820,7 @@ def _launch_finished_delivery(path: Path) -> subprocess.Popen[bytes]:
 
 def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None, now: float) -> float:
     """Send TERM or finish the grace period for a signal received by the waiter."""
-    group = _recorded_group(record)
+    group = detached_run_record.recorded_group(record)
     if group is None:
         return now
     if deadline is None:

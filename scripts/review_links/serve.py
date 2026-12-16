@@ -40,11 +40,12 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
 
+from scripts.review_links import list_draft
 from scripts.production import list_records
 from scripts.accounts import accounts, moves, next_moves
 from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
-from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
+from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, kill_service, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
 from scripts.disks import disks_page, sessions
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
@@ -3134,7 +3135,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 or not self.same_origin() or self.tailscale_refusal()):
             self.json_response(403, {"error": "Open the dialog from a console page owner."})
             return
-        if not (review_submissions.is_draft_id(request_id) or new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(request_id)):
+        if not (review_submissions.is_draft_id(request_id) or list_draft.SCHEDULED_DRAFT_ID.fullmatch(request_id)):
             self.json_response(400, {"error": "The New item request ID is invalid."})
             return
         try:
@@ -3208,7 +3209,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 scheduled = new_item_dialog.read_scheduled_request(fields)
                 self.scheduled_item_post(server, scheduled, live_words_limit=limits.words_chars)
                 return
-        except new_item_dialog.ScheduledDraftRequired as error:
+        except list_draft.ScheduledDraftRequired as error:
             self.json_response(409, {"code": "wrong_draft_kind", "error": str(error)})
             return
         except (ValueError, RecursionError) as error:
@@ -3356,7 +3357,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             authorization = (review_submissions.CurrentBrowserDraftToken(digest) if valid_token
                              else review_submissions.BrowserDraftRecoveryToken(digest))
         try:
-            if request is not None and new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(request.request_id):
+            if request is not None and list_draft.SCHEDULED_DRAFT_ID.fullmatch(request.request_id):
                 with server.list_store_access(), server.staff_read_scope():
                     new_item.refuse_scheduled_draft_reuse(request.request_id)
             if key and valid_token and legacy_page_draft:
@@ -6208,7 +6209,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.new_item_token: str = secrets.token_urlsafe()
         self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")
         self.last_zone_delivery: Future[None] | None = None
-        self.kill_actions: kill_action.KillActions = kill_action.KillActions(
+        self.kill_actions: kill_service.KillActions = kill_service.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
         self.capture_slot: threading.BoundedSemaphore = threading.BoundedSemaphore()
         self.page_captures: PageCaptures = PageCaptures(self.root / PAGE_CAPTURE_FOLDER)

@@ -399,3 +399,12 @@ RECORDED_STEP_NAMES = StepNames(MappingProxyType({}))
 
 def read_step_names() -> StepNames:
     return StepNames(MappingProxyType(conf.read_or_repository("build_steps").values()))
+
+
+def command_requires_own_stop(arguments: Sequence[str]) -> bool:
+    """Protect gates and the copies that require their own cleanup."""
+    command = parse_command_program(arguments)
+    if isinstance(command, OtherCommand):
+        return False
+    name, words = command
+    return name == "gate.py" or (name == "copies.py" and bool(words) and words[0] in {"run", "gate-step"})

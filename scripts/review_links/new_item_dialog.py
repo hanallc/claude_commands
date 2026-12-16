@@ -23,7 +23,7 @@ from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
-from scripts.review_links import page_frame, reply_proofs, reply_tokens
+from scripts.review_links import list_draft, page_frame, reply_proofs, reply_tokens
 
 
 MAX_REQUEST_ID_LENGTH = 210
@@ -443,11 +443,9 @@ class SessionFiler:
 
     @property
     def label(self) -> str:
-        return self.session_id + NO_STAFF_ROW
+        return self.session_id + list_draft.NO_STAFF_ROW
 
 
-NO_STAFF_ROW = " (no staff row)"
-UNKNOWN_FILING_SESSION = "unknown session"
 COMMAND_SOURCE = " via /new_item"
 NATE_WORDS_SOURCE = " (nate's words)"
 
@@ -472,10 +470,6 @@ class NoCommandFiling(StrEnum):
     RECORDED = "no recorded command filer"
 
 
-def valid_filing_session(value: str) -> bool:
-    return value == UNKNOWN_FILING_SESSION or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
-
-
 def read_command_filing(value: object) -> CommandFiling:
     fields = _mapping(value, "Command filing")
     words = fields.get("words")
@@ -487,7 +481,7 @@ def read_command_filing(value: object) -> CommandFiling:
             return CommandFiling(StaffFiler(staff.native_id(identity)), FilingWords(words))
         except staff.StaffRefused:
             pass
-    if filer.keys() == {"session_id"} and isinstance(session := filer["session_id"], str) and valid_filing_session(session):
+    if filer.keys() == {"session_id"} and isinstance(session := filer["session_id"], str) and list_draft.valid_filing_session(session):
         return CommandFiling(SessionFiler(session), FilingWords(words))
     raise SubmissionError("Invalid command filing source.")
 
@@ -499,9 +493,9 @@ def command_filing_source(source: str) -> CommandFiling | NoCommandFiling:
         return NoCommandFiling.RECORDED
     words = FilingWords.FILER if reference == source else FilingWords.NATE
     filer = reference.removesuffix(COMMAND_SOURCE)
-    if filer.endswith(NO_STAFF_ROW):
-        session = filer.removesuffix(NO_STAFF_ROW)
-        if valid_filing_session(session):
+    if filer.endswith(list_draft.NO_STAFF_ROW):
+        session = filer.removesuffix(list_draft.NO_STAFF_ROW)
+        if list_draft.valid_filing_session(session):
             return CommandFiling(SessionFiler(session), words)
     try:
         return CommandFiling(StaffFiler(staff.native_id(filer)), words)
@@ -1210,34 +1204,11 @@ def append_feedback(message: str, words: str) -> str:
 
 
 SCHEDULED_KIND = "scheduled"
-SCHEDULED_DRAFT_ID = re.compile(r"s1-[0-9a-f]{32}")
-
-
-class ScheduledDraftRequired(SubmissionConflict):
-    def __init__(self) -> None:
-        super().__init__("This draft ID is invalid for Scheduled. Start a new Scheduled draft.")
-
-
-@dataclass(frozen=True)
-class ScheduledDraftId:
-    """A draft ID reserved for a Scheduled Send."""
-
-    value: str
-
-    def __post_init__(self) -> None:
-        if not SCHEDULED_DRAFT_ID.fullmatch(self.value):
-            raise ScheduledDraftRequired()
-
-
-def read_scheduled_draft_id(value: object) -> ScheduledDraftId:
-    if not isinstance(value, str):
-        raise ScheduledDraftRequired()
-    return ScheduledDraftId(value)
 
 
 @dataclass(frozen=True)
 class ScheduledSubmission:
-    request_id: ScheduledDraftId
+    request_id: list_draft.ScheduledDraftId
     recipient_id: staff.StaffId
     words: str
     page: str
@@ -1260,7 +1231,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
         raise SubmissionError("Send the instruction, start, and repeat for a Scheduled item.")
     recipient = staff.StaffId(_text(fields.get("recipient_id"), "Recipient ID", 128))
     check_recipient_id(recipient)
-    return ScheduledSubmission(read_scheduled_draft_id(fields.get("request_id")), recipient,
+    return ScheduledSubmission(list_draft.read_scheduled_draft_id(fields.get("request_id")), recipient,
                                read_words(fields.get("words"), "Your words"), page, producer_route,
                                _read_assignment(fields.get("assignee_id")))
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
@@ -171,3 +173,23 @@ def read_detached_record(path: Path) -> RunRecord:
     if record is None:
         raise SystemExit(f"detached_runs: {path} is not a run record")
     return record
+
+
+@dataclass(frozen=True)
+class CommandGroup:
+    """The recorded process group of a running command and the start identity of its leader."""
+    group: int
+    started: str
+
+
+def command_group(path: Path) -> CommandGroup | None:
+    """Read the command group of a running record, or None before the supervisor publishes it."""
+    record = worker_lifecycle.read_json_object(path)
+    return recorded_group(record) if record.get("status") == "running" else None
+
+
+def recorded_group(record: Mapping[str, object]) -> CommandGroup | None:
+    group, started = record.get("command_group"), record.get("command_started")
+    if isinstance(group, int) and group > 0 and isinstance(started, str) and started:
+        return CommandGroup(group, started)
+    return None

@@ -1110,7 +1110,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 def run(command: list[str], _environment: dict[str, str], _log: Path) -> int:
                     self.assertEqual(command, scoped_command)
                     waiting = hold_enforcer.WaitingRun(table[10], OwningSession("gate-owner"))
-                    with mock.patch.object(detached_runs, "command_group") as read_group:
+                    with mock.patch.object(detached_run_record, "command_group") as read_group:
                         stop = hold_enforcer.stop_waiting_run(
                             waiting, holder, table, self.proc,
                             signal_process=lambda pid, signum: self.fail(f"unexpected process signal {pid} {signum}"),
@@ -1724,10 +1724,10 @@ class HoldEnforcerTests(unittest.TestCase):
                     self.assertNotIn("stop_reason", saved)
                     signals.append((pid, signum))
 
-                with mock.patch.object(detached_runs, "command_group", wraps=detached_runs.command_group) as read_group:
+                with mock.patch.object(detached_run_record, "command_group", wraps=detached_run_record.command_group) as read_group:
                     if changes:
-                        group = detached_runs.CommandGroup(10, "11000")
-                        read_group.side_effect = [group, group, detached_runs.CommandGroup(20, "12000")]
+                        group = detached_run_record.CommandGroup(10, "11000")
+                        read_group.side_effect = [group, group, detached_run_record.CommandGroup(20, "12000")]
                     result = hold_enforcer.stop_waiting_run(
                         run, holder, table, self.proc, supervisor_args=supervisor_args,
                         signal_process=lambda pid, signum: self.fail(f"unexpected process signal {pid} {signum}"),

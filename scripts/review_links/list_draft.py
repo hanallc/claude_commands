@@ -9,7 +9,39 @@ from pathlib import Path
 from typing import Literal, cast
 
 from scripts.production import record_store, staff
-from scripts.review_links import new_item_dialog
+
+
+NO_STAFF_ROW = " (no staff row)"
+UNKNOWN_FILING_SESSION = "unknown session"
+
+
+def valid_filing_session(value: str) -> bool:
+    return value == UNKNOWN_FILING_SESSION or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+SCHEDULED_DRAFT_ID = re.compile(r"s1-[0-9a-f]{32}")
+
+
+class ScheduledDraftRequired(record_store.SubmissionConflict):
+    def __init__(self) -> None:
+        super().__init__("This draft ID is invalid for Scheduled. Start a new Scheduled draft.")
+
+
+@dataclass(frozen=True)
+class ScheduledDraftId:
+    """A draft ID reserved for a Scheduled Send."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        if not SCHEDULED_DRAFT_ID.fullmatch(self.value):
+            raise ScheduledDraftRequired()
+
+
+def read_scheduled_draft_id(value: object) -> ScheduledDraftId:
+    if not isinstance(value, str):
+        raise ScheduledDraftRequired()
+    return ScheduledDraftId(value)
 
 
 def list_records(keeper: staff.StaffId, error_type: type[ValueError] = ValueError) -> record_store.NumberedRecords:
@@ -43,7 +75,7 @@ class ListDraftClaim:
 class NewItemDraft:
     """Identify the Scheduled draft that created a List item."""
 
-    id: new_item_dialog.ScheduledDraftId
+    id: ScheduledDraftId
     claim: ListDraftClaim
 
     def stored(self) -> str:
@@ -94,7 +126,7 @@ def read_list_draft(header: dict[str, str]) -> ListDraftOrigin:
     if not isinstance(raw, dict):
         raise ValueError("Invalid New item draft.")
     fields = cast(dict[str, object], raw)
-    draft_id = new_item_dialog.read_scheduled_draft_id(fields.get("request_id"))
+    draft_id = read_scheduled_draft_id(fields.get("request_id"))
     payload_hash = fields.get("payload_hash")
     if not isinstance(payload_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", payload_hash):
         raise ValueError("Invalid List draft fingerprint.")

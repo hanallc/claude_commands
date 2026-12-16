@@ -722,7 +722,7 @@ def _read_request_file(path: Path, request_id: str) -> RequestFile:
         if isinstance(payload_hash, str) and re.fullmatch(r"[0-9a-f]{64}", payload_hash):
             if fields.get("destination") == "list":
                 try:
-                    if not new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(request_id):
+                    if not list_draft.SCHEDULED_DRAFT_ID.fullmatch(request_id):
                         raise ValueError("Invalid Scheduled draft ID.")
                     return _list_request_file(path, fields, payload_hash)
                 except ValueError as error:
@@ -2261,7 +2261,7 @@ class ListDraftWriter(Protocol):
     def __call__(self, claim_number: Callable[[int], None]) -> str: ...
 
 
-def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: str, *,
+def file_list_draft(draft_id: list_draft.ScheduledDraftId, payload_hash: str, *,
                     prepare: Callable[[], AbstractContextManager[tuple[ListDraftClaim, ListDraftWriter]]],
                     load_list_draft: LoadListDraft) -> ListItemDestination:
     """Recover the first Send or file a List item under its draft lock."""
@@ -2308,7 +2308,7 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
         return saved
 
 
-def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
+def deliver_list_notices(root: Path, draft_id: list_draft.ScheduledDraftId,
                          deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
     """Retry the unconfirmed notices from the published receipt."""
     folder = _attachment_root(root) / draft_id.value
@@ -2341,17 +2341,17 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
 
 
 def pending_scheduled_notices(root: Path, *,
-                              stopping: Callable[[], bool] = lambda: False) -> Iterator[new_item_dialog.ScheduledDraftId]:
+                              stopping: Callable[[], bool] = lambda: False) -> Iterator[list_draft.ScheduledDraftId]:
     """Find published Scheduled receipts after a restart."""
     for receipt in _attachment_root(root).glob("s1-*/receipt.json"):
         if stopping():
             return
         draft = receipt.parent.name
-        if new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(draft) is not None:
+        if list_draft.SCHEDULED_DRAFT_ID.fullmatch(draft) is not None:
             try:
                 saved = _read_location_hint(receipt.parent, receipt_only=True)
                 if isinstance(saved, ListItemDestination) and saved.pending_notices:
-                    yield new_item_dialog.ScheduledDraftId(draft)
+                    yield list_draft.ScheduledDraftId(draft)
             except (OSError, ValueError) as error:
                 print(f"Review notice receipt {draft}: {error}", file=sys.stderr)
 
@@ -2716,7 +2716,7 @@ def _locked_list_draft(address: SubmissionAddress, members: staff.StaffSnapshot 
 def refuse_scheduled_draft_reuse(
         request_id: str, *, load_list_draft: LoadListDraft | ListRecordCheck = ListRecordCheck.OMIT) -> None:
     """Refuse a native Send with a Scheduled draft ID."""
-    if not new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(request_id):
+    if not list_draft.SCHEDULED_DRAFT_ID.fullmatch(request_id):
         return
     with _locked_filing_draft(request_id) as folder:
         filing = _draft_filing(folder, load_list_draft=load_list_draft)

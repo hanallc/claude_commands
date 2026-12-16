@@ -3512,7 +3512,7 @@ sys.exit(1)
                   patch.object(detached_runs, "_signal_stopped_command") as send):
                 self.assertFalse(detached_runs.stop_command(path, "new stop"))
             self.assertEqual(checks, 2)
-            send.assert_called_once_with(detached_runs.CommandGroup(os.getpid(), started.start), signal.SIGTERM)
+            send.assert_called_once_with(detached_run_record.CommandGroup(os.getpid(), started.start), signal.SIGTERM)
             self.assertFalse(pending_stop.exists())
 
     def test_failed_stop_sync_leaves_the_original_record_when_rollback_would_fail(self) -> None:
@@ -3536,7 +3536,7 @@ sys.exit(1)
               patch.object(process_group, "send_process_group") as send,
               self.assertRaises(OSError)):
             _ = detached_runs.stop_with_reason(
-                path, "fixture stop", verify_group=lambda: detached_runs.CommandGroup(DEAD_PID, "fixture start"),
+                path, "fixture stop", verify_group=lambda: detached_run_record.CommandGroup(DEAD_PID, "fixture start"),
                 signal_group=process_group.send_process_group)
         self.assertTrue(sync_failed)
         send.assert_not_called()
@@ -3574,7 +3574,7 @@ sys.exit(1)
                       patch.object(atomic_file, "sync_folder", side_effect=sync_fixture),
                       contextlib.redirect_stderr(errors)):
                     self.assertTrue(detached_runs.stop_with_reason(
-                        path, "fixture stop", verify_group=lambda: detached_runs.CommandGroup(DEAD_PID, "fixture start"),
+                        path, "fixture stop", verify_group=lambda: detached_run_record.CommandGroup(DEAD_PID, "fixture start"),
                         signal_group=signal_fixture))
                 self.assertTrue(signaled)
                 self.assertFalse(path.with_suffix(".stop-staged").exists())
@@ -4021,7 +4021,7 @@ send.deliver_worker_text = fake_sender
         def save_reason() -> None:
             try:
                 self.assertTrue(detached_runs.stop_with_reason(
-                    path, reason, verify_group=lambda: detached_runs.CommandGroup(10, "2000"),
+                    path, reason, verify_group=lambda: detached_run_record.CommandGroup(10, "2000"),
                     signal_group=lambda _group, _signum: None))
             finally:
                 writer_finished.set()
@@ -4055,7 +4055,7 @@ send.deliver_worker_text = fake_sender
                 if timing == "before publication":
                     if previous:
                         self.assertTrue(detached_runs.stop_with_reason(
-                            path, previous, verify_group=lambda: detached_runs.CommandGroup(10, "2000"),
+                            path, previous, verify_group=lambda: detached_run_record.CommandGroup(10, "2000"),
                             signal_group=lambda _group, _signum: None))
 
                     @contextlib.contextmanager
@@ -4396,15 +4396,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def record_confirmed_group_stop(
         self, path: Path, reason: str, *, self_stop: bool = False,
-        signal_group: Callable[[detached_runs.CommandGroup, int], None] = lambda _group, _signal: None,
+        signal_group: Callable[[detached_run_record.CommandGroup, int], None] = lambda _group, _signal: None,
     ) -> bool:
         """Create the confirmed group record used by the delivery fixtures."""
-        group = detached_runs.command_group(path)
+        group = detached_run_record.command_group(path)
         if group is None:
             self.fail("the fixture has no command group")
         return detached_runs.stop_with_reason(
             path, reason, verify_group=lambda: group,
-            signal_group=lambda pid, number: signal_group(detached_runs.CommandGroup(pid, group.started), number),
+            signal_group=lambda pid, number: signal_group(detached_run_record.CommandGroup(pid, group.started), number),
             stop_pass=True, self_stop=self_stop)
 
     def assert_holder_result(self, record: detached_runs.RunRecord, reason: str) -> None:
@@ -6072,7 +6072,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             self.assertTrue(self.record_confirmed_group_stop(
                 path, reason, self_stop=True, signal_group=signal_group))
-            signal_group.assert_called_once_with(detached_runs.CommandGroup(DEAD_PID, "private-start"), signal.SIGTERM)
+            signal_group.assert_called_once_with(detached_run_record.CommandGroup(DEAD_PID, "private-start"), signal.SIGTERM)
         stopped = worker_lifecycle.read_json_object(path)
         self.assertEqual(stopped.get("stop_reason"), reason)
         self.assertIs(stopped.get("self_stop"), True)
@@ -7719,8 +7719,8 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 raise OSError("fixture record rename failure")
             replace(source, target)
 
-        def verify_group() -> detached_runs.CommandGroup:
-            return detached_runs.CommandGroup(DEAD_PID, "private-start")
+        def verify_group() -> detached_run_record.CommandGroup:
+            return detached_run_record.CommandGroup(DEAD_PID, "private-start")
 
         with (patch.object(os, "replace", side_effect=fail_record_rename),
               patch.object(process_group, "send_process_group") as send_group,
@@ -7786,7 +7786,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
               contextlib.redirect_stderr(io.StringIO())):
             self.assertTrue(self.record_confirmed_group_stop(
                 path, reason, signal_group=send_group))
-        send_group.assert_called_once_with(detached_runs.CommandGroup(DEAD_PID, "private-start"), signal.SIGTERM)
+        send_group.assert_called_once_with(detached_run_record.CommandGroup(DEAD_PID, "private-start"), signal.SIGTERM)
         self.assertEqual(path.read_bytes(), saved)
 
         identities = frozenset({row.id})

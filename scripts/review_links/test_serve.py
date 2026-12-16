@@ -67,7 +67,7 @@ from scripts.accounts import login_sittings, moves
 from scripts.alerts import aws_reads, switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files, scheduled_runs
+from scripts.build_queue import admission_wire, kill_action, kill_service, memory_feed, memory_files, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.disks import disks_page
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
@@ -22537,7 +22537,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                                               "fixture, worker", "fixture", "worker")
         reference = run.reference
         targets = {reference: target}
-        actions = kill_action.KillActions(self.root, lambda: targets)
+        actions = kill_service.KillActions(self.root, lambda: targets)
         handle = actions.handle(target)
         form = {"token": token, "reference": reference, "handle": handle, "words": "Use the next slot.",
                 "kill_number": "0"}
@@ -22547,14 +22547,14 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         stopped_at = datetime(2026, 11, 25, 12, 30, tzinfo=timezone.utc)
         finished_options: dict[str, object] = {
             "token": token, "listed": [reference], "offers": {}, "results": [result], "refresh_seconds": 17}
-        with (patch.object(kill_action, "datetime", Mock(now=Mock(return_value=stopped_at))),
+        with (patch.object(kill_service, "datetime", Mock(now=Mock(return_value=stopped_at))),
               patch.object(time, "time", return_value=1000) as wall_clock,
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=False) as operator,
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.QUEUED),
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.QUEUED),
               patch.object(actions, "options", wraps=actions.options) as options,
               patch.object(actions, "stop", wraps=actions.stop) as stop):
             self.publish_kill_rows(reference)
@@ -22667,16 +22667,16 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
 
     def check_listed_kill_after_expiry(self, *, read_before_expiry: bool) -> None:
         run = kill_action.OutsideKillCandidate(17, "123", "check")
-        saved: kill_action.KillResult = {"reference": run.reference, "kill_number": 2, "step": run.step,
-            "pid": run.row_pid, "stop": kill_action.StopState.STOPPED, "delivery": kill_action.DeliveryState.SENT,
+        saved: kill_service.KillResult = {"reference": run.reference, "kill_number": 2, "step": run.step,
+            "pid": run.row_pid, "stop": kill_service.StopState.STOPPED, "delivery": kill_service.DeliveryState.SENT,
             "time": "12:30 UTC", "recipient_name": "fixture", "recipient_role": "worker"}
-        record = kill_action.SavedKillAction("a" * 32, run, saved, staff.StaffId("fixture"), "fixture",
-                                              kill_action.FinishedStop(1000), kill_action.OutsideCommandTree())
+        record = kill_service.SavedKillAction("a" * 32, run, saved, staff.StaffId("fixture"), "fixture",
+                                              kill_service.FinishedStop(1000), kill_action.OutsideCommandTree())
         folder = self.root / ".review-link-build-kill"
         folder.mkdir()
         _ = (folder / f"{run.reference}.json").write_text(admission_wire.encode_record(record))
         self.publish_kill_rows(run.reference)
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         actions.resume()
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "builds_operator", return_value=True),
@@ -22703,7 +22703,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         run = kill_action.OutsideKillCandidate(17, "123", "check")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                               "fixture, worker", "fixture", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_service.KillActions(self.root, lambda: {run.reference: target})
         queued = "a" * 64
         self.publish_kill_rows(queued, outside=(run.reference,))
         form = {"token": self.server.new_item_token, "reference": run.reference,
@@ -22722,7 +22722,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(snapshot.get("outside"), [run.reference])
             status, body = self.post(kill_action.PATH, urlencode(form), origin=origin)
             self.assertEqual(status, 200)
-            self.assertEqual(cast(dict[str, kill_action.KillResult], json.loads(body))["result"].get("kill_number"), 1)
+            self.assertEqual(cast(dict[str, kill_service.KillResult], json.loads(body))["result"].get("kill_number"), 1)
             lock.reset_mock()
             status, body = self.post(kill_action.PATH, urlencode(form), origin=origin)
             self.assertEqual((status, json.loads(body)), (409, {"reason": "The run or its stop route changed."}))
@@ -24790,7 +24790,7 @@ class ServerStartupTests(unittest.TestCase):
 class ReviewLinksConfigTests(unittest.TestCase):
     def test_service_polls_read_settings_only_when_a_check_is_due(self) -> None:
         server = serve.ReviewLinksServer.__new__(serve.ReviewLinksServer)
-        server.kill_actions = cast(kill_action.KillActions, Mock(spec=kill_action.KillActions))
+        server.kill_actions = cast(kill_service.KillActions, Mock(spec=kill_service.KillActions))
         server.mode = serve.ServerMode.LIVE
         server.next_attachment_retry = 105.0
         server.next_list_projection_check = 500.0

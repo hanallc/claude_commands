@@ -1421,7 +1421,7 @@ class TheListTests(unittest.TestCase):
     def test_scheduled_items_round_trip_and_list_their_next_run(self) -> None:
         start = "2026-11-30T09:00[America/Los_Angeles]"
         stamp = "2026-11-30T09:00:00-08:00[America/Los_Angeles]"
-        draft = review_submissions.NewItemDraft(new_item_dialog.ScheduledDraftId("s1-" + "a" * 32), review_submissions.ListDraftClaim(
+        draft = review_submissions.NewItemDraft(list_draft.ScheduledDraftId("s1-" + "a" * 32), review_submissions.ListDraftClaim(
             "b" * 64, MORTY.id, "Assign to the runner.", ("Starts on Monday.", "Does not repeat"),
             (review_submissions.ListAssignmentNotice(RUNNER.id, "showrunner", "Read the figures.", "morty"),)))
         for options, detail, origin in (

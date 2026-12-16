@@ -27,13 +27,13 @@ from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import config as aws_config
-from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
+from scripts.agents import detached_run_record, detached_run_process, detached_runs, worker_lifecycle
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
-from scripts.build_queue import execution_identity, kill_action, placement
+from scripts.build_queue import execution_identity, kill_action, kill_service, placement
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
@@ -151,18 +151,18 @@ class KillActionTests(unittest.TestCase):
             self.assertEqual(waiter_fixture.finish(path, 143), 0)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
 
-    def saved_action(self, target: kill_action.KillTarget) -> kill_action.SavedKillAction:
+    def saved_action(self, target: kill_action.KillTarget) -> kill_service.SavedKillAction:
         path = self.root / ".review-link-build-kill" / f"{target.candidate.reference}.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        return admission_wire.parse_record(path.read_text(), kill_action.SavedKillAction)
+        return admission_wire.parse_record(path.read_text(), kill_service.SavedKillAction)
 
-    def resume(self, *, expect_recovery: bool = True, expect_pending: bool = False) -> kill_action.KillResult:
-        resumed = kill_action.KillActions(self.root)
+    def resume(self, *, expect_recovery: bool = True, expect_pending: bool = False) -> kill_service.KillResult:
+        resumed = kill_service.KillActions(self.root)
         workers: list[threading.Thread] = []
         start = threading.Thread.start
 
         def record_thread(thread: threading.Thread) -> None:
-            if thread.name == kill_action.RECOVERY_THREAD:
+            if thread.name == kill_service.RECOVERY_THREAD:
                 workers.append(thread)
             start(thread)
 
@@ -176,7 +176,7 @@ class KillActionTests(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
             if not expect_pending:
                 first_workers = workers.copy()
-                resumed = kill_action.KillActions(self.root)
+                resumed = kill_service.KillActions(self.root)
                 resumed.resume()
                 self.assertEqual(workers, first_workers)
             offers, (result,) = resumed.options(15)
@@ -220,7 +220,7 @@ class KillActionTests(unittest.TestCase):
                     if detached:
                         _ = (proc / "cgroup").write_text(f"0::{scope}\n")
                         _ = (proc / "environ").write_text(f"UNIT_DETACHED_RECORD={queued.route.record}\0")
-                    actions = kill_action.KillActions(self.root, current_targets)
+                    actions = kill_service.KillActions(self.root, current_targets)
                     offers, _ = actions.options(15)
                     parent = queued.route.group if detached else run.row_pid
                     write_process(kill_action.PROC, other_pid, parent=parent, start="125")
@@ -470,7 +470,7 @@ class KillActionTests(unittest.TestCase):
         run = kill_action.OutsideKillCandidate(810, "200", "test.py")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                                "test, worker", "test", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_service.KillActions(self.root, lambda: {run.reference: target})
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
         expected = tuple(process_stop.ProcessLifetime(pid, observed[pid].start) for pid in (812, 813, 810))
 
@@ -479,8 +479,8 @@ class KillActionTests(unittest.TestCase):
 
         def send(pid: int, number: int) -> None:
             if number == signal.SIGSTOP:
-                saved = admission_wire.parse_record(record.read_text(), kill_action.SavedKillAction)
-                self.assertEqual(saved.stage, kill_action.OutsidePausePending("fixture-boot", expected))
+                saved = admission_wire.parse_record(record.read_text(), kill_service.SavedKillAction)
+                self.assertEqual(saved.stage, kill_service.OutsidePausePending("fixture-boot", expected))
                 paused.add(pid)
             elif number == signal.SIGCONT:
                 raise Restart
@@ -506,7 +506,7 @@ class KillActionTests(unittest.TestCase):
                           patch.object(signal, "pidfd_send_signal") as resumed):
                         result = self.resume()
                     self.assertEqual(resumed.call_args_list, [call(810, signal.SIGCONT)] if boot == "fixture-boot" else [])
-                    self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED)
+                    self.assertEqual(result["stop"], kill_service.StopState.UNCONFIRMED)
 
             with self.subTest(boot="fixture-boot", resume_failure=812):
                 _ = record.write_text(interrupted)
@@ -514,13 +514,13 @@ class KillActionTests(unittest.TestCase):
                 with patch.object(signal, "pidfd_send_signal", side_effect=[PermissionError("fixture"), None]) as resumed:
                     result = self.resume(expect_pending=True)
                 self.assertEqual(resumed.call_args_list, [call(812, signal.SIGCONT), call(810, signal.SIGCONT)])
-                self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
-                saved = admission_wire.parse_record(record.read_text(), kill_action.SavedKillAction)
-                self.assertEqual(saved.stage, kill_action.OutsidePausePending("fixture-boot", (expected[0],)))
+                self.assertEqual(result["stop"], kill_service.StopState.STOPPING)
+                saved = admission_wire.parse_record(record.read_text(), kill_service.SavedKillAction)
+                self.assertEqual(saved.stage, kill_service.OutsidePausePending("fixture-boot", (expected[0],)))
                 with patch.object(signal, "pidfd_send_signal") as resumed:
                     result = self.resume()
                 resumed.assert_called_once_with(812, signal.SIGCONT)
-                self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED)
+                self.assertEqual(result["stop"], kill_service.StopState.UNCONFIRMED)
 
     @contextmanager
     def launch_outside_process(self, source: str) -> Generator[tuple[ManagedProcess[bytes], IO[bytes]]]:
@@ -538,7 +538,7 @@ class KillActionTests(unittest.TestCase):
                     process.send_group_signal(signal.SIGKILL)
                     _ = process.wait(TEST_HANG_GUARD_SECS)
 
-    def stop_outside_process(self, pid: int, *, words: str = "") -> tuple[kill_action.KillResult, list[str]]:
+    def stop_outside_process(self, pid: int, *, words: str = "") -> tuple[kill_service.KillResult, list[str]]:
         started = process_start.process_start(pid)
         assert isinstance(started, process_start.Started)
         run = kill_action.OutsideKillCandidate(pid, started.start, "test.py")
@@ -558,21 +558,21 @@ class KillActionTests(unittest.TestCase):
         self.assertEqual(route, kill_action.OutsideCommandTree())
         assert isinstance(route, kill_action.OutsideCommandTree)
         target = kill_action.OutsideKillTarget(run, route, recipient, "test, worker", "test", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_service.KillActions(self.root, lambda: {run.reference: target})
         delivered: list[str] = []
 
-        def deliver(action: kill_action.SavedKillAction) -> kill_action.DeliveryState:
+        def deliver(action: kill_service.SavedKillAction) -> kill_service.DeliveryState:
             self.assertEqual(action.recipient, recipient)
             delivered.append(action.message)
-            return kill_action.DeliveryState.SENT
+            return kill_service.DeliveryState.SENT
 
         with (patch.object(kill_action, "live_targets", return_value={}),
-              patch.object(kill_action, "deliver", side_effect=deliver)):
+              patch.object(kill_service, "deliver", side_effect=deliver)):
             offers, _ = actions.options(15)
             result = actions.stop(run.reference, offers[run.reference]["handle"], words)
         assert not isinstance(result, kill_action.NoStopRoute)
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
-        saved = admission_wire.parse_record(record.read_text(), kill_action.SavedKillAction)
+        saved = admission_wire.parse_record(record.read_text(), kill_service.SavedKillAction)
         self.assertEqual((saved.route, saved.result), (route, result))
         return result, delivered
 
@@ -594,7 +594,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             command_pid = int(stream.readline())
             self.assertEqual(os.getpgid(command_pid), os.getpgid(starter.pid))
             result, notices = self.stop_outside_process(command_pid, words="Run it again later.")
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPED)
             self.assertEqual(int(stream.readline()), -signal.SIGTERM)
             self.assertIsNone(starter.poll())
             message, = notices
@@ -618,7 +618,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             result, notices = self.stop_outside_process(process.pid)
             self.assertEqual(stream.readline(), b"clean\n")
             self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), 0)
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPED)
             self.assertEqual(len(notices), 1)
 
     @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
@@ -660,7 +660,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 result, notices = self.stop_outside_process(process.pid)
             self.assertEqual(stream.readline(), b"clean\n")
             self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), 0)
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPED)
             self.assertEqual(len(notices), 1)
 
     @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
@@ -696,7 +696,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), -signal.SIGTERM)
             self.assertEqual(stream.readline(), b"")
             self.assertNotIsInstance(process_start.process_start(child), process_start.Started)
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPED)
             self.assertEqual(len(notices), 1)
             self.assertEqual(self.grace_stops(), [f"test.py command (pid {process.pid}) still ran after SIGTERM"])
 
@@ -723,7 +723,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                              [call(ANY, signal.SIGSTOP), call(ANY, signal.SIGTERM), call(ANY, signal.SIGCONT),
                               call(ANY, signal.SIGSTOP), call(ANY, signal.SIGKILL), call(ANY, signal.SIGCONT)])
             self.assertIsNone(process.poll())
-            self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED)
+            self.assertEqual(result["stop"], kill_service.StopState.UNCONFIRMED)
             self.assertEqual(result.get("reason"), f"Still running after Kill: pid {process.pid}")
             self.assertEqual(notices, [])
             self.assertEqual(self.grace_stops(), [f"test.py command (pid {process.pid}) still ran after SIGTERM"])
@@ -736,10 +736,10 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         other_run = replace(run, row_pid=18)
         other_target = replace(target, candidate=other_run)
         targets = {run.reference: target, other_run.reference: other_target}
-        actions = kill_action.KillActions(self.root, lambda: targets)
+        actions = kill_service.KillActions(self.root, lambda: targets)
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
 
-        def stop(service: kill_action.KillActions, reference: str) -> int | None:
+        def stop(service: kill_service.KillActions, reference: str) -> int | None:
             offers, _ = service.options(15)
             offer = offers[reference]
             result = service.stop(reference, offer["handle"], "", offer["kill_number"])
@@ -753,13 +753,13 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             legacy_result = cast(dict[str, object], legacy["result"])
             _ = legacy_result.pop("kill_number", None)
             _ = record.write_text(json.dumps(legacy))
-            resumed = kill_action.KillActions(self.root, lambda: targets)
+            resumed = kill_service.KillActions(self.root, lambda: targets)
             resumed.resume()
             _, (old_result,) = resumed.options(15)
             after_legacy = stop(resumed, run.reference)
             other_first = stop(resumed, other_run.reference)
             retry = stop(resumed, run.reference)
-        saved = admission_wire.parse_record(record.read_text(), kill_action.SavedKillAction)
+        saved = admission_wire.parse_record(record.read_text(), kill_service.SavedKillAction)
         self.assertEqual((first, old_result.get("kill_number"), after_legacy, other_first,
                           retry, saved.result.get("kill_number")), (1, 0, 1, 1, 2, 2))
 
@@ -787,16 +787,16 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 write_process(kill_action.PROC, 918, parent=run.row_pid, start="200")
                 _ = (kill_action.PROC / "918/cmdline").write_bytes(b"python3\0-m\0unittest\0")
 
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_service.KillActions(self.root, lambda: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
               patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
               patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
               patch.object(signal, "pidfd_send_signal", side_effect=send) as sent,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             outcome = actions.stop(run.reference, offers[run.reference]["handle"], "")
             assert not isinstance(outcome, kill_action.NoStopRoute)
-            self.assertEqual(outcome["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(outcome["stop"], kill_service.StopState.STOPPING)
             stop.assert_called_once()
             self.assertEqual(cast(object, stop.call_args.args[0]), route.record)
             self.assertEqual(sent.call_args_list, [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
@@ -807,7 +807,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             _ = members.write_text("")
             _ = events.write_text("populated 0\n")
             self.finish_run(queued)
-            self.assertEqual(self.resume()["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(self.resume()["stop"], kill_service.StopState.STOPPED)
             deliver.assert_called_once()
 
     def test_refused_detached_kill_allows_a_fresh_request_after_acknowledgment(self) -> None:
@@ -816,7 +816,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         path = target.route.record
         events = process_stop.CGROUP_ROOT / scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 1\n")
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={reference: target}),
               patch.object(kill_action, "stop_route", return_value=target.route),
               patch.object(memory_admit, "process_table", return_value={}),
@@ -825,15 +825,15 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
               patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
               patch.object(detached_runs, "stop_builds_slice",
                            side_effect=detached_runs.BuildsSliceStopRefused("fixture gate")) as guarded,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             old_handle = offers[reference]["handle"]
             with patch.object(detached_runs, "acknowledge_stop_notice", side_effect=PermissionError("fixture restart")):
                 first = actions.stop(reference, old_handle, "")
             refused = self.saved_action(target)
             self.assertEqual(first, refused.result)
-            self.assertIsInstance(refused.stage, kill_action.FinishedStop)
-            self.assertEqual(refused.result["stop"], kill_action.StopState.UNCONFIRMED)
+            self.assertIsInstance(refused.stage, kill_service.FinishedStop)
+            self.assertEqual(refused.result["stop"], kill_service.StopState.UNCONFIRMED)
             self.assertEqual(worker_lifecycle.read_json_object(path)["stop_notice_id"], refused.id)
             self.assertEqual(actions.options(15)[0], {})
             self.assertFalse(detached_runs.stop_command(path, "fixture retry", stop_notice_id="second"))
@@ -861,19 +861,19 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     unguarded.assert_not_called()
                     deliver.assert_not_called()
                 assert not isinstance(second, kill_action.NoStopRoute)
-                self.assertEqual((second["stop"], second.get("kill_number")), (kill_action.StopState.UNCONFIRMED, 2))
+                self.assertEqual((second["stop"], second.get("kill_number")), (kill_service.StopState.UNCONFIRMED, 2))
                 self.assertEqual(second.get("reason"), refused.result.get("reason"))
             offers, _ = actions.options(15)
             fresh = offers[reference]
             self.assertEqual(fresh["kill_number"], 2)
             third = actions.stop(reference, fresh["handle"], "", fresh["kill_number"])
             assert not isinstance(third, kill_action.NoStopRoute)
-            self.assertEqual((third["stop"], third.get("kill_number")), (kill_action.StopState.STOPPING, 3))
+            self.assertEqual((third["stop"], third.get("kill_number")), (kill_service.StopState.STOPPING, 3))
             self.assertNotEqual(self.saved_action(target).id, refused.id)
             self.assertEqual(guarded.call_count, 2)
             unguarded.assert_not_called()
             self.finish_run(target)
-            self.assertEqual(self.resume()["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(self.resume()["stop"], kill_service.StopState.STOPPED)
             deliver.assert_called_once()
 
     def test_only_local_running_cargo_is_a_candidate(self) -> None:
@@ -996,7 +996,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         run = kill_action.GateRunCandidate(40, "100", "session", "test all")
         target = kill_action.GateKillTarget(run, kill_action.GateChild(41, "101"), staff.StaffId("unit"),
                                             "report, a unit director", "report", "unit director")
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         for failure in (OSError("proc"), ValueError("staff"), admission_wire.AdmissionUnavailable("queue")):
             with (self.subTest(failure=type(failure).__name__),
                   patch.object(kill_action, "live_targets", side_effect=failure),
@@ -1110,25 +1110,25 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         """The page stops the test run: TERM to the gate child, then the run ends and its owner gets the notice."""
         target = self.gate_target(copies)
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={reference: target}),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             offer = offers[reference]
             self.assertEqual((offer["step"], offer["pid"], offer["recipient_name"]), ("test all", copies.pid, "report"))
             result = actions.stop(reference, offer["handle"], "")
             assert not isinstance(result, kill_action.NoStopRoute)
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
-            self.assertIsInstance(actions._read(reference).stage, kill_action.GateStopSent)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPING)
+            self.assertIsInstance(actions._read(reference).stage, kill_service.GateStopSent)  # pyright: ignore[reportPrivateUsage]
             # The gate child ends on TERM; copies.py then ends by itself with 143.
             self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
             deliver.assert_not_called()
             actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
         saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
-        self.assertIsInstance(saved.stage, kill_action.FinishedStop)
+        self.assertIsInstance(saved.stage, kill_service.FinishedStop)
         self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
         self.assertIn('"test all"', saved.message)
         deliver.assert_called_once()
 
@@ -1156,21 +1156,21 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         # The test run route never takes a Verify call, and the Verify route never takes a test run.
         self.assertIsInstance(kill_action.gate_child_route(target.candidate, processes), kill_action.NoStopRoute)
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={reference: target}) as queued,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             self.assertEqual((offers[reference]["step"], offers[reference]["pid"]), ("verify.sh", copies.pid))
             result = actions.stop(reference, offers[reference]["handle"], "")
             assert not isinstance(result, kill_action.NoStopRoute)
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPING)
             # stop() checks the Verify route again from the queued rows.
             self.assertEqual(queued.call_count, 2)
             # verify.sh stops its step on TERM; copies.py then ends with 143.
             self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
             actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
         saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(saved.result["stop"], kill_action.StopState.STOPPED)
+        self.assertEqual(saved.result["stop"], kill_service.StopState.STOPPED)
         self.assertIn('"verify.sh"', saved.message)
         deliver.assert_called_once()
 
@@ -1196,7 +1196,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                                remote_claim=claim,
                                verify=VerifyCall("test", "verify test hana", 1, 1))
                 reading = captured_reading(running=(step,))
-                actions = kill_action.KillActions(self.root)
+                actions = kill_service.KillActions(self.root)
                 paths = claim_state.StatePaths(self.root / "mac-claims")
                 paths.directory.mkdir(exist_ok=True)
                 paths.lock.touch()
@@ -1240,7 +1240,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                       patch.object(admission_client, "placement_status",
                                    return_value=admission_wire.PlacementStatusReply(active)) as read_status,
                       patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),
-                      patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+                      patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
                     offers, _ = actions.options(15)
                     self.assertEqual(len(offers), 1)
                     reference, = offers
@@ -1248,12 +1248,12 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     self.assertEqual((offer["pid"], offer["recipient_name"]), (copies.pid, "report"))
                     result = actions.stop(reference, offer["handle"], "")
                     assert not isinstance(result, kill_action.NoStopRoute)
-                    self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+                    self.assertEqual(result["stop"], kill_service.StopState.STOPPING)
                     self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
-                    resumed = kill_action.KillActions(self.root)
+                    resumed = kill_service.KillActions(self.root)
                     resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                     saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(saved.result["stop"], kill_action.StopState.UNCONFIRMED)
+                    self.assertEqual(saved.result["stop"], kill_service.StopState.UNCONFIRMED)
                     deliver.assert_not_called()
                     unit_state = process_stop.UserUnitState.GONE
                     if machine == "hana-gpu":
@@ -1261,7 +1261,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                         read_status.return_value = admission_wire.PlacementStatusReply(closed)
                         resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                         self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
-                                         kill_action.StopState.UNCONFIRMED)
+                                         kill_service.StopState.UNCONFIRMED)
                         deliver.assert_not_called()
                         if booked:
                             with book.transaction() as state:
@@ -1282,13 +1282,13 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                         paths.run.unlink()
                         resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                         self.assertEqual(resumed._read(reference).result["stop"],  # pyright: ignore[reportPrivateUsage]
-                                         kill_action.StopState.UNCONFIRMED)
+                                         kill_service.StopState.UNCONFIRMED)
                         deliver.assert_not_called()
                         pending.unlink()
                     resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
                     saved = resumed._read(reference)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                                     (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                                     (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
                     deliver.assert_called_once()
 
     def test_a_verify_call_outside_copies_has_no_copies_route(self) -> None:
@@ -1400,9 +1400,9 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         assert isinstance(target, kill_action.TreeKillTarget)
         self.assertEqual((target.candidate, target.route), (run, kill_action.OutsideCommandTree()))
         reference = run.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={reference: target}) as queued,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             self.assertEqual((offers[reference]["step"], offers[reference]["pid"]), ("build", holder.pid))
             result = actions.stop(reference, offers[reference]["handle"], "")
@@ -1412,7 +1412,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertNotEqual(holder.wait(TEST_HANG_GUARD_SECS), 0)
         saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
         self.assertIsInstance(saved.route, kill_action.OutsideCommandTree)
         self.assertIn('"build"', saved.message)
         deliver.assert_called_once()
@@ -1509,14 +1509,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertEqual((target.candidate.row_pid, target.route), (leader.pid, kill_action.GateChild(
             leader.pid, processes[leader.pid].start, "verify.sh")))
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={reference: target}) as queued,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             self.assertEqual((offers[reference]["step"], offers[reference]["pid"]), ("verify.sh", leader.pid))
             result = actions.stop(reference, offers[reference]["handle"], "")
             assert not isinstance(result, kill_action.NoStopRoute)
-            self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(result["stop"], kill_service.StopState.STOPPING)
             # stop() checks the Verify route again from the queued rows.
             self.assertEqual(queued.call_count, 2)
             # verify.sh stops its step on TERM and ends with 143.
@@ -1524,7 +1524,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
         saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
         self.assertIn('"verify.sh"', saved.message)
         deliver.assert_called_once()
 
@@ -1582,19 +1582,19 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         copies = self.gate_run()
         target = self.gate_target(copies)
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={reference: target}),
               patch.object(signal, "pidfd_send_signal") as send_signal,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             result = actions.stop(reference, offers[reference]["handle"], "")
             assert not isinstance(result, kill_action.NoStopRoute)
             actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
             saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
             # The copies.py run still lives, so the stop stays Stopping and no second TERM goes out.
-            self.assertIsInstance(saved.stage, kill_action.GateStopSent)
-            self.assertEqual(saved.result["stop"], kill_action.StopState.STOPPING)
+            self.assertIsInstance(saved.stage, kill_service.GateStopSent)
+            self.assertEqual(saved.result["stop"], kill_service.StopState.STOPPING)
             self.assertEqual(send_signal.call_args_list, [call(ANY, signal.SIGTERM)])
             deliver.assert_not_called()
             # A second offer is absent while the stop runs.
@@ -1604,22 +1604,22 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         copies = self.gate_run()
         target = self.gate_target(copies)
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         with (patch.object(kill_action, "live_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={reference: target}),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             copies.kill()
             _ = copies.wait()
             with patch.object(kill_action, "live_gate_targets", return_value={}):
                 self.assertIsInstance(actions.stop(reference, offers[reference]["handle"], ""), kill_action.NoStopRoute)
-            action = kill_action.SavedKillAction("a" * 32, target.candidate,
+            action = kill_service.SavedKillAction("a" * 32, target.candidate,
                 {"reference": reference, "kill_number": 1, "step": "test all", "pid": copies.pid,
-                 "stop": kill_action.StopState.STOPPING, "delivery": kill_action.DeliveryState.PENDING,
+                 "stop": kill_service.StopState.STOPPING, "delivery": kill_service.DeliveryState.PENDING,
                  "time": "07:40 EST", "recipient_name": "report", "recipient_role": "unit director"},
-                target.recipient, "fixture", kill_action.StopRequested(), target.route)
+                target.recipient, "fixture", kill_service.StopRequested(), target.route)
             finished = actions._advance(action)  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(finished.result["stop"], kill_action.StopState.ALREADY_ENDED)
+        self.assertEqual(finished.result["stop"], kill_service.StopState.ALREADY_ENDED)
         deliver.assert_not_called()
 
     def test_detached_stop_uses_the_public_api_with_the_saved_route_check(self) -> None:
@@ -1638,8 +1638,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
               patch.object(detached_runs, "stop_command", side_effect=stop_detached) as stop,
               patch.object(memory_admit, "process_table", return_value={}),
               patch.object(kill_action, "stop_route", side_effect=[route, moved])):
-            self.assertTrue(kill_action.request_stop(action))
-            self.assertFalse(kill_action.request_stop(action))
+            self.assertTrue(kill_service.request_stop(action))
+            self.assertFalse(kill_service.request_stop(action))
         self.assertEqual([call.args for call in stop.call_args_list], [(route.record, reason)] * 2)
         self.assertEqual([call.kwargs["stop_notice_id"] for call in stop.call_args_list], [action.id] * 2)
         stop_slice.assert_not_called()
@@ -1760,7 +1760,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_record_without_the_completion_contract_has_no_kill_offer_and_rejects_a_stale_handle(self) -> None:
         target, _, _ = self.scoped_target()
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         offers, _ = actions.options(15)
         path = target.route.record
         record = worker_lifecycle.read_json_object(path)
@@ -1768,7 +1768,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         _ = path.write_text(json.dumps(record))
 
         with (patch.object(detached_runs, "stop_command") as stop,
-              patch.object(kill_action, "deliver") as send):
+              patch.object(kill_service, "deliver") as send):
             self.assertEqual(actions.options(15), ({}, []))
             self.assertIsInstance(actions.stop(reference, offers[reference]["handle"], ""), kill_action.NoStopRoute)
 
@@ -1781,8 +1781,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertNotIn("command_started", record)
         self.assertNotIn("completion_after_slice_cleanup", record)
 
-        with patch.object(detached_runs, "command_group") as group:
-            self.assertEqual(kill_action.KillActions(self.root).options(15), ({}, []))
+        with patch.object(detached_run_record, "command_group") as group:
+            self.assertEqual(kill_service.KillActions(self.root).options(15), ({}, []))
         group.assert_not_called()
 
     def test_record_with_the_completion_contract_gets_kill_and_stops_after_the_slice_empties(self) -> None:
@@ -1810,15 +1810,15 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
 
         with (patch.object(detached_runs, "stop_builds_slice", side_effect=process_stop.SliceStopFailed("fixture slice busy"))
                   as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             pending = actions.stop(reference, offers[reference]["handle"], "")
             self.assertEqual(actions.options(15), ({}, [pending]))
-            self.assertEqual(self.saved_action(target).result["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(self.saved_action(target).result["stop"], kill_service.StopState.STOPPING)
             stop.assert_called_once_with(target.route.run_slice, 2, 5)
             send.assert_not_called()
 
@@ -1845,7 +1845,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         stop.assert_called_once()
         if unconfirmed or record_state != "none":
             self.assertEqual((result["stop"], result["delivery"]),
-                             (kill_action.StopState.UNCONFIRMED, kill_action.DeliveryState.PENDING))
+                             (kill_service.StopState.UNCONFIRMED, kill_service.DeliveryState.PENDING))
             self.assertNotIn("reason", result)
             if unconfirmed:
                 self.assertIn(unit, errors.getvalue())
@@ -1856,7 +1856,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             send.assert_not_called()
         else:
             self.assertEqual((result["stop"], result["delivery"]),
-                             (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                             (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
             send.assert_called_once()
 
     def test_kill_checks_cleanup_submission_receipt_after_the_client_dies(self) -> None:
@@ -1910,24 +1910,24 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             return subprocess.CompletedProcess(command, 0, "", "")
 
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         active = process_stop.UserUnitReading(process_stop.UserUnitState.LIVE, invocation, "")
         gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
         errors = StringIO()
         with (patch.dict(os.environ, environment), redirect_stderr(errors),
               patch.object(process_stop, "read_user_unit", side_effect=[active, gone]) as read_unit,
               patch.object(subprocess, "run", side_effect=stop_unit) as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             _ = actions.stop(reference, offers[reference]["handle"], "")
-            self.assertEqual(self.saved_action(target).result["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(self.saved_action(target).result["stop"], kill_service.StopState.STOPPING)
             stop.assert_called_once()
             self.assertEqual(read_unit.call_args_list, [call(unit, ANY), call(unit, ANY)])
             send.assert_not_called()
             self.finish_run(target)
             result = self.resume()
 
-        self.assertEqual(result["stop"], kill_action.StopState.STOPPED if receipt else kill_action.StopState.UNCONFIRMED)
+        self.assertEqual(result["stop"], kill_service.StopState.STOPPED if receipt else kill_service.StopState.UNCONFIRMED)
         self.assertNotIn("reason", result)
         if receipt:
             send.assert_called_once()
@@ -1942,7 +1942,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = process_stop.CGROUP_ROOT / scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         (reference,) = kill_action.live_targets()
         offered = kill_action.live_targets()[reference]
         assert isinstance(offered, kill_action.KillTarget)
@@ -1955,10 +1955,10 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
 
         offers, _ = actions.options(15)
         with (patch.object(detached_runs, "stop_builds_slice", side_effect=slice_still_stopping) as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             pending = actions.stop(reference, offers[reference]["handle"], "")
             assert not isinstance(pending, kill_action.NoStopRoute)
-            self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(pending["stop"], kill_service.StopState.STOPPING)
             stop.assert_called_once_with(target.route.run_slice, 2, 5)
             send.assert_not_called()
 
@@ -1968,7 +1968,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = process_stop.CGROUP_ROOT / scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         claim = placement.ProviderClaimReference(
             "ssh", "hana-gpu", claim_state.RepositoryScope("hana"),
             execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
@@ -1982,7 +1982,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         with (patch.object(admission_client, "view", return_value=remote) as view,
               patch.object(detached_runs, "stop_builds_slice",
                            side_effect=process_stop.SliceStopFailed("The verify step is still stopping")) as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             reference, = offers
             handle = offers[reference]["handle"]
@@ -1993,7 +1993,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             view.return_value = remote
             pending = actions.stop(reference, handle, "")
             assert not isinstance(pending, kill_action.NoStopRoute), "The offered remote claim is still current."
-            self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(pending["stop"], kill_service.StopState.STOPPING)
             stop.assert_called_once_with(route.run_slice, 2, 5)
             send.assert_not_called()
             current = kill_action.live_targets()[reference]
@@ -2007,7 +2007,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = first.parent / "cgroup.events"
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         self.write_run(target, command=["cargo", "clippy"])
         self.assertEqual(actions.options(15), ({}, []))
         self.write_run(target, command=["bash", "/fixture/verify.sh", "lint", "+", "test"])
@@ -2048,19 +2048,19 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
 
         with (patch.object(admission_client, "view", return_value=later_reading),
               patch.object(detached_runs, "stop_builds_slice", side_effect=slice_still_has_work) as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             self.assertEqual(tuple(offers), (reference,))
             self.assertEqual(offers[reference]["handle"], initial[reference]["handle"])
             pending = actions.stop(reference, initial[reference]["handle"], "")
             self.assertEqual(actions.options(15), ({}, [pending]))
-            self.assertEqual(self.saved_action(offered_call).result["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(self.saved_action(offered_call).result["stop"], kill_service.StopState.STOPPING)
             stop.assert_called_once_with(route.run_slice, 2, 5)
             send.assert_not_called()
 
             # Test the server's slice check with an ended record and a live later step.
             self.write_run(target, status="finished")
-            self.assertEqual(self.resume(expect_pending=True)["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(self.resume(expect_pending=True)["stop"], kill_service.StopState.STOPPING)
             send.assert_not_called()
 
             _ = (later / "cgroup.procs").write_text("")
@@ -2069,7 +2069,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             result = self.resume()
 
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
         send.assert_called_once()
 
     def launch_live_run(
@@ -2153,7 +2153,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         path, supervisor, connection = self.launch_live_run(
             detached_runs.DirectorCaller("impl3", staff.StaffId("fixture")))
         target, events = self.live_target(path)
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         reference = target.candidate.reference
 
         def term(_directory: int, run_slice: process_stop.RunSliceIdentity) -> None:
@@ -2163,9 +2163,9 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(connection.recv(1), b"")
             _ = events.write_text("populated 0\n")
 
-        request_stop = kill_action.request_stop
+        request_stop = kill_service.request_stop
 
-        def stop_and_finish(action: kill_action.SavedKillAction) -> bool:
+        def stop_and_finish(action: kill_service.SavedKillAction) -> bool:
             requested = request_stop(action)
             # The stop releases the slice lock before the supervisor finishes.
             self.assertEqual(supervisor.wait(TEST_HANG_GUARD_SECS), 0, path.with_suffix(".log").read_text())
@@ -2177,8 +2177,8 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(detached_runs, "stop_builds_slice", side_effect=process_stop.stop_slice),
               patch.object(process_stop, "_term_slice", side_effect=term) as stopped,
               patch.object(detached_runs, "reap_orphan") as reaped,
-              patch.object(kill_action, "request_stop", new=stop_and_finish) if finish_during_stop else nullcontext(),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as sent):
+              patch.object(kill_service, "request_stop", new=stop_and_finish) if finish_during_stop else nullcontext(),
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as sent):
             offers, _ = actions.options(15)
             with path.with_suffix(".completion.lock").open("a") as completion:
                 if not finish_during_stop:
@@ -2188,10 +2188,10 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             assert isinstance(outcome, dict)
             if finish_during_stop:
                 self.assertEqual((outcome["stop"], outcome["delivery"]),
-                                 (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                                 (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
             else:
                 self.assertEqual((outcome["stop"], outcome["delivery"]),
-                                 (kill_action.StopState.STOPPING, kill_action.DeliveryState.PENDING))
+                                 (kill_service.StopState.STOPPING, kill_service.DeliveryState.PENDING))
                 sent.assert_not_called()
             self.assertEqual(supervisor.wait(TEST_HANG_GUARD_SECS), 0, path.with_suffix(".log").read_text())
             record = worker_lifecycle.read_json_object(path)
@@ -2201,7 +2201,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             if finish_during_stop:
                 self.assertEqual(result, outcome)
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
         stopped.assert_called_once()
         reaped.assert_not_called()
         sent.assert_called_once()
@@ -2214,7 +2214,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         run = kill_action.OutsideKillCandidate(route.group, route.started, "test.py")
         target = kill_action.OutsideKillTarget(run, route, queued.recipient, queued.starter,
                                                queued.recipient_name, queued.recipient_role)
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_service.KillActions(self.root, lambda: {run.reference: target})
 
         def term(_directory: int, run_slice: process_stop.RunSliceIdentity) -> None:
             self.assertEqual(run_slice, route.run_slice)
@@ -2229,14 +2229,14 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
               patch.object(detached_runs, "stop_builds_slice", side_effect=process_stop.stop_slice),
               patch.object(process_stop, "_term_slice", side_effect=term),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as sent):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as sent):
             offers, _ = actions.options(15)
             _ = actions.stop(run.reference, offers[run.reference]["handle"], "")
             self.assertEqual(supervisor.wait(TEST_HANG_GUARD_SECS), 0, path.with_suffix(".log").read_text())
             record = worker_lifecycle.read_json_object(path)
             self.assertEqual((record["status"], record["exit_code"]), ("finished", 0))
             result = self.resume() if not sent.called else actions.options(15)[1][0]
-        self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
+        self.assertEqual(result["stop"], kill_service.StopState.STOPPED)
         stop.assert_called()
         sent.assert_called_once()
 
@@ -2314,7 +2314,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         self.assertEqual(peer_supervisor.wait(TEST_HANG_GUARD_SECS), 0, peer.with_suffix(".log").read_text())
         self.assertEqual(worker_lifecycle.read_json_object(peer)["status"], "finished")
 
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         reference = target.candidate.reference
         hold_request = "1" * 32
         with (patch.object(detached_runs, "stop_builds_slice", side_effect=process_stop.SliceStopFailed("fixture slice busy")),
@@ -2322,11 +2322,11 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(kill_action, "stop_route", return_value=target.route),
               patch.object(memory_admit, "process_table", return_value={}),
               patch.object(turn_end, "stop_pass", wraps=turn_end.stop_pass) as complete,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             pending = actions.stop(reference, offers[reference]["handle"], "")
             assert isinstance(pending, dict)
-            self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
+            self.assertEqual(pending["stop"], kill_service.StopState.STOPPING)
 
             with self.assertRaises(process_stop.SliceStopFailed):
                 _ = detached_runs.stop_command(path, "fixture hold", hold_request_id=hold_request)
@@ -2350,7 +2350,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                       if not file.name.lstrip(".").startswith(path.stem + ".")}
             result = self.resume()
             self.assertEqual((result["stop"], result["delivery"]),
-                             (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                             (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
             self.assertEqual(detached_runs.reap_orphans(str(self.root)), [])
             after = {file.name: file.read_bytes() for file in path.parent.iterdir()
                      if not file.name.lstrip(".").startswith(path.stem + ".")}
@@ -2427,7 +2427,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
     def test_handle_rejects_pid_reuse_and_sends_once_after_the_run_ends(self) -> None:
         target = self.detached_target(step="nextest")
         run = target.candidate
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         at = datetime(2026, 11, 19, 0, 41, 0, 900_000, tzinfo=timezone.utc)
         reason = 'nate killed your run "nextest" (pid 17) from the Builds page at 16:41 PST.'
 
@@ -2438,9 +2438,9 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                 return at.astimezone(tz)
 
         with (patch.object(kill_action, "live_targets", return_value={run.reference: target}) as targets,
-              patch.object(kill_action, "datetime", FixtureClock),
+              patch.object(kill_service, "datetime", FixtureClock),
               patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as deliver):
             offers, _ = actions.options(15)
             self.assertEqual(offers[run.reference]["message"], reason)
             handle = offers[run.reference]["handle"]
@@ -2449,26 +2449,26 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertIsInstance(actions.stop(run.reference, handle, ""), kill_action.NoStopRoute)
             targets.return_value = {run.reference: target}
 
-            def complete(action: kill_action.SavedKillAction) -> bool:
+            def complete(action: kill_service.SavedKillAction) -> bool:
                 self.assertEqual((action.route, action.run), (target.route, run))
                 self.assertEqual(action.message.partition("\n")[0], reason)
                 deliver.assert_not_called()
-                self.assertEqual(actions.options(15)[1][0]["stop"], kill_action.StopState.STOPPING)
+                self.assertEqual(actions.options(15)[1][0]["stop"], kill_service.StopState.STOPPING)
                 saved = self.saved_action(target)
-                self.assertIsInstance(saved.stage, kill_action.StopRequested)
+                self.assertIsInstance(saved.stage, kill_service.StopRequested)
                 self.assertEqual(actions.options(15, frozenset({run.reference})), ({}, [saved.result]))
                 self.finish_run(target, stop_reason=reason, stop_pass_requested=True, stop_notice_id=action.id)
                 targets.return_value = {}
                 return False
 
-            with patch.object(kill_action, "request_stop", side_effect=complete) as stop:
+            with patch.object(kill_service, "request_stop", side_effect=complete) as stop:
                 result = actions.stop(run.reference, handle, "Use the next slot.")
             stop.assert_called_once()
             deliver.assert_called_once()
-            (saved,) = cast(tuple[kill_action.SavedKillAction], deliver.call_args.args)
+            (saved,) = cast(tuple[kill_service.SavedKillAction], deliver.call_args.args)
             self.assertEqual((saved.recipient, saved.message), (target.recipient, reason + "\nUse the next slot."))
             self.assertEqual(result, {"reference": run.reference, "kill_number": 1, "step": "nextest", "pid": 17,
-                                      "stop": kill_action.StopState.STOPPED, "delivery": kill_action.DeliveryState.SENT,
+                                      "stop": kill_service.StopState.STOPPED, "delivery": kill_service.DeliveryState.SENT,
                                       "time": "16:41 PST", "recipient_name": "impl3", "recipient_role": "worker"})
             self.assertEqual(actions.options(15), ({}, [result]))
             self.assertIsInstance(actions.stop(run.reference, handle, "Again."), kill_action.NoStopRoute)
@@ -2487,11 +2487,11 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                 with patch.object(self, "root", Path(folder)):
                     target = self.detached_target()
                     reference = target.candidate.reference
-                    actions = kill_action.KillActions(self.root)
-                    with (patch.object(kill_action, "datetime", FixtureClock),
+                    actions = kill_service.KillActions(self.root)
+                    with (patch.object(kill_service, "datetime", FixtureClock),
                           patch.object(kill_action, "live_targets", return_value={reference: target}) as targets,
                           patch.object(detached_runs, "stop_command") as stop,
-                          patch.object(kill_action, "deliver") as send):
+                          patch.object(kill_service, "deliver") as send):
                         offers, _ = actions.options(15)
                         targets.return_value = {}
                         handle = offers[reference]["handle"]
@@ -2505,15 +2505,15 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                         self.assertEqual(actions.options(15), ({}, [outcome]))
                     saved = self.saved_action(target)
                     self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                                     (kill_action.StopState.ALREADY_ENDED, kill_action.DeliveryState.PENDING))
-                    self.assertIsInstance(saved.stage, kill_action.FinishedStop)
+                                     (kill_service.StopState.ALREADY_ENDED, kill_service.DeliveryState.PENDING))
+                    self.assertIsInstance(saved.stage, kill_service.FinishedStop)
                     stop.assert_not_called()
                     send.assert_not_called()
 
     def test_completion_during_route_check_reports_already_ended(self) -> None:
         target = self.detached_target()
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
 
         def finish() -> dict[str, kill_action.KillTarget]:
             self.finish_run(target)
@@ -2523,30 +2523,30 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             offers, _ = actions.options(15)
         with (patch.object(kill_action, "live_targets", side_effect=finish),
               patch.object(detached_runs, "stop_command") as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             outcome = actions.stop(reference, offers[reference]["handle"], "")
         saved = self.saved_action(target)
         self.assertEqual(outcome, saved.result)
         self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                         (kill_action.StopState.ALREADY_ENDED, kill_action.DeliveryState.PENDING))
+                         (kill_service.StopState.ALREADY_ENDED, kill_service.DeliveryState.PENDING))
         stop.assert_not_called()
         send.assert_not_called()
 
     def test_restart_reports_already_ended_if_the_record_is_pruned_before_commit(self) -> None:
         target = self.detached_target()
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
 
         class Restart(BaseException):
             pass
 
         with (patch.object(kill_action, "live_targets", return_value={reference: target}),
-              patch.object(kill_action, "request_stop", side_effect=Restart)):
+              patch.object(kill_service, "request_stop", side_effect=Restart)):
             offers, _ = actions.options(15)
             with self.assertRaises(Restart):
                 _ = actions.stop(reference, offers[reference]["handle"], "Wait for release.")
         saved = self.saved_action(target)
-        self.assertIsInstance(saved.stage, kill_action.StopRequested)
+        self.assertIsInstance(saved.stage, kill_service.StopRequested)
         self.assertEqual(saved.route, target.route)
         self.assertTrue(saved.message.endswith("\nWait for release."))
         self.finish_run(target)
@@ -2554,19 +2554,19 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(process_stop, "slice_has_ended", return_value=True)):
             self.assertEqual(detached_runs.prune_finished(target.route.record.parent), [target.route.record.stem])
         with (patch.object(detached_runs, "stop_command") as stop,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             result = self.resume()
         stop.assert_not_called()
         send.assert_not_called()
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.ALREADY_ENDED, kill_action.DeliveryState.PENDING))
+                         (kill_service.StopState.ALREADY_ENDED, kill_service.DeliveryState.PENDING))
 
     def test_prune_during_the_stop_lock_wait_reports_already_ended(self) -> None:
         target = self.detached_target()
         path = target.route.record
         lock_path = path.with_suffix(".scope-stop.lock")
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         flock = fcntl.flock
         pruned = False
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
@@ -2586,13 +2586,13 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(process_stop, "slice_has_ended", return_value=True),
               patch.object(process_stop, "stop_slice") as stop,
-              patch.object(kill_action, "deliver") as send):
+              patch.object(kill_service, "deliver") as send):
             offers, _ = actions.options(15)
             outcome = actions.stop(reference, offers[reference]["handle"], "")
         saved = self.saved_action(target)
         self.assertEqual(outcome, saved.result)
-        self.assertIsInstance(saved.stage, kill_action.FinishedStop)
-        self.assertEqual(saved.result["stop"], kill_action.StopState.ALREADY_ENDED)
+        self.assertIsInstance(saved.stage, kill_service.FinishedStop)
+        self.assertEqual(saved.result["stop"], kill_service.StopState.ALREADY_ENDED)
         self.assertFalse(path.exists())
         stop.assert_not_called()
         send.assert_not_called()
@@ -2601,7 +2601,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         target = self.detached_target()
         path = target.route.record
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
 
         class Restart(BaseException):
@@ -2617,30 +2617,30 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                 _ = actions.stop(reference, offers[reference]["handle"], "Use the next slot.")
         stop.assert_called_once()
         saved = self.saved_action(target)
-        self.assertIsInstance(saved.stage, kill_action.StopRequested)
+        self.assertIsInstance(saved.stage, kill_service.StopRequested)
         record = cast(dict[str, object], json.loads(path.read_text()))
         self.assertEqual(record["stop_notice_id"], saved.id)
         self.finish_run(target)
         finished = datetime.now(timezone.utc).replace(microsecond=0)
 
-        def prune_before_send(action: kill_action.SavedKillAction) -> kill_action.DeliveryState:
+        def prune_before_send(action: kill_service.SavedKillAction) -> kill_service.DeliveryState:
             self.assertEqual(self.saved_action(target), action)
-            self.assertIsInstance(action.stage, kill_action.SendingNotice)
+            self.assertIsInstance(action.stage, kill_service.SendingNotice)
             self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
-            return kill_action.DeliveryState.SENT
+            return kill_service.DeliveryState.SENT
 
         with (patch.object(time, "time", return_value=(finished + timedelta(days=1)).timestamp()),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(process_stop, "slice_has_ended", return_value=True),
               patch.object(detached_runs, "stop_command") as retry,
-              patch.object(kill_action, "deliver", side_effect=prune_before_send) as send):
+              patch.object(kill_service, "deliver", side_effect=prune_before_send) as send):
             self.assertEqual(detached_runs.prune_finished(path.parent), [])
             result = self.resume()
         self.assertFalse(path.exists())
         retry.assert_not_called()
         send.assert_called_once()
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
 
     def test_recovered_notice_requires_a_durable_builds_state(self) -> None:
         target = self.detached_target()
@@ -2654,7 +2654,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         def fail_sending_notice_sync(folder: Path) -> None:
             nonlocal failed_syncs
             if folder == self.root / ".review-link-build-kill" and isinstance(
-                    self.saved_action(target).stage, kill_action.SendingNotice):
+                    self.saved_action(target).stage, kill_service.SendingNotice):
                 failed_syncs += 1
                 raise OSError("fixture directory sync failed")
             sync_folder(folder)
@@ -2662,9 +2662,9 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         with (patch.object(atomic_file, "sync_folder", side_effect=fail_sending_notice_sync),
               patch.object(detached_runs, "acknowledge_stop_notice", wraps=detached_runs.acknowledge_stop_notice)
               as acknowledge,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send,
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send,
               patch.object(threading.Thread, "start", autospec=True) as start):
-            actions = kill_action.KillActions(self.root)
+            actions = kill_service.KillActions(self.root)
             actions.resume()
             for attempt in range(1, 4):
                 self.assertEqual(start.call_count, attempt)
@@ -2677,7 +2677,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                     self.assertEqual(send.call_count, attempt - 1)
                 actions.retry_pending()
             self.assertEqual(start.call_count, 3)
-        self.assertIsInstance(self.saved_action(target).stage, kill_action.FinishedStop)
+        self.assertIsInstance(self.saved_action(target).stage, kill_service.FinishedStop)
         acknowledge.assert_called_once_with(record, saved.id)
         send.assert_called_once()
         self.assertNotIn("stop_notice_id", worker_lifecycle.read_json_object(record))
@@ -2686,26 +2686,26 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         target = self.detached_target()
         reference = target.candidate.reference
         record = target.route.record
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         acknowledge_stop_notice = detached_runs.acknowledge_stop_notice
 
-        def finish_run(action: kill_action.SavedKillAction) -> bool:
+        def finish_run(action: kill_service.SavedKillAction) -> bool:
             self.finish_run(target, stop_pass_requested=True, stop_notice_id=action.id)
             return True
 
         def acknowledge_notice(path: Path, notice_id: str) -> None:
             action = self.saved_action(target)
             self.assertEqual((path, notice_id), (record, action.id))
-            if isinstance(action.stage, kill_action.SendingNotice):
+            if isinstance(action.stage, kill_service.SendingNotice):
                 send.assert_not_called()
                 raise PermissionError("fixture acknowledgment failed")
-            self.assertIsInstance(action.stage, kill_action.FinishedStop)
+            self.assertIsInstance(action.stage, kill_service.FinishedStop)
             send.assert_called_once()
             acknowledge_stop_notice(path, notice_id)
 
         with (patch.object(kill_action, "live_targets", return_value={reference: target}),
-              patch.object(kill_action, "request_stop", side_effect=finish_run),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send,
+              patch.object(kill_service, "request_stop", side_effect=finish_run),
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send,
               patch.object(detached_runs, "acknowledge_stop_notice", side_effect=acknowledge_notice) as acknowledge,
               patch.object(threading.Thread, "start", autospec=True) as start):
             offers, _ = actions.options(15)
@@ -2714,7 +2714,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             acknowledge.assert_called_once()
             saved = self.saved_action(target)
             self.assertEqual(result, saved.result)
-            self.assertEqual(saved.result["delivery"], kill_action.DeliveryState.SENT)
+            self.assertEqual(saved.result["delivery"], kill_service.DeliveryState.SENT)
             self.assertEqual(worker_lifecycle.read_json_object(record)["stop_notice_id"], saved.id)
             start.assert_not_called()
             actions.retry_pending()
@@ -2736,11 +2736,11 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         _ = action_file.write_text("unreadable action")
         record = target.route.record
 
-        with patch.object(kill_action, "deliver") as send:
-            kill_action.KillActions(self.root).resume()
+        with patch.object(kill_service, "deliver") as send:
+            kill_service.KillActions(self.root).resume()
             self.assertEqual(worker_lifecycle.read_json_object(record)["stop_notice_id"], saved.id)
             action_file.unlink()
-            kill_action.KillActions(self.root).resume()
+            kill_service.KillActions(self.root).resume()
         send.assert_not_called()
         raw = worker_lifecycle.read_json_object(record)
         self.assertNotIn("stop_notice_id", raw)
@@ -2749,10 +2749,10 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         self.assertEqual(list(folder.glob("*.notice")), [])
 
     def save_unfinished_request(self, target: kill_action.KillTarget, *, committed: bool = False) -> None:
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         reference = target.candidate.reference
 
-        def interrupt(action: kill_action.SavedKillAction) -> bool:
+        def interrupt(action: kill_service.SavedKillAction) -> bool:
             if committed:
                 self.write_run(target, stop_reason=action.message.partition("\n")[0], stop_pass_requested=True,
                                stop_notice_id=action.id)
@@ -2760,10 +2760,10 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
 
         with (patch.object(kill_action, "live_targets", return_value={reference: target}),
               patch.object(detached_run_process, "supervises", return_value=True),
-              patch.object(kill_action, "request_stop", side_effect=interrupt)):
+              patch.object(kill_service, "request_stop", side_effect=interrupt)):
             offers, _ = actions.options(15)
             _ = actions.stop(reference, offers[reference]["handle"], "Use the next slot.")
-        self.assertIsInstance(self.saved_action(target).stage, kill_action.StopRequested)
+        self.assertIsInstance(self.saved_action(target).stage, kill_service.StopRequested)
 
     def test_restart_rejects_a_saved_request_when_the_locked_route_changed(self) -> None:
         target = self.detached_target()
@@ -2781,14 +2781,14 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(kill_action, "stop_route", side_effect=changed_route) as route,
               patch.object(process_stop, "slice_has_ended", return_value=False),
               patch.object(process_stop, "stop_slice") as stop,
-              patch.object(kill_action, "deliver") as send):
+              patch.object(kill_service, "deliver") as send):
             result = self.resume()
         route.assert_called_once_with(target.candidate, target.recipient, {})
         stop.assert_not_called()
         send.assert_not_called()
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.UNCONFIRMED, kill_action.DeliveryState.PENDING))
+                         (kill_service.StopState.UNCONFIRMED, kill_service.DeliveryState.PENDING))
 
     def test_restart_finishes_its_saved_commit_without_a_live_route(self) -> None:
         target = self.detached_target()
@@ -2805,15 +2805,15 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
 
         with (patch.object(detached_runs, "stop_command", side_effect=stop) as requested,
               patch.object(kill_action, "stop_route") as route,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.QUEUED) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.QUEUED) as send):
             result = self.resume()
         requested.assert_called_once_with(target.route.record, saved.message.partition("\n")[0], check=ANY,
                                           stop_notice_id=saved.id)
         route.assert_not_called()
-        send.assert_called_once_with(replace(saved, stage=kill_action.SendingNotice(),
-                                             result={**saved.result, "stop": kill_action.StopState.STOPPED}))
+        send.assert_called_once_with(replace(saved, stage=kill_service.SendingNotice(),
+                                             result={**saved.result, "stop": kill_service.StopState.STOPPED}))
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.QUEUED))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.QUEUED))
 
     def test_slice_exit_waits_for_the_finished_record_and_reports_retirement_once(self) -> None:
         target = self.detached_target(name="retired", role="producer")
@@ -2829,7 +2829,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
 
         def term(_directory: int, stopped: process_stop.RunSliceIdentity) -> None:
             self.assertEqual(stopped, run_slice)
@@ -2845,14 +2845,14 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(detached_run_process, "supervises", return_value=True),
               patch.object(memory_admit, "process_table", return_value={}),
               patch.object(kill_action, "stop_route", return_value=target.route),
-              patch.object(kill_action, "deliver") as send):
+              patch.object(kill_service, "deliver") as send):
             offers, _ = actions.options(15)
             _ = actions.stop(reference, offers[reference]["handle"], "")
             self.assertTrue(process_stop.slice_has_ended(run_slice))
         send_term.assert_called_once_with(ANY, run_slice)
         send.assert_not_called()
         saved = self.saved_action(target)
-        self.assertEqual(saved.result["stop"], kill_action.StopState.STOPPING)
+        self.assertEqual(saved.result["stop"], kill_service.StopState.STOPPING)
         with patch.object(process_stop, "CGROUP_ROOT", cgroups):
             self.finish_run(target)
         response = subprocess.CompletedProcess(["send.py"], 2, "", "send.py: fixture: retired producer")
@@ -2864,7 +2864,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         retry.assert_not_called()
         send.assert_called_once()
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.FAILED))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.FAILED))
 
     def test_populated_slice_stays_pending_until_the_record_has_a_completion_stamp(self) -> None:
         target = self.detached_target()
@@ -2880,7 +2880,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
 
         with (patch.object(kill_action, "live_targets", return_value={reference: target}),
               patch.object(process_stop, "CGROUP_ROOT", cgroups),
@@ -2888,14 +2888,14 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                            side_effect=process_stop.SliceStopFailed("fixture stop failed")),
               patch.object(memory_admit, "process_table", return_value={}),
               patch.object(kill_action, "stop_route", return_value=target.route),
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             outcome = actions.stop(reference, offers[reference]["handle"], "")
             pending = self.saved_action(target)
             self.assertEqual(outcome, pending.result)
-            self.assertIsInstance(pending.stage, kill_action.StopRequested)
+            self.assertIsInstance(pending.stage, kill_service.StopRequested)
             self.assertEqual((pending.result["stop"], pending.result["delivery"]),
-                             (kill_action.StopState.STOPPING, kill_action.DeliveryState.PENDING))
+                             (kill_service.StopState.STOPPING, kill_service.DeliveryState.PENDING))
             with (patch.object(time, "time", return_value=time.time() + 3600),
                   patch.object(threading.Thread, "start", autospec=True) as start):
                 actions.retry_pending()
@@ -2910,7 +2910,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.finish_run(target)
             result = self.resume()
             self.assertEqual((result["stop"], result["delivery"]),
-                             (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                             (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
             send.assert_called_once()
 
     def test_finished_record_stays_pending_while_the_saved_slice_is_populated(self) -> None:
@@ -2918,12 +2918,12 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         self.save_unfinished_request(target, committed=True)
         pending = self.saved_action(target)
         self.finish_run(target)
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
 
         with (patch.object(process_stop, "slice_has_ended", side_effect=(False, True)) as empty,
               patch.object(kill_action, "live_targets", return_value={}),
-              patch.object(kill_action, "request_stop") as request,
-              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send,
+              patch.object(kill_service, "request_stop") as request,
+              patch.object(kill_service, "deliver", return_value=kill_service.DeliveryState.SENT) as send,
               patch.object(threading.Thread, "start", autospec=True) as start):
             actions.resume()
             start.assert_called_once()
@@ -2948,15 +2948,15 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         send.assert_called_once()
         self.assertEqual(empty.call_args_list, [((target.route.run_slice,), {})] * 2)
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.SENT))
 
     def test_recovery_retries_an_unconfirmed_send_with_the_same_key(self) -> None:
         target = self.detached_target()
         reference = target.candidate.reference
-        actions = kill_action.KillActions(self.root)
+        actions = kill_service.KillActions(self.root)
         attempts: list[list[str]] = []
 
-        def stop(action: kill_action.SavedKillAction) -> bool:
+        def stop(action: kill_service.SavedKillAction) -> bool:
             self.assertEqual(action, self.saved_action(target))
             self.finish_run(target, stop_reason=action.message.partition("\n")[0],
                             stop_pass_requested=True, stop_notice_id=action.id)
@@ -2973,21 +2973,21 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         with (patch.object(send_budget, "seconds", return_value=1),
               patch.object(subprocess, "run", new=send),
               patch.object(kill_action, "live_targets", return_value={reference: target}),
-              patch.object(kill_action, "request_stop", side_effect=stop)):
+              patch.object(kill_service, "request_stop", side_effect=stop)):
             offers, _ = actions.options(15)
             with patch.object(detached_runs, "acknowledge_stop_notice", side_effect=OSError("fixture write failed")):
                 _ = actions.stop(reference, offers[reference]["handle"], "Use the next slot.")
             saved = self.saved_action(target)
-            self.assertIsInstance(saved.stage, kill_action.SendingNotice)
+            self.assertIsInstance(saved.stage, kill_service.SendingNotice)
             self.assertEqual((saved.result["stop"], saved.result["delivery"]),
-                             (kill_action.StopState.STOPPED, kill_action.DeliveryState.PENDING))
+                             (kill_service.StopState.STOPPED, kill_service.DeliveryState.PENDING))
             self.assertEqual(len(attempts), 1)
             with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
                   patch.object(process_stop, "slice_has_ended", return_value=True)):
                 self.assertEqual(detached_runs.prune_finished(target.route.record.parent), [])
                 result = self.resume()
         self.assertEqual((result["stop"], result["delivery"]),
-                         (kill_action.StopState.STOPPED, kill_action.DeliveryState.QUEUED))
+                         (kill_service.StopState.STOPPED, kill_service.DeliveryState.QUEUED))
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(attempts[0][attempts[0].index("--key") + 1], f"builds-kill:{saved.id}")

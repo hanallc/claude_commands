@@ -24,7 +24,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange
 from scripts.production import delivery_state, record_store, repeat_rule, staff
-from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
+from scripts.review_links import list_draft, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
 
@@ -1631,9 +1631,9 @@ def read_requester(value: str) -> ListRequester:
         return RequestedBy(value)
     if staff_record.valid_staff_id(value):
         return staff.StaffId(value)
-    if value.endswith(new_item_dialog.NO_STAFF_ROW):
-        session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
-        if new_item_dialog.valid_filing_session(session):
+    if value.endswith(list_draft.NO_STAFF_ROW):
+        session = value.removesuffix(list_draft.NO_STAFF_ROW)
+        if list_draft.valid_filing_session(session):
             return SessionRequester(value)
     raise ListError("invalid requester")
 

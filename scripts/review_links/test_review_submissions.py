@@ -27,6 +27,7 @@ from typing import TextIO, cast, final, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.review_links import list_draft
 from scripts.production import list_destination
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
@@ -156,7 +157,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
             + "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=5\n")
         root = self.root / "review"
-        draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
+        draft = list_draft.ScheduledDraftId("s1-" + "a" * 32)
         notice = submissions.ListAssignmentNotice(PRODUCER, "producer", "Check the scheduled build.")
         claim = submissions.ListDraftClaim("b" * 64, OWNER, "builds", ("Title", "Schedule"), (notice,))
         receipt = self.root / "attachments" / draft.value / "receipt.json"
