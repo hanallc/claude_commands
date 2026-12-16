@@ -2,17 +2,18 @@
 
 Order: nate via bob, Dec 12 12:06 and 12:10 HKT. Producer: bob. Owner: queue unit.
 
+Status (Dec 16): L2602 part a removed the `asked` field, the producer ask and `refuse-machine`. No caller word names a machine. A unit asks its producer in a normal message, and the producer runs `allow-machine`. The `asked` text below is history.
+
 ## Rule
 
 1. A request carries each fact in one field. The field has a value or says "none".
 2. Nobody infers a fact from a route, a candidate list, a command word, a reason string or a settings file.
-3. Machine: the queue assigns it when the field says none. The queue asks the producer when the field names one.
+3. Machine: the queue assigns it. No field names a machine; a producer permission (`allow-machine`) pins it (L2602 part a).
 
 ## The fields
 
 | Field | Values | Set by |
 | --- | --- | --- |
-| `asked` | `AskedMachines(names)` or `NoAskedMachine()` | only the caller's own word: `--targets`, `BUILDLOG_GATE_TARGETS`, `verify.sh --target`, `offload.py --target`, `copy_watch.py` pin, `hand_made.py --machine` |
 | `facts` | a set of `StepFact` (macOS, Linux only, GPU, tree write, natedev only) or empty | the code of the step: `step_route` inputs, `gate.py` natedev-only flags, `--gpu-targets` |
 | `kind` | a `CommandKind` | always sent; the queue refuses a request without one. `CommandKindNotSent` stays only to read saved records |
 | `reservation` | `ParentReservation(id)` or `NoParentReservation()` | the client, from the reserved-step marker |

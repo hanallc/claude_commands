@@ -35,7 +35,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
-    change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
+    change_review, production_admission, production_doc, producer_map, record_store, showrunners, staff,
+    the_list, unit_move, worker,
 )
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
@@ -436,6 +437,69 @@ class PauseWorkersTests(StaffTestCase):
         super().setUp()
         _ = self.enterContext(private_publication_peer(self.root))
 
+    def test_producer_pause_leaves_the_split_showrunner_and_other_producer_running(self) -> None:
+        first = fixture_member("producer", name="first")
+        second = fixture_member("producer", name="second")
+        lead = fixture_member("showrunner", name="lead")
+        own = local_unit("own", lead.id)
+        other = local_unit("other", lead.id)
+        child = local_unit("child", lead.id)
+        mapping = producer_map.ProducerMapSnapshot({lead.id: first.id, other.id: second.id})
+        with (patch.object(producer_map, "read_rows", return_value=mapping),
+              patch.object(shutdown, "_message", return_value={"kind": "sent"}),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["pause", first.name, "--why", "fixture", "--progress"]), 0)
+        paused = {row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)}
+        self.assertEqual(paused, {first.id, own.id, child.id})
+        steps = [cast(dict[str, object], json.loads(line.removeprefix("pause-progress ")))
+                 for line in output.getvalue().splitlines()
+                 if line.startswith("pause-progress ")]
+        self.assertEqual([step["done"] for step in steps], [0, 1, 2, 3])
+        self.assertEqual({step["member"] for step in steps[1:]}, paused)
+
+    def test_named_resume_leaves_the_paused_parent_and_sibling(self) -> None:
+        lead = fixture_member("showrunner", name="lead")
+        child = local_unit("child", lead.id)
+        sibling = local_unit("sibling", lead.id)
+        for row in (lead, child, sibling):
+            _ = staff.pause(row.id, "fixture")
+        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(shutdown, "_paused_resume_needs_message", return_value=True),
+              patch.object(shutdown, "_deliver_pending_resume", return_value=0) as deliver,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["resume", child.name]), 0)
+        deliver.assert_called_once()
+        self.assertEqual(cast(staff.StaffRow, deliver.call_args.args[0]).id, child.id)
+        self.assertEqual({row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)},
+                         {lead.id, sibling.id})
+
+    def test_named_pause_and_resume_change_the_tree(self) -> None:
+        lead = fixture_member("showrunner", name="lead")
+        child = local_unit("child", lead.id)
+        nested = fixture_member("showrunner", name="nested", parent=lead.id)
+        descendant = local_unit("descendant", nested.id)
+
+        def deliver(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> int:
+            self.assertIsNone(started)
+            pending = row.resume_pending
+            assert isinstance(pending, staff.ResumePending)
+            _ = staff.finish_resume(row.id, pending.key)
+            return 0
+
+        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(shutdown, "_message", return_value={"kind": "sent"}),
+              patch.object(shutdown, "_forward_resume", return_value=None),
+              patch.object(shutdown, "_paused_resume_needs_message", return_value=True),
+              patch.object(shutdown, "_deliver_pending_resume", side_effect=deliver), redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["pause", lead.name, "--why", "fixture"]), 0)
+            self.assertEqual({row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)},
+                             {lead.id, child.id, nested.id, descendant.id})
+            self.assertEqual(shutdown.main(["resume", nested.name]), 0)
+            self.assertEqual({row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)},
+                             {lead.id, child.id, descendant.id})
+            self.assertEqual(shutdown.main(["resume", lead.name]), 0)
+        self.assertTrue(all(isinstance(row.paused, staff.Active) for row in staff.snapshot().rows))
+
     def test_named_pause_keeps_the_worker_and_resume_sends_one_continuation(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)
@@ -572,11 +636,13 @@ class PauseWorkersTests(StaffTestCase):
         world.setup(self)
         world.add(director, "w1:p0")
         world.add(child, "w1:p1")
-        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+        with (patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(restart, "stop_row", side_effect=world.stop),
               patch.object(shutdown, "_message", return_value={"kind": "sent"}),
-              redirect_stdout(io.StringIO())):
-            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 0)
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 0, errors.getvalue())
         paused = staff.by_id(director.id)
         assert paused is not None and isinstance(paused.paused, staff.Paused)
         self.assertFalse(paused.paused.keep_workers)

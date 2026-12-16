@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,14 +90,23 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(launch_problem.name, "AWS launch problem")
         self.assertEqual(registry.row_text(launch_problem.starts, configs),
-                         "AWS refuses a test run for a cause other than no capacity")
+                         "A launch fails outside capacity, quota, or price limits")
         self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
         self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
-        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
-        self.assertEqual(launch_problem.clears, "bob clears the line")
+        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Per region and type streak")
+        self.assertEqual(launch_problem.clears, "A confirmed launch in that region and type")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
         self.assertIsInstance(launch_problem.sender, registry.Built)
         self.assertIs(launch_problem.switch, registry.Switch.ON)
+
+    def test_aws_failure_alerts_route_to_the_aws_notices_duty(self) -> None:
+        aws = next(section for section in registry.SECTIONS if section.title == "AWS")
+        for number, name in ((69, 'AWS page read failed'), (70, 'AWS launch problem'),
+                             (73, 'Cost read failed'), (77, 'AWS service restarted')):
+            with self.subTest(number=number):
+                alert = next(alert for alert in aws.alerts if alert.number == number)
+                self.assertEqual(alert.name, name)
+                self.assertEqual(alert.goes_to, registry.DutyRoute('aws_target', 'notification_recipient'))
 
     def test_the_memory_stop_repeats_each_stop(self) -> None:
         # memory_stop.py keys each message by its journal entry, so every stop sends one.
@@ -117,6 +127,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
         self.assertIs(alert.switch, registry.Switch.ON)
 
+    def test_mac_return_has_its_own_alert_number_and_text(self) -> None:
+        machines = next(section for section in registry.SECTIONS if section.title == "Machines and power")
+        alert, = (alert for alert in machines.alerts if alert.number == 76)
+        self.assertEqual(alert.name, "Mac available with build queue turned off")
+        self.assertEqual(alert.starts, "The Mac answers again while its switch is off")
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]
@@ -130,6 +146,19 @@ class RegistryTests(unittest.TestCase):
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):
                         self.assertTrue((REPOSITORY / program).is_file(), program)
+
+    def test_each_alert_constant_has_its_own_number_and_a_row(self) -> None:
+        # A module names its alert with a constant such as VAULT_SAVE_ALERT = 78; two modules must not take one number.
+        pattern = re.compile(r"^([A-Z_]+_ALERT) = (\d+)$", re.MULTILINE)
+        owners: dict[int, list[str]] = {}
+        for path in sorted((REPOSITORY / "scripts").rglob("*.py")):
+            for match in pattern.finditer(path.read_text(encoding="utf-8")):
+                owners.setdefault(int(match[2]), []).append(f"{path.relative_to(REPOSITORY)} {match[1]}")
+        rows = {alert.number for alert in registry.alerts()}
+        for number, names in sorted(owners.items()):
+            with self.subTest(alert=number):
+                self.assertEqual(len(names), 1, names)
+                self.assertIn(number, rows, names)
 
 
 if __name__ == "__main__":

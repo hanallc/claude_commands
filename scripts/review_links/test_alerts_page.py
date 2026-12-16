@@ -200,7 +200,8 @@ class AlertsPageTests(unittest.TestCase):
                          42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
                          44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
                          69: staff.Duty.AWS_NOTICES, 70: staff.Duty.AWS_NOTICES,
-                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES}
+                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES,
+                         77: staff.Duty.AWS_NOTICES}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
         configs = registry.Configs()

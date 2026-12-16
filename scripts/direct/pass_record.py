@@ -1410,12 +1410,18 @@ class DispatchDelivery:
     actions: CompletionActions = CompletionActions()
 
 
+def reply_file_text(value: object) -> str:
+    """A recorded reply file, or the empty string when it names no file (List 2966: "." from Path(""))."""
+    text = string(value)
+    return text if Path(text).name else ""
+
+
 def dispatch_delivery(passed: dict[str, object]) -> DispatchDelivery:
     fields = object_dict(passed.get("delivery")) or {}
     actions = object_dict(fields.get("actions")) or {}
     return DispatchDelivery(
         line=string(fields.get("line")), completion_id=string(fields.get("completion_id")),
-        reply_file=string(fields.get("reply_file")), early_ready=string(fields.get("early_ready")),
+        reply_file=reply_file_text(fields.get("reply_file")), early_ready=string(fields.get("early_ready")),
         actions=CompletionActions(
             summary_file=string(actions.get("summary_file")),
             status_file=string(passed.get("assign_status_file")) or string(actions.get("status_file")),

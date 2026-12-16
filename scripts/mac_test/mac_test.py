@@ -864,6 +864,32 @@ def claim_uses_mac_lane(claim: HeldClaim, kind: MacClaimKind) -> bool:
     return isinstance(claim.scope, WholeMacScope) or claim_kind(claim.record) is kind
 
 
+class LaneClaimStatus(Enum):
+    """Describe how a claim affects new work on the lane."""
+
+    NO_LIVE_CLAIM = "no live claim"
+    RECOVERABLE_CLEANUP = "recoverable cleanup"
+    HELD = "held"
+
+
+def claim_lane_status(paths: StatePaths, claim: HeldClaim, scope: ClaimScope, *,
+                      mac_kind: MacClaimKind | WholeMacScope = MacClaimKind.MIRROR,
+                      mirror_name: str = "") -> LaneClaimStatus:
+    """Check if a live claim holds the lane or allows a cleanup takeover."""
+    mac = paths.platform == "macos"
+    if mac and isinstance(mac_kind, MacClaimKind) and not claim_uses_mac_lane(claim, mac_kind):
+        return LaneClaimStatus.NO_LIVE_CLAIM
+    overlaps = (scopes_overlap(claim.scope, scope, mac=mac)
+                or (mac and bool(mirror_name) and isinstance(claim.scope, RepositoryScope)
+                    and claim.scope.name == mirror_name))
+    if not overlaps or not run_is_live(claim.record):
+        return LaneClaimStatus.NO_LIVE_CLAIM
+    if (mac and claim.record.get("copy") is not True and cleanup_claim_matches(paths, claim, scope)
+            and recoverable_kept_claim(claim.record)):
+        return LaneClaimStatus.RECOVERABLE_CLEANUP
+    return LaneClaimStatus.HELD
+
+
 def mac_claim_holders(scope: RepositoryScope, claims: tuple[HeldClaim, ...], *,
                       kind: MacClaimKind, mirror_name: str = "") -> tuple[HeldClaim, ...]:
     """Find claims that share a repository or a native Mac mirror."""
@@ -2501,11 +2527,11 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     # A reservation grants capacity. A later block still prevents new work.
     # Retained remote work keeps its cleanup path.
     if "remote_host" not in claim.record:
+        mac_kind = claim_kind(claim.record) if isinstance(claim.scope, RepositoryScope) else WHOLE_MAC
         for other in all_claims:
-            if (other.path != claim.path and scopes_overlap(other.scope, scope, mac=paths.platform == "macos")
-                    and (paths.platform != "macos" or not isinstance(claim.scope, RepositoryScope)
-                         or claim_uses_mac_lane(other, claim_kind(claim.record)))
-                    and run_is_live(other.record)):
+            # An unrelated claim still holds the lane when its cleanup can transfer.
+            if (other.path != claim.path
+                    and claim_lane_status(paths, other, scope, mac_kind=mac_kind) is not LaneClaimStatus.NO_LIVE_CLAIM):
                 return ClaimBusy(other.record)
         try:
             block = blocking_claim_block(paths, session)
@@ -3103,19 +3129,15 @@ def free_now(
     if repository_name is not None and isinstance(
             eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
         return "busy"
-    if paths.platform == "macos" and isinstance(scope, RepositoryScope):
-        active = tuple(claim for claim in claims if run_is_live(claim.record)
-                       and (guest or not ((cleanup_claim_matches(paths, claim, scope)
-                                          and recoverable_kept_claim(claim.record))
-                                         or (not copy and claim_scope_matches(paths, claim, scope)
-                                             and copy_gives_way(claim.record)))))
-        held = bool(mac_claim_holders(scope, active, kind=mac_kind, mirror_name=repository_name or ""))
-    elif paths.platform == "linux":
+    if paths.platform == "linux":
         held = any(scopes_overlap(claim.scope, scope) and run_holds_work(claim.record)
                    and (copy or not copy_gives_way(claim.record)) for claim in claims)
     else:
-        held = any(run_is_live(claim.record)
-                   and not (cleanup_claim_matches(paths, claim, scope) and recoverable_kept_claim(claim.record))
+        lane_kind = mac_kind if isinstance(scope, RepositoryScope) else WHOLE_MAC
+        available = (LaneClaimStatus.NO_LIVE_CLAIM,) if guest else (
+            LaneClaimStatus.NO_LIVE_CLAIM, LaneClaimStatus.RECOVERABLE_CLEANUP)
+        held = any(claim_lane_status(paths, claim, scope, mac_kind=lane_kind, mirror_name=repository_name or "")
+                   not in available
                    for claim in claims)
     if held:
         return "busy"

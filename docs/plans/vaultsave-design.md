@@ -15,7 +15,12 @@ Pass `core.fsync=committed` per Git command during the first save and scheduled 
    A clean filter starts one process per path. One call for all paths can pass the `vault_git_seconds` limit.
 4. Log the result, the file count, and the commit hash when there is one.
 
-Defer the run when the index has staged changes other than intent-to-add entries.
+A path with a staged change other than intent-to-add stays staged and out of the save; the run saves the other paths.
+A run that leaves changed text uncommitted exits 1 and names the reason and the staged paths.
+Two such runs in a row alert the `vault-save-alerts` duty holder (Alerts page row 78) once for each reason and set of staged paths.
+A run that leaves no changed text uncommitted removes the stop record `.git/vault-save-stop.json`.
+`git commit --only` hashes each path twice: once for the real index, once for the commit. A write between the two leaves the real index older than HEAD.
+After the commits, the save resets the real index entry of each saved path that differs from HEAD. The newer bytes stay in the file for the next run.
 The existing `hanadocs-push` Nix job pushes pending commits to `origin/main` every ten minutes.
 It keeps local commits when credentials are cold or the push fails. The next run retries.
 Use `--no-overwrite-ignore` for the Nix fast-forward. Keep that flag on the Mac merge in `vault_pull.py`.
@@ -122,7 +127,10 @@ Use temporary fixture repositories and a local bare remote for all tests.
 | `test_add_producer_writes_media_rules` | New producer folders ignore media at every depth. Git can still add media outside producer folders. |
 | `test_vault_save_keeps_generated_bytes` | The commit contains exact note bytes, including timestamp-only changes. |
 | `test_vault_save_serializes_writers` | Either writer defers when the other holds the vault lock. The next run saves the changes. |
-| `test_vault_save_preserves_staged_changes` | A staged user change defers the save and stays staged. |
+| `test_vault_save_preserves_staged_changes` | A staged user change stays staged; the other text is saved and the run exits 1. |
+| `test_an_index_entry_older_than_head_fails_the_first_run_and_the_other_text_is_saved` | An index entry older than HEAD fails the first run. |
+| `test_a_write_during_the_commit_leaves_no_index_entry_older_than_head` | A write during the commit leaves no staged entry. |
+| `test_a_stop_on_two_runs_in_a_row_alerts_the_duty_holder_once` | The second stopped run alerts the duty holder once; a full save clears the stop. |
 | `test_hanadocs_push_retries` | A rejected push leaves a reviewed commit. A retry publishes the same commit. |
 | `test_vault_save_checks_first_push` | The scan covers outgoing history. A changed file, mode, filter, or manifest hash blocks the first push. |
 | `test_vault_save_rejected_scan_leaves_index_and_objects_unchanged` | A rejected scan preserves the live index and object database. It produces no manifest. |

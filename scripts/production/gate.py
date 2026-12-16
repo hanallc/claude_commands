@@ -6104,8 +6104,7 @@ def submit_committed_gate(repo: Path, arguments: Sequence[str], modules: Sequenc
     with admission_records.default_owner(owner):
         try:
             return copies.run_copy(copies.CopyArguments(repo=str(repo), owner=owner), command,
-                                   copies.CommittedSource(commit), copies.NO_MERGE,
-                                   assignments={"BUILDLOG_GATE_TARGETS": ""})
+                                   copies.CommittedSource(commit), copies.NO_MERGE)
         except copies.RunTerminated:
             print("REFUSED: TERM stopped the queued gate.", file=sys.stderr, flush=True)
             return copies.TERMINATED_EXIT

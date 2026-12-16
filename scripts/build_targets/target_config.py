@@ -79,8 +79,6 @@ class LocalRequired:
 
 Routing = AnyEligibleTarget | LocalRequired
 ANY_ELIGIBLE_TARGET = AnyEligibleTarget()
-# A producer's natedev pin runs a step on natedev.
-LOCAL_CALLER = LocalRequired("local caller")
 # A step that writes the tree runs on natedev.
 WRITES_TREE = LocalRequired("step writes the tree")
 
@@ -148,27 +146,14 @@ class StepFact(StrEnum):
     LINUX_ONLY = "linux-only"
 
 
-# The reason each fact gives when it keeps a step on this host.
-STEP_FACT_LOCAL_REASONS = {StepFact.LINUX_ONLY: "the package has Linux-only code"}
+# The local reason of a linux-only step when the local machine is the only Linux machine (L2602 part a).
+LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
 
 
-def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
-    """The local reason of the facts that keep a step on this host, or empty."""
-    return "; ".join(reason for fact, reason in STEP_FACT_LOCAL_REASONS.items() if fact in facts)
-
-
-def local_reason_from_facts(reason: str) -> bool:
-    """True when step facts made this local reason: the code chose the place, not the caller (List 2602)."""
-    return bool(reason) and set(reason.split("; ")) <= set(STEP_FACT_LOCAL_REASONS.values())
-
-
-def step_fact(route: StepRoute) -> StepFact | None:
-    """The step fact that a route claims: a Mac-only step needs macOS, and a local reason of facts needs Linux (List 2602)."""
-    if isinstance(route, MacOnly):
-        return StepFact.MACOS
-    if isinstance(route, LocalRequired) and local_reason_from_facts(route.reason):
-        return StepFact.LINUX_ONLY
-    return None
+def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
+    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, bob 11:22)."""
+    return frozenset(target.name for target in read_registered_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                     if isinstance(target, ScalerTarget) or target.platform == "linux")
 
 
 def macos_target(registry: conf.ConfigRead) -> str:
@@ -182,24 +167,9 @@ def gpu_test_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
     return registry.words("gpu_test_targets")
 
 
-# Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
+# Where a step can run. The queue makes it from the request fields (named_machines.field_route) for its waiter record.
 StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()
-
-
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
-    """Apply the placement client's order: tree writes and a natedev pin stay on natedev, then a Mac pin, then a named pin."""
-    if local_reason:
-        return LocalRequired(local_reason)
-    if writes_tree:
-        return WRITES_TREE
-    if local:
-        return LOCAL_CALLER
-    if mac_only:
-        return MAC_ONLY
-    if target:
-        return PinnedTarget(target)
-    return ANY_ELIGIBLE_TARGET
 
 
 @dataclass(frozen=True)

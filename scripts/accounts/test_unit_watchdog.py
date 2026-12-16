@@ -1913,7 +1913,7 @@ class UnitWatchdogTests(unittest.TestCase):
             with (patch.object(stop_resume, "running_on_account",
                                return_value=stop_resume.LiveMoveSource(up, pid, generation)),
                   patch.object(sessions, "process_liveness", return_value=sessions.LiveSessionProcess(pid, generation)),
-                  patch.object(accounts, "_session_started_at", return_value=datetime.now(timezone.utc) - timedelta(days=1)),
+                  patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc) - timedelta(days=1)),
                   patch.object(stop_resume, "_detach") as detach):
                 stop_resume.observe_restart_stay(identity, identity, "claude")
             detach.assert_not_called()
