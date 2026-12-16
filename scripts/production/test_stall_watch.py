@@ -3227,6 +3227,17 @@ raise SystemExit(stall_watch.main())
                       + "  3. No, and tell Codex what to do differently\nPress enter to confirm or esc to cancel")
         self.assertTrue(stall_watch.permission_screen(patch_menu, claude=False))
 
+    def test_codex_permission_grant_menu_uses_the_installed_labels(self) -> None:
+        menu = ("Would you like to grant these permissions?\n"
+                + "  Requested permissions: read `fixture.py`\n"
+                + "› 1. Yes, grant these permissions for this turn (y)\n"
+                + "  2. Yes, grant for this turn with strict auto review (r)\n"
+                + "  3. Yes, grant these permissions for this session\n"
+                + "  4. No, continue without permissions\n"
+                + "Press enter to confirm or esc to cancel")
+        self.assertTrue(stall_watch.permission_screen(menu, claude=False))
+        self.assertFalse(stall_watch.permission_screen(menu.split("  4.", 1)[0], claude=False))
+
     def test_codex_approval_ids_distinguish_identical_dialogs(self) -> None:
         session = unit_session("unit-one")
         home = Path(self.environment["CODEX_HOME"]) / "sessions"
@@ -3267,6 +3278,53 @@ raise SystemExit(stall_watch.main())
         next_tick = stall_watch.read_prompt(path, START + 3, session, "codex", START + 3, call, screen="second",
                                            claude=False)
         self.assertEqual(next_tick["since"], START + 2)
+
+    def test_changed_codex_dialog_waits_the_full_delay_after_alert_retirement(self) -> None:
+        watch = self.watches["unit-one"]
+        session = unit_session("unit-one")
+        call = stall_watch.PendingTool("same-tool", "Codex approval", {}, START)
+        menu = ("Would you like to run the following command?\n  {command}\n"
+                + "› 1. Yes, proceed\n  2. No, continue without running it\n")
+        pending: list[stall_watch.Delivery] = []
+        observed = START + 300
+        deadline = time.monotonic() + 5
+        limits = stall_watch.SenderLimits(2, 1)
+        place = herdr.HerdrPlace("agents", "w1:p1")
+
+        def queue(command: str, at: float) -> None:
+            stall_watch.queue_prompt(watch, stall_watch.NoPromptRecipient(), menu.format(command=command),
+                                     session, at, at, ZoneInfo("UTC"), 60, 120, pending,
+                                     place=place, pid=0, deadline=deadline, claude=False, alerts=False)
+
+        with (mock.patch.object(stall_watch, "codex_pending_tool", return_value=call),
+              mock.patch.object(stall_watch, "refuse_permission_prompt", return_value=True) as refuse):
+            queue("git status", START)
+            previous = stall_watch.saved_prompt(watch.prompt_path)
+            assert previous is not None
+            previous["alerted"] = previous["escaped"] = True
+            stall_watch.save_prompt(watch.prompt_path, previous)
+
+            queue("git diff", observed)
+            retire, = pending
+            self.assertEqual(retire.kind, "retire")
+            with redirect_stderr(io.StringIO()):
+                stall_watch.send_all([retire._replace(command=[sys.executable, "-c", "raise SystemExit(1)"])],
+                                     observed, limits=limits)
+            pending.clear()
+            queue("git diff", observed + 20)
+            retire, = pending
+            stall_watch.send_all([retire._replace(command=[sys.executable, "-c", "pass"])],
+                                 observed + 20, limits=limits)
+            pending.clear()
+
+            new = stall_watch.saved_prompt(watch.prompt_path)
+            assert new is not None
+            self.assertEqual((new["created"], new["since"], new["alerted"]), (observed, observed, False))
+            self.assertFalse(new.get("escaped"))
+            queue("git diff", observed + 179)
+            refuse.assert_not_called()
+            queue("git diff", observed + 180)
+            refuse.assert_called_once()
 
     def test_codex_refusal_result_matches_the_approval_and_precedes_execution(self) -> None:
         transcript = self.root / "codex.jsonl"
@@ -3336,15 +3394,19 @@ raise SystemExit(stall_watch.main())
         _ = self.unit("priority-producer")
         _ = fixture_member("producer", name="priority-producer", runtime_id=unit_session("priority-producer"))
         _ = self.stage_priority_prompt("priority-producer")
-        self.panes["priority-producer"]["pane"] = "Enter passphrase for key '/tmp/key':"
         at = START + self.priority_delay()
+        self.assertEqual(self.tick(at - 1).returncode, 0)
+        path, = (self.state / "top-priority").glob("*.json")
+        self.assertIn("last_screen", stall_watch.read_top_priority_attempt(path))
+        self.panes["priority-producer"]["pane"] = "Enter your GitHub token: fixture-token-value\n[Esc] Cancel"
         result = self.tick(at)
         self.assertIn("stall-watch: priority-producer: top priority prompt: pane shows a credential prompt", result.stderr)
         path, = (self.state / "top-priority").glob("*.json")
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual((saved.get("last_skip"), saved.get("last_skip_at")),
                          ("pane shows a credential prompt", at))
-        self.assertEqual(saved.get("last_screen"), "[credential prompt redacted]")
+        self.assertNotIn("last_screen", saved)
+        self.assertNotIn("fixture-token-value", path.read_text())
         self.assertEqual(self.priority_escapes(), [])
 
     def test_permission_refusal_sends_no_keys_to_credential_prompts(self) -> None:
@@ -3362,8 +3424,7 @@ raise SystemExit(stall_watch.main())
                 assert saved is not None
                 self.assertEqual(saved.get("last_skip_at"), START + self.priority_delay() + index)
                 self.assertEqual(saved.get("last_skip"), "pane shows a credential prompt")
-                self.assertTrue(saved.get("last_screen", "").endswith("[credential prompt redacted]"))
-                self.assertNotIn(question, saved.get("last_screen", ""))
+                self.assertNotIn("last_screen", saved)
                 self.assertEqual(self.priority_escapes(), [])
                 self.assertEqual(self.permission_refusals(), [])
 
@@ -3377,7 +3438,7 @@ raise SystemExit(stall_watch.main())
         self.assertIn("pane shows a credential prompt", result.stderr)
         saved = stall_watch.saved_prompt(self.prompt_state())
         assert saved is not None
-        self.assertTrue(saved.get("last_screen", "").endswith("[credential prompt redacted]"))
+        self.assertNotIn("last_screen", saved)
         self.assertNotIn("fixture-value", self.prompt_state().read_text())
         self.assertNotIn("continued-value", self.prompt_state().read_text())
         self.assertEqual(self.priority_escapes(), [])
@@ -3403,6 +3464,19 @@ raise SystemExit(stall_watch.main())
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
                 self.assertEqual(len(self.priority_escapes()), index + 1)
 
+    def test_wrapped_bash_approval_choice_is_part_of_the_menu(self) -> None:
+        _ = self.stage_priority_prompt()
+        pane = str(self.panes["unit-one"]["pane"]).replace(
+            "   2. No\n", "   2. Yes, and do not ask again for\n      this command\n   3. No\n")
+        self.assertTrue(stall_watch.permission_screen(pane, claude=True))
+        self.assertFalse(stall_watch.permission_screen(pane + "❯ Continue\n", claude=True))
+        self.assertFalse(stall_watch.permission_screen(pane + "\n      Other input\n", claude=True))
+        self.assertFalse(stall_watch.permission_screen(pane + "[Esc] Cancel\n      Other input\n", claude=True))
+        self.panes["unit-one"]["pane"] = pane
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.priority_escapes()), 1)
+
     def test_top_priority_attempt_keeps_only_the_latest_skip_and_screen(self) -> None:
         self.states["unit-one"] = "run-finished"
         name = "priority-producer"
@@ -3421,7 +3495,7 @@ raise SystemExit(stall_watch.main())
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual(saved.get("last_skip", ""), "Bash prompt layout missing")
         self.assertEqual(saved.get("last_skip_at"), at)
-        self.assertEqual(saved.get("last_screen"), "\n".join(herdr.plain_screen(wrong).splitlines()[-stall_watch.PROMPT_LINES:]))
+        self.assertNotIn("last_screen", saved)
 
         self.panes[name].update(pane=PANE, agent_status="working")
         result = self.tick(at + 1)
@@ -3451,7 +3525,7 @@ raise SystemExit(stall_watch.main())
         self.assertIn("the permission prompt changed before the key press", result.stderr)
         path, = (self.state / "top-priority").glob("*.json")
         saved = stall_watch.read_top_priority_attempt(path)
-        self.assertEqual(saved.get("last_screen"), BASH_PROMPT.rstrip("\n"))
+        self.assertNotIn("last_screen", saved)
         self.assertIn("screen does not match", saved.get("last_skip", ""))
         self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(self.sent(), [])

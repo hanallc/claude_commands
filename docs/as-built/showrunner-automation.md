@@ -1720,14 +1720,18 @@ The watcher compares the visible dialog with the recent physical lines before pr
 It compares unwrapped text with unwrapped text when it checks for changes or verifies the Bash command.
 The watcher leaves the pane alone if the owner or prompt is uncertain.
 A password, passphrase, or token input field in or after the dialog prevents the watcher from pressing a key.
-The watcher saves the skip reason, time, and a screen excerpt. It writes the reason to stderr.
-The saved excerpt removes credential fields and all lines after them.
+The watcher saves the skip reason and time. It writes the reason to stderr.
+It saves a screen excerpt only if the screen shows a verified permission dialog.
+The watcher accepts wrapped choice text below its numbered choice.
 The watcher records Escape against the dialog and tool call.
 It sends the notice only after the dialog clears and the transcript proves refusal before execution.
 Codex can expose an approval request ID in its event stream.
 The watcher uses that ID when it appears in the transcript and uses the tool call ID otherwise.
 With only a tool call ID, a changed dialog starts a new attempt.
+The new dialog keeps its first-seen time while the watcher retires the previous alert.
+The watcher recognizes the Codex 0.178.0 permission grant choices.
 The watcher accepts structured declines for command execution and patch apply.
+If a legacy Codex rollout omits the command completion event, the refusal notice remains unsent after Escape.
 Ordinary Codex rollouts can omit approval events. Equal screens for the same tool call cannot identify separate approvals in that case.
 The existing owner notices and phone alerts still apply to unit and showrunner prompts that the watcher cannot refuse.
 
@@ -1761,7 +1765,7 @@ It uses the pane's text style to separate the description from the command.
 It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
 It logs the latest skip reason and time in the attempt and writes the reason to stderr.
-It saves a plain screen excerpt for a credential skip, a delay skip, or a failed layout or command check.
+For a delay skip, it saves a plain excerpt if it verifies the permission dialog.
 It marks Escape as sent after Herdr acknowledges it.
 It sends an urgent message to the caller and one note to nate after the dialog clears and Claude Code records refusal before execution.
 A Claude Code result with `toolDenialUnanswered: "stream-closed"` also permits both notices as an unanswered refusal.
