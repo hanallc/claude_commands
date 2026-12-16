@@ -2341,13 +2341,17 @@ class ReviewHandoffKeys:
 
         def report_read_error(path: Path, error: Exception, match: the_list.SavedHandoffMatch) -> None:
             if failures is not None:
-                report = (review_items.SourceFailureReport.FILE_BUG if match is the_list.SavedHandoffMatch.KNOWN
+                report = (review_items.SourceFailureReport.SEND_ALERT if match is the_list.SavedHandoffMatch.KNOWN
                           else review_items.SourceFailureReport.NOTICE_ONLY)
                 failures.skipped(path, '', error, report=report)
 
         rows = the_list.review_handoff_list_records(wanted, exchange_keys, zone, sources=sources,
-                                                    on_read_error=report_read_error, index=index)
+                                                    on_read_error=report_read_error,
+                                                    on_read_success=None if failures is None else failures.loaded,
+                                                    index=index)
         for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
+            if failures is not None:
+                failures.loaded(the_list.folder(row.keeper) / f'{row.item.id}.md')
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)
             if isinstance(report := row.item.report, the_list.ListReport):
@@ -2408,7 +2412,7 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
     keys = ReviewHandoffKeys.from_items(items, sources)
     if not keys.exchanges:
         return items
-    current = the_list.ReviewHandoffIndex() if index is None else index
+    current = the_list.ReviewHandoffIndex(zone) if index is None else index
     return project_review_handoffs(items, keys, keys.read(sources, zone, current), zone,
                                    staff.snapshot() if members is None else members, sources)
 

@@ -117,6 +117,14 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
         self.assertIs(alert.switch, registry.Switch.ON)
 
+    def test_save_fault_has_no_hold_and_uses_the_accounts_repeat(self) -> None:
+        alert, = (row for row in registry.alerts() if row.number == registry.SAVE_FAILED)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "fault_bug.repeat_minutes=45\n")
+        self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
+        self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
+        self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Every 45 min while failures continue")
+        self.assertIs(alert.switch, registry.Switch.ON)
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]

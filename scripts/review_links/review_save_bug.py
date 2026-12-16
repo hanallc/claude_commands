@@ -1,122 +1,210 @@
-"""File the automatic Review save Bug through the List 495 path."""
+"""Send Review and Studio save faults to the current duty holder."""
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
-from enum import Enum
-from functools import lru_cache
+import re
+import subprocess
+from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
+from typing import TypedDict, cast
+from uuid import uuid4
 
-from scripts.lib import atomic_file
-from scripts.production import investigation, record_store, staff, the_list
-from scripts.review_links import list_draft, new_item_dialog, review_actions, review_submissions
-from scripts.review_links.review_items import investigation_record_key
+from scripts.alerts import registry, switch
+from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.user_zone import shown_time
+from scripts.production import duty_alert, record_store, staff, unrouted_alert
+
+ALERT = registry.SAVE_FAILED
+SAVE_TITLE = "Review save failed"
+LOAD_TITLE = "Review could not load a file"
 
 
-class ReviewSaveBugListState(Enum):
-    AWAITING_PUBLICATION = "awaiting publication"
-    CLOSED = "closed"
+class SavePage(StrEnum):
+    REVIEW = "Review"
+    STUDIO = "Studio"
 
 
-def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    destination = the_list.review_reservation(reservation)
-    if destination is the_list.NextNumber.AVAILABLE:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    keeper, number = destination.keeper, destination.number
-    path = the_list.folder(keeper) / f"L{number}.md"
+class Fault(TypedDict):
+    generation: str
+    sent: float | None
+    more: int
+    sources: list[str]
+
+
+class Attempt(TypedDict):
+    generation: str
+    time: float
+
+
+class SavedFaults(TypedDict):
+    faults: dict[str, Fault]
+    attempts: dict[str, Attempt]
+
+
+class SaveNotice(TypedDict):
+    save_fault: str
+    alert_pending: bool
+
+
+def _state_path() -> Path:
+    return record_store.state_root() / ".review-save-faults" / "state.json"
+
+
+def _read(path: Path) -> SavedFaults:
     try:
-        _ = path.stat()
+        return cast(SavedFaults, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        return ReviewSaveBugListState.AWAITING_PUBLICATION
-    item = the_list.load(keeper, f"L{number}")
-    if item.state is the_list.ItemState.CLOSED:
-        return ReviewSaveBugListState.CLOSED
-    return item
+        return {"faults": {}, "attempts": {}}
 
 
-def _publish_save_bug(keeper: staff.StaffId, bug: investigation.Investigation,
-                      reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    key = investigation_record_key(bug)
-    evidence = review_actions.studio_card_place(key)
-    _ = the_list.add_review_item(keeper, bug.title, owner=keeper, producer=keeper, unit="", words=bug.question,
-                                 evidence=evidence, review_key=key, source="nate via Review", reservation=reservation,
-                                 item_type=the_list.ItemType.BUG)
-    return _save_bug_list_item(keeper, reservation)
+def _write(path: Path, state: SavedFaults) -> None:
+    atomic_file.write_text_atomic(path, json.dumps(state) + "\n")
 
 
-def _bug_store_paths(keeper: staff.StaffId) -> tuple[Path, ...]:
+def _time(at: float) -> str:
+    return shown_time(datetime.fromtimestamp(at, UTC), labeled=True)
+
+
+def _finding(raw: object) -> str:
+    match raw:
+        case {"File": str(file), "StartLine": int(line), "RuleID": str(rule)} if (
+                file.isprintable() and re.fullmatch(r"[\w.-]+", rule) and line > 0):
+            return f"{file}:{line}: {rule}"
+        case _:
+            return ""
+
+
+def _safe_reason(reason: str) -> str:
+    """Keep only the location and rule from a secret scan finding."""
+    index = min((at for mark in ("{", "[") if (at := reason.find(mark)) >= 0), default=len(reason))
+    secret_scan = bool(re.search(r"gitleaks|secret[ -]scan|potential secret", reason, re.IGNORECASE))
+    if index < len(reason) and (secret_scan or not reason[:index].strip()):
+        try:
+            report = cast(object, json.JSONDecoder().raw_decode(reason[index:])[0])
+        except ValueError:
+            return "The save returned an unreadable report."
+        rows = cast(list[object], report) if isinstance(report, list) else [report]
+        return "\n".join(filter(None, map(_finding, rows))) or "The save returned an unreadable report."
+    if secret_scan:
+        locations = (line for line in reason.splitlines()
+                     if re.fullmatch(r"[^\s].*:[1-9][0-9]*: [\w.-]+", line))
+        return "\n".join(locations) or "The secret scan gave no finding location."
+    return " ".join(reason.splitlines())
+
+
+def _send(message: str) -> bool:
+    if not switch.allowed(ALERT):
+        return False
     try:
-        return tuple(investigation.review_record_paths(keeper, strict=True))
-    except (OSError, ValueError) as error:
-        _log_bug_store_error(str(keeper), str(error))
-        return ()
+        recipient = duty_alert.recipient(staff.Duty.SAVE_FAULTS)
+        if recipient.missing_duty is not None:
+            return False
+        unrouted_alert.send_message(recipient.address, Path(__file__).stem, message)
+    except duty_alert.FallbackUnavailable:
+        return False
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        logging.getLogger(__name__).warning("Could not send the save fault alert.")
+        return False
+    return True
 
 
-@lru_cache(maxsize=1024)
-def _log_bug_store_error(source: str, error: str) -> None:
-    logging.getLogger(__name__).warning("Review save Bug store %s: %s", source, error)
+def _record(key: str, title: str, location: str, reason: str, attempt: str = "", source: str = "",
+            *, now: datetime) -> tuple[float, bool] | None:
+    path = _state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    at = now.timestamp()
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        state = _read(path)
+        faults, attempts = state["faults"], state["attempts"]
+        prior = attempts.get(attempt)
+        fault = faults.get(key)
+        if prior is not None and (fault is None or prior["generation"] != fault["generation"]):
+            return None
+        if fault is None:
+            fault = faults[key] = {"generation": uuid4().hex, "sent": None, "more": 0, "sources": []}
+        if prior is None:
+            if fault["sent"] is not None:
+                fault["more"] += 1
+            if attempt:
+                retained_since = at - conf.read_or_repository("review_links").number("snapshot_retention_seconds")
+                state["attempts"] = {identity: entry for identity, entry in attempts.items()
+                                     if entry["time"] >= retained_since}
+                state["attempts"][attempt] = {"generation": fault["generation"], "time": at}
+        new_source = bool(source and source not in fault["sources"])
+        if new_source:
+            fault["sources"].append(source)
+        if prior is None or new_source:
+            _write(path, state)
+        sent = fault["sent"]
+        if sent is None:
+            detail = (f'First look for an open List item for this failure (title "{title}"). '
+                      "If one is open, add this failure to it. If none is open, make one List item to fix the bug, and assign it.")
+        elif prior is None and at - sent >= conf.read("accounts").whole("fault_bug.repeat_minutes") * 60:
+            detail = f"The page is still failing, {fault['more']} more since {_time(sent)}. Do not make a second List item."
+        else:
+            return (prior["time"] if prior is not None else at), True
+        message = f"{title}\n{location}\nTime: {_time(at)}\n{_safe_reason(reason)}\n\n{detail}"
+        accepted = _send(message)
+        if accepted:
+            fault["sent"], fault["more"] = at, 0
+            _write(path, state)
+        return (prior["time"] if prior is not None else at), accepted or sent is not None
 
 
-def file_review_save_bug(failure: review_submissions.ReviewSaveFailure, keeper: staff.StaffId,
-                         members: staff.StaffSnapshot) -> the_list.ListItem | ReviewSaveBugListState:
-    """Use an open Bug with an open List item or file a new Bug."""
-    request_id = f"r1-{failure.attempt}-bug-{keeper}"
-    attempt_log = f"Save {failure.attempt}: "
-    title = failure.title
-    cause = failure.cause
-    matching: list[tuple[investigation.Investigation, Path]] = []
-    with investigation.recipient_locks(keeper):
-        for path in _bug_store_paths(keeper):
-            try:
-                header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-                if header.get('kind') != ['bug'] or header.get('title') != [title]:
-                    continue
-                bug = investigation.read_review_record(path)
-            except (OSError, ValueError) as error:
-                # A duplicate Bug is better than no Bug.
-                _log_bug_store_error(str(path), str(error))
-                continue
-            origin = bug.submission
-            if not isinstance(origin, new_item_dialog.ReviewSubmission) or not bug.question.startswith(f"{title}\n\nPage: "):
-                continue
-            reservation = review_submissions.list_filing_reservation(origin)
-            if origin.request_id == request_id or any(event.words.startswith(attempt_log) for event in bug.log):
-                item = _save_bug_list_item(keeper, reservation)
-                if item is ReviewSaveBugListState.CLOSED:
-                    return item
-                return _publish_save_bug(keeper, bug, reservation)
-            if bug.state is investigation.InvestigationState.OPEN and bug.question.startswith(cause):
-                matching.append((bug, reservation))
-        if matching:
-            with list_draft.list_records(keeper).locked():
-                for bug, reservation in matching:
-                    item = _save_bug_list_item(keeper, reservation)
-                    if isinstance(item, the_list.ListItem):
-                        atomic_file.sync_folder(the_list.folder(keeper))
-                        investigation.record_review_log(keeper, bug.id, failure.repeat_line())
-                        return item
-        # Keep the full draft even when it exceeds the New item length limit.
-        request = review_submissions._AutomaticSaveBugRequest(  # pyright: ignore[reportPrivateUsage]
-            request_id, new_item_dialog.SubmissionKind.BUG, keeper, failure.record_words(), new_item_dialog.NoEvidence(),
-            page="review", page_recipient=new_item_dialog.PageRecipient.SELECTED,
-        )
-        saved = review_submissions.submit(request, members=members)
-        assert isinstance(saved.record, investigation.Investigation)
-        return _publish_save_bug(keeper, saved.record, review_submissions.list_filing_reservation(saved))
+def _clear(key: str, detail: str, source: str = "", *, now: datetime) -> None:
+    path = _state_path()
+    if not path.is_file():
+        return
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        state = _read(path)
+        fault = state["faults"].get(key)
+        if fault is None or (source and source not in fault["sources"]):
+            return
+        if fault["sent"] is not None and switch.allowed(ALERT) and not _send(f"{detail} since {_time(now.timestamp())}."):
+            return
+        if source and len(fault["sources"]) > 1:
+            fault["sources"].remove(source)
+        else:
+            del state["faults"][key]
+        _write(path, state)
 
 
-def file_source_failure(label: str, reason: str) -> None:
-    """File one Review source Bug for each store, source and reason."""
-    _file_source_failure(record_store.state_root(), label, reason)
+def save_failed(page: SavePage, card: str, reason: str, attempt: str, *,
+                now: datetime | None = None) -> SaveNotice | None:
+    notice = _record(page.value, SAVE_TITLE, f"Page: {page}. Card: {card}.", reason, attempt,
+                     now=now or datetime.now(UTC))
+    if notice is None:
+        return None
+    at, sent = notice
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.SAVE_FAULTS)
+    except (OSError, ValueError, staff.StaffRefused):
+        return {"save_fault": f"Save failed at {_time(at)}. The save-faults duty holder is unavailable.",
+                "alert_pending": False}
+    head = f"Save failed at {_time(at)}"
+    if isinstance(holder, staff.NoDutyHolder):
+        return {"save_fault": f"{head}. No one holds the save-faults duty.", "alert_pending": False}
+    if not sent:
+        return {"save_fault": f"{head}. The alert to {holder.name} is pending.",
+                "alert_pending": switch.allowed(ALERT)}
+    return {"save_fault": f"{head}; sent to {holder.name}", "alert_pending": False}
 
 
-@lru_cache(maxsize=4096)
-def _file_source_failure(store: Path, label: str, reason: str) -> None:
-    members = staff.snapshot()
-    keeper = the_list.producer_id(members, 'morty')
-    attempt = hashlib.sha256(repr((store, label, reason)).encode()).hexdigest()[:32]
-    failure = review_submissions.ReviewSaveFailure('/console/review.html', label, reason, '', attempt,
-                                                   title=review_submissions.REVIEW_LOAD_BUG_TITLE)
-    with staff.supplied_snapshot(members):
-        _ = file_review_save_bug(failure, keeper, members)
+def save_succeeded(page: SavePage, *, now: datetime | None = None) -> None:
+    _clear(page.value, f"{page} saves work again", now=now or datetime.now(UTC))
+
+
+def file_source_failure(label: str, reason: str, *, now: datetime | None = None) -> None:
+    _ = _record("load", LOAD_TITLE, f"Source: {label}", reason, source=label, now=now or datetime.now(UTC))
+
+
+def failed_sources() -> set[str]:
+    fault = _read(_state_path())["faults"].get("load")
+    return set(fault["sources"]) if fault is not None else set()
+
+
+def source_loaded(label: str, *, now: datetime | None = None) -> None:
+    _clear("load", f"Review loads {label} again", label, now=now or datetime.now(UTC))

@@ -7,6 +7,8 @@ from functools import cached_property
 
 from scripts.lib import conf, machines
 
+SAVE_FAILED = 79
+
 
 class Unit(enum.Enum):
     SECONDS = "seconds"
@@ -449,6 +451,10 @@ SECTIONS: tuple[Section, ...] = (
         Alert(42, "Unrouted review row", "A review row has no route", NONE,
               DutyRoute("review_links", "unrouted_alert_recipient"), _fixed("Once per row"),
               "Routed", "scripts/production/unrouted_alert.py"),
+        Alert(SAVE_FAILED, "Save failed", "Review or Studio cannot save, or Review cannot load a source",
+              NONE, "save-faults duty",
+              (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while failures continue"),),
+              "Next successful save on the same page or load of the failed source", "scripts/review_links/review_save_bug.py"),
         Alert(43, "Production backup", "The production backup fails", NONE,
               DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),
               "Next backup", "scripts/production/log_backup.py"),

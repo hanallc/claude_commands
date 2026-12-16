@@ -12,7 +12,26 @@ from scripts.agents.remote import local_machine
 from scripts.production import proposal_issue, staff
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import review_items
+from scripts.review_links import review_items, review_save_bug
+
+
+class ReviewSourceReadTests(unittest.TestCase):
+    def test_a_guard_reports_recovery_after_a_read(self) -> None:
+        path = Path('/fixture/change.md')
+        sources = review_items.ReviewSourceStamps(recover_failures=True)
+        def deny_read() -> None:
+            raise PermissionError('The file is unreadable.')
+
+        with (mock.patch.object(review_save_bug, 'failed_sources', return_value={str(path)}),
+              mock.patch.object(review_save_bug, 'source_loaded') as loaded):
+            with review_items.guard_source(path, sources, reports_load=True):
+                deny_read()
+            with review_items.guard_source(path, sources):
+                pass
+            loaded.assert_not_called()
+            with review_items.guard_source(path, sources, reports_load=True):
+                pass
+            loaded.assert_called_once_with(str(path))
 
 
 class ReviewProposalOwnersTests(unittest.TestCase):
