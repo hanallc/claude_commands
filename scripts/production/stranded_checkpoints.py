@@ -165,7 +165,7 @@ def merge_rows() -> MergeLine:
         if not isinstance(cast(object, items), list):
             raise ValueError("expected a list of merge rows")
         rows = items
-        if (bump := land_queue._pending_bump()) is not None:  # pyright: ignore[reportPrivateUsage]
+        if (bump := land_queue.pending_bump()) is not None:
             rows = [*rows, bump]
     except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
         rows = []
