@@ -567,7 +567,7 @@ SOURCE_ALERT = 59
 # The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
 NO_CLIENT_ALERT = 67
 MAC_RETURN_ALERT = 76
-MAC_RETURN_TITLE = "Mac back, switch off"
+MAC_RETURN_TITLE = "Mac available with build queue turned off"
 # A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
 # has stopped (List 1188). The factor is a rule of this code, not a value to tune.
 NO_CLIENT_REFRESH_TIMES = 2

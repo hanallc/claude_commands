@@ -4345,7 +4345,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 allowed.assert_any_call(76)
                 route.assert_called_once_with(staff.Duty.MACHINE_OUTAGE_ALERTS)
                 self.assertEqual(send.call_args.args, (
-                    holder.address, "Mac back, switch off\nAsk nate if the Mac switch goes on."))
+                    holder.address, "Mac available with build queue turned off\nAsk nate if the Mac switch goes on."))
                 before_next_probe()
                 probe(answered)
                 self.assertEqual(send.call_count, 1)
