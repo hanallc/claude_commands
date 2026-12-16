@@ -1871,6 +1871,10 @@ def _move_cause(move: moves.MoveProgress) -> str:
     origin = move.initiator
     if origin is moves.MoveInitiator.AUTOMATIC:
         reason = move.reason.replace(" refused: ", " reached its ", 1)
+        if reason.endswith(" reached its unknown limit"):
+            reason = reason.removesuffix(" its unknown limit") + " a limit"
+        if reason.endswith(" limit") and " reached " in reason:
+            reason += "."
         return "automatic" + (f" · {html.escape(reason)}" if reason else "")
     source = f"{origin.name} session" if isinstance(origin, moves.HandMoveSession) else origin.value
     return f"by hand · {html.escape(source)}"
@@ -1927,7 +1931,7 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "", *,
         case moves.MoveFailureKind.MOVE_ENDED:
             return "The move ended before it reached this row." + (" Try again." if retry else "")
         case moves.MoveFailureKind.USER_STOP:
-            return moves.USER_STOP_REASON
+            return moves.USER_STOP_REASON + "."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again." if retry else ""
 
@@ -1953,7 +1957,8 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
             continue
         if row.state.stopped:
             recovery += 1
-        elif account := row.account_if_skipped(stop.source):
+        elif (isinstance(row.state, moves.MemberRetainedOnAccount) or row.state.failure_kind is moves.MoveFailureKind.USER_STOP
+              ) and (account := row.account_if_skipped(stop.source)):
             accounts_left[account] = accounts_left.get(account, 0) + 1
     stays = [(f"One of the {group} that did not move stays on {html.escape(account)}." if count == 1 else
               f"The {count} {group} that did not move stay on {html.escape(account)}.")
@@ -1964,12 +1969,15 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
     if stays:
         lines.append(f'<p class="mv-line">{" ".join(stays)}</p>')
     if recovery:
-        lines.append(f'<p class="mv-line">{recovery} need recovery.</p>')
+        verb = "needs" if recovery == 1 else "need"
+        lines.append(f'<p class="mv-line">{recovery} {verb} recovery.</p>')
     if moved:
         batch = html.escape(move.batch_id, quote=True)
         back = (f' <button type="button" class="mv-action" data-move-back="{batch}">'
                 + f'Move the {moved} back to {source}</button>' if isinstance(moves.move_destination(stop.source), str) else "")
-        lines.append(f'<p class="mv-line">The {moved} {group} that moved are on {destination}.{back}</p>')
+        name = group.removesuffix("s") if moved == 1 else group
+        verb = "is" if moved == 1 else "are"
+        lines.append(f'<p class="mv-line">The {moved} {name} that moved {verb} on {destination}.{back}</p>')
     return "".join(lines)
 
 
@@ -2037,7 +2045,7 @@ def _move_stage(move: moves.MoveProgress, zone: tzinfo) -> str:
 
 def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
-    ended = not move.active
+    ended = move.ended_at is not None or move.writer_dead
     for row in move.members:
         state = row.state
         member = row.member
@@ -2056,9 +2064,12 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             if isinstance(state, moves.MemberRetainedOnAccount):
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(state.account)}.'
             elif state.stopped:
+                if state.failure_kind is moves.MoveFailureKind.MOVE_ENDED:
+                    detail = "The move ended after it stopped this session."
                 detail = detail or "The session did not become ready."
                 status = f'<strong class="error">Did not start.</strong> {html.escape(detail)}'
-            elif move.stopped is not None and (source := row.account_if_skipped(move.stopped.source)):
+            elif (state.failure_kind is moves.MoveFailureKind.USER_STOP and move.stopped is not None
+                  and (source := row.account_if_skipped(move.stopped.source))):
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(source)}.'
             else:
                 status = '<strong>Not moved.</strong>' + (f" {html.escape(detail)}" if detail else "")

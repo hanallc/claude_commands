@@ -1753,10 +1753,10 @@ The page preserves the open state of the details for units that need attention.
 The writer records the batch end in its final write.
 Each attention row shows the unit, its status, and the result time.
 A unit that failed to stop shows **Not moved.** The row gives the known cause.
-The row names the account if the session runs there or nate stopped the move.
+The row names the account if the session runs there or nate stopped the move before it stopped this session.
 A unit that stopped but failed to start shows **Did not start.** If the cause is unknown, the row shows **The session did not become ready.**
 A running unit with a recorded unconfirmed resume message stays in the running count and shows **Runs. The resume message is not confirmed.**
-The same warning applies to a pending resume message after the move ends.
+A pending resume message shows this warning only if the record has an end mark or the writer is dead.
 An eligible failed move offers **Move <unit> again**.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.

@@ -173,6 +173,8 @@ class MovesBoardTests(unittest.TestCase):
     def setUp(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         use_fixture_history(self, scratch)
+        _ = write_config_fixture(scratch / "review_links.conf", f"{accounts_page.MOVES_SHOWN_AFTER_END_KEY}=10\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(scratch)})))
 
     def test_group_move_shows_the_stop_and_move_back_actions(self) -> None:
         original = replace(move_progress_fixture(), target="claude5", selection_id="a" * 32, stop_allowed=True)
@@ -241,6 +243,35 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn("The 2 producers that did not move stay on claude6. New producers start on claude4 again.", visible)
             self.assertIn("Move the 2 back to claude6", visible)
 
+    def test_a_stopped_move_keeps_other_failure_causes(self) -> None:
+        move = move_progress_fixture()
+        held = moves.MemberMoveFailed(AT, timedelta(), moves.ROW_HELD_REASON, "claude1",
+                                      failure_kind=moves.MoveFailureKind.ROW_HELD)
+        stopped = replace(held, stopped=True, reason=moves.USER_STOP_REASON, failure_kind=moves.MoveFailureKind.USER_STOP)
+        move = replace(move, stopped=moves.StoppedGroupMove("claude6", AT, restored=False),
+                       members=(move.members[0], replace(move.members[1], state=held), replace(move.members[2], state=stopped)))
+        board = accounts_page.moves_board((move,), AT, timezone.utc)
+        self.assertIn("Not moved.</strong> Another task held its row.", board)
+        self.assertNotIn("Runs on claude6.", board)
+        self.assertIn("Did not start.</strong> Stopped by nate.", board)
+        self.assertIn("1 needs recovery.", board)
+        self.assertIn("The 1 unit that moved is on claude1.", board)
+
+    def test_the_last_pending_resume_message_waits_for_the_writer_to_end(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        move = move_progress_fixture()
+        pending = replace(move.members[0], resume_message=moves.MoveResumeMessage.PENDING)
+        move = replace(move, members=(pending,))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+        with patch.object(moves, "_claim_owner_is_live", return_value=True):
+            live = accounts_page.moves_board(moves.read_move_progress(), AT, timezone.utc)
+        self.assertIn('data-move-stage="running">1</b>', live)
+        self.assertNotIn("mv-attention", live)
+        with patch.object(moves, "_claim_owner_is_live", return_value=False):
+            dead = accounts_page.moves_board(moves.read_move_progress(), AT, timezone.utc)
+        self.assertIn("Runs.</strong> The resume message is not confirmed.", dead)
+
     def test_interrupted_moves_show_unfinished_units_as_failures(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
@@ -291,7 +322,7 @@ class MovesBoardTests(unittest.TestCase):
         moves.finish_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(21, "start"), end))
         path = scratch / "move-progress" / f"{progress.batch_id}.json"
         self.assertIn('"resume_message": "unconfirmed"', path.read_text())
-        saved = moves.read_tracked_move(progress.batch_id).progress
+        saved, = moves.read_move_progress()
         for view in (accounts_page.moves_board((saved,), end, timezone.utc, shown_after_end=timedelta(minutes=10)),
                      accounts_page.moves_dialog((saved,), timezone.utc)):
             self.assertIn('data-move-stage="running">4</b> running', view)
@@ -434,7 +465,9 @@ class MovesBoardTests(unittest.TestCase):
                        members=(*move.members, moves.MoveMemberProgress(moves.MoveMember("member-5", "second"), moves.MoveQueued())))
         board = accounts_page.moves_board((move,), AT, ZoneInfo("America/Los_Angeles"))
         self.assertEqual(move.reason, "claude3 refused: weekly limit")
-        self.assertIn("automatic · claude3 reached its weekly limit", board)
+        self.assertIn("automatic · claude3 reached its weekly limit.", board)
+        unknown = replace(move, reason="claude3 refused: unknown limit")
+        self.assertIn("automatic · claude3 reached a limit.", accounts_page.moves_board((unknown,), AT, timezone.utc))
         self.assertNotIn("fixture@example.invalid", board)
         self.assertIn('data-move-stage="waiting">2</b> waiting', board)
         self.assertEqual(moves.move_display_reason("auto", "claude5 reached its weekly limit"),
@@ -497,8 +530,10 @@ class MovesBoardTests(unittest.TestCase):
             self.assertEqual(row.source_account, "claude2")
             stopped.append(replace(row, state=replace(row.state, stopped=True)))
         failed = accounts_page.moves_dialog((replace(saved, members=tuple(stopped)),), timezone.utc)
-        for index, (_, _, message) in enumerate(cases):
+        for index, (_, kind, message) in enumerate(cases):
             detail = message or "The session did not become ready."
+            if kind is moves.MoveFailureKind.MOVE_ENDED:
+                detail = "The move ended after it stopped this session."
             self.assertIn(f'<td class="left">fixture &lt;{index}&gt;</td>'
                           + f'<td class="left"><strong class="error">Did not start.</strong> {detail}</td>', failed)
         card = accounts_page.moves_board((saved,), AT, timezone.utc, shown_after_end=timedelta(minutes=10))

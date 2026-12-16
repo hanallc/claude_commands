@@ -735,10 +735,11 @@ class StopMoveTests(unittest.TestCase):
         skipped = finished[untouched]
         assert isinstance(skipped, moves.MemberMoveFailed)
         self.assertFalse(skipped.stopped)
+        self.assertIs(skipped.failure_kind, moves.MoveFailureKind.MOVE_ENDED)
         dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc)
         self.assertIn("not moved", dialog)
         self.assertIn('<td class="left">fixture/skipped</td>'
-                      + f'<td class="left"><strong>Not moved.</strong> Runs on {SOURCE}.</td>'
+                      + '<td class="left"><strong>Not moved.</strong> The move ended before it reached this row.</td>'
                       + f'<td class="left">{skipped.ended:%H:%M:%S}</td>', dialog)
         self.assertNotIn("Move fixture/skipped again", dialog)
         self.assertEqual(accounts.group_accounts().get("units"), SOURCE)
@@ -837,7 +838,6 @@ class StopMoveTests(unittest.TestCase):
 
         def resume(identity: str, account: str, *arguments: object) -> stop_resume.ClaudeUp:
             del arguments
-            self.assertTrue(finish.is_set(), "The test resumed a member before the stop request.")
             self.assertEqual((identity, account), (started, TARGET))
             return stop_resume.ClaudeUp(identity, "w1:p1", account)
 

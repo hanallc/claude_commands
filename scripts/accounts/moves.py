@@ -1745,6 +1745,7 @@ class MoveProgress:
     staged_revision: str = ""
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
     ended_at: datetime | None = field(default=None, kw_only=True, compare=False)
+    writer_dead: bool = field(default=False, kw_only=True, compare=False)
 
     @property
     def active(self) -> bool:
@@ -3009,7 +3010,10 @@ def record_console_group_refusal(group: role_map.ClaudeGroup, target: str, reaso
 
 def visible_move_progress(record: TrackedMove) -> MoveProgress:
     progress = record.progress
-    if not progress.active or group_batch_live(record):
+    pending = any(row.resume_message is MoveResumeMessage.PENDING for row in progress.members)
+    if not progress.active and (not pending or isinstance(record.ended, datetime)):
+        return progress
+    if group_batch_live(record):
         return progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
@@ -3021,7 +3025,7 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
                                      failure_kind=MoveFailureKind.MOVE_ENDED)
             row = replace(row, state=state)
         members.append(row)
-    return replace(progress, members=tuple(members))
+    return replace(progress, members=tuple(members), writer_dead=True)
 
 
 _SETTLED_LATER = frozenset({MoveFailureKind.ROW_HELD, MoveFailureKind.MOVE_ENDED})
@@ -3693,7 +3697,6 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
         except (OSError, ValueError, staff.StaffRefused):
             checks[candidate] = MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
     return checks
-
 
 
 def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
