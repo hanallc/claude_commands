@@ -1228,7 +1228,7 @@ If the write reply times out, the Mac reads the move ID from the authority and r
 The Mac reports if the authority recorded the selection and records no refusal for the timeout.
 A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
 While it waits, its progress record has one request row in the `waiting` state with the holder's name.
-The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The Moves card shows **Waits for the quota check to end.** for that row.
 The record goes when the wait ends; the move then writes its own record.
 A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
 For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.

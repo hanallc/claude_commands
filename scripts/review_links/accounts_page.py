@@ -1869,7 +1869,8 @@ def _move_time(at: datetime, zone: tzinfo) -> str:
 def _move_cause(move: moves.MoveProgress) -> str:
     origin = move.initiator
     if origin is moves.MoveInitiator.AUTOMATIC:
-        return "automatic" + (f" · {html.escape(move.reason)}" if move.reason else "")
+        reason = move.reason.replace(" refused: ", " reached its ", 1)
+        return "automatic" + (f" · {html.escape(reason)}" if reason else "")
     source = f"{origin.name} session" if isinstance(origin, moves.HandMoveSession) else origin.value
     return f"by hand · {html.escape(source)}"
 
@@ -1972,11 +1973,11 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
 
 
 def _move_counts(move: moves.MoveProgress) -> Counter[str]:
-    rows = [row.state for row in move.members if row.kind is not moves.MoveMemberKind.REQUEST]
-    waiting_for_stop = any(isinstance(state, (moves.MoveQueued, moves.MemberWaiting))
-                           or (isinstance(state, moves.MemberMoving) and not state.stopped) for state in rows)
     counts: Counter[str] = Counter()
-    for state in rows:
+    for row in move.members:
+        if row.kind is moves.MoveMemberKind.REQUEST:
+            continue
+        state = row.state
         match state:
             case moves.MemberMoved(target=target) | moves.MemberAlreadyOnTarget(target=target):
                 stage = "elsewhere" if isinstance(target, str) and isinstance(move.target, str) and target != move.target else "running"
@@ -1984,7 +1985,7 @@ def _move_counts(move: moves.MoveProgress) -> Counter[str]:
             case moves.MemberRetainedOnAccount():
                 counts["elsewhere"] += 1
             case moves.MemberMoving(stopped=True):
-                counts["stopped" if waiting_for_stop else "starting"] += 1
+                counts["starting"] += 1
             case moves.MemberMoving():
                 counts["stopping"] += 1
             case moves.MoveQueued() | moves.MemberWaiting():
@@ -1996,7 +1997,7 @@ def _move_counts(move: moves.MoveProgress) -> Counter[str]:
     return counts
 
 
-_MOVE_COUNT_ORDER = ("waiting", "stopping", "stopped", "starting", "running", "elsewhere", "failed", "not moved")
+_MOVE_COUNT_ORDER = ("waiting", "stopping", "starting", "running", "elsewhere", "failed", "not moved")
 
 
 def _move_count_text(counts: Counter[str]) -> str:
@@ -2035,6 +2036,7 @@ def _move_stage(move: moves.MoveProgress, zone: tzinfo) -> str:
 
 def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
+    ended = not move.active
     for row in move.members:
         state = row.state
         member = row.member
@@ -2043,21 +2045,22 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
                 return _move_refusal(move, state)
             continue
         action = ""
-        if isinstance(state, moves.MemberMoved) and row.resume_message is moves.MoveResumeMessage.UNCONFIRMED:
+        if isinstance(state, moves.MemberMoved) and (
+            row.resume_message is moves.MoveResumeMessage.UNCONFIRMED
+            or (row.resume_message is moves.MoveResumeMessage.PENDING and ended)
+        ):
             status = '<strong>Runs.</strong> The resume message is not confirmed.'
         elif isinstance(state, moves.MemberMoveFailed):
             detail = move_failure_text(state.failure_kind, member.name, source="move row")
             if isinstance(state, moves.MemberRetainedOnAccount):
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(state.account)}.'
             elif state.stopped:
-                if not detail:
-                    prompt = re.fullmatch(r"Claude gave no prompt in ([0-9]+) s\.", state.reason)
-                    detail = f"No prompt after {prompt[1]} s." if prompt else "The session did not become ready."
+                detail = detail or "The session did not become ready."
                 status = f'<strong class="error">Did not start.</strong> {html.escape(detail)}'
+            elif move.stopped is not None and (source := row.account_if_skipped(move.stopped.source)):
+                status = f'<strong>Not moved.</strong> Runs on {html.escape(source)}.'
             else:
-                source = row.account_if_skipped(move.stopped.source if move.stopped is not None else "")
-                explanation = f"Runs on {html.escape(source)}." if source else html.escape(detail)
-                status = '<strong>Not moved.</strong>' + (f" {explanation}" if explanation else "")
+                status = '<strong>Not moved.</strong>' + (f" {html.escape(detail)}" if detail else "")
             if (move.batch_id, member.reference) in retryable:
                 action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
                           f' data-move-member="{html.escape(member.reference, quote=True)}">'
@@ -2081,7 +2084,8 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
     counts = _move_counts(move)
     total = counts.total()
-    units = f"{total} {move.group} · " if total else ""
+    group_name = move.group.removesuffix("s") if total == 1 else move.group
+    units = f"{total} {group_name} · " if total else ""
     batch = html.escape(move.batch_id, quote=True)
     head = (f'<p class="mv-head" data-move-batch="{batch}"><strong>{_move_target(move)}</strong>'
             f'<small>{html.escape(units)}{_move_cause(move)} · Started {_move_time(move.started, zone)}</small></p>')
@@ -2139,7 +2143,7 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
 
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
-    """Give the time of the last member result, or the start when no member has a result."""
+    """Use the stop time, batch end, last member result or start time, in that order."""
     if move.stopped is not None:
         return move.stopped.ended
     if move.ended_at is not None:
@@ -2150,7 +2154,6 @@ def _move_ended_at(move: moves.MoveProgress) -> datetime:
 
 
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
-                _wait_seconds: float | Literal["configured"] = "configured",
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured") -> str:
     """Show running and recent moves. Keep earlier results available to the open page."""
@@ -2168,7 +2171,7 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
         elif shown_after_end > timedelta():
             result = _move_count_text(_move_counts(move))
             if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):
-                result = '<span class="mv-count">Move refused</span>'
+                result = '<span class="mv-count">Did not move</span>'
             batch = html.escape(move.batch_id, quote=True)
             current.append(f'<p class="mv-older"><span data-move-batch="{batch}"><strong>{_move_target(move)}</strong>'
                            + f' <small>· {_move_cause(move)}</small></span>'
@@ -2237,7 +2240,6 @@ def active_faults(reading: accounts.StatusReading) -> str:
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
-                 _wait_seconds: float | Literal["configured"] = "configured",
                  retryable: Collection[tuple[str, str]] = ()) -> str:
     """Show running moves first in the table. Show the latest stopped move above the table."""
     latest = history[0] if history and history[0].stopped is not None and not history[0].active else None
@@ -2509,7 +2511,6 @@ section.mv-card{width:100%;box-sizing:border-box}
 .mv-status .mv-stop{margin-left:auto}
 .mv-bar{display:flex;gap:2px;height:7px;margin:0 0 14px;border-radius:5px;overflow:hidden}
 .mv-card [data-move-stage]{--stage-color:var(--ink-2)}
-.mv-card [data-move-stage="stopped"]{--stage-color:light-dark(#636a7b,#aeb5c5)}
 .mv-card [data-move-stage="starting"]{--stage-color:light-dark(#245fa7,#79acf4)}
 .mv-card [data-move-stage="running"]{--stage-color:light-dark(#00573c,#6bdeb6)}
 .mv-card [data-move-stage="failed"]{--stage-color:var(--error)}

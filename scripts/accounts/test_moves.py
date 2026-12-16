@@ -1247,7 +1247,8 @@ class MoveRegistryTests(unittest.TestCase):
                 self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
                 if machine:
                     self.assertEqual(visible, tracked.progress)
-                    self.assertEqual(moves.recorded_retryable_members((visible,)),
+                    checks = moves.recorded_move_retry_checks((visible,))
+                    self.assertEqual({key for key, check in checks.items() if isinstance(check, moves.MoveRetryAllowed)},
                                      {(move.batch_id, row.member.reference) for row in members})
 
     def test_move_progress_reads_machine_settings_once_only_when_a_row_can_recover(self) -> None:

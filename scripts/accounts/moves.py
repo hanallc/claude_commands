@@ -3613,10 +3613,6 @@ def recorded_move_retry_checks(history: Sequence[MoveProgress]
             for batch_id, row, ended, target in failed}
 
 
-def recorded_retryable_members(history: Sequence[MoveProgress]) -> set[tuple[str, str]]:
-    """Find retry candidates in the saved history for one remote machine."""
-    return {key for key, check in recorded_move_retry_checks(history).items() if isinstance(check, MoveRetryAllowed)}
-
 class MoveRetryAllowed:
     """The local eligibility check permits the retry."""
 
@@ -3685,12 +3681,6 @@ def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tu
                             batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
     """Check retry eligibility on the machine that ran the move."""
     return {key: observation.check for key, observation in local_move_retry_observations(history, live, batch_ids).items()}
-
-def local_retryable_members(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
-                            batch_ids: Collection[str]) -> set[tuple[str, str]]:
-    return {candidate for candidate, check in local_move_retry_checks(history, live, batch_ids).items()
-            if isinstance(check, MoveRetryAllowed)}
-
 
 def hand_move_ahead(identity: str, request_id: str) -> ClaimOwner | None:
     """Read the oldest live hand move before this request. The caller holds the claim lock."""

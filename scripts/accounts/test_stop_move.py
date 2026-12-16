@@ -303,8 +303,8 @@ class StopMoveTests(unittest.TestCase):
             running, = (progress for progress in moves.read_move_progress() if progress.active)
             self.assertEqual(running.group, "units")
             self.assertFalse(running.stop_allowed)
-            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc, 75))
-            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc, 75,
+            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc))
+            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc,
                                              shown_after_end=timedelta())
             self.assertNotIn("data-stop-move", card)
             self.assertEqual(moves.open_group_batches("units"), ())
@@ -398,9 +398,9 @@ class StopMoveTests(unittest.TestCase):
         self.assertEqual(host_record.remote_expires, registered[live].expires)
         running, = (item for item in moves.read_move_progress() if item.batch_id == live)
         self.assertTrue(running.active)
-        dialog = accounts_page.moves_dialog((running,), timezone.utc, 75)
+        dialog = accounts_page.moves_dialog((running,), timezone.utc)
         self.assertIn(f'data-show-move-progress="{live}">Show</button>', dialog)
-        card = accounts_page.moves_board((running,), now, timezone.utc, 75, shown_after_end=timedelta())
+        card = accounts_page.moves_board((running,), now, timezone.utc, shown_after_end=timedelta())
         self.assertIn('data-stop-move="units">Stop move</button>', card)
 
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
@@ -735,7 +735,7 @@ class StopMoveTests(unittest.TestCase):
         skipped = finished[untouched]
         assert isinstance(skipped, moves.MemberMoveFailed)
         self.assertFalse(skipped.stopped)
-        dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc, 75)
+        dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc)
         self.assertIn("not moved", dialog)
         self.assertIn('<td class="left">fixture/skipped</td>'
                       + f'<td class="left"><strong>Not moved.</strong> Runs on {SOURCE}.</td>'

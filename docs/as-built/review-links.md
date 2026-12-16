@@ -1722,7 +1722,7 @@ The page has no Problems part. **Steps for you**, after the Accounts table, list
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
 The **Moves** card appears above Accounts during a move and after it ends.
-The card stays for `accounts_moves_shown_after_end_minutes` after the last result. A value of 0 shows only running moves.
+The card stays for `accounts_moves_shown_after_end_minutes` after the batch ends. Older records use the last result time. A value of 0 shows only running moves.
 The newest move shows its target, origin, cause and start time. An ended move shows **Ended** and its end time.
 While the card is visible, each older ended move has one line with its target, cause, end time and counts.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
@@ -1738,11 +1738,11 @@ The card and dialog use the member states from `MoveProgress` in `scripts/accoun
 The progress files are in `~/.local/state/accounts/move-progress/`.
 The page uses the Accounts session read and later move results to resolve any known running session before it renders counts and rows.
 The running count includes members that started on the target and members that were already there.
-A move stops all its members before it starts any of them. The writer saves each confirmed stop and each start result.
-The count line and bar show only states with members. A confirmed stop counts as stopped while any stop is pending.
-After all stops finish, the stopped members count as starting. Each confirmed start counts as running.
+The count line and bar show only states with members.
+Each member counts as **starting** after its stop is confirmed, even while other members stop.
+Each confirmed start counts as **running**.
 The page reads every `accounts_move_refresh_seconds` while a move runs.
-A refused request with no members shows the refusal. It has no member count or bar.
+When a request fails before any member moves, the card shows **did not move** for the request. It has no member count or bar.
 **Earlier moves** includes every ended batch and any interrupted batch.
 Each row ends with a **Clear** button, and **Clear all** is above the table. A running move has no Clear.
 A clear removes the rows at once, with no confirm question, and posts `clear_moves=<batch id|all>`.
@@ -1752,14 +1752,16 @@ Each refresh updates the card and the dialog, also while the dialog is open.
 The page preserves the open state of the details for units that need attention.
 The writer records the batch end in its final write.
 Each attention row shows the unit, its status, and the result time.
-A unit that failed to stop shows **Not moved.** The row names its account when known.
-A unit that stopped but failed to start shows **Did not start.** The row gives the reason.
+A unit that failed to stop shows **Not moved.** The row gives the known cause.
+The row names the account if the session runs there or nate stopped the move.
+A unit that stopped but failed to start shows **Did not start.** If the cause is unknown, the row shows **The session did not become ready.**
 A running unit with a recorded unconfirmed resume message stays in the running count and shows **Runs. The resume message is not confirmed.**
+The same warning applies to a pending resume message after the move ends.
 An eligible failed move offers **Move <unit> again**.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
 The command handles the row lock, queue and wait limit.
-The failure line gives one of these details when it applies.
+The attention row gives one of these details when it applies.
 
 - `Another move is in progress.`
 - `<unit> has no saved session.`
@@ -1982,7 +1984,7 @@ The detached command claims the move before it changes the selected account.
 On the Mac, the detached command checks the local quota before it requests approval.
 After it claims the group, the authority checks quota again before it writes or reuses the selection.
 The Moves card shows the console origin and reports a refusal if another move is active.
-When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
+When a short task such as the quota check holds the claim, the card shows **Waits for the quota check to end.** until the move starts.
 The **now** choice leaves the next-move log unchanged.
 A failure shows a short message in the dialog and keeps the edits.
 Success closes the dialog and refreshes the board.
