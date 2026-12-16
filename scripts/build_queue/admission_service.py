@@ -9873,7 +9873,9 @@ done
         from scripts.mac_test import claim_state, mac_test
 
         try:
-            paths = claim_state.state_paths(destination.target)
+            # The built-in Mac uses a fixed state directory even without an SSH registry entry.
+            target = destination.target
+            paths = claim_state.state_paths("" if target == "mac" else target)
             # Read without the provider lock. The runner checks the lane again.
             claims = claim_state.read_claims(paths)
         except (OSError, ValueError):
