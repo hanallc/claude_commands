@@ -25,7 +25,7 @@ from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import patch
 
-from scripts.build_queue import admission_client, admission_wire, first_step, placement
+from scripts.build_queue import admission_client, admission_wire, placement
 from scripts.build_targets import gate_targets
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf
@@ -99,18 +99,19 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+from unittest.mock import patch
 
 from scripts.aws_target import cloud_gate, cloud_gate_run
-from scripts.build_queue import admission_wire
+from scripts.build_queue import admission_client, admission_wire, placement
 from scripts.production import gate
 from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
 from scripts.test_times.gate_record import NoGateTimeLimit
 
-def current_gate_placement(mode, gate_job, *, source):
-    assert source == Path(os.environ["BUILDLOG_PREPARED_COPY"])
-    placed = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"]))
-    assert placed.assignment.episode == os.environ["BUILDLOG_PLACEMENT_EPISODE"]
-    return placed
+def placement_status(episode, attempt):
+    assignment = admission_wire.read_assignment(Path(os.environ["BUILDLOG_PLACEMENT_FILE"])).assignment
+    assert (episode, attempt) == (assignment.episode, assignment.attempt)
+    return admission_wire.PlacementStatusReply(admission_wire.KnownPlacementStatus(
+        assignment, placement.CurrentAssignment(), placement.NoProviderClaim()))
 
 def run_guest(repo, *, assignment, selected, mode, module_time_limit_s, **options):
     destination = assignment.destination
@@ -155,8 +156,8 @@ def stall_gate(repo, control):
     raise AssertionError("The gate outlasted its cleanup limit")
 
 cloud_gate_run.route = run_guest
-gate.current_gate_placement = current_gate_placement
-raise SystemExit(gate.main())
+with patch.object(admission_client, "placement_status", side_effect=placement_status):
+    raise SystemExit(gate.main())
 '''
 GATE_FIXTURE = f'''import os
 import sys
@@ -211,9 +212,7 @@ def fixture_cli(*arguments: str) -> list[str]:
     launcher = f"""import sys
 sys.path.insert(0, {str(REPOSITORY)!r})
 from scripts.production import fast_track
-from scripts.production.test_fast_track import fixture_gate_recovery, fixture_queue
-with fixture_queue(), fixture_gate_recovery():
-    raise SystemExit(fast_track.main())
+raise SystemExit(fast_track.main())
 """
     return [sys.executable, "-IB", "-c", launcher, *arguments]
 
@@ -237,6 +236,25 @@ def fixture_gate_recovery() -> Generator[None]:
 
     with patch.object(gate, "recover_gate_directory", observe):
         yield
+
+
+CHECK_FIXTURE_STARTUP = '''import os
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+if Path(sys.argv[0]).name == "fast_track.py" and sys.argv[1:2] == ["check-gate"]:
+    from scripts.build_queue import first_step
+    from scripts.production.test_fast_track import fixture_gate_recovery, fixture_queue
+
+    fixture = ExitStack()
+    fixture.enter_context(fixture_queue())
+    fixture.enter_context(fixture_gate_recovery())
+    reason = Path(os.environ["FAST_TRACK_TEST_CONTROL"]) / "refuse-placement"
+    if reason.exists():
+        fixture.enter_context(patch.object(first_step, "gate_targets", side_effect=first_step.FirstStepRefused(reason.read_text())))
+'''
 
 
 CHECK_PROBE = '''import fcntl
@@ -507,12 +525,16 @@ class RetiredTests(unittest.TestCase):
         self.events_path = self.root / "fast-track-events.jsonl"
         self.control = self.root / "fast-track-control"
         self.control.mkdir()
+        startup = self.control / "startup"
+        startup.mkdir()
+        self.write(startup, "sitecustomize.py", CHECK_FIXTURE_STARTUP)
         self.env.update({
             "GATE_BASEDPYRIGHT": "basedpyright", "UNIT_HISTORY_DIR": str(self.root / "history"),
             "FAST_TRACK_STATE_DIR": str(self.records_dir),
             "FAST_TRACK_TEST_EVENTS": str(self.events_path), "FAST_TRACK_TEST_CONTROL": str(self.control),
             "FAST_TRACK_TEST_LOCK": str(self.common_directory / "main-push.lock"),
             "GATE_BASEDPYRIGHT": str(self.bin / "basedpyright"),
+            "PYTHONPATH": os.pathsep.join(filter(None, (str(startup), self.env.get("PYTHONPATH", "")))),
         })
         _ = self.env.pop("FAST_TRACK_TEST_RECORD_GIT", None)
         self.settings = {
@@ -631,7 +653,7 @@ enabled.mac-linux=off
         """Run the CLI with the fixture environment and real Git commands."""
         args = list(arguments)
         routed = self.git_shim.routed() if self.git_shim is not None else nullcontext()
-        with LauncherHangGuard("fast-track CLI").protect(), routed, fixture_queue():
+        with LauncherHangGuard("fast-track CLI").protect(), routed:
             return invoke_cli(fast_track, lambda: fast_track.main(args), args, self.env, self.unit)
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
@@ -1524,11 +1546,20 @@ enabled.mac-linux=off
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual((self.unit / "scripts/sample/item.py").read_text(), MODULE)
 
+    @process_boundary
+    def test_fast_track_gate_verifies_its_placement_owner_job(self) -> None:
+        self.change_module()
+        result = self.fast_track()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run, = self.observations("gate")
+        self.assertEqual(run["modules"], ["sample/test_item.py", "sample/test_item_extra.py"])
+
+    @process_boundary
     def test_queue_refusal_reports_one_line_and_prevents_publication(self) -> None:
         self.change_module()
         reason = "No eligible gate target.\nThe queue is closed."
-        with patch.object(first_step, "gate_targets", side_effect=first_step.FirstStepRefused(reason)):
-            result = self.fast_track()
+        _ = (self.control / "refuse-placement").write_text(reason)
+        result = self.fast_track()
         self.assert_refused(result)
         self.assertEqual(result.stderr, "fast-track: No eligible gate target. The queue is closed.\n")
 
