@@ -4296,6 +4296,83 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 run_install.assert_called_once()
                 self.assertFalse(server.mac_berth_pending_file.exists())
 
+    def test_off_mac_probe_uses_backoff_pace_and_alerts_once_per_return(self) -> None:
+        from scripts.mac_test import claim_state, eligibility, offload
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            server = fixture.admission.server
+            server.watch_mac_return = True
+            registry = conf.path("build_targets")
+            _ = write_config_fixture(registry, "enabled.mac=off\nenabled.mac-linux=on\n")
+            _ = write_config_fixture(conf.path("mac_test"), "unreachable_backoff_s=37\n")
+            holder = duty_alert.Recipient(staff.StaffId("fixture-outage-duty"))
+            failed = offload.CommandOutput(255, "", "unreachable")
+            answered = offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", "")
+            guard = test_hang_guard.TEST_HANG_GUARD_SECS
+
+            def probe(reply: offload.CommandOutput) -> None:
+                count = fixture.probe.call_count
+                fixture.probe.reply(reply)
+                _ = server.run_pass()
+                active = server.mac_off_probe
+                assert active is not None
+                active.thread.join(guard)
+                self.assertFalse(active.thread.is_alive())
+                _ = server.run_pass()
+                _ = server.alerts.submit(lambda: None).result(timeout=guard)
+                self.assertEqual(fixture.probe.call_count, count + 1)
+
+            def before_next_probe() -> None:
+                count = fixture.probe.call_count
+                fixture.admission.clock.advance(36)
+                _ = server.run_pass()
+                self.assertIsNone(server.mac_off_probe)
+                self.assertEqual(fixture.probe.call_count, count)
+                fixture.admission.clock.advance(1)
+
+            with (mock.patch.object(duty_alert, "recipient", return_value=holder) as route,
+                  mock.patch.object(server.mac_return_alert_send, "send", return_value=True) as send,
+                  mock.patch.object(offload, "refresh_cargo_berth", return_value="") as install):
+                probe(failed)
+                send.assert_not_called()
+                before_next_probe()
+                probe(answered)
+                send.assert_called_once()
+                route.assert_called_once_with(staff.Duty.MACHINE_OUTAGE_ALERTS)
+                self.assertEqual(send.call_args.args, (
+                    holder.address, service.MAC_RETURN_TITLE + "\nAsk nate if the Mac switch goes on."))
+                before_next_probe()
+                probe(answered)
+                self.assertEqual(send.call_count, 1)
+                before_next_probe()
+                probe(failed)
+                self.assertEqual(send.call_count, 1)
+                before_next_probe()
+                probe(answered)
+                self.assertEqual(send.call_count, 2)
+                self.assertNotEqual(send.call_args_list[0].kwargs["once_key"], send.call_args_list[1].kwargs["once_key"])
+                before_next_probe()
+                probe(failed)
+                self.assertEqual(send.call_count, 2)
+                self.assertFalse(fixture.backoff.exists())
+                self.assertFalse(eligibility.failed_probe_path(fixture.backoff.parent).exists())
+                self.assertFalse((fixture.backoff.parent / "last_probe_answer").exists())
+                self.assertFalse(claim_state.state_paths("mac").claims.exists())
+                self.assertFalse(server.assignments)
+                install.assert_not_called()
+
+                _ = write_config_fixture(registry, "enabled.mac=on\n")
+                _ = server.run_pass()
+                self.assertIsNone(server.mac_off_reading)
+                self.assertIsNone(server.mac_off_probe)
+                fixture.probe.reply(answered)
+                with mock.patch.object(server, "_start_mac_berth_install") as start_install:
+                    evidence = self.read_mac_return(server, fixture.key)
+                self.assertTrue(evidence.probe_answered)
+                self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
+                start_install.assert_called_once()
+                self.assertEqual(send.call_count, 2)
+
     def test_service_places_the_named_berth_install(self) -> None:
         from scripts.build_queue import named_machines
         from scripts.mac_test import eligibility

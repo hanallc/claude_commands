@@ -566,6 +566,8 @@ PLACEMENT_ALERT = 58
 SOURCE_ALERT = 59
 # The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
 NO_CLIENT_ALERT = 67
+MAC_RETURN_ALERT = 75
+MAC_RETURN_TITLE = "The Mac answers again while its switch is off"
 # A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
 # has stopped (List 1188). The factor is a rule of this code, not a value to tune.
 NO_CLIENT_REFRESH_TIMES = 2
@@ -1577,6 +1579,16 @@ class MacOutageFence:
 
 
 @dataclass(frozen=True)
+class MacOffReading:
+    """The last probe of the physical Mac while its switch was off."""
+
+    host: str
+    finished_at: float
+    answered: bool
+    pending_alert: bool = False
+
+
+@dataclass(frozen=True)
 class ServiceState:
     reservations: dict[str, ReservationRecord]
     places: dict[str, WaiterPlace]
@@ -1610,6 +1622,7 @@ class ServiceState:
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
+    mac_off_reading: MacOffReading | None = field(default=None, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -2322,6 +2335,13 @@ class MacBerthReturn:
 class MacBerthInstall:
     controller: offload.ProcessController
     thread: threading.Thread
+
+
+@dataclass(frozen=True)
+class MacOffProbe:
+    controller: offload.ProcessController
+    thread: threading.Thread
+    result: Future[MacOffReading | None]
 
 
 @dataclass(frozen=True)
@@ -3787,6 +3807,10 @@ class AdmissionServer:
         self.mac_berth_return = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
         self.mac_berth_outage_at: float | None = None
+        self.mac_off_reading: MacOffReading | None = None
+        self.mac_off_probe: MacOffProbe | None = None
+        self.mac_off_probe_discarded: bool = False
+        self.mac_return_delivery: Future[bool] | None = None
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
         self.mac_disk_shortages: dict[str, MacDiskShortage] = {}
         self.mac_disk_retry_at: dict[str, float] = {}
@@ -3823,6 +3847,7 @@ class AdmissionServer:
         self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         # List 2602: the producer hears when a pinned run stops at the permission's end.
         self.pin_end_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.mac_return_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         # List 2760: the producer hears each machine ask at once.
         self.machine_ask_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, urgent=True)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
@@ -3852,6 +3877,7 @@ class AdmissionServer:
         except (OSError, ValueError):
             self.boot_id = ""
         self.host: str = store.host_name()
+        self.watch_mac_return: bool = host_probe is None and self.host == "natedev"
         self.pass_stale: bool = False
         self.pending_configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration | NoPass = NoPass()
         self.priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
@@ -4014,6 +4040,7 @@ class AdmissionServer:
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
+            self.mac_off_reading = state.mac_off_reading
             self.pending_guest_cleanup_actions.update(state.pending_guest_cleanup_actions)
             self.guest_reconcile_starts = {key: started for key, started in state.guest_reconcile_starts.items()
                 if (saved := self.assignments.get(key)) is not None and _holds_consumed_guest_slot(saved)}
@@ -4206,7 +4233,7 @@ class AdmissionServer:
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
             machine_permissions=self.machine_permissions, machine_asks=self.machine_asks,
             machine_refusals=self.machine_refusals, run_steps=self.run_steps,
-            placement_request_digests=self.placement_request_digests)
+            placement_request_digests=self.placement_request_digests, mac_off_reading=self.mac_off_reading)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -5848,6 +5875,7 @@ class AdmissionServer:
             return self.configuration
         config = self.configuration.config
         self.last_usable_configuration = config
+        mac_return = self._check_mac_off_probe() if self.watch_mac_return else None
         self.next_source_check = min(self.next_source_check,
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
@@ -5925,6 +5953,8 @@ class AdmissionServer:
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
+        if mac_return is not None:
+            self.mac_return_delivery = self.alerts.submit(partial(self._send_mac_return_alert, mac_return))
         self._retry_guest_cleanup_actions()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
@@ -7437,8 +7467,99 @@ class AdmissionServer:
 
     def _observe_mac_switch(self) -> None:
         with suppress(conf.Unusable):
-            if not target_config.target_enabled(conf.read("build_targets"), "mac"):
+            registry = conf.read("build_targets")
+            if not target_config.target_enabled(registry, "mac"):
                 self._mark_mac_berth_return("off")
+            elif self.watch_mac_return:
+                self._clear_mac_off_reading()
+
+    def _clear_mac_off_reading(self) -> None:
+        self.mac_off_reading = None
+        self.mac_return_delivery = None
+        if (active := self.mac_off_probe) is not None:
+            if active.result.done():
+                self.mac_off_probe = None
+            else:
+                self.mac_off_probe_discarded = True
+
+    def _check_mac_off_probe(self) -> MacOffReading | None:
+        """Collect the result and start the next due probe outside the loop."""
+        from scripts.mac_test import eligibility, offload
+
+        try:
+            configuration = _provider_configuration()
+            registry = configuration.read("build_targets")
+            if target_config.target_enabled(registry, "mac", missing=conf.UseConfiguredValue.CURRENT):
+                self._clear_mac_off_reading()
+                return None
+            target = configuration.registered_target("mac")
+            if not isinstance(target, target_config.SshTarget) or target.platform != "macos":
+                return None
+            settings = eligibility.probe_settings(configuration.read(target.settings), registry)
+            host = settings.host
+            interval = settings.unreachable_backoff_s
+        except (OSError, ValueError):
+            return None
+        active = self.mac_off_probe
+        if active is not None:
+            if not active.result.done():
+                return None
+            self.mac_off_probe = None
+            answer = active.result.result()
+            if not self.mac_off_probe_discarded and answer is not None and answer.host == host:
+                previous = self.mac_off_reading
+                returned = answer.answered and previous is not None and previous.host == host and not previous.answered
+                self.mac_off_reading = replace(answer, pending_alert=returned)
+        previous = self.mac_off_reading
+        if previous is not None and previous.host != host:
+            self.mac_off_reading = previous = None
+            self.mac_return_delivery = None
+        if previous is not None and previous.pending_alert:
+            if self.mac_return_delivery is None:
+                return previous
+            if not self.mac_return_delivery.done():
+                return None
+            self.mac_off_reading = previous = replace(previous, pending_alert=False)
+            self.mac_return_delivery = None
+        if previous is not None and self.clock.now() < previous.finished_at + interval:
+            return None
+        controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
+        result: Future[MacOffReading | None] = Future()
+        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, host, controller, result),
+                                  name="mac-off-probe", daemon=True)
+        self.mac_off_probe_discarded = False
+        try:
+            thread.start()
+        except RuntimeError as error:
+            print(f"memory admission: cannot start the Mac probe: {error}", file=sys.stderr)
+        else:
+            self.mac_off_probe = MacOffProbe(controller, thread, result)
+        return None
+
+    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, host: str, controller: offload.ProcessController,
+                            result: Future[MacOffReading | None]) -> None:
+        from scripts.mac_test import offload
+
+        try:
+            with controller.own_captures():
+                probe = offload.probe_mac_host(controller, settings, "mac", (), record_result=False)
+        except offload.CaptureStopped:
+            result.set_result(None)
+        except Exception as error:
+            print(f"memory admission: cannot probe the Mac: {error}", file=sys.stderr)
+            result.set_result(None)
+        else:
+            result.set_result(MacOffReading(host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
+
+    def _send_mac_return_alert(self, reading: MacOffReading) -> bool:
+        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off("mac"):
+            return False
+        recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
+        if recipient.missing_duty is not None:
+            return False
+        return self.mac_return_alert_send.send(recipient.address,
+            MAC_RETURN_TITLE + "\nAsk nate if the Mac switch goes on.",
+            once_key=f"mac-answers-while-off:{reading.finished_at}")
 
     def _mark_mac_berth_return(self, reason: str) -> None:
         """Require a new install after an off switch or a transport failure."""
@@ -7673,6 +7794,9 @@ class AdmissionServer:
                     eligibility.read_failed_probe(eligibility.state_directory(name), time.time()), eligibility.FailedProbe):
                 self._mark_mac_berth_return("unreachable")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
+            if name == "mac" and not enabled:
+                probe = offload.probe_mac_host(controller, settings, name, claims, record_result=False)
+                return _MacHostExcluded("unreachable") if isinstance(probe, offload.UnavailableProbe) else probe
             probe = offload.probe_mac_host(controller, settings, name, claims)
             if name == "mac" and enabled and isinstance(probe, offload.UnavailableProbe):
                 self._mark_mac_berth_return("unreachable")
@@ -12871,6 +12995,9 @@ done
         # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
         # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
         joins = [recovery.thread for recovery in recoveries]
+        if self.mac_off_probe is not None:
+            self.mac_off_probe.controller.close_captures()
+            joins.append(self.mac_off_probe.thread)
         if berth_install is not None:
             berth_install.controller.close_captures()
             joins.append(berth_install.thread)
@@ -12887,6 +13014,7 @@ done
         self.source_alert_send.finish()
         self.no_client_alert_send.finish()
         self.pin_end_alert_send.finish()
+        self.mac_return_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)

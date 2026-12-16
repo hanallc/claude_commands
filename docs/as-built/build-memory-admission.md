@@ -763,7 +763,9 @@ A failed query raises `AdmissionUnavailable` within the query bound. Commands pr
 The Builds page shows the saved Mac idle alert first, in red.
 The feed reads it through `mac_idle.view_alert_line()`, which also checks the live Mac state, and sends its text in `mac_idle_alert`.
 An empty value hides the alert on the page.
-`enabled.<machine>` in `build_targets.conf` is the one switch for a machine (List 2531). Off: the queue sends it no work, and no sender messages about it.
+`enabled.<machine>` in `build_targets.conf` is the switch for a machine (List 2531).
+An off switch stops new work and notices.
+List 2949 permits alert 75 when an off Mac answers after a failed probe.
 The senders that read it through `mac_test.machine_switched_off` are the machine watch, the Mac idle watch, the `hana_shot` Mac lock push, and the Mac disk floor push of the lint sweep.
 On: a machine that does not answer is an error, and the machine watch reports it. The Alerts page row Machine down turns that report off for every machine.
 The default is `on`.
