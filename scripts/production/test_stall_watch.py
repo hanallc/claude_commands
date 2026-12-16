@@ -55,7 +55,7 @@ from scripts.production.session_pane import HerdrFailure, read_place, agent_stat
 from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
 from scripts.hooks import context_usage
 from scripts.message import rca, sessions
-from scripts.notify import pushover
+from scripts.notify import push_texts, pushover
 from scripts.whoami import account, usage_store
 from scripts.whoami.agent_accounts import UsageReadOutcome
 from scripts.production.cli_fixture import invoke_cli
@@ -3078,8 +3078,15 @@ raise SystemExit(stall_watch.main())
         caller, push = self.sent()
         self.assertEqual((caller["to"], push["to"]), (f"session:{unit_session('delegate-producer')}", "user"))
         self.assertEqual(caller["key"], push["key"])
-        self.assertIn(f"stall-watch refused your delegate call to builds ({command}).", caller["text"])
+        self.assertEqual(caller["text"],
+                         f"stall-watch refused your delegate call to builds ({command}). "
+                         + "nate did not answer the permission prompt. Do not run it again by yourself. "
+                         + "Run it again only when nate asks again. Go on with your other work.")
         self.assertEqual((push["text-id"], push["need"]), ("stall_watch.delegate_refused", "note"))
+        rendered = push_texts.render(push["text-id"], **self.last_alert_values())
+        self.assertEqual(rendered.body, "delegate-producer tried to type your words to builds while you were away. "
+                         + "The prompt was refused. delegate-producer is not stuck at the permission prompt. "
+                         + "It continues to work.")
         self.assertEqual(self.tick(due + 3).returncode, 0)
         self.assertEqual(self.sent(), [caller, push])
         self.assertEqual(len(self.priority_escapes()), 1)

@@ -7,7 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -105,19 +105,26 @@ def recorded_delivery(session: str, started: datetime) -> bool:
     return False
 
 
-def newest_human_records(session: str) -> Iterator[prompt_ledger.Line]:
-    # A queued entry can reach the ledger after a later typed entry.
-    pending = {"typed", "queued"}
-    for path in reversed(prompt_ledger.month_files(prompt_ledger.directory())):
+def newest_human_record(session: str) -> tuple[datetime, str | None] | None:
+    # Queued entries can reach the ledger out of prompt order.
+    newest: tuple[datetime, str | None] | None = None
+    session_bytes = session.encode()
+    for path in prompt_ledger.month_files(prompt_ledger.directory()):
         with path.open("rb") as stream:
             for raw in herdr.complete_transcript_lines_from_end(stream):
                 operation_deadline.check()
+                if session_bytes not in raw:
+                    continue
                 line = prompt_ledger.parse(raw.decode())
-                if line is not None and line["session_id"] == session and line["source"] in pending:
-                    pending.remove(line["source"])
-                    yield line
-                    if not pending:
-                        return
+                if line is None or line["session_id"] != session or line["source"] not in ("typed", "queued"):
+                    continue
+                moment = datetime.fromisoformat(line["time"])
+                digest = line["prompt_sha256"]
+                if newest is None or moment > newest[0]:
+                    newest = moment, digest
+                elif moment == newest[0] and digest != newest[1]:
+                    newest = moment, None
+    return newest
 
 
 def generated_prompt(content: object) -> bool:
@@ -179,12 +186,11 @@ def require_words(session: str, words: str, projects: Path) -> None:
     if path is None:
         raise Refused(UNPROVED_WORDS)
     prompt = newest_human_prompt(path)
-    if words in prompt.text:
-        digest = prompt_ledger.digest(prompt.full_text)
+    if words in prompt.text and (record := newest_human_record(session)) is not None:
+        recorded, digest = record
         window = timedelta(seconds=prompt_ledger.match_seconds())
-        for record in newest_human_records(session):
-            if digest == record["prompt_sha256"] and abs(prompt.time - datetime.fromisoformat(record["time"])) <= window:
-                return
+        if digest == prompt_ledger.digest(prompt.full_text) and abs(prompt.time - recorded) <= window:
+            return
     raise Refused(UNPROVED_WORDS)
 
 

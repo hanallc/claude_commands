@@ -110,7 +110,7 @@ TOP_PRIORITY_REFUSAL = (
 DELEGATE_TEXT_ID = "stall_watch.delegate_refused"
 DELEGATE_REFUSAL = (
     "stall-watch refused your delegate call to {target} ({command}). nate did not answer the permission prompt. "
-    "Nothing was typed. Do not run it again by yourself. Run it again only when nate asks again. "
+    "Do not run it again by yourself. Run it again only when nate asks again. "
     "Go on with your other work."
 )
 # The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).

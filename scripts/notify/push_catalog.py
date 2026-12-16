@@ -427,7 +427,7 @@ ENTRIES = (
     PushText("stall_watch.delegate_refused", "stall-watch", "note", "Delegate refused",
         NoActionNeeded(),
         "{producer} tried to type your words to {agent} while you were away. The prompt was refused. "
-        + "Nothing was typed. {producer} is not stuck at the permission prompt. It continues to work.",
+        + "{producer} is not stuck at the permission prompt. It continues to work.",
         (PushExample("typical", {"producer": "bob", "agent": "builds"}),),
         purpose="An unattended permission prompt refused a delegate call."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",

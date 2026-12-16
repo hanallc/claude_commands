@@ -169,6 +169,25 @@ class DelegateTests(TestCase):
         self.assert_refused("newest typed prompt")
         self.assertEqual(self.commands, [])
 
+    def test_refuses_queued_words_when_the_ledger_has_a_newer_typed_prompt(self) -> None:
+        path = self.projects / f"{PRODUCER}.jsonl"
+        older = datetime.now(UTC) + timedelta(seconds=1)
+        newer = older + timedelta(seconds=1)
+        queued = f"Tell builds: {WORDS}."
+        new_words = "check the Linux lane"
+        latest = f"Tell builds: {new_words}."
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps(queued_row(queued, older, "queued")) + "\n")
+        with prompt_ledger.writing(self.ledger) as write:
+            write(prompt_ledger.Entry(PRODUCER, latest, newer))
+            write(prompt_ledger.Entry(PRODUCER, queued, older, "queued"))
+        self.assert_refused("newest typed prompt")
+        self.assertEqual(self.commands, [])
+
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps(typed_row(latest, newer)) + "\n")
+        self.assertEqual(self.invoke(words=new_words), (0, "delivered to builds\n", ""))
+
     def test_newest_queued_or_unreadable_human_prompt_controls_delegate(self) -> None:
         path = self.projects / f"{PRODUCER}.jsonl"
         initial = path.read_text()
