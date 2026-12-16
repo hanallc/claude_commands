@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, old_changes
+from scripts.production import change_review, old_changes, staff, the_list
 
 
 def _git(repository: Path, *arguments: str, when: str = "2026-11-20T10:00:00+00:00") -> None:
@@ -18,6 +18,37 @@ def _git(repository: Path, *arguments: str, when: str = "2026-11-20T10:00:00+00:
                    "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
     _ = subprocess.run(["git", "-C", str(repository), *arguments], check=True, capture_output=True,
                        env={**os.environ, **environment})
+
+
+def _item(*, title: str = "Bug: the page stops", done_when: str = "", closing_words: str = "",
+          item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.BUG) -> the_list.ListItem:
+    owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
+    return the_list.ListItem(
+        number=945, title=title, owner=owner, producer=owner, unit="", state=the_list.ItemState.DELIVERED,
+        next_check=the_list.NoTimestamp.UNSET, eta=the_list.EtaStatus.NOT_ASKED, unread_since=the_list.NoTimestamp.UNSET,
+        parked_until=the_list.NoTimestamp.UNSET, blocked_by=(), related_to=(), requested_by=the_list.RequestedBy.NATE,
+        opened=the_list.NoTimestamp.UNSET, updated=the_list.NoTimestamp.UNSET, closed=the_list.NoTimestamp.UNSET,
+        closing_words=closing_words, next_step="", latest_status="", evidence="", done_when=done_when, log=(),
+        item_type=item_type)
+
+
+class RowTextTest(unittest.TestCase):
+    def test_a_check_with_the_words_of_the_change_says_no_check(self) -> None:
+        item = _item(done_when="A test run starts again.")
+        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "", ""), "sdlc")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((row.change, row.check), ("A test run starts again.", old_changes.NO_CHECK))
+
+    def test_a_subject_row_takes_the_done_when_line_as_its_check(self) -> None:
+        item = _item(done_when="A test run starts again.")
+        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "Cost read", ""), "sdlc")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((row.change, row.check), ("Cost read", "A test run starts again."))
+
+    def test_a_whole_item_never_shows_the_bare_fault_title(self) -> None:
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio.")),
+                         "Repaired: the page stops")
+        self.assertEqual(old_changes.whole_item_change(_item(title="Bring the tool up to date",
+                                                             item_type=the_list.ItemType.TASK)),
+                         "Done: Bring the tool up to date")
 
 
 class NamedItemsTest(unittest.TestCase):
