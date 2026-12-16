@@ -4795,7 +4795,7 @@ window.fetch=()=>new Promise(resolve=>{
     def test_a_closed_item_shows_its_changes_with_the_verdict_buttons(self) -> None:
         # List 2929: nate checks the changes of his old finished items, and most of them are Closed.
         item, _, status = self.linked_change_records()
-        closed = replace(the_list.load(MORTY.id, item.id), state=list_records.ItemState.CLOSED, closed=NOW,
+        closed = replace(list_records.load(MORTY.id, item.id), state=list_records.ItemState.CLOSED, closed=NOW,
                          closing_words="The work is complete.")
         entry = list_page.ListRecord(MORTY.id, closed)
         detail = list_page.render_item_detail(status.root, entry, status=status,
