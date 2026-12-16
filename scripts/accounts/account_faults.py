@@ -1,31 +1,23 @@
-"""Hold each Accounts fault; a fault that stays becomes one List bug for brain.
-
-Each notes pass gives every fault a fixed key. A fault must stay for `fault_bug.after_minutes`.
-Then the watch files one List bug with a plain title. The state file keeps the bug number; the List shows no fault key.
-A repeat read rewrites the one evidence line with no log entry and no unread mark.
-When a filed fault ends, its bug gets one line with the end time. A fault that became a hand step of nate
-closes its bug after `fault_bug.clean_reads_to_close` clean reads. Every other bug waits for its producer.
-A closed bug and the same fault again make a new bug, related to the closed one.
-"""
+"""Send Accounts fault alerts to the current duty holder after the hold, at each repeat, and when the fault clears."""
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass
+import subprocess
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+from typing import TypedDict, cast
 
-from scripts.production import list_records
 from scripts.accounts.status_note import StatusNote
+from scripts.alerts import active as alert_state, registry, switch
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.user_zone import shown_time
 
-if TYPE_CHECKING:
-    from scripts.production.staff import StaffId
-
-SOURCE = "accounts fault watch"
+ACCOUNT_FAULT_ALERT = 75
+FIRST_ACTION = "If none is open, make one List item to fix the bug, and assign it."
 
 
 class _EntryDocument(TypedDict):
@@ -33,10 +25,8 @@ class _EntryDocument(TypedDict):
     last: str
     count: int
     note: str
-    filed: bool
-    bug: int
+    last_alert: str
     ended: str
-    hand: bool
     clean: int
 
 
@@ -52,10 +42,8 @@ class Entry:
     last: datetime
     count: int
     note: str
-    filed: bool
-    bug: int = 0
+    last_alert: datetime | None = None
     ended: datetime | None = None
-    hand: bool = False
     clean: int = 0
 
 
@@ -68,38 +56,8 @@ class ActiveFault:
     first: datetime
     last: datetime
     count: int
-    bug: int
-    bug_at: datetime
-
-
-@dataclass(frozen=True)
-class ListedBug:
-    keeper: str
-    title: str
-    unit: str
-
-
-@dataclass(frozen=True)
-class OpenBug:
-    number: int
-
-
-@dataclass(frozen=True)
-class ClosedBug:
-    number: int
-
-
-@dataclass(frozen=True)
-class NoBug:
-    """The fault has no List bug yet, or its bug cannot be read."""
-
-
-class FaultList(Protocol):
-    def find(self, number: int) -> OpenBug | ClosedBug | NoBug: ...
-    def add(self, title: str, evidence: str, related: ClosedBug | NoBug) -> int: ...
-    def update(self, bug: OpenBug, evidence: str) -> None: ...
-    def end(self, bug: OpenBug, evidence: str) -> None: ...
-    def close(self, bug: OpenBug, words: str) -> None: ...
+    last_alert: datetime | None
+    alert_at: datetime
 
 
 def state_path() -> Path:
@@ -145,7 +103,7 @@ def faults(notes: Iterable[str], hand_steps: Iterable[str], *, mac_off: bool) ->
 
 @dataclass(frozen=True)
 class SavedFaults:
-    """The time of the last watch pass and each held or filed fault."""
+    """The time of the last watch pass and each held or alerted fault."""
 
     checked: datetime | None
     entries: dict[str, Entry]
@@ -169,173 +127,127 @@ def _read_state(path: Path) -> SavedFaults:
         if not isinstance(key, str) or not isinstance(value, dict):
             continue
         fields = cast(dict[str, object], value)
-        first, last, count, note, filed = (fields.get(name) for name in ("first", "last", "count", "note", "filed"))
-        bug, ended, hand, clean = fields.get("bug", 0), fields.get("ended", ""), fields.get("hand", False), fields.get("clean", 0)
+        first, last, count, note = (fields.get(name) for name in ("first", "last", "count", "note"))
+        last_alert, ended, clean = fields.get("last_alert", ""), fields.get("ended", ""), fields.get("clean", 0)
         if not (isinstance(first, str) and isinstance(last, str) and isinstance(count, int)
-                and isinstance(note, str) and isinstance(filed, bool) and isinstance(bug, int)
-                and isinstance(ended, str) and isinstance(hand, bool) and isinstance(clean, int)):
+                and isinstance(note, str) and isinstance(last_alert, str)
+                and isinstance(ended, str) and isinstance(clean, int)):
             continue
         try:
-            entries[key] = Entry(datetime.fromisoformat(first), datetime.fromisoformat(last), count, note, filed, bug,
-                                 datetime.fromisoformat(ended) if ended else None, hand, clean)
+            entries[key] = Entry(datetime.fromisoformat(first), datetime.fromisoformat(last), count, note,
+                                 datetime.fromisoformat(last_alert) if last_alert else None,
+                                 datetime.fromisoformat(ended) if ended else None, clean)
         except ValueError:
             continue
     return SavedFaults(checked, entries)
 
 
 def _write_state(path: Path, checked: datetime, entries: dict[str, Entry]) -> None:
-    faults_document = {key: _EntryDocument(first=entry.first.isoformat(timespec="seconds"),
-                                           last=entry.last.isoformat(timespec="seconds"),
-                                           count=entry.count, note=entry.note, filed=entry.filed, bug=entry.bug,
-                                           ended=entry.ended.isoformat(timespec="seconds") if entry.ended else "",
-                                           hand=entry.hand, clean=entry.clean)
+    faults_document = {key: _EntryDocument(first=entry.first.isoformat(), last=entry.last.isoformat(),
+                                           count=entry.count, note=entry.note,
+                                           last_alert=entry.last_alert.isoformat() if entry.last_alert else "",
+                                           ended=entry.ended.isoformat() if entry.ended else "", clean=entry.clean)
                        for key, entry in sorted(entries.items())}
-    document = {"checked": checked.isoformat(timespec="seconds"), "faults": faults_document}
+    document = {"checked": checked.isoformat(), "faults": faults_document}
     atomic_file.write_text_atomic(path, json.dumps(document, indent=1, sort_keys=True) + "\n")
 
 
-def evidence(entry: Entry, zone: tzinfo) -> str:
-    first, last = entry.first.astimezone(zone), entry.last.astimezone(zone)
-    reads = "1 read" if entry.count == 1 else f"{entry.count} reads"
-    return f"{reads}, first {first:%m-%d %H:%M}, last {last:%m-%d %H:%M}: {entry.note}"
-
-
-def ended_evidence(entry: Entry, ended: datetime, zone: tzinfo) -> str:
-    return f"Ended {ended.astimezone(zone):%m-%d %H:%M}. {evidence(entry, zone)}"
-
-
-def _gone(entry: Entry, now: datetime, zone: tzinfo, bugs: FaultList, close_after: int) -> Entry:
-    """Count one clean read of a filed fault; write its end once; close a hand-step bug after enough clean reads."""
-    ended = entry.ended or now
-    clean = entry.clean + 1
-    closing = entry.hand and clean == close_after
-    if entry.ended is None or closing:
-        bug = bugs.find(entry.bug)
-        if isinstance(bug, OpenBug) and entry.ended is None:
-            bugs.end(bug, ended_evidence(entry, ended, zone))
-        if isinstance(bug, OpenBug) and closing:
-            bugs.close(bug, f"Ended {ended.astimezone(zone):%m-%d %H:%M}: nate did the step, "
-                            + f"and {clean} reads since then are clean.")
-    return Entry(entry.first, entry.last, entry.count, entry.note, True, entry.bug, ended, entry.hand, clean)
-
-
 def title(fault: Fault) -> str:
-    """Plain words for nate: what is wrong and where, without the cause and step clauses."""
+    """Name the fault and machine in the List item title."""
     head = fault.note.split(";", 1)[0].strip()
     subject, separator, wrong = head.partition(": ")
     words = f"{subject} {wrong}" if separator and ";" in fault.note else head
     return f"Accounts page: {words.rstrip(':')} on {machine(fault.key)}"
 
 
-def watch(found: Iterable[Fault], now: datetime, zone: tzinfo, bugs: FaultList, *,
-          hold: timedelta, close_after: int, hand_steps: Iterable[str] = (), path: Path | None = None) -> list[str]:
-    """Count each fault; file or update its List bug once it has stayed for the hold time; end and close it."""
+def _fault_line(key: str, entry: Entry, zone: tzinfo) -> str:
+    reads = "1 read" if entry.count == 1 else f"{entry.count} reads"
+    first = shown_time(entry.first, zone, labeled=True)
+    return f"Accounts fault on {machine(key)} since {first}, {reads}: {entry.note}"
+
+
+def _notice(key: str, entry: Entry, repeat: timedelta, zone: tzinfo) -> str:
+    line = _fault_line(key, entry, zone)
+    interval = registry.shown_value(registry.Unit.MINUTES, repeat.total_seconds() / 60)
+    cadence = f"Alert 75 (Accounts fault). It repeats every {interval} while the fault stays."
+    if entry.last_alert is not None:
+        return line + "\nThe fault is still there. Do not make a second List item.\n" + cadence
+    name = title(Fault(key, entry.note))
+    lookup = f'First look for an open List item for this fault (title "{name}").'
+    return "\n".join((line, lookup + " If one is open, add this read to it.", FIRST_ACTION, cadence))
+
+
+def _sync_active(entries: dict[str, Entry], close_after: int, zone: tzinfo, *, enabled: bool) -> None:
+    sent = [(key, entry) for key, entry in entries.items() if entry.last_alert is not None]
+    if not enabled or not sent:
+        alert_state.clear(ACCOUNT_FAULT_ALERT)
+        return
+    alert_state.record(ACCOUNT_FAULT_ALERT, alert_state.ActiveAlert(
+        happened=f"{len(sent)} Accounts fault{'s' if len(sent) != 1 else ''}",
+        since=min(entry.first.timestamp() for _, entry in sent),
+        action="Find the open List item for each fault. " + FIRST_ACTION,
+        notice="\n".join(_fault_line(key, entry, zone) for key, entry in sent),
+        sent_to="account-faults duty", clears=f"{close_after} clean reads."))
+
+
+def watch(found: Iterable[Fault], now: datetime, send: Callable[[str], None], *, zone: tzinfo,
+          hold: timedelta, repeat: timedelta, close_after: int, hand_steps: Iterable[str] = (),
+          enabled: bool = True, path: Path | None = None) -> list[str]:
+    """Count each fault and send the alerts due on this read."""
     path = path or state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
+
+    def deliver(message: str) -> bool:
+        try:
+            send(message)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            lines.append("account faults: alert failed: " + " ".join(str(error).splitlines()))
+            return False
+        lines.append("account faults: sent alert 75")
+        return True
+
     with file_lock.exclusive(path.with_suffix(".lock")):
         saved = _read_state(path).entries
         entries: dict[str, Entry] = {}
         current = {fault.key: fault for fault in found}
         steps = {_cause(fault_key(step)) for step in hand_steps}
-        for key, entry in saved.items():
-            # A fault that went away before the hold makes no bug. A filed fault keeps its counts.
-            if key in current or not entry.filed:
+        for key in dict.fromkeys((*saved, *current)):
+            prior, fault = saved.get(key), current.get(key)
+            if fault is not None:
+                entry = (Entry(now, now, 1, fault.note) if prior is None else
+                         Entry(prior.first, now, prior.count + 1, fault.note, prior.last_alert))
+            elif prior is None or prior.last_alert is None:
                 continue
-            if _cause(key) in steps:
-                entries[key] = Entry(entry.first, entry.last, entry.count, entry.note, True, entry.bug, None, True, 0)
+            elif _cause(key) in steps:
+                entry = replace(prior, ended=None, clean=0)
             else:
-                entries[key] = _gone(entry, now, zone, bugs, close_after)
-        for key, fault in current.items():
-            prior = saved.get(key)
-            entry = (Entry(now, now, 1, fault.note, False) if prior is None
-                     else Entry(prior.first, now, prior.count + 1, fault.note, prior.filed, prior.bug,
-                                None, False))
-            if now - entry.first < hold:
-                entries[key] = entry
+                ended = prior.ended or now
+                clean = prior.clean + 1
+                if clean >= close_after:
+                    ended_at = shown_time(ended, zone, labeled=True)
+                    message = (f"Accounts fault on {machine(key)} is gone since {ended_at} "
+                               f"({clean} clean reads): {prior.note}\nAlert 75 (Accounts fault).")
+                    if not enabled or deliver(message):
+                        continue
+                entries[key] = replace(prior, ended=ended, clean=clean)
                 continue
-            bug = bugs.find(entry.bug) if entry.bug else NoBug()
-            if isinstance(bug, OpenBug):
-                entry = Entry(entry.first, now, entry.count, fault.note, True, bug.number)
-                bugs.update(bug, evidence(entry, zone))
-            elif entry.filed:
-                # The bug closed or is gone and the fault is back: start a new hold, related to a closed bug.
-                entry = Entry(now, now, 1, fault.note, False, bug.number if isinstance(bug, ClosedBug) else 0)
-                entries[key] = entry
-                continue
-            else:
-                number = bugs.add(title(fault), evidence(Entry(entry.first, now, entry.count, fault.note, True), zone),
-                                  ClosedBug(entry.bug) if entry.bug else NoBug())
-                entry = Entry(entry.first, now, entry.count, fault.note, True, number)
-                lines.append(f"account faults: filed List {number}")
+            if (enabled and now - entry.first >= hold
+                    and (entry.last_alert is None or now - entry.last_alert >= repeat)
+                    and deliver(_notice(key, entry, repeat, zone))):
+                entry = replace(entry, last_alert=now)
             entries[key] = entry
         _write_state(path, now, entries)
+        _sync_active(entries, close_after, zone, enabled=enabled)
     return lines
 
 
 def active(hold: timedelta, path: Path | None = None) -> list[ActiveFault]:
-    """The faults that the last watch pass saw, oldest first, with their counts and bugs."""
+    """Show the faults from the last read, oldest first."""
     saved = _read_state(path or state_path())
-    return [ActiveFault(entry.note, machine(key), entry.first, entry.last, entry.count,
-                        entry.bug if entry.filed else 0, entry.first + hold)
+    return [ActiveFault(entry.note, machine(key), entry.first, entry.last, entry.count, entry.last_alert, entry.first + hold)
             for key, entry in sorted(saved.entries.items(), key=lambda item: (item[1].first, item[0]))
             if entry.last == saved.checked]
-
-
-@dataclass(frozen=True)
-class BrainList:
-    """File on the live List: morty keeps it, brain is the owner and producer."""
-
-    def _ids(self) -> tuple[StaffId, StaffId]:
-        from scripts.production import staff, the_list
-
-        members = staff.snapshot()
-        return the_list.producer_id(members, "morty"), the_list.producer_id(members, "brain")
-
-    def find(self, number: int) -> OpenBug | ClosedBug | NoBug:
-        keeper, _ = self._ids()
-        try:
-            item = list_records.load(keeper, f"L{number}")
-        except (OSError, ValueError):
-            return NoBug()
-        return ClosedBug(number) if item.state is list_records.ItemState.CLOSED else OpenBug(number)
-
-    def add(self, title: str, evidence: str, related: ClosedBug | NoBug) -> int:
-        from scripts.production import the_list
-
-        keeper, brain = self._ids()
-        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence, "item_type": list_records.ItemType.BUG}
-        if isinstance(related, ClosedBug):
-            changes["related_to"] = (related.number,)
-        return the_list.add(keeper, title, owner=brain, source=SOURCE,
-                            changes=changes).number
-
-    def listed(self, number: int) -> ListedBug | None:
-        """Read the title and unit of one List bug; an unreadable item gives None."""
-        try:
-            keeper, _ = self._ids()
-            item = list_records.load(keeper, f"L{number}")
-        except (OSError, ValueError):
-            return None
-        return ListedBug(keeper, item.title, item.unit)
-
-    def update(self, bug: OpenBug, evidence: str) -> None:
-        from scripts.production import the_list
-
-        keeper, _ = self._ids()
-        _ = the_list.refresh_evidence(keeper, f"L{bug.number}", evidence)
-
-    def end(self, bug: OpenBug, evidence: str) -> None:
-        from scripts.production import the_list
-
-        keeper, _ = self._ids()
-        _ = the_list.update(keeper, f"L{bug.number}", {"evidence": evidence}, source=SOURCE)
-
-    def close(self, bug: OpenBug, words: str) -> None:
-        from scripts.production import the_list
-
-        keeper, _ = self._ids()
-        _ = the_list.close(keeper, f"L{bug.number}", words, source=SOURCE)
 
 
 def hold_time() -> timedelta:
@@ -352,8 +264,19 @@ def mac_off() -> bool:
     return mac_test.machine_switched_off("mac")
 
 
+def _send_alert(message: str) -> None:
+    from scripts.production import duty_alert, staff, unrouted_alert
+
+    recipient = duty_alert.recipient(staff.Duty.ACCOUNT_FAULTS)
+    if recipient.missing_duty is not None:
+        raise ValueError(f"No staff row holds {recipient.missing_duty}.")
+    unrouted_alert.send_message(recipient.address, Path(__file__).stem, message)
+
+
 def run(notes: Iterable[str], hand_steps: Iterable[str], now: datetime, zone: tzinfo) -> list[str]:
-    """Watch the faults of one status reading on the live List."""
+    """Watch the faults from one status read and send the alerts due."""
     steps = tuple(hand_steps)
-    return watch(faults(notes, steps, mac_off=mac_off()), now, zone, BrainList(), hold=hold_time(),
-                 close_after=clean_reads_to_close(), hand_steps=steps)
+    repeat = timedelta(minutes=conf.read("accounts").whole("fault_bug.repeat_minutes"))
+    return watch(faults(notes, steps, mac_off=mac_off()), now, _send_alert, zone=zone,
+                 hold=hold_time(), repeat=repeat, close_after=clean_reads_to_close(), hand_steps=steps,
+                 enabled=switch.allowed(ACCOUNT_FAULT_ALERT))

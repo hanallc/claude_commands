@@ -1946,10 +1946,10 @@ class ReadyListTests(ProducerFixture):
 
         seen, seen_merge, plain, plain_merge = self.backfilled_pair()
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        planned = sorted((line.split("\t")[0], line.split("\t")[2], line.split("\t")[3][-change_review.SHORT:])
+        planned = sorted((*line.split("\t")[:2], line.split("\t")[3], line.split("\t")[4][-change_review.SHORT:])
                          for line in rehearsal.lines[:-2])
-        self.assertEqual(planned, sorted([("open", seen, seen_merge[:change_review.SHORT]),
-                                          ("Reviewed", plain, plain_merge[:change_review.SHORT])]))
+        self.assertEqual(planned, sorted([("added", "open", seen, seen_merge[:change_review.SHORT]),
+                                          ("added", "Reviewed", plain, plain_merge[:change_review.SHORT])]))
         self.assertEqual(rehearsal.missing, ())
         self.assertEqual(change_review.entry_keys(), set(), "the rehearsal writes nothing")
         lines = self.backfill()
@@ -1969,7 +1969,8 @@ class ReadyListTests(ProducerFixture):
         self.assertIn("closed 1 row(s)", lines[-2])
         self.assertEqual(len(lines), 4, "one line for each written row")
         rerun = self.backfill()
-        self.assertEqual(rerun, [f"0 entry(s) not added: added 0 row(s); closed 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
+        self.assertEqual(rerun, [f"0 entry(s) not added: added 0 row(s); filled 0 row(s); closed 0 row(s) as "
+                                 + f"{merge_records.EARLIER_VERDICT}: none",
                                  "0 entry(s) still not on their item: none"])
 
     def test_a_row_of_another_merge_does_not_cover_a_record_entry(self) -> None:
@@ -1998,7 +1999,8 @@ class ReadyListTests(ProducerFixture):
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
         # The rehearsal runs the write, so only the backfilled row closes; the later row stays open.
         self.assertIn("a write would close 1 row(s)", rehearsal.lines[-2])
-        self.assertEqual([line.split("\t")[2] for line in rehearsal.lines[:-2] if line.startswith("Reviewed")], [plain])
+        self.assertEqual([line.split("\t")[3] for line in rehearsal.lines[:-2] if line.split("\t")[1] == "Reviewed"],
+                         [plain])
         for _ in range(2):
             _ = self.backfill()
             pending = change_review.pending(self.listing)
@@ -2045,13 +2047,54 @@ class ReadyListTests(ProducerFixture):
         self.assertTrue(change_review.record_entry(rows()[0][change_review.CHECK]), "the entry has no check steps")
         self.assertEqual(change_review.unfilled_entries(), {(item, merged[:change_review.SHORT])})
         rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
-        self.assertEqual([line.split("\t")[4] for line in rehearsal.lines[:-2]], ["Ready change"])
+        # The row was on the list before the run, so the report names it filled, not added.
+        self.assertEqual([(line.split("\t")[0], line.split("\t")[5]) for line in rehearsal.lines[:-2]],
+                         [("filled", "Ready change")])
+        self.assertIn("would add 0 row(s); would fill 1 row(s)", rehearsal.lines[-2])
         self.assertTrue(change_review.record_entry(rows()[0][change_review.CHECK]), "the rehearsal writes only copies")
         for _ in range(2):
             _ = self.backfill()
             self.assertEqual([(row["Change"], row[change_review.ITEM]) for row in rows()], [("Ready change", item)])
             self.assertFalse(change_review.record_entry(rows()[0][change_review.CHECK]))
         self.assertEqual(change_review.unfilled_entries(), set())
+
+    def test_the_entry_rehearsal_adds_the_row_of_a_record_that_the_write_saves_first(self) -> None:
+        """List 2607: the rehearsal reads the records that a write would save, so it names the same rows."""
+        from scripts.production import delivery_store, merge_records
+
+        work = the_list.add(KEEPER_ID, "Work with no record", owner=self.unit.id, source="test", changes={})
+        merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Ready change | Read | Ready",
+                                   branch="unrecorded-branch")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertEqual([(line.split("\t")[0], line.split("\t")[3]) for line in rehearsal.lines[:-2]],
+                         [("added", work.id)], rehearsal.lines)
+        self.assertEqual((rehearsal.missing, delivery_store.records()), ((), []), "the rehearsal saves no record")
+        self.assertIn("would add 1 row(s); would fill 0 row(s)", rehearsal.lines[-2])
+        self.assertIn("added 1 row(s); filled 0 row(s)", self.backfill()[-2])
+        self.assertEqual([item for item, _ in change_review.entry_keys()], [work.id])
+        del merged
+
+    def test_a_fill_whose_line_image_is_gone_waits_and_the_other_rows_go_on(self) -> None:
+        """List 2607: a gone line image stops only its own fill; the write adds the rows after it."""
+        from scripts.production import merge_records
+
+        gone = the_list.add(KEEPER_ID, "Work whose image is gone", owner=self.unit.id, source="test", changes={})
+        gone_merge = self.merge_change(f"Change-Review-Item: {gone.id}\n"
+                                       + "Change-Review: Ready change | Read | Ready | image abcdef012345",
+                                       branch="gone-branch")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{gone_merge}^1", gone_merge, "integration")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", gone_merge)
+        later, later_merge = self.recorded_merge("Work after the gone image", branch="later-branch")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        self.assertEqual(change_review.unfilled_entries(), {(gone.id, gone_merge[:change_review.SHORT])})
+        lines = self.backfill()
+        self.assertIn((later, later_merge[:change_review.SHORT]), change_review.entry_keys(), lines)
+        self.assertEqual(change_review.unfilled_entries(), {(gone.id, gone_merge[:change_review.SHORT])},
+                         "the entry keeps no check steps until its picture comes")
 
     def test_a_replaced_entry_picture_stands_for_a_line_image_that_is_gone(self) -> None:
         """List 2467: a merge tool puts a new picture on the entry when the line's image is gone. The scan fills
