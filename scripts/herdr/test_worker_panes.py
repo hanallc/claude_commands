@@ -630,7 +630,7 @@ class WorkerPaneTests(StaffTestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             result = worker_panes.start_or_resume(self.parent.id, name, "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-            "An ordinary launch does not apply the saved document access rules."))
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
 
     @property
     def parent(self) -> staff.StaffRow:

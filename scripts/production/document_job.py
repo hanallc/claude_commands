@@ -274,6 +274,8 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             if not staff.same_worktree_host(attempt.host, remote.local_machine()):
                 return job
             home = Path(attempt.account_home)
+            retry = (f"Run `/astra_review --retry {folder}`." if job.brief.request_id == str(folder)
+                     else "Repeat the original `assign.sh` command with the same request ID.")
             if is_test_kind(caller.kind):
                 profile = job.profile
                 settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
@@ -281,11 +283,11 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
                 test_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
                 if home != test_home.resolve():
                     raise ValueError(f"The saved document job home does not match the {profile.family} test account "
-                                     + f"{selected.label}. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                                     + f"{selected.label}. Restore the original test account. {retry}")
             pending = _job_pending_path(job.id)
             if (not home.is_absolute() or home.resolve() != home or not pending.is_file()
                     or pending.read_text(encoding="utf-8").strip() != str(folder)):
-                raise ValueError(f"The document job has no matching launch record. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                raise ValueError(f"The document job has no matching launch record. Restore the saved pointer at {pending}. {retry}")
             client = herdr.Herdr(attempt.herdr_session)
             matches = [row for row in client.panes() if row.get("label") == job.name]
             if len(matches) != 1:

@@ -1,7 +1,7 @@
 """Exercise durable design identity with local stores and private pane fixtures."""
 from __future__ import annotations
 
-from scripts.production import staff, worker_admission
+from scripts.production import development_roles, staff, worker_admission
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, fixture_unit_location, fixture_session, fixture_worker,
     showrunner_relationship, unit_membership,
@@ -85,25 +85,16 @@ class DesignRoleConfigTests(unittest.TestCase):
             local.assert_called_once_with("register", payload)
             remote.assert_not_called()
 
-    def test_legacy_or_missing_new_open_refuses_without_a_committed_value(self) -> None:
-        for row in ("new_open=yes\n", ""):
-            with self.subTest(row=row):
-                _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
-                with conf.diagnostics(report=False), \
-                        self.assertRaisesRegex(design_roles.RoleRefused, "new_open.*no usable committed value") as caught:
-                    _ = design_roles.open_role("fixture", "design.md", "designer", "design")
-                self.assertIsInstance(caught.exception.__cause__, conf.Unusable)
-
-    def test_legacy_or_missing_new_open_recovers_a_committed_refusal(self) -> None:
+    def test_invalid_or_missing_new_open_keeps_only_existing_held_roles(self) -> None:
         _ = write_config_fixture(self.config, "new_open=false\n")
         commit_config_fixture(self.config)
         for row in ("new_open=yes\n", ""):
-            with self.subTest(row=row):
+            with self.subTest(row=row), conf.diagnostics(report=False) as warnings:
                 _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
-                with conf.diagnostics(report=False) as warnings, \
-                        self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
+                self.assertFalse(development_roles.live_document_jobs_enabled())
+                with self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
                     _ = design_roles.open_role("fixture", "design.md", "designer", "design")
-                self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
+                self.assertFalse(warnings)
 
 
 @final

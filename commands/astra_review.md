@@ -50,15 +50,13 @@ Use `/astra_review --retry <run folder>` to continue a fresh job or read its sav
      A live twin takes priority over `config/detached_runs.conf` `live_run_limit`.
      Exit 4 refuses a new run at that limit and names the live runs.
      Wait for a run's result, or put more files in one run. Never run attached after exit 4.
-3. When it finishes, read its output once.
-   - Exit 0: present the review that follows the heading line, in full. Name
-     where it was saved (the `Saved:` line). The review is advice: add your own
-     view only where you were asked for it, or where the review is wrong about
-     something you can check.
-   - Exit 1: the review failed. Report what Codex said and the account it ran
-     on. Do not retry with another model or account.
-   - Exit 2: report the `astra_review:` error line. A phase or tips-baseline
-     error is that error, not a missing document.
+3. Read the command output.
+   - For a fresh job, `Review run <run folder>` gives the folder. Exit 0 can mean that the job started.
+     The caller receives a notice when the job ends. The job saves the reply in `<run folder>/document-job.json`.
+     Run `/astra_review --retry <run folder>` to read the reply or check a pending job.
+   - For a direct review with exit 0, present the full review and the path from the `Saved:` line.
+     Add your view only on request or to correct a fact that you can check.
+   - For exit 1, report the failure and the account if available. Do not retry with another model or account.
+   - For exit 2, report the `astra_review:` error. Keep the specific phase or tips-baseline error.
 
-The run folder under `/tmp/claude/astra/` keeps the prompt, Codex's log and the
-review.
+A direct review saves the prompt, the Codex log and the review under `/tmp/claude/astra/`.

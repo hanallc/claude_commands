@@ -724,6 +724,7 @@ If either host keeps held roles, `/astra_review` uses a held reviewer when one e
 In that case, `assign.sh --role designer` and `assign.sh --role reviewer` refuse new requests from live callers.
 Test callers take the fresh `/astra_review` route before the held route.
 A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
+If a handoff changes the native ID before cleanup, the live job stays pending.
 Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
 
 A design role uses `worker.py` operations.

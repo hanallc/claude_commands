@@ -730,7 +730,7 @@ unit.director=flex
         record = staff.StaffSnapshot((row,))
         before = self.registry.read_bytes()
         with patch.object(staff, "initial_snapshot", return_value=record):
-            with self.assertRaisesRegex(ValueError, "active document job keeps its saved profile"):
+            with self.assertRaisesRegex(ValueError, "/set_model astra-reviewer MODEL EFFORT"):
                 _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
                                            set_model.ProfileMoveTarget("sol", "high", "", False), "live-job-model-change")
         self.assertEqual(self.registry.read_bytes(), before)

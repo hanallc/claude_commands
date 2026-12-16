@@ -916,9 +916,10 @@ def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str,
     if member and role.kind == "worker":
         selected = record.resolve_member_reference(member)
         if isinstance(selected, staff.StaffRow) and selected.is_document_worker:
+            assert isinstance(selected.job_binding, staff.DocumentJobBinding)
             raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
                              "The job receipt records the model, effort, and account for this launch. " +
-                             staff.DOCUMENT_JOB_STAFF_HELP)
+                             f"Run `/set_model astra-{selected.job_binding.role} MODEL EFFORT` for future role assignments.")
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,

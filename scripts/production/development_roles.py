@@ -50,17 +50,21 @@ def document_job_admits(kind: BaseKind | TestKind) -> bool:
     return document_job_caller_kind(kind) and (is_test_kind(kind) or live_document_jobs_enabled())
 
 
-def live_document_jobs_enabled() -> bool:
-    """Read the live setting on this host."""
+def new_open_setting() -> str:
+    """Use the local host override. A missing setting permits only existing held roles."""
     from scripts.lib import conf
 
     try:
         config = conf.read("design_roles")
-        if not isinstance(config.settings, dict):
-            return False
-        return config.value("new_open", str, default="", recover_invalid=False) == "false"
+        if isinstance(config.settings, dict):
+            return config.value("new_open", str, default="", recover_invalid=False)
     except (OSError, conf.Unusable):
-        return False
+        pass
+    return ""
+
+
+def live_document_jobs_enabled() -> bool:
+    return new_open_setting() == "false"
 
 
 def is_test_role(name: str) -> bool:

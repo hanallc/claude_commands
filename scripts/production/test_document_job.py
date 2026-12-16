@@ -22,7 +22,7 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
-from scripts.production import document_job, staff
+from scripts.production import document_job, staff, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 from scripts.usage import collect
@@ -30,6 +30,20 @@ from scripts.usage.collect_test_support import CollectorFixture
 from scripts.whoami.note_file import NumberedAccountLabel
 
 class DocumentJobCleanupTests(StaffTestCase):
+    def test_verified_document_job_caller_requires_current_parent_session(self) -> None:
+        producer = fixture_member("producer", name="job-producer")
+        showrunner = fixture_member("showrunner", name="job-showrunner")
+        unit = fixture_member("unit", name="job-unit", parent=showrunner.id)
+        worker = fixture_worker("job-worker", unit.id)
+        current = staff.update_current_session(unit.current_session, staff.native_id(fixture_runtime_id("next-unit")))
+        record = staff.snapshot()
+        for caller in (producer, showrunner, current):
+            with self.subTest(kind=caller.kind):
+                self.assertEqual(document_job.verified_document_job_caller(record, caller.current_session), caller)
+        for rejected in (unit, worker):
+            with self.subTest(kind=rejected.kind), self.assertRaises(worker_admission.AdmissionRefused):
+                _ = document_job.verified_document_job_caller(record, rejected.current_session)
+
     def test_assign_refuses_live_fresh_review_when_either_host_keeps_held_roles(self) -> None:
         caller = fixture_member("producer", name="assign-closed-review-caller")
         configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
@@ -264,7 +278,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             result = worker_panes.start_or_resume(parent.id, staff.WorkerName.parse(name), "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-            "An ordinary launch does not apply the saved document access rules."))
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
