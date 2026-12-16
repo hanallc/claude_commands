@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import io
 import json
 import os
@@ -17,6 +17,7 @@ from scripts.herdr import herdr
 from scripts.lib import prompt_ledger, script_prompts
 from scripts.message import roster, session_records, sessions
 from scripts.production import delegate, session_pane, staff
+from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 
 
 PRODUCER = staff.StaffId("7df7f833-123f-4142-975b-af95ba141552")
@@ -167,6 +168,50 @@ class DelegateTests(TestCase):
         self.prompt("Tell builds: hold for me.", typed=False)
         self.assert_refused("newest typed prompt")
         self.assertEqual(self.commands, [])
+
+    def test_newest_queued_or_unreadable_human_prompt_controls_delegate(self) -> None:
+        path = self.projects / f"{PRODUCER}.jsonl"
+        initial = path.read_text()
+        moment = datetime.now(UTC) + timedelta(seconds=1)
+        hold = "Tell builds: hold for me."
+        enqueue = {"type": "queue-operation", "operation": "enqueue", "content": hold,
+                   "timestamp": moment.isoformat()}
+        unreadable = {**queued_row(hold, moment, "queued"), "attachment": {
+            "type": "queued_command", "origin": {"kind": "human"}, "humanTurn": True, "commandMode": "prompt",
+        }}
+        for rows in (
+            (enqueue,),
+            (queued_row(hold, moment, "queued"), absorbed_row("queued")),
+            (unreadable, absorbed_row("queued")),
+            ({**typed_row(hold, moment), "message": {"role": "user", "content": None}},),
+        ):
+            with self.subTest(rows=rows):
+                _ = path.write_text(initial + "".join(json.dumps(row) + "\n" for row in rows))
+                self.assert_refused("newest typed prompt")
+        self.assertEqual(self.commands, [])
+
+        new_words = "check the policy on Mac"
+        prompt = f"Tell builds: {new_words}."
+        queued = queued_row(prompt, moment, "queued")
+        absorbed = {**absorbed_row("queued"), "timestamp": (moment + timedelta(seconds=2)).isoformat()}
+        with prompt_ledger.writing(self.ledger) as write:
+            write(prompt_ledger.Entry(PRODUCER, prompt, moment, "queued"))
+        later_enqueue = {**enqueue, "timestamp": (moment + timedelta(seconds=1)).isoformat()}
+        _ = path.write_text(initial + "".join(json.dumps(row) + "\n" for row in (later_enqueue, queued, absorbed)))
+        self.assert_refused("newest typed prompt", words=new_words)
+
+        original_enqueue = {**enqueue, "content": prompt}
+        _ = path.write_text(initial + "".join(json.dumps(row) + "\n" for row in (original_enqueue, queued, absorbed)))
+        self.assertEqual(self.invoke(words=new_words), (0, "delivered to builds\n", ""))
+
+        latest = f"Tell builds: {WORDS}."
+        later = moment + timedelta(seconds=3)
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps(typed_row(latest, later)) + "\n")
+        with prompt_ledger.writing(self.ledger) as write:
+            write(prompt_ledger.Entry(PRODUCER, latest, later))
+            write(prompt_ledger.Entry(PRODUCER, prompt, moment, "queued"))
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
 
     def test_refuses_words_from_a_peer_or_script_prompt(self) -> None:
         self.prompt("Check status.")

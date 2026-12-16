@@ -7,7 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -32,6 +32,7 @@ from scripts.production import nate_turns, session_pane, staff, worker_admission
 DELEGATE_ASK_RULE = "Bash(*scripts/production/delegate.py*)"
 MISSING_RULE = "the delegate ask rule is not in the live settings; nate adds it by hand"
 UNPROVED_WORDS = "the words must appear exactly in nate's newest typed prompt"
+USE_RECORD = Path(".local/state/delegate/uses.jsonl")
 
 
 class Refused(ValueError):
@@ -80,38 +81,110 @@ def require_ask_rule(settings: Path) -> None:
     raise Refused(MISSING_RULE)
 
 
-def newest_typed_record(session: str) -> prompt_ledger.Line | None:
+def recorded_delivery(session: str, started: datetime) -> bool:
+    """Check for a confirmed delivery from the producer after the call began."""
+    try:
+        stream = (Path.home() / USE_RECORD).open("rb")
+    except FileNotFoundError:
+        return False
+    with stream:
+        for raw in herdr.complete_transcript_lines_from_end(stream):
+            operation_deadline.check()
+            fields = transcript_fields(raw)
+            if fields is None:
+                raise ValueError("invalid delegate use record")
+            match fields:
+                case {"outcome": "delivered", "producer": {"session": str(producer)}, "time": str(at)} if producer == session:
+                    moment = datetime.fromisoformat(at)
+                    if moment.utcoffset() is None:
+                        raise ValueError("delegate delivery time has no UTC offset")
+                    if moment > started:
+                        return True
+                case _:
+                    continue
+    return False
+
+
+def newest_human_records(session: str) -> Iterator[prompt_ledger.Line]:
+    # A queued entry can reach the ledger after a later typed entry.
+    pending = {"typed", "queued"}
     for path in reversed(prompt_ledger.month_files(prompt_ledger.directory())):
         with path.open("rb") as stream:
             for raw in herdr.complete_transcript_lines_from_end(stream):
                 operation_deadline.check()
                 line = prompt_ledger.parse(raw.decode())
-                if line is not None and line["session_id"] == session and line["source"] == "typed":
-                    return line
-    return None
+                if line is not None and line["session_id"] == session and line["source"] in pending:
+                    pending.remove(line["source"])
+                    yield line
+                    if not pending:
+                        return
+
+
+def generated_prompt(content: object) -> bool:
+    text = nate_turns.prompt_text(content)
+    return bool(text and text.strip() and conversation_pause.prompt_source(
+        text, frozenset, tuple, lambda _: False) is not conversation_pause.PromptSource.TYPED)
+
+
+def newest_human_prompt(path: Path) -> nate_turns.TranscriptPrompt:
+    queued: nate_turns.TranscriptPrompt | None = None
+    with open_transcript(path) as stream:
+        for raw in herdr.complete_transcript_lines_from_end(stream):
+            operation_deadline.check()
+            fields = transcript_fields(raw)
+            if fields is None:
+                raise Refused(UNPROVED_WORDS)
+            if (attachment := nate_turns.human_queue_attachment(fields)) is not None:
+                content = attachment.get("prompt")
+                prompt = next(nate_turns.queued_turn(fields), None)
+            elif nate_turns.human_user_prompt(fields):
+                message = fields.get("message")
+                content = cast(dict[str, object], message).get("content") if isinstance(message, dict) else None
+                prompt = next(nate_turns.typed_turn(fields), None)
+            elif fields.get("type") == "queue-operation" and fields.get("operation") == "enqueue":
+                # An enqueue lacks the source proof that a human attachment provides.
+                content = fields.get("content")
+                if generated_prompt(content):
+                    continue
+                stamp = fields.get("timestamp")
+                if queued is not None and isinstance(stamp, str):
+                    at = datetime.fromisoformat(stamp)
+                    if at.utcoffset() is not None and (
+                        at < queued.time or (at == queued.time and content == queued.full_text)
+                    ):
+                        return queued
+                raise Refused(UNPROVED_WORDS)
+            else:
+                continue
+            if generated_prompt(content):
+                continue
+            if prompt is None:
+                raise Refused(UNPROVED_WORDS)
+            if isinstance(prompt, nate_turns.QueuedNateWords) or fields.get("promptSource") == "queued":
+                # An absorbed prompt can appear after a later enqueue.
+                if queued is None or prompt.time > queued.time:
+                    queued = prompt
+                continue
+            return queued if queued is not None and queued.time > prompt.time else prompt
+    if queued is not None:
+        return queued
+    raise Refused(UNPROVED_WORDS)
 
 
 def require_words(session: str, words: str, projects: Path) -> None:
-    """Require the newest typed transcript turn to match the ledger."""
+    """Require the newest human prompt to match the ledger."""
     if not words.strip() or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", words):
         raise Refused("the words must be one nonempty line without control characters")
-    record = newest_typed_record(session)
     path = sessions.latest_transcript(session, projects)
-    if record is not None and path is not None:
-        recorded = datetime.fromisoformat(record["time"])
+    if path is None:
+        raise Refused(UNPROVED_WORDS)
+    prompt = newest_human_prompt(path)
+    if words in prompt.text:
+        digest = prompt_ledger.digest(prompt.full_text)
         window = timedelta(seconds=prompt_ledger.match_seconds())
-        with open_transcript(path) as stream:
-            for raw in herdr.complete_transcript_lines_from_end(stream):
-                operation_deadline.check()
-                for prompt in nate_turns.typed_turn(transcript_fields(raw)):
-                    source = conversation_pause.prompt_source(prompt.full_text, frozenset, tuple, lambda _: False)
-                    if source is not conversation_pause.PromptSource.TYPED:
-                        continue
-                    if (abs(prompt.time - recorded) <= window
-                            and prompt_ledger.digest(prompt.full_text) == record["prompt_sha256"]
-                            and words in prompt.text):
-                        return
-                    raise Refused(UNPROVED_WORDS)
+        for record in newest_human_records(session):
+            if digest == record["prompt_sha256"] and abs(prompt.time - datetime.fromisoformat(record["time"])) <= window:
+                return
     raise Refused(UNPROVED_WORDS)
 
 
@@ -269,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     use = Use(cast(str, args.words),
               Participant("", os.environ.get("CLAUDE_CODE_SESSION_ID", "") or os.environ.get("CODEX_THREAD_ID", "")),
               Participant(cast(str, args.to)))
-    path = home / ".local/state/delegate/uses.jsonl"
+    path = home / USE_RECORD
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)

@@ -24,7 +24,7 @@ import unittest
 from threading import current_thread, main_thread
 from types import ModuleType
 from unittest import mock
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -3129,6 +3129,42 @@ raise SystemExit(stall_watch.main())
                 self.assertEqual(self.tick(due + 1).returncode, 0)
                 self.assertEqual(self.sent(), [])
                 self.assertEqual(list((self.state / "top-priority").glob("*.json")), [])
+
+    def test_producer_delegate_delivery_record_suppresses_refusal_notices(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "delegate-producer"
+        session = unit_session(name)
+        _ = self.unit(name)
+        _ = fixture_member("producer", name=name, runtime_id=session)
+        words = "go check Mac"
+        command = f"scripts/lib/py scripts/production/delegate.py --to builds --words '{words}'"
+        uses = self.root / ".local/state/delegate/uses.jsonl"
+        uses.parent.mkdir(parents=True)
+        for index, delivered in enumerate((True, False)):
+            with self.subTest(delivered=delivered):
+                start = START + index * (self.priority_delay() + 2)
+                tool = f"toolu_delegate_{index}"
+                path = self.stage_priority_prompt(name, command=command, at=start, tool=tool)
+                due = start + self.priority_delay()
+                result = self.tick(due)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(self.priority_escapes()), index + 1)
+                self.assertEqual(self.sent(), [])
+                records = [(session, start - 1, "delivered"), (unit_session("other-producer"), due, "delivered"),
+                           (session, due, "delivered" if delivered else "refused: withheld")]
+                _ = uses.write_text("".join(json.dumps({
+                    "time": datetime.fromtimestamp(at, UTC).isoformat(), "producer": {"session": producer},
+                    "words": words, "target": {"name": "builds"}, "outcome": outcome,
+                }) + "\n" for producer, at, outcome in records))
+                with path.open("a") as transcript:
+                    _ = transcript.write(json.dumps({
+                        "type": "user", "toolDenialKind": "user-rejected",
+                        "message": {"content": [{"type": "tool_result", "tool_use_id": tool, "is_error": True}]},
+                    }) + "\n")
+                self.panes[name].update(pane=PANE, agent_status="idle")
+                result = self.tick(due + 1)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(self.sent()), 0 if delivered else 2)
 
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
         command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]

@@ -1527,6 +1527,24 @@ def top_priority_result(attempt: TopPriorityAttempt) -> bool | None:
     return None
 
 
+def delegate_delivery_recorded(attempt: TopPriorityAttempt) -> bool:
+    from scripts.production.delegate import recorded_delivery
+
+    for line in lines_from_end(Path(attempt["transcript"])):
+        operation_deadline.check()
+        if b'"tool_use"' not in line:
+            continue
+        entry = transcript_entry(line)
+        if entry.get("type") == "assistant" and any(
+            block.get("type") == "tool_use" and block.get("id") == attempt["tool"] for block in blocks_of(entry)
+        ):
+            started = datetime.fromisoformat(entry.get("timestamp", ""))
+            if started.utcoffset() is not None:
+                return recorded_delivery(attempt["session"], started)
+            break
+    raise ValueError("cannot confirm the delegate call start")
+
+
 def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> None:
     for path in sorted((STATE_DIR / "top-priority").glob("*.json")):
         if time.monotonic() >= deadline:
@@ -1552,6 +1570,11 @@ def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> N
                 attempt["result_seen"] = True
                 attempt["refused"] = True
                 save_top_priority_attempt(path, attempt)
+            if delegate_to:
+                with operation_deadline.within(deadline):
+                    if delegate_delivery_recorded(attempt):
+                        path.unlink()
+                        continue
             subject = "delegate" if delegate_to else "top-priority"
             key = f"stall-watch:{subject}:{path.stem}"
             if not attempt["caller_sent"]:
