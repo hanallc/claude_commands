@@ -427,7 +427,14 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **Depends on:** Phase 5a, and nate's authorized live cutover.
 
-Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: matching receipts from both hosts, the owner's live guide receipt, and zero active callers of retired entries.
+Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: the natedev receipt, the owner's live guide receipt, and zero active callers of retired entries.
+
+**natedev alone (brain, 2026-12-16).** The cutover never waits for the Mac. This replaces each "both hosts" step in specs 10–15:
+1. natedev closes new legacy admissions, lets admitted jobs finish, retires its own old rows and turns on the new jobs. Its receipt alone activates the replacement.
+2. The change goes to main. The Mac gets it at its next update.
+3. At its next start, the Mac refuses new work for its old rows. It then drains and retires its own old rows and records its own receipt.
+4. Until then, the Mac's old rows stay as they are and take no new work from natedev.
+5. Specs 13 and 15 (module removal and the live guide update) run after the natedev receipt.
 
 Also before the cutover (brain, 5a review):
 1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
