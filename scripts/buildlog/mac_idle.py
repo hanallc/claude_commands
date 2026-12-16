@@ -417,9 +417,10 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
 def view_alert_line(now: float, zone: ZoneInfo,
                     *, block: mac_idle_alert.BlockText = mac_idle_alert.BlockText.SHOWN) -> str | None:
     """The saved alert line for a view; a Mac condition that the live state does not agree with is hidden."""
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
 
-    if mac_test.machine_switched_off("mac"):
+    if target_config.live_machine_switched_off("mac"):
         return None
     paths = watch_paths()
 

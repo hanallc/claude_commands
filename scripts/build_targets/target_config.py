@@ -249,6 +249,14 @@ def target_enabled(registry: conf.ConfigRead, target: str, *,
     return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
 
 
+def live_machine_switched_off(target: str) -> bool:
+    """Read an explicit off switch without consulting Git history."""
+    try:
+        return not target_enabled(read_registry(), target, missing=conf.UseConfiguredValue.CURRENT)
+    except conf.Unusable:
+        return False
+
+
 def lane_repository_name(repository: str) -> str:
     """Use the same lane name for the Claude checkout and both aliases."""
     name = repository.lower()

@@ -3367,7 +3367,7 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
             if isinstance(lift_failure, ExpiredBlockLiftFailed)
             else outcome.ci_problem
         )
-        if paths.platform == "macos" and machine_switched_off(paths.target):
+        if paths.platform == "macos" and target_config.live_machine_switched_off(paths.target):
             print("off")
         elif not outcome.claims:
             print(idle_target_status(paths, time.time()))
@@ -3419,7 +3419,7 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
 
 def command_target_status(paths: StatePaths) -> int:
     """Show recorded target state without locks, probes or cleanup."""
-    if paths.platform == "macos" and machine_switched_off(paths.target):
+    if paths.platform == "macos" and target_config.live_machine_switched_off(paths.target):
         print("off")
         return 0
     try:

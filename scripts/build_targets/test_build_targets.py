@@ -901,7 +901,6 @@ class StatusTests(IsolatedBuildTargetTest):
     def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
         from scripts.build_queue import limits_view
 
-        registry = self.root / "build_targets.conf"
         mark = self.mac_state / "failed_probe"
         _ = mark.write_text("failed\n")
         now = NOW.timestamp()
@@ -911,7 +910,9 @@ class StatusTests(IsolatedBuildTargetTest):
                 ("off", now, "off", "off"),
                 ("on", now, "On", "free")):
             with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
-                _ = write_config_fixture(registry, f"enabled.mac={enabled}\n")
+                _ = self.write_config(
+                    "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + f"enabled.mac={enabled}\nkind.natedev=local\nplatform.natedev=linux\n")
                 _ = (self.mac_state / "unreachable_until").write_text(str(until))
                 expected = (0, f"mac: {status}\nnatedev: free\n", "")
                 self.assertEqual(self.capture_status(), expected)

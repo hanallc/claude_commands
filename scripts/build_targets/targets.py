@@ -321,7 +321,7 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
         return TargetSnapshot(target, (state,), claims, backoff)
 
     try:
-        if target.platform == "macos" and mac_test.machine_switched_off(target.name):
+        if target.platform == "macos" and target_config.live_machine_switched_off(target.name):
             return snapshot(SwitchedOff())
         paths = mac_test.state_paths(target.name)
         claims = tuple(mac_test.read_claims(paths))

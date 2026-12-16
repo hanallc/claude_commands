@@ -341,10 +341,11 @@ def format_state(name: str, state: TargetState,
 
 
 def probe_target(target: SshTarget) -> TargetState:
+    from scripts.build_targets import target_config
     from scripts.build_targets.targets import SwitchedOff, Unreachable
-    from scripts.mac_test import mac_test, offload
+    from scripts.mac_test import offload
 
-    if target.platform == "macos" and mac_test.machine_switched_off(target.name):
+    if target.platform == "macos" and target_config.live_machine_switched_off(target.name):
         return SwitchedOff()
     config = ssh_target_config(target)
     if isinstance(config, ExcludedTarget):
