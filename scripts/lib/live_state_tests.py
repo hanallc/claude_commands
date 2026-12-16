@@ -1461,7 +1461,7 @@ class TestCaseScan:
             frame.isolation.covered.add(Access.STAFF)
         if target == "scripts.accounts.home_test_support.scratch_accounts_config":
             frame.isolation.covered.add(Access.CONFIG)
-        if last in {"scratch_account_home", "world_home"}:
+        if last == "scratch_account_home" or target == "scripts.accounts.move_test_support.world_home":
             frame.isolation.covered.update({Access.HOME, Access.CONFIG, Access.STATE, Access.STAFF})
         if last in {"director_wait_fixture", "isolated_staff_snapshot"}:
             frame.isolation.covered.add(Access.STAFF)

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import unittest
 
-from scripts.accounts import accounts
+from datetime import datetime
+
+from scripts.accounts import accounts, moves
 from scripts.accounts.move_test_support import MoveWorld
 from scripts.message import sessions
 
@@ -22,6 +24,15 @@ def dec16_world(world: MoveWorld, members: int) -> None:
 
 
 class MoveWorldTests(unittest.TestCase):
+    def assert_ended(self, world: MoveWorld, moved: int, members: int) -> moves.MoveProgress:
+        """Assert from the move record that the batch ended with this many members moved."""
+        progress, ended = world.move_record()
+        self.assertIsInstance(ended, datetime)
+        self.assertFalse(progress.active)
+        self.assertEqual((progress.moved_count, len(progress.members)), (moved, members))
+        self.assertNotIn("data-stop-move", world.moves_list())
+        return progress
+
     def test_an_old_limit_line_does_not_move_the_units_again(self) -> None:
         # List 2951, Dec 16: an automatic move took the units off claude5 to claude1 at 13:10 +07.
         # At 13:13 +07 the watch read the old claude5 limit lines and moved the units again, to claude2.
@@ -44,9 +55,7 @@ class MoveWorldTests(unittest.TestCase):
             _ = world.move_group("units", "claude1")
             live = {record["sessionId"] for record in sessions.live_sessions()}
             self.assertEqual(live, set(world.sessions))
-            board = world.moves_list()
-            self.assertIn("15 of 15 moved", board)
-            self.assertNotIn("data-stop-move", board)
+            _ = self.assert_ended(world, 15, 15)
 
     def test_a_group_move_of_47_sessions_ends_with_all_moved(self) -> None:
         # Dec 16 13:10 +07: the automatic move of the 47 units off claude5.
@@ -55,20 +64,22 @@ class MoveWorldTests(unittest.TestCase):
             _ = world.move_group("units", "claude1")
             world.settle()
             self.assertEqual({unit.account for unit in world.sessions.values()}, {"claude1"})
-            board = world.moves_list()
-            self.assertIn("47 of 47 moved", board)
-            self.assertNotIn("data-stop-move", board)
+            _ = self.assert_ended(world, 47, 47)
 
     def test_a_member_that_does_not_stop_ends_the_move_as_failed(self) -> None:
-        # List 2954: the Moves list must show an ended move with its failed member and no Stop move button.
+        # List 2954: the move must end with its failed member, and the Moves list has no Stop move button.
         with MoveWorld() as world:
             dec16_world(world, 15)
-            next(iter(world.sessions.values())).stops = False
+            stuck = next(iter(world.sessions.values()))
+            stuck.stops = False
             _ = world.move_group("units", "claude1")
             world.settle()
-            board = world.moves_list()
-            self.assertIn("14 of 15 moved", board)
-            self.assertNotIn("data-stop-move", board)
+            progress = self.assert_ended(world, 14, 15)
+            failed = {row.member.reference: row.state for row in progress.members
+                      if not isinstance(row.state, moves.MemberMoved)}
+            self.assertEqual(list(failed), [stuck.session_id])
+            self.assertIsInstance(failed[stuck.session_id], moves.MemberMoveFailed)
+            self.assertEqual(stuck.account, "claude5")
 
 
 if __name__ == "__main__":

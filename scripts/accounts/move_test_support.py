@@ -278,6 +278,13 @@ class MoveWorld(ExitStack):
         from scripts.accounts import refusal_watch
         return refusal_watch.run(WorldTime.at)
 
+    def move_record(self) -> tuple[moves.MoveProgress, datetime | moves.MoveNotEnded]:
+        """The one recorded move batch and its end mark, read as the Moves list reads it."""
+        progress = moves.read_move_progress()
+        if len(progress) != 1:
+            raise AssertionError(f"expected one move batch, found {len(progress)}")
+        return progress[0], moves.read_tracked_move(progress[0].batch_id).ended
+
     def moves_list(self) -> str:
         from zoneinfo import ZoneInfo
         from scripts.review_links import accounts_page
