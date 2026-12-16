@@ -1657,6 +1657,7 @@ class ParkWaitingPass:
 class CloseEndedPane(Enum):
     CHECK = "use the normal closure rules"
     STOPPED_AWAITING_DONE = "also close a stopped worker pane whose pass waits only for its DONE line"
+    PROCESS_ENDED = "close a stopped worker pane unless a live detached run waits on it; the pass record stays"
 
 
 class LegacyPassCloseProof(Enum):
@@ -1714,6 +1715,13 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
         return CloseAllowed()
     directory = run.directory if isinstance(run, DispatchRun) else worker_run(worker.row, record=record)
     state = worker_dispatch_state(worker.row, directory, lock)
+    if park is CloseEndedPane.PROCESS_ENDED and isinstance(worker, StoppedWorker):
+        # List 2966: the pane holds no process. A later resume opens a new pane from the pass record.
+        if not isinstance(lock, WorkerLockHold) or not lock.owns(worker.row):
+            return Kept("the worker lock is unavailable for an ended process")
+        if isinstance(state, DispatchHoldsWorker) and state.reason == "a detached run is live":
+            return Kept(state.blocker)
+        return CloseAllowed()
     if isinstance(state, DispatchHoldsWorker):
         # The state reads live detached runs first, so this hold has no live run. A dead process sends no DONE.
         if (park is CloseEndedPane.STOPPED_AWAITING_DONE and isinstance(worker, StoppedWorker)

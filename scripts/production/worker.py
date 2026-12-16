@@ -2080,7 +2080,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 extract = worker_admission.handoff_path(session_dir, started.row)
                 if extract.is_file():
                     line = f"Read the transcript extract: {extract}.\n" + line
-            destination = reply if isinstance(reply, Path) else prompt.with_name(prompt.stem + "_reply.txt")
+            destination = reply if isinstance(reply, Path) and reply.name else prompt.with_name(prompt.stem + "_reply.txt")
             saved = pass_recorder.DispatchDelivery(line, dispatch_id, str(destination),
                 str(early_ready) if isinstance(early_ready, Path) else "", completion_actions)
             if is_test_kind(current.kind):
