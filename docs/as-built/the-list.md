@@ -179,7 +179,14 @@ A parked item with an unread change answer appears under **Needs me**.
 
 The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
 A saved reply clears only its own follow-up. The command checks both records for that reply.
-Studio saves its follow-ups and their replies on the List row.
+For a conversation with a verified source, the List item stores the ordered messages, origin, and turn.
+List, Studio, and Review save each new Ask before they send it.
+The saved message, turn, request receipt, and send intent share one record update.
+A retry uses the saved intent. The reply identifies the Ask it answers.
+An older reply leaves a newer unanswered Ask waiting.
+When the turn is Nate's, the first question's direction selects Questions or Answered.
+When the turn is the owner's, the item shows who is answering.
+Records with an unresolved source binding still use the previous flow.
 If a follow-up is pending, the command gives its words and who can answer it.
 Studio actions can still save while a follow-up is pending.
 A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.

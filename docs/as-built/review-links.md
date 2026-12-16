@@ -3533,6 +3533,14 @@ A failed save shows its reason in the queue head and reads the queue again.
 
 #### Question and answer inventory
 
+Review and Studio use the List conversation when they can verify the link to the List item.
+The source Question keeps its registration and original reply address.
+A new Ask sends a reply command that names the List item and its question ID.
+The List item holds the new words and the send intent before the server starts delivery.
+To check older records in a private copy, run
+`scripts/lib/py -m scripts.review_links.prove_list_conversation <List directory>`.
+The command prints each checked item and identifies the items that need their legacy records.
+
 Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
 The command reads staff Questions, sent Question and scoped replies, inline List answers, and picture answers.
 For each source, it prints the number of records, exchanges, read and unread answers to Nate, and records with and without List links.
