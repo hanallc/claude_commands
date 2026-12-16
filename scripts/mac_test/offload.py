@@ -1806,6 +1806,11 @@ class ProcessController:
             if isinstance(self.active, RunningProcessGroup):
                 process_group.stop_process_group(self.active.process)
 
+    def owns_capture(self, pid: int) -> bool:
+        """Check the PID of the child that this controller started."""
+        with self._capture_lock:
+            return isinstance(self.active, RunningProcessGroup) and self.active.process.pid == pid
+
     def stop(self) -> None:
         active = self.active
         if isinstance(active, LocalClaimAttempt):
@@ -2459,26 +2464,52 @@ set -e -o pipefail
 export GIT_TERMINAL_PROMPT=0
 repository="$HOME/rust/cargo-liner"
 git -C "$repository" fetch origin +refs/heads/main:refs/remotes/origin/main
-source=$(mktemp -d "${TMPDIR:-/tmp}/mac-cargo-berth.XXXXXX")
-trap 'rm -rf -- "$source"' EXIT
-git -C "$repository" archive refs/remotes/origin/main | tar -xf - -C "$source"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/mac-cargo-berth.XXXXXX")
+source="$scratch/cargo-liner"
+cleanup() {
+    cd "$repository"
+    if [[ -f $source/.git ]]; then
+        git worktree remove --force "$source"
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+git -C "$repository" worktree add --detach "$source" refs/remotes/origin/main
 cd "$source"
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export PATH="$HOME/.claude/scripts/mac_test/cargo_gate/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 "$HOME/.claude/scripts/berth/install/install.sh" "$source"
 '''
 
+CARGO_BERTH_REFRESH_COMMAND = ("/bin/bash", "-c", _CARGO_BERTH_REFRESH)
 
-def refresh_cargo_berth(controller: ProcessController, config: eligibility.SshProbeSettings) -> str:
-    """Install cargo-berth from the Mac's freshly fetched cargo-liner main."""
-    command = shlex.join(["/bin/bash", "-c", _CARGO_BERTH_REFRESH])
-    answer = mac_transport.run_mac_command(ssh_prefix(config), command,
-        lambda argv: controller.capture(argv, stdin=subprocess.DEVNULL))
-    if isinstance(answer, mac_transport.MacCommandExited) and answer.status == 0:
+
+def refresh_cargo_berth(controller: ProcessController, socket_path: Path) -> str:
+    """Place the install before building cargo-berth from cargo-liner main."""
+    from scripts.copies.copies import StandingJob, item_environment, unresolved_job_item
+
+    scripts = Path(__file__).resolve().parents[1]
+    command = [str(scripts / "lib/py"), str(scripts / "mac_test/mac_queue_run.py"),
+               "--kind", "install", "--what", "Install cargo-berth", "--package", "cargo-berth",
+               "--worktree", str(Path.home() / "rust/cargo-liner"), "--cwd", "~/rust/cargo-liner",
+               "--", *CARGO_BERTH_REFRESH_COMMAND]
+    item = unresolved_job_item(StandingJob.MAINTENANCE, warn=False)
+    environment = {**os.environ, **item_environment(item), "CLAUDE_SESSION_NAME": "cargo-liner",
+                   "ADMISSION_SOCKET": str(socket_path)}
+    for name in ("BUILDLOG_OWNER_STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
+                 "LINT_QUEUE_LEAVE_HOOK", "BUILDLOG_MAC_IDLE_HOOK"):
+        _ = environment.pop(name, None)
+    answer = controller.capture(command, stdin=subprocess.DEVNULL, environment=environment)
+    if not isinstance(answer, CommandOutput):
+        return "the Mac queue command could not run"
+    if answer.status == 0:
         return ""
-    if isinstance(answer, (mac_transport.MacCommandExited, mac_transport.MacCommandUnconfirmed)):
-        return next((line.strip() for line in reversed(answer.stderr.splitlines()) if line.strip()),
-                    "the Mac did not confirm a successful install")
-    return "the install command could not run on the Mac"
+    errors = tuple(line.strip() for line in answer.stderr.splitlines()
+                   if line.strip() and not line.startswith("Mac queue: "))
+    if errors:
+        return next((line for line in errors if "mac cargo gate refused:" in line or "Refused:" in line),
+                    " ".join(errors[-2:]))
+    output = answer.stdout.strip().splitlines()
+    return output[-1] if output else f"the Mac queue command ended with status {answer.status}"
 
 
 def linux_mirror_root() -> Path:
