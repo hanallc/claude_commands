@@ -224,6 +224,36 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
 
+    def test_conversation_saves_once_and_waits_for_both_replies(self) -> None:
+        item = self.add()
+
+        def ask(request: str) -> the_list.SavedMessage:
+            saved = the_list.save_message(
+                MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                words="What changed?", request=request, recipient=RUNNER.id, notify=True)
+            assert saved is not None
+            return saved
+
+        first = ask("first")
+        repeated = ask("first")
+        self.assertTrue(repeated.repeated)
+        self.assertEqual(first.message, repeated.message)
+        second = ask("second")
+        self.assertNotEqual(first.message.id, second.message.id)
+        for index, question in enumerate((second, first)):
+            result = the_list.save_message(
+                MORTY.id, item.id, sender=RUNNER.id, action=list_exchange.ConversationAction.REPLY,
+                words="The gate passed.", request=f"reply-{index}", reply_to=question.message.id)
+            assert result is not None and result.item.conversation is not None
+            expected = (list_exchange.ConversationMembership.WAITING if index == 0
+                        else list_exchange.ConversationMembership.ANSWERED)
+            self.assertIs(result.item.conversation.membership(), expected)
+        saved = the_list.load(MORTY.id, item.id)
+        assert saved.conversation is not None
+        self.assertEqual(len(saved.conversation.messages), 4)
+        self.assertEqual(saved.conversation.messages[0].intent, first.message.intent)
+        self.assertEqual([question.answer is not None for question in saved.questions], [True, True])
+
     def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
         """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
         item = self.add("Answer nate")
