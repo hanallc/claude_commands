@@ -4237,7 +4237,8 @@ class ReviewHandoffRow(ScannedListRow):
 
 
 def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
-                        exchange_keys: Collection[str] = (), sources: list[Path] | None = None) -> ReviewHandoffRow:
+                        exchange_keys: Collection[str] = (), sources: list[Path] | None = None,
+                        projection_limit: int | None = None) -> ReviewHandoffRow:
     """Read exact exchange words only when a Review key needs them."""
     store = _store(keeper)
     saved = store.path(identity)
@@ -4246,8 +4247,8 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
         sources.append(conf.path("the_list"))
     path = record_store.folder_identity(saved.parent) / saved.name
     stamps: dict[Path, record_store.FileStamp] = {}
-    projection, pending = _read_list_projection(
-        store, path, _projection_allowance_stamp(), zone.key, _projection_cache_limit(), stamps)
+    limit = _projection_cache_limit() if projection_limit is None else projection_limit
+    projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, limit, stamps)
     if not pending and isinstance(projection, ListProjection):
         revision = stamps[path]
         item = projection.studio.display
@@ -4558,7 +4559,11 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
 
 
 class ReviewHandoffIndex:
-    """Give all Review lookups in one snapshot the same handoff index."""
+    """Share the handoff index and projection limit for one Review snapshot."""
+
+    @cached_property
+    def projection_limit(self) -> int:
+        return _projection_cache_limit()
 
     @cached_property
     def _current(self) -> tuple[HandoffIndex, tuple[tuple[Path, Exception, SavedHandoffMatch], ...]]:
@@ -4578,7 +4583,7 @@ def review_handoff_list_records(keys: Collection[str], exchange_keys: Collection
                                 on_read_error: HandoffReadErrorHandler,
                                 index: ReviewHandoffIndex) -> list[ReviewHandoffRow]:
     return _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
-        keeper, identity, zone, exchange_keys=exchange_keys, sources=sources),
+        keeper, identity, zone, exchange_keys=exchange_keys, sources=sources, projection_limit=index.projection_limit),
         sources=sources, on_read_error=on_read_error, read_index=index.read)
 
 
