@@ -608,11 +608,11 @@ START_QUERY = ""
 # Real use on Dec 2 (03:22-11:30, test queries x= left out) peaked at 2 queries in a 5-minute window,
 # with the start query. 8 keeps that peak with room, and caps a change at 8 renders (about 3 s CPU).
 def query_slots() -> int:
-    return _watch_settings().value("studio_cache_query_slots", conf.positive_whole, default=8)
+    return _watch_settings().value("studio_cache_query_slots", conf.positive_whole)
 
 
 def render_byte_limit() -> int:
-    return _watch_settings().value("studio_cache_render_bytes", conf.positive_whole, default=96 * 1024 * 1024)
+    return _watch_settings().value("studio_cache_render_bytes", conf.positive_whole)
 
 
 @lru_cache(maxsize=1)
@@ -624,7 +624,7 @@ def _watch_settings() -> conf.ConfigRead:
     path = conf.path("review_links")
     stamp = conf.file_stamp(path)
     if isinstance(stamp, conf.UnstampedConfiguration):
-        return conf.read("review_links")
+        return conf.read_or_repository("review_links")
     settings = _read_watch_settings(path, stamp, "CONF_DIR" not in os.environ)
     if settings.stamp != stamp:
         _read_watch_settings.cache_clear()

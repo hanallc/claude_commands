@@ -254,6 +254,16 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(len(scan.rows), 1)
         self.assertNotIn(kept[0], cache)
 
+    def test_the_list_reports_each_missing_cache_limit(self) -> None:
+        item = self.add()
+        with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
+            _ = self.list_config.write_text("detail_cache_bytes=16777216\n")
+            with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: projection_cache_rows='<missing>'"):
+                _ = the_list.list_projections()
+            _ = self.list_config.write_text("projection_cache_rows=8192\n")
+            with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: detail_cache_bytes='<missing>'"):
+                _ = the_list.load(MORTY.id, item.id)
+
     def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
         """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
         item = self.add("Answer nate")

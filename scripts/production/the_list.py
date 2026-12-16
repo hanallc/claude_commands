@@ -3072,7 +3072,7 @@ _list_cache_lock = threading.Lock()
 
 
 def _detail_cache_limit() -> int:
-    return conf.read("the_list").value("detail_cache_bytes", conf.positive_whole, default=16 * 1024 * 1024)
+    return conf.read_or_repository("the_list").value("detail_cache_bytes", conf.positive_whole)
 
 
 def _decoded_size(text: str, item: ListItem) -> int:
@@ -3766,6 +3766,7 @@ class StudioRowFacts(TypedDict):
     question_read_updates: list[str]
     replies: list[tuple[str, str, str, str]]
     search_words: NotRequired[tuple[str, str]]
+    feedback_recovery: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -3839,7 +3840,7 @@ def _projection_path(folder: Path, identity: str) -> Path:
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
-                          zone: str, source_stamps: dict[Path, record_store.FileStamp] | None
+                          zone: str, limit: int, source_stamps: dict[Path, record_store.FileStamp] | None
                           ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
     stamp = record_store.file_stamp(path)
     if source_stamps is not None:
@@ -3853,7 +3854,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         # Record the index read even when the decoded row is in memory.
         with entry.open("rb") as stream:
             index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
-            data = _load_list_projection(store, path, index_stamp, stream)
+            data = _load_list_projection(store, path, index_stamp, stream, limit)
         pending = (tuple(data.stamp) != stamp
                    or tuple(data.allowance_stamp) not in (record_store.MISSING_STAMP, allowance_stamp))
         if data.zone != zone:
@@ -3878,11 +3879,11 @@ _decoded_projections: dict[Path, tuple[record_store.FileStamp, ValidatedListProj
 
 
 def _projection_cache_limit() -> int:
-    return conf.read("the_list").value("projection_cache_rows", conf.positive_whole, default=8192)
+    return conf.read_or_repository("the_list").value("projection_cache_rows", conf.positive_whole)
 
 
 def _load_list_projection(store: record_store.NumberedRecords, path: Path,
-                          index_stamp: record_store.FileStamp, stream: BinaryIO) -> ValidatedListProjection:
+                          index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int) -> ValidatedListProjection:
     kept = _decoded_projections.get(path)
     if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
         return kept[1]
@@ -3915,7 +3916,6 @@ def _load_list_projection(store: record_store.NumberedRecords, path: Path,
     row = ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
                          StudioRow(projected, data["studio_facts"]))
     saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
-    limit = _projection_cache_limit()
     with _list_cache_lock:
         _ = _decoded_projections.pop(path, None)
         while len(_decoded_projections) >= limit:
@@ -4080,7 +4080,7 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
         _publish_list_projection(store, store.path(identity))
 
 
-def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
+def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = False,
                            sources: record_store.RecordReadFailures | None = None,
                            source_stamps: dict[Path, record_store.FileStamp] | None = None,
                            stopping: Callable[[], bool] = lambda: False,
@@ -4101,10 +4101,10 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
         if seen is not None:
             seen.add(path)
         try:
-            row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+            row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
-                row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+                row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
             if pending and source_stamps is not None:
                 # Check the row again after the validator accepts or rejects this revision.
                 source_stamps[path] = record_store.MISSING_STAMP
@@ -4136,8 +4136,9 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                       stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
     failures = record_store.RecordReadFailures() if sources is None else sources
     seen: set[Path] = set()
+    limit = _projection_cache_limit()
     folders = _display_list_folders(lambda keeper: [_projected_list_folder(
-                                        keeper, repair=repair, sources=failures, source_stamps=source_stamps,
+                                        keeper, limit, repair=repair, sources=failures, source_stamps=source_stamps,
                                         stopping=stopping, seen=seen)],
                                     sources=failures, aliases=aliases)
     if not stopping():
@@ -4183,6 +4184,7 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
     """Use current projections and decode only rows that need a full read."""
     zone = _kept_zone()
     allowance = _projection_allowance_stamp()
+    limit = _projection_cache_limit()
     if sources is not None:
         sources.append(conf.path("the_list"))
 
@@ -4195,7 +4197,7 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
             current: ListProjection | None = None
             try:
                 if zone is not None:
-                    row, pending = _read_list_projection(store, path, allowance, zone.key, None)
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, limit, None)
                     if isinstance(row, ListProjection) and not pending:
                         if (value := projected(row)) is not None:
                             return value
@@ -4233,7 +4235,8 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
         sources.append(conf.path("the_list"))
     path = record_store.folder_identity(saved.parent) / saved.name
     stamps: dict[Path, record_store.FileStamp] = {}
-    projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, stamps)
+    projection, pending = _read_list_projection(
+        store, path, _projection_allowance_stamp(), zone.key, _projection_cache_limit(), stamps)
     if not pending and isinstance(projection, ListProjection):
         revision = stamps[path]
         item = projection.studio.display
@@ -8344,6 +8347,7 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     physical = record_store.folder_identity(folder)
     zone = _kept_zone()
     allowance = _projection_allowance_stamp()
+    limit = _projection_cache_limit()
     with _after_index_lock:
         known = _after_indexes.get(folder, {})
         rows: dict[Path, _FolderRow] = {}
@@ -8352,7 +8356,7 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             row = known.get(path)
             if row is None or row.stamp != stamp:
                 try:
-                    projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, None)
+                    projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, limit, None)
                                           if zone is not None else (UnindexedListRevision.MISSING, True))
                     if isinstance(projected, ListProjection) and not pending:
                         row = _FolderRow(stamp, projected.number, projected.befores, projected.related,
@@ -8419,7 +8423,7 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
 
 def list_folder_projections(keeper: staff.StaffId) -> ListProjectionScan:
     """Read the projections for one List folder."""
-    return _projected_list_folder(keeper)
+    return _projected_list_folder(keeper, _projection_cache_limit())
 
 
 def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:

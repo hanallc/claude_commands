@@ -146,6 +146,19 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertEqual(first.body, b":first:1")
             self.assertEqual(case.cache.read("").body, b":first:2")
 
+    def test_the_cache_reports_each_missing_limit(self) -> None:
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            settings = conf.path("review_links")
+            for key in ("studio_cache_query_slots", "studio_cache_render_bytes"):
+                with self.subTest(key=key):
+                    _ = write_config_fixture(settings)
+                    kept = [line for line in settings.read_text().splitlines() if not line.startswith(f"{key}=")]
+                    write(settings, "\n".join(kept) + "\n")
+                    case = self.fixture()
+                    with self.assertRaisesRegex(conf.Unusable, rf"review_links\.conf: {key}='<missing>'"):
+                        _ = case.cache.read("")
+
     def test_one_warm_pass_shares_source_checks_and_the_next_sees_a_write(self) -> None:
         case = self.fixture()
         with periods(60):

@@ -10699,8 +10699,13 @@ window.fetch=(url,options)=>{
         self.assertEqual(moved.producer, MORTY.id)
         log = self.render_card_fixture(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
         self.assertIn("Feedback for dwight", without_role_colors(log.split("</ol>", 1)[0]))
-        with patch.object(change_page, "send_to_staff") as send:
+        quiet = self.add("No pending feedback")
+        with (patch.object(change_page, "send_to_staff") as send,
+              patch.object(the_list, "_load", wraps=the_list._load) as read):  # pyright: ignore[reportPrivateUsage]
             list_page.recover_pending(self.root / "reviews")
+        read_ids = {call.args[1] for call in read.call_args_list}
+        self.assertIn(item.id, read_ids)
+        self.assertNotIn(quiet.id, read_ids)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(send.call_args.args[0], DWIGHT.id)
 

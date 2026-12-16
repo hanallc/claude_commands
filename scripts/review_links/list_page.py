@@ -4911,26 +4911,44 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: the_list.Pag
     return entry["sent"].get(recipient) is False or recipient in entry.get("words_unconfirmed", ())
 
 
+def _retry_feedback(feedback: the_list.PageFeedback) -> bool:
+    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                                       or feedback.state == "alerted" and feedback.studio_save_notice)
+
+
+def _feedback_needs_preparation(feedback: the_list.PageFeedback) -> bool:
+    priority = feedback.priority
+    return isinstance(priority, the_list.PriorityWordsRequest) and priority.save is the_list.PriorityWordsSave.PREPARED
+
+
+def _records_for_feedback_recovery() -> list[ListRecord]:
+    """Skip full reads when a current projection rules out feedback recovery."""
+    def skip_finished(row: the_list.ListProjection) -> tuple[ListRecord, ...] | None:
+        return () if row.studio.facts.get("feedback_recovery") is False else None
+
+    groups = the_list.display_projected_list_records(
+        skip_finished, lambda keeper, item, _: (ListRecord(keeper, item),))
+    return sorted((entry for group in groups for entry in group), key=lambda entry: the_list.order(entry.item))
+
+
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
                     stopping: Callable[[], bool] = lambda: False) -> None:
     """Retry pending notices and unconfirmed words at server start."""
     status = change_page.DeliveryStatus(ledger)
-    for entry in records(include_closed=True):
+    for entry in _records_for_feedback_recovery():
         if stopping():
             return
         for feedback in the_list.feedback_requests(entry.item).values():
             if stopping():
                 return
             try:
-                if isinstance(feedback.priority, the_list.PriorityWordsRequest) and feedback.priority.save is the_list.PriorityWordsSave.PREPARED:
+                if _feedback_needs_preparation(feedback):
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
                                                              feedback.request.removesuffix("-words"), wait=True)
                     if not isinstance(notice, the_list.PageFeedback):
                         continue
                     feedback = notice
-                if (feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                                     or feedback.state == "alerted" and feedback.studio_save_notice)
-                        and not _go_sends_notice(ledger, entry.keeper, feedback)):
+                if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
                     if feedback.action_words_unconfirmed:
                         _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
                     else:
@@ -5259,6 +5277,8 @@ def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
         "question_read_updates": question_read_updates,
         "replies": replies,
         "search_words": search_words_for_item(item),
+        "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
+                                 for notice in the_list.feedback_requests(item).values()),
     }
     if item.state is not the_list.ItemState.CLOSED:
         return facts, None
@@ -5400,7 +5420,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     today = datetime.now(zone)
     secret = form_secret(root)
     owner_display = owner_displays(names)
-    folder_links = projected_folder_links(scan.rows, held_unlinks)
+    folder_identity = cache(the_list.list_folder_identity)
+    folder_links = projected_folder_links(scan.rows, held_unlinks, folder_identity)
     pictures = PictureLinkStore(root)
     keys = {key for row in closed for key in row.summary.reviews}
     changes = review_page.read_linked_changes(root, keys, members, zone=zone)
@@ -5408,7 +5429,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
                 and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
                             for _ in review_page.unread_linked_change_answers(change)))
     body = ''.join(closed_row(row, display, index, names=names, today=today, secret=secret,
-                              pictures=pictures, owner_display=owner_display, links=folder_links[the_list.list_folder_identity(row.summary.keeper)])
+                              pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)])
                    for index, (row, display) in enumerate(selected)).encode()
     if scan.unindexed:
         body += b"<template data-closed-rows-pending></template>"
@@ -5416,10 +5437,11 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
 
 
 def projected_folder_links(rows: Iterable[the_list.ListProjection],
-                           held_unlinks: HeldSequenceUnlinks | None) -> dict[Path, ListLinks]:
+                           held_unlinks: HeldSequenceUnlinks | None,
+                           folder_identity: Callable[[staff.StaffId], Path]) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
     for row in rows:
-        by_folder.setdefault(the_list.list_folder_identity(row.summary.keeper), []).append(row)
+        by_folder.setdefault(folder_identity(row.summary.keeper), []).append(row)
     links: dict[Path, ListLinks] = {}
     for folder, grouped in by_folder.items():
         index = the_list.projection_links(tuple(grouped))
@@ -5456,12 +5478,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
+    folder_identity = cache(the_list.list_folder_identity)
     if rows_from is StudioRows.PUBLISHED:
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps)
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
-        folder_links = projected_folder_links(scan.rows, held_unlinks)
+        folder_links = projected_folder_links(scan.rows, held_unlinks, folder_identity)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
         unindexed = scan.unindexed
@@ -5484,7 +5507,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
               and not projected_replies(facts[entry.key], item_changes(entry, changes))]
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
-    targets = {(the_list.list_folder_identity(entry.keeper), number)
+    targets = {(folder_identity(entry.keeper), number)
                for entry in snapshot for number in linked_numbers(entry.item)}
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
@@ -5593,7 +5616,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked),
-                        links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
+                        links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply, facts=row_facts)
@@ -5612,10 +5635,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                 "owner": entry.item.owner, "producer": entry.item.producer},
                 selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         # A link can open its Closed item before the Closed rows load.
-        if the_list.destination_key(entry.destination) in targets or selection.reveals(entry, False):
+        if (folder_identity(entry.keeper), entry.item.number) in targets or selection.reveals(entry, False):
             rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
-                                   links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
+                                   links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
