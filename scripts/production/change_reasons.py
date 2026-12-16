@@ -1,0 +1,44 @@
+"""Lists 2929 and 2963: why an item has no change row. The Studio and the old changes tool read the same reason."""
+from __future__ import annotations
+
+import re
+
+from scripts.production import the_list
+
+# Kinds that change nothing, with the words of their reason.
+NO_CHANGE_KINDS = {"Question": "the item was a question", "Proposal": "the item was a proposal",
+                   "Investigation": "the item was an investigation"}
+CLOSED_WITH_NO_WORK = "the item closed with no work"
+NONE_RECORDED = "no change was recorded"
+NOT_STARTED = "the work did not start"
+NOT_FINISHED = "the work is not finished"
+# Closing words of an item that closed with no work of its own.
+_NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate removed|removed by|test item)"
+                      + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
+                      re.IGNORECASE)
+_FINISHED = frozenset({the_list.ItemState.DELIVERED, the_list.ItemState.CLOSED})
+_STARTED = frozenset({the_list.ItemState.WORKING, the_list.ItemState.ANSWERED})
+
+
+def kind(item: the_list.ListItem) -> str:
+    """The item's type, or the type of its report when the item has none."""
+    found = item.item_type
+    if isinstance(item.report, the_list.ListReport) and found is the_list.NoItemType.ABSENT:
+        found = the_list.TYPE_BY_REPORT[item.report.kind]
+    return str(found.value)
+
+
+def no_work(item: the_list.ListItem) -> str:
+    """Why a finished item has no change of its own, or empty when it has one."""
+    if (reason := NO_CHANGE_KINDS.get(kind(item))) is not None:
+        return reason
+    if _NO_WORK.search(" ".join(item.closing_words.split())):
+        return CLOSED_WITH_NO_WORK
+    return ""
+
+
+def empty_line(item: the_list.ListItem) -> str:
+    """The one line of an item with no change row: 'No change: …' when it is finished, else 'No changes yet: …'."""
+    if item.state in _FINISHED:
+        return f"No change: {no_work(item) or NONE_RECORDED}"
+    return f"No changes yet: {NOT_FINISHED if item.state in _STARTED else NOT_STARTED}"
