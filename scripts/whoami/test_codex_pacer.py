@@ -14,7 +14,6 @@ from scripts.lib import models_registry
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff
 from typing import cast, override
 from unittest.mock import patch
 
@@ -42,7 +41,6 @@ def local(hours: float) -> str:
 class RegistryPacerTests(ScriptRepositoryTestCase):
     def test_worker_default_is_recorded_with_a_different_tier_for_one_pass(self) -> None:
         registry = self.repo / "config/models.conf"
-        cli = self.repo / "config/cli.conf"
         native = self.home / ".codex/config.toml"
         native.parent.mkdir()
         self.environment.update(CONF_DIR=str(registry.parent), MODELS_CONFIG_FILE=str(registry),
@@ -63,23 +61,15 @@ print(json.dumps((plan, pacer.describe(plan), pacer.load_state()["history"])))
         for stored_tier, native_tier, launch_tier in (("fast", "default", "fast"), ("", "fast", ""),
                                                     ("pace", "default", "fast")):
             with self.subTest(registry_tier=stored_tier or "inherit"):
-                cli.unlink(missing_ok=True)
-                _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
-                    "direct.options": {"codex_service_tier": stored_tier or None, "codex_service_tier.impl": "flex"}})
+                _ = write_registry(registry, {
+                    'roles': {'producer': 'claude:opus:high'},
+                    'service_tiers': {'worker': stored_tier or None, 'worker.implement': 'flex'},
+                })
                 _ = native.write_text(f'service_tier = "{native_tier}"\n')
                 state = self.root / (stored_tier or "inherit")
                 self.environment.update(CODEX_PACER_STATE_DIR=str(state), CODEX_PACER_TIER_FILE=str(state / "tier"))
-                _ = self.git("add", "-A", "config")
-                _ = self.git("commit", "-qm", "legacy pacer settings")
-                with (patch.dict(os.environ, self.environment, clear=True),
-                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-                      patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
-                    migration = models_registry.preview_role_migration(self.repo)
                 for index in range(4):
-                    if index == 2:
-                        _ = registry.write_text(migration.after.models)
-                        _ = cli.write_text(migration.after.cli)
-                    with self.subTest(approved=index >= 2, restart=index % 2 == 1):
+                    with self.subTest(tick=index):
                         now = NOW + timedelta(hours=index)
                         result = self.run_in_repo(sys.executable, "-c", tick, str(Path(__file__).resolve().parents[2]),
                                                   now.isoformat(), stored_tier)
@@ -105,10 +95,10 @@ class PlanTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         registry = root / "models.conf"
         (root / "cli.conf").mkdir()
-        legacy = "[assignments]\ndirect=codex\n[direct.options]\ncodex_service_tier=flex\n"
+        legacy = "[service_tiers]\nworker=flex\n"
         _ = registry.write_text(legacy)
         inherited = models_registry.LaunchModelConfiguration(
-            registry, "[direct.options]\ncodex_service_tier=default\n", ())
+            registry, "[service_tiers]\nworker=default\n", ())
         with (patch.dict(os.environ, inherited.environment({"CONF_DIR": str(root)}), clear=True),
               patch.object(models_registry, "launch_snapshot", side_effect=AssertionError("read the registry only")),
               patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read):
@@ -122,7 +112,7 @@ class PlanTests(unittest.TestCase):
             for tier in ("default", "fast"):
                 config = root / tier
                 config.mkdir()
-                _ = (config / "models.conf").write_text(f"[direct.options]\ncodex_service_tier={tier}\n")
+                _ = (config / "models.conf").write_text(f"[service_tiers]\nworker={tier}\n")
                 os.environ["CONF_DIR"] = str(config)
                 self.assertEqual(pacer.registry_tier(), tier)
 

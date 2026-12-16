@@ -358,7 +358,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.configure_reminder_models()
         _ = write_registry(conf.path("models"), {
             "claude.families": {"sonnet": "sonnet"},
-            "roles": {"unit.fixture.model": "claude:sonnet:high"},
+            "roles": {"unit.fixture": "claude:sonnet:high"},
         }, update=True)
         self.assertEqual(accounts.group_model_families("units"),
                          frozenset({refusals.ModelFamily("opus"), refusals.ModelFamily("sonnet")}))

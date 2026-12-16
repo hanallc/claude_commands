@@ -59,15 +59,15 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         live = staff.rename(fixture_member("showrunner", name="fixture-live").id, "i1716-fixture-live")
         test = fixture_member("test_showrunner", name="fixture-test")
         models = write_registry(self.root / "models.conf", {"roles": {
-            f"showrunner.{live.name}.model": "claude:opus:medium",
-            f"showrunner.{test.name}.model": "claude:opus:medium",
+            f"showrunner.{live.name}": "claude:opus:max",
+            f"showrunner.{test.name}": "claude:opus:medium",
         }})
         record = staff.local_snapshot()
         with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}):
             configuration = models_registry.launch_snapshot()
-            self.assertIsNone(add_showrunner.showrunner_profile(live.name, None, record, configuration))
+            live_profile = add_showrunner.showrunner_profile(live.name, None, record, configuration)
             profile = add_showrunner.showrunner_profile(test.name, None, record, configuration)
-        assert profile is not None
+        self.assertEqual(live_profile.triple.value(), "claude:opus:max")
         self.assertEqual(profile.triple.value(), "claude:opus:medium")
 
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
@@ -81,7 +81,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         _ = staff.rename(owner.id, "row-name")
         _ = fixture_member("showrunner", name="demo", runtime_id=fixture_runtime_id("decoy-showrunner"))
         models = self.root / "models.conf"
-        _ = write_config_fixture(models, "[roles]\nshowrunner.compact_window=250k\n")
+        _ = write_config_fixture(models, "[compact_windows]\nshowrunner=250k\n")
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
               herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
@@ -105,7 +105,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")
         backend = ClaudeBackendFixture(identity, self.root / "claude-account")
-        models = write_registry(self.root / "models.conf", {"roles": {"showrunner.compact_window": "250k"}})
+        models = write_registry(self.root / "models.conf", {"compact_windows": {"showrunner": "250k"}})
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
             with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}):
                 outcome = add_showrunner.launch(child, "fixture", "high", None, self.root,
@@ -162,8 +162,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         registry = write_registry(self.root / "director-models.conf",
-            {"roles": {"showrunner.model": "claude:opus:high",
-                       f"showrunner.{name}.model": "codex:gpt-test:medium"}})
+            {'roles': {'showrunner': 'claude:opus:high', f'showrunner.{name}': 'codex:gpt-test:medium'}})
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         pid, pane = 199101, "w1:p1"
         arguments: list[str] = []
@@ -400,10 +399,13 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         old_process.terminate()
         _ = old_process.wait(timeout=TEST_HANG_GUARD_SECS)
         returned_native = identity.session_id if transcript_exists else fixture_runtime_id(f"{name}-after-dead-launch")
+        generation = 0
         if recorded_owner:
             assert isinstance(receipt, completion_receipt.OwnedReceipt)
-            _ = staff.publish_owner(receipt.owner, receipt.owner.current_session, "codex", host,
-                                    started_at=datetime.now(timezone.utc))
+            changed = staff.publish_owner(receipt.owner, receipt.owner.current_session, "codex", host,
+                                          started_at=datetime.now(timezone.utc))
+            assert isinstance(changed.ownership, staff.RecordedOwnership)
+            generation = changed.ownership.generation
         self.starts(returned_native, registers=name)
         if recorded_owner:
             write_text_atomic(self.timer_conf(name), "")
@@ -435,7 +437,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         assert child is not None
         self.assertEqual((child.id, child.current_session), (native if recorded_owner else returned_native, returned_native))
         if recorded_owner:
-            self.assertEqual(child.ownership, staff.RecordedOwnership(2, "claude", host))
+            self.assertEqual(child.ownership, staff.RecordedOwnership(generation + 1, "claude", host))
         recovered_receipt = completion_receipt.read_launch_receipt(
             self.root / "showrunner" / child.id / "add_showrunner.json", staff.snapshot())
         assert isinstance(recovered_receipt, completion_receipt.OwnedReceipt)
@@ -757,8 +759,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def test_new_showrunner_launches_on_picked_default_account_and_attaches_it(self) -> None:
         registry = write_registry(self.root / "director-models.conf", {
-            "production.claude": {"showrunner": "opus:high"},
-            "roles": {"showrunner.kid.model": "codex:gpt-test:medium"},
+            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"},
         })
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
