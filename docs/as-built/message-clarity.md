@@ -121,7 +121,8 @@ If the timer that started the worker still has work, the worker sets a separate 
 A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
-It tries the shared lock without a wait while it holds those locks.
+Director and producer releases try the shared lock without a wait while they hold a conversation lock.
+If the shared lock is busy, the producer keeps the group for retry.
 Send checks staff records and relay transcripts outside the shared lock.
 The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
 A standalone release receives only the conversation lock on standard input.
@@ -247,7 +248,10 @@ It checks the original keys and saves one receipt for the group.
 The claim in `message/kept-claims` lists each row ID and the group receipt.
 For old rows, Send derives the ID from the file name, row contents and occurrence number.
 The relay runs outside both locks.
-Send rewrites each affected queue once when it removes the group.
+Send normally rewrites each affected queue once when it removes the group.
+Crash recovery can require two rewrites if new rows arrive after delivery but before cleanup.
+The first rewrite removes the rows with delivery receipts.
+The second removes the new rows after delivery.
 A single message keeps its sender, key and urgency.
 A group lists each sender and message in time order.
 If any message is urgent, the group is urgent.
@@ -255,6 +259,9 @@ If any message is urgent, the group is urgent.
 After delivery, the process settles the original keys and removes the rows.
 After a failure, the rows stay in the queue for the next attempt or `send.py pending`.
 The process sets the mark again for the next unlock.
+Send saves the notice deadline in each kept row.
+A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
+For older rows, the worker uses the original send time and the current `session_batch_minutes` setting.
 The worker checks the notice deadline even if the conversation lock stays busy.
 After `session_batch_minutes`, it sends one failure notice per late row to its sender.
 Each notice has its own key to prevent duplicate notices.

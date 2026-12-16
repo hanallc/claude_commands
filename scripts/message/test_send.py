@@ -2991,6 +2991,36 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         section = released.partition("\nReleased at ")[0]
         return message.text + section
 
+    def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Retry this report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey("recipient")
+        shared = send.STATE / ".lock"
+        order = send.new_queue_order
+        flock = fcntl.flock
+
+        def check_lock(stream: int | TextIO, operation: int) -> None:
+            if operation & fcntl.LOCK_EX:
+                self.assertTrue(operation & fcntl.LOCK_NB, "The producer waited under its conversation lock.")
+            flock(stream, operation)
+
+        def contend() -> send.QueueOrder:
+            with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as acquired:
+                self.assertFalse(acquired)
+            with file_lock.exclusive(shared), mock.patch.object(fcntl, "flock", side_effect=check_lock):
+                return order()
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
+            with mock.patch.object(send, "new_queue_order", side_effect=contend) as attempted:
+                result = send.release_producer_batch(key, worker=True)
+            attempted.assert_called_once()
+            self.assertEqual(result.outcome, "failed", result.detail)
+            self.assertIn("the lock .lock is busy", result.detail)
+            self.assertEqual(self.relayed, [])
+            self.assertEqual(send.release_producer_batch(key, worker=True).outcome, "sent")
+        message, = self.relayed
+        self.assertIn("Retry this report.", self.batch_text(message))
+
     def test_producer_timer_checks_each_retry_while_the_lock_stays_busy(self) -> None:
         at = self.producer_batch()
         self.session("fixture", "fixture")
@@ -13940,6 +13970,36 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         notice, = self.relayed
         self.assertIn("Busy report.", notice.text)
         self.assertIn("missed the release time", notice.text)
+        self.assertEqual(len(self.kept_entries(member)), 1)
+
+    def test_restarted_worker_restores_the_original_kept_notice_deadline(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        self.session("id-1", "id-1")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        at = send.now()
+        owner = send.StableRecipient(send.staff_queue_key(member.id))
+        message = send.Message(member.name, "id-1", "", "Saved before restart.", None, stamp=send.ClaudeSender("id-1"))
+        send.enqueue(message, "busy", at, recipient=owner, kept_after_busy=True)
+        folder = review_hold.release_inbox()
+        request = folder / "request.json"
+        write_text_atomic(request, json.dumps(["deliver-kept", member.id]))
+        with (review_hold.try_pause_lock(member.id) as held,
+              mock.patch.object(send, "now", return_value=at) as clock):
+            self.assertTrue(held)
+            self.assertEqual(send.drain_release_requests(folder), {member.id})
+            self.assertFalse(request.exists())
+            # A replacement worker has only the saved row and a different configuration.
+            _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15")
+            clock.return_value = at + timedelta(seconds=59)
+            restored = send.restore_kept_notices()
+            self.assertEqual(send.next_kept_notice(restored), at.timestamp() + 60)
+            self.assertEqual(self.relayed, [])
+            clock.return_value = at + timedelta(minutes=1)
+            self.assertIsNone(send.next_kept_notice(restored))
+            self.assertIsNone(send.next_kept_notice(send.restore_kept_notices()))
+        notice, = self.relayed
+        self.assertIn("Saved before restart.", notice.text)
         self.assertEqual(len(self.kept_entries(member)), 1)
 
     def test_one_queue_rewrite_for_a_single_row_and_for_old_identical_rows(self) -> None:

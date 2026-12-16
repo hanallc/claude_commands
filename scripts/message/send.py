@@ -389,6 +389,7 @@ KeyedMessage = TypedDict(
         "kept_after_busy": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
+        "kept_notice_at": NotRequired[float],
     },
 )
 UnkeyedMessage = TypedDict(
@@ -416,6 +417,7 @@ UnkeyedMessage = TypedDict(
         "kept_after_busy": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
+        "kept_notice_at": NotRequired[float],
     },
 )
 
@@ -1599,6 +1601,10 @@ def _queued_message(value: object) -> QueuedMessage | None:
             return None
     if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "kept_id", "kept_receipt")):
         return None
+    if "kept_notice_at" in values:
+        deadline = values["kept_notice_at"]
+        if not isinstance(deadline, (float, int)) or isinstance(deadline, bool) or not math.isfinite(deadline):
+            return None
     if "reference" in values:
         try:
             values["reference"] = push_reference.read_reference(values["reference"])
@@ -1755,6 +1761,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
     if kept_after_busy:
         entry["kept_after_busy"] = True
         entry["kept_id"] = uuid.uuid4().hex
+        entry["kept_notice_at"] = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
     if message.once_per_key and message.key is not None:
         assert entry["key"] is not None
         entry["once_per_key"] = True
@@ -8968,9 +8975,13 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                 return Result("refused", "the previous session belongs to another staff member")
             legacy = review_hold.staff_legacy_review_keys(identity, row.current_session, previous_session)
             keys = (key, *review_keys_for_owner(legacy, identity, membership))
-            return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
-                                        review_hold.director_pause(row, directory=STATE),
-                                        grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
+            try:
+                with review_hold.producer_release():
+                    return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
+                                                review_hold.director_pause(row, directory=STATE),
+                                                grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
+            except review_hold.DirectorReleaseLockBusy as error:
+                return Result("failed", str(error))
     if timer_unit and review_hold.matches_producer_timer(key, timer_unit):
         return release_legacy_batch_timer(key, timer_unit, membership)
     return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
@@ -10034,6 +10045,35 @@ def deliver_kept_group(member: staff.StaffRow, paths: list[Path], entries: list[
     return 0
 
 
+def kept_notice_deadline(entry: QueuedMessage) -> float:
+    if "kept_notice_at" in entry:
+        return entry["kept_notice_at"]
+    # Older rows saved only the original send time.
+    return datetime.fromisoformat(entry["time"]).timestamp() + conf.read("send").number("session_batch_minutes") * 60
+
+
+def restore_kept_notices() -> dict[staff.StaffId, float]:
+    """Restore the earliest saved deadline for each mailbox, even without a release request."""
+    notices: dict[staff.StaffId, float] = {}
+    for path in (STATE / "queue").glob("*.jsonl"):
+        try:
+            rows = _read_queue_rows(path)
+        except (OSError, ValueError) as error:
+            print(f"kept notice scan: {path}: {error}", file=sys.stderr)
+            continue
+        for row in rows:
+            if not isinstance(row, ReadableQueueRow) or not row.message.get("kept_after_busy"):
+                continue
+            owner = _saved_mailbox_key(row.message)
+            if not owner.startswith(STAFF_PREFIX) or (row.message["key"] or "").startswith("group-delay:"):
+                continue
+            identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
+            with suppress(ValueError, OverflowError, OSError):
+                deadline = kept_notice_deadline(row.message)
+                notices[identity] = min(notices.get(identity, deadline), deadline)
+    return notices
+
+
 def check_kept_notices(member: staff.StaffRow) -> float | None:
     owner = staff_queue_key(member.id)
     entries = [row.message for path in (STATE / "queue").glob("*.jsonl") for row in _read_queue_rows(path)
@@ -10047,7 +10087,6 @@ def report_late_kept(member: staff.StaffRow, entries: list[QueuedMessage]) -> fl
     if not entries:
         return None
     at = now().timestamp()
-    delay = conf.read("send").number("session_batch_minutes") * 60
     due: list[float] = []
     states = read_key_states(require_readable=True)
     for entry in entries:
@@ -10067,7 +10106,7 @@ def report_late_kept(member: staff.StaffRow, entries: list[QueuedMessage]) -> fl
             if any((state := states.get(key)) and (state.get("once_accepted") or state.get("once_confirmed"))
                    for key in (notice_key, entry.get("kept_receipt", ""))):
                 continue
-            deadline = datetime.fromisoformat(entry["time"]).timestamp() + delay
+            deadline = kept_notice_deadline(entry)
             if deadline > at:
                 due.append(deadline)
                 continue
@@ -11234,8 +11273,8 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
     with (os.fdopen(os.open(pipe, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as wake,
           selectors.DefaultSelector() as selector):
         _ = selector.register(wake, selectors.EVENT_READ)
+        notices = restore_kept_notices()
         release_waiting_batches()
-        notices: dict[staff.StaffId, float] = {}
         while True:
             for identity in drain_release_requests(folder, owner_unit):
                 notices[identity] = 0.0

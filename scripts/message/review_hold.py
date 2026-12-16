@@ -122,7 +122,7 @@ def lock_message_state(directory: Path) -> Generator[None]:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ".lock"
     wait = _director_message_lock_wait.get()
-    if wait is not None and _pause_locks.get():
+    if (wait is not None or _producer_release.get()) and _pause_locks.get():
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
             if acquired is file_lock.LockResult.BUSY:
@@ -498,6 +498,19 @@ def _batch_directory() -> Path:
 
 def held_file(key: BatchRecipientKey) -> Path:
     return _legacy_hold_directory() / (key.value + ".held.md")
+
+
+_producer_release: ContextVar[bool] = ContextVar("producer_release", default=False)
+
+
+@contextmanager
+def producer_release() -> Generator[None]:
+    """Try shared state without a wait. Keep the normal producer file locks."""
+    token = _producer_release.set(True)
+    try:
+        yield
+    finally:
+        _producer_release.reset(token)
 
 
 _director_message_lock_wait: ContextVar[float | None] = ContextVar("director_message_lock_wait", default=None)
