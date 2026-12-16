@@ -11,13 +11,14 @@ from dataclasses import replace
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 from typing import cast
 from zoneinfo import ZoneInfo
 
 from scripts.copies import copies
 
 from scripts.production.checkpoint_gate import (
-    PLACEMENT_FAULT, Stop, checkpoint_gate_targets, complete_gate, first_test_call, read_record, record_lock,
+    PLACEMENT_FAULT, BumpGateRecord, Stop, checkpoint_gate_targets, complete_gate, first_test_call, read_record, record_lock,
     run_checkpoint_test_steps, save_record, send_result, test_steps,
 )
 from scripts.production.production_doc import ProductionDocument
@@ -41,6 +42,7 @@ def run_gate(path: Path) -> int:
         record["pid"] = pid
         record["proc_start"] = proc_start
         save_record(path, record)
+    tests_started = False
     try:
         checkout = Path(record["checkout"])
         # Older receipts recorded the LOG relative to the checkout saved in the receipt.
@@ -60,18 +62,20 @@ def run_gate(path: Path) -> int:
                                      command, step="integrate") as clone:
                 production = replace(production, checkout=clone)
                 os.environ["BUILDLOG_UNIT"] = record["unit"]
+                tests_started = True
                 detail = run_checkpoint_test_steps(
                     production, tuple(record["paths"]), tuple(tuple(command) for command in record["merge_tests"]),
                     frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
                 )
-        if complete_gate(path, record, "green", detail):
+        if complete_gate(path, record, "green", detail, tests_started=True):
             release_red_fix_holds(record["checkpoint"])
         return 0
     except (Stop, copies.CopyError, OSError, ValueError, KeyError, TypeError) as error:
-        detail = f"{error.step}: {error.detail}" if isinstance(error, Stop) else f"gate failed before completion: {error}"
-        result = "blocked" if isinstance(error, Stop) and error.state == "blocked" else "red"
+        detail = f"{error.step}: {error.detail}" if isinstance(error, Stop) else f"{FAILED_BEFORE_COMPLETION}{error}"
+        # A gate that ended before its first test step ran no test, so it is blocked, not red (L2915).
+        blocked = isinstance(error, Stop) and error.state == "blocked" or not isinstance(error, Stop) and not tests_started
         print(detail, flush=True)
-        _ = complete_gate(path, record, result, detail)
+        _ = complete_gate(path, record, "blocked" if blocked else "red", detail, tests_started=tests_started)
         return 1
 
 
@@ -86,8 +90,27 @@ def release_red_fix_holds(checkpoint: str) -> None:
         print(f"bump gate green: hold release failed: {error}", flush=True)
 
 
+FAILED_BEFORE_COMPLETION = "gate failed before completion: "
+# A line that a test step writes to the gate log when it ends (checkpoint_gate.run_logged_step and the base split).
+TEST_STEP_END = re.compile(r"_(?:BASE_)?EXIT=")
+
+
+def ran_no_test(record: BumpGateRecord) -> bool:
+    """Whether the gate ran no test step, so it can run once more."""
+    if record["result"] == "blocked":
+        return PLACEMENT_FAULT in record["detail"] or record.get("tests_started") is False
+    # A red record from before tests_started: only the log that the gate wrote can show that no test step ended.
+    if record["result"] != "red" or "tests_started" in record or not record["detail"].startswith(FAILED_BEFORE_COMPLETION):
+        return False
+    try:
+        text = Path(record["log"]).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return record["detail"] in text and TEST_STEP_END.search(text) is None
+
+
 def retry_placement(path: Path) -> int:
-    """Start a blocked gate once more after a placement fault. Such a gate ran no tests, so it has no result.
+    """Start a gate once more after a placement fault or a failure before its first test step. It has no test result.
 
     The new run starts in its own scope like the first, so the caller's run slice does not reach it.
     """
@@ -95,11 +118,11 @@ def retry_placement(path: Path) -> int:
 
     with record_lock(path):
         record = read_record(path)
-        if record["result"] != "blocked" or PLACEMENT_FAULT not in record["detail"]:
-            print(f"bump gate {record['result']} without a placement fault; no run started", flush=True)
+        if not ran_no_test(record):
+            print(f"bump gate {record['result']} with no proof that it ran no test; no run started", flush=True)
             return 2
         if record.get("placement_retry"):
-            print("bump gate already ran once more after a placement fault; no run started", flush=True)
+            print("bump gate already ran once more; no run started", flush=True)
             return 2
         checkout = Path(record["checkout"])
         try:
@@ -109,6 +132,7 @@ def retry_placement(path: Path) -> int:
             return 2
         record.update(result="pending", detail="", delivered_to=[], pid=0, proc_start="", placement_retry=True,
                       started=datetime.now(ZoneInfo(record["zone"])).isoformat())
+        _ = record.pop("tests_started", None)
         failure = merge_checkpoint.launch_gate(path, record, record["tip"], checkout,
                                                {**os.environ, **copies.item_environment(item)})
     if failure:

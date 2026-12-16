@@ -592,6 +592,8 @@ class ConfirmedDeletion:
     failures: int
     removed: int = 0
     device_bytes: dict[int, int] = field(default_factory=dict)
+    # The error that stopped a part removal; the caller reports it once for its output (List 2901).
+    fault: OSError | removal_guard.Refused | None = None
 
 
 @dataclass(frozen=True)
@@ -656,6 +658,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
                              account=account)
 
     failures = 0
+    fault: OSError | removal_guard.Refused | None = None
     try:
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
@@ -664,12 +667,13 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
                                        reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
-        if isinstance(lease, LeasedCargoGroup):
+        if lease is LeasedCargoGroup.MAC_OUTPUT:
             print(display_field(f"{error} (kept {checked.path})"))
-        else:
+        elif not isinstance(lease, LeasedCargoGroup):
             print(f"kept {checked.path}: {removal_guard.single_line(error)}")
+        fault = error
         failures = 1
-    return ConfirmedDeletion(freed, failures, removed, device_bytes)
+    return ConfirmedDeletion(freed, failures, removed, device_bytes, fault)
 
 
 def record_sweep_removal(target: str,

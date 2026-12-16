@@ -1292,6 +1292,13 @@ for path in (original, staged, original.parent, staged / "child"):
         with folders.numbered_copy_use_lease(copy) as use:
             self.assertIsInstance(use, folders.NumberedCopyUseRefused)
 
+    def test_numbered_folder_without_copy_metadata_stays_out_of_copy_inventories(self) -> None:
+        root = folders.build_root()
+        (root / "copies-1689" / "python-objects" / "10").mkdir(parents=True)
+        self.assertEqual(list(folders.held_folder_leases()), [])
+        self.assertEqual(list(folders.copy_folders(root)), [])
+        self.assertEqual(list(folders.numbered_copy_records()), [])
+
     def test_a_damaged_lease_is_unknown_only_while_its_copy_is_held(self) -> None:
         from scripts.lib import build_copies
 
@@ -1305,6 +1312,11 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(list(folders.held_folder_leases()), [])
         with copy.path.with_suffix(".lock").open("r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            lease.unlink()
+            lease.symlink_to(self.root / "missing-lease")
+            unreadable, = folders.held_folder_leases()
+            self.assertIsInstance(unreadable, folders.UnknownFolderLease)
+            self.assertEqual(unreadable.path, copy.path)
             lease.unlink()
             for fields in ("", "{invalid", '{"pid": 1}'):
                 with self.subTest(fields=fields):
@@ -1321,19 +1333,25 @@ for path in (original, staged, original.parent, staged / "child"):
     def test_lease_inventory_checks_the_lock_when_the_copy_folder_is_absent(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
         path.parent.mkdir(parents=True)
+        (path.parent / "10").mkdir()
         sidecar = folders.lease_path(path)
         now = datetime.now(timezone.utc)
         started = process_start(os.getpid())
         assert isinstance(started, Started)
         owner = folders.KnownFolderLease(path, os.getpid(), started.start, now, "proof", "claude", "a" * 40, now)
-        _ = sidecar.write_text(json.dumps({
-            "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
-            "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
-            "commit": owner.commit, "released": False, "ready": False,
-        }))
         lock = path.with_suffix(".lock")
         with lock.open("xb") as descriptor:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
+            build_folder_lock.mark_lock(descriptor.fileno())
+            with self.subTest(lock="held before checkout and lease creation"):
+                allocating, = folders.held_folder_leases()
+                self.assertIsInstance(allocating, folders.UnknownFolderLease)
+                self.assertEqual(allocating.path, path)
+            _ = sidecar.write_text(json.dumps({
+                "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
+                "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
+                "commit": owner.commit, "released": False, "ready": False,
+            }))
             with self.subTest(lock="held"):
                 self.assertEqual(list(folders.held_folder_leases()), [owner])
         with self.subTest(lock="free"):

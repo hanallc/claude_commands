@@ -20,12 +20,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.production.list_destination import ListDestination
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
-from scripts.production import land_runs, staff, the_list, waits_on
-from scripts.production.investigation import ListDestination as ListDestination
+from scripts.production import land_runs, record_store, staff, list_records, waits_on
 from scripts.production.production_doc import Refusal as CheckpointRefusal
 
 if TYPE_CHECKING:
@@ -36,7 +36,7 @@ _ITEM_NUMBER = re.compile(r"L?([1-9][0-9]*)")
 _ITEM_REFERENCE = re.compile(r"([^/\s]+)/L([1-9][0-9]*)")
 _FILING_FAILED = "filing-failed:"
 _ANCESTOR_HOLD = "ancestor:"
-_BLOCKING_TAG = the_list.Tag("merge blocking")
+_BLOCKING_TAG = list_records.Tag("merge blocking")
 
 
 class Approval(TypedDict):
@@ -361,25 +361,30 @@ def _item_reference(destination: ListDestination) -> str:
     return reference
 
 
-def _load_list_item(destination: ListDestination) -> the_list.ListItem | None:
+def _load_list_item(destination: ListDestination) -> list_records.ListItem | None:
     try:
-        return the_list.load(destination.keeper, f"L{destination.number}")
-    except (OSError, the_list.ListError):
+        return list_records.load(destination.keeper, f"L{destination.number}")
+    except (OSError, list_records.ListError):
         return None
 
 
-def _find_list_item(reference: str) -> the_list.ScannedListRow | None:
+def _find_list_item(reference: str) -> list_records.ScannedListRow | None:
     if (destination := _item_destination(reference)) is not None:
-        item = _load_list_item(destination)
-        return the_list.ScannedListRow(destination.keeper, item) if item is not None else None
+        identity = f"L{destination.number}"
+        if not record_store.saved_path_exists(list_records.folder(destination.keeper) / f"{identity}.md"):
+            return None
+        try:
+            return list_records.ScannedListRow(destination.keeper, list_records.load(destination.keeper, identity))
+        except RecursionError as error:
+            raise list_records.IncompleteListScan(f"{reference}: {error}") from error
     if (number := _ITEM_NUMBER.fullmatch(reference)) is None:
         return None
-    matches = the_list.display_list_records(include_closed=True, only_items=frozenset({f"L{number[1]}"}))
+    matches = list_records.scan_list_records(only_items=frozenset({f"L{number[1]}"}))
     return matches[0] if len(matches) == 1 else None
 
 
-def _open_blocking(row: the_list.ScannedListRow | None) -> bool:
-    return row is not None and row.item.state != the_list.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
+def _open_blocking(row: list_records.ScannedListRow | None) -> bool:
+    return row is not None and row.item.state != list_records.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
 
 
 def _red_fix(row: LineItem) -> bool:
@@ -495,7 +500,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
     if approved_by is not None:
         _store_approval(row, approved_by)
     with _reconciled() as (items, _groups):
-        pending = _pending_bump()
+        pending = pending_bump()
         _check_bump_owner(pending, destination, branch, request)
         if pending is not None and pending["label"] == label:
             raise Refusal(f"The bump claim already owns {label}.")
@@ -593,7 +598,7 @@ def approve(label: str, commit: str, by: str) -> None:
     with _reconciled() as (items, _groups):
         row = items[position(items, label)]
         _free(row)
-        pending = _pending_bump()
+        pending = pending_bump()
         destination, branch, _ = _target(row)
         _check_bump_owner(pending, destination, branch, _request_row(row))
         if pending is not None and not row.get("invocation"):
@@ -631,7 +636,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
         index = position(items, label)
         row = items[index]
         if row.get("invocation"):
-            _check_bump_owner(_pending_bump(), *_target(row)[:2], _request_row(row))
+            _check_bump_owner(pending_bump(), *_target(row)[:2], _request_row(row))
             return
         _free(row)
         check_label(label)
@@ -666,7 +671,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
             if not HASH.fullmatch(commit) or sum(full.startswith(commit) for full in commits) != 1:
                 raise Refusal(f"The old row needs an invocation for {commit}.")
 
-        pending = _pending_bump()
+        pending = pending_bump()
         labels = {item["label"] for item in items}
         if pending is not None:
             labels.add(pending["label"])
@@ -931,7 +936,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         # A group stopped by a remote with no connection runs again at the next line pass, with no hand step (List 2831).
         if destination is None and not requested and (rerun := _rerun_group(groups)) is not None:
             return _saved_claim(rerun)
-        pending = _pending_bump()
+        pending = pending_bump()
         eligible: list[tuple[LineItem, _ClaimEntry]] = []
         refusals: dict[BatchCommit, str] = {}
         returned: set[BatchCommit] = set()
@@ -1007,7 +1012,7 @@ def _read_bump() -> BumpClaim | None:
         return None
 
 
-def _pending_bump() -> LineItem | None:
+def pending_bump() -> LineItem | None:
     claim = _active_bump()
     return claim["row"] if claim is not None else None
 
@@ -1097,14 +1102,10 @@ def _read_red_fixes() -> dict[str, str]:
         return {}
 
 
-def _save_red_fix(commit: str, item: str) -> None:
-    """Remember the List item of a claimed red fix until the bump gate of its commit is green.
-
-    Entries of items that are no longer open merge blocking items go, so the file stays small.
-    """
-    fixes = {saved: number for saved, number in _read_red_fixes().items()
-             if _open_blocking(_find_list_item(number))}
-    write_text_atomic(_red_fix_path(), json.dumps({**fixes, commit: item}, indent=1) + "\n")
+def _open_red_fixes() -> dict[str, str]:
+    """Read prior red fixes and keep those that still block merges."""
+    return {commit: reference for commit, reference in _read_red_fixes().items()
+            if _open_blocking(_find_list_item(reference))}
 
 
 def release_red_fix_holds(commit: str) -> str:
@@ -1161,14 +1162,16 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
         # nate, Dec 11: natemerge takes a fix for a red main first, with no bump add and no stop order.
-        ordered = sorted(enumerate(items), key=lambda pair: not _red_fix(pair[1]))
-        for index, row in ordered:
-            if ((row.get("bump", False) or _red_fix(row)) and _ready(row) and (entry := _claim_request(row)) is not None
+        ordered = sorted(((_red_fix(row), index, row) for index, row in enumerate(items)), key=lambda entry: not entry[0])
+        for red_fix, index, row in ordered:
+            if ((row.get("bump", False) or red_fix) and _ready(row) and (entry := _claim_request(row)) is not None
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
+                fixes = _open_red_fixes() if red_fix else {}
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
-                if _red_fix(row):
-                    _save_red_fix(entry.row.commit, row.get("item", ""))
+                if red_fix:
+                    fixes[entry.row.commit] = row.get("item", "")
+                    write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
                 return shlex.join(_bump_words(claim))
     return ""
@@ -1576,7 +1579,7 @@ def _closed_item(reference: str) -> bool:
     if (destination := _item_destination(reference)) is None:
         return False
     item = _load_list_item(destination)
-    return item is not None and item.state is the_list.ItemState.CLOSED
+    return item is not None and item.state is list_records.ItemState.CLOSED
 
 
 @contextmanager

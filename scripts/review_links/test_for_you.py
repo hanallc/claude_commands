@@ -22,6 +22,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
@@ -90,7 +91,7 @@ class ForYouTests(unittest.TestCase):
         members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("staff-a"), "producer", "Alice", staff.StaffRoot(),
                                                     current_session=staff.StaffId("session-a")),))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
-        _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
+        _ = self.enterContext(patch("scripts.accounts.account_colors.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
 
     def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:
@@ -127,7 +128,7 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
         self.assertIn('data-count="1" data-count-confirmed', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
-        self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertIn('<time datetime="2026-12-05T17:00:00+00:00">Dec 05, 2026, 09:00 PST</time>', markup)
         self.assertIn('data-for-you-close>Close item</button>', markup)
         self.assertNotIn('data-review-item-link=""', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
@@ -150,8 +151,8 @@ class ForYouTests(unittest.TestCase):
             self.assertIs(update_registration.close_refusal_questions(unit, now),
                           update_registration.RefusalQuestionClose.CLOSED)
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
-        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
-        self.assertIs(item.state, the_list.ItemState.CLOSED)
+        item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
 
     def test_unfiled_refusal_shows_the_notifier_interval(self) -> None:
         members, unit = self.refusal_members()
@@ -188,7 +189,7 @@ class ForYouTests(unittest.TestCase):
         saved = the_list.refusal_studio_item(record)
         assert saved is not None
         destination, item = saved
-        parked = replace(item, parked_until=the_list.ParkUntilDelivered.DELIVERED)
+        parked = replace(item, parked_until=list_records.ParkUntilDelivered.DELIVERED)
         with patch.object(the_list, "refusal_studio_item", return_value=(destination, parked)):
             row, = self.read().open_rows
         self.assertTrue(row.question_href)
@@ -232,7 +233,7 @@ class ForYouTests(unittest.TestCase):
             assert isinstance(route, the_list.ExchangeDestination)
             destination = route.destination
             with patch.object(the_list, "now", return_value=now):
-                _ = the_list.park(destination.keeper, f"L{destination.number}", until, source=the_list.PAGE_SOURCE)
+                _ = the_list.park(destination.keeper, f"L{destination.number}", until, source=list_records.PAGE_SOURCE)
                 parked = for_you.read(self.config, members=members, include_running_revision=False)
             self.assertEqual(parked.open_rows, ())
             self.assertEqual(parked.open_count, for_you.KnownOpenCount(0))

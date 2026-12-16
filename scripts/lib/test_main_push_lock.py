@@ -32,8 +32,12 @@ class MainPushLockRecordTests(unittest.TestCase):
         return [cast(dict[str, object], json.loads(line)) for line in self.record.read_text().splitlines()]
 
     def test_merge_running_is_true_only_while_a_merge_lock_is_held(self) -> None:
+        with main_push_lock.merge_lock(self.checkout, "earlier.test"):
+            self.assertEqual(main_push_lock.running_merge(self.checkout), "earlier.test")
+        self.assertIsNone(main_push_lock.running_merge(self.checkout))
         self.assertFalse(main_push_lock.merge_running(self.checkout))
         with main_push_lock.merge_lock(self.checkout, "linus"):
+            self.assertEqual(main_push_lock.running_merge(self.checkout / ".git"), "linus")
             self.assertTrue(main_push_lock.merge_running(self.checkout / ".git"))
             self.assertTrue(main_push_lock.merge_running(self.checkout))
         self.assertFalse(main_push_lock.merge_running(self.checkout))

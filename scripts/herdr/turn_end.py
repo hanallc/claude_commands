@@ -497,8 +497,7 @@ def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_pan
     outcome = TurnOutcome.BUSY if result == worker.ExitCode.BUSY else TurnOutcome.UNCERTAIN
     passed = {**passed, "delivery": asdict(delivery)}
     details = diagnostics.getvalue().strip() or f"Stage 2 submission returned {result}"
-    path = Path(delivery.reply_file)
-    path = path.with_name(path.stem + "_turn" + path.suffix)
+    path = _turn_reply_path(_reply_destination(row, run, delivery.reply_file))
     worker.CompletionArtifacts(parent, run).reply(path, details)
     return _prepare_notice(row.name, parent, run, passed, instance, outcome, path, details, details)
 
@@ -996,8 +995,17 @@ class NoLateDone(Enum):
     UNRECORDED = "no late DONE for the recorded pass"
 
 
+def _reply_destination(row: staff.StaffRow, run: Path, reply_file: str) -> Path:
+    """The recorded reply file, or the run's reply file of the worker when the pass records none."""
+    return Path(reply_file) if reply_file else run / f"{row.name}_reply.txt"
+
+
+def _turn_reply_path(path: Path) -> Path:
+    return path.with_name(path.stem + "_turn" + path.suffix)
+
+
 def _late_reply_path(row: staff.StaffRow, run: Path, reply_file: str, instance: str) -> Path:
-    destination = Path(reply_file) if reply_file else run / f"{row.name}_reply.txt"
+    destination = _reply_destination(row, run, reply_file)
     return destination.with_name(f"{destination.stem}_late_{instance}{destination.suffix}")
 
 
@@ -1979,9 +1987,9 @@ def _handle_locked(event: WorkerEvent,
             outcome = TurnOutcome.WAITING_ON_REPLY
         else:
             outcome = TurnOutcome.NO_DONE
-        path = Path(delivery.reply_file)
+        path = _reply_destination(row, run, delivery.reply_file)
         if reply or not isinstance(turn_cursor, worker.TranscriptCursor):
-            path = path.with_name(path.stem + "_turn" + path.suffix)
+            path = _turn_reply_path(path)
         # Save the reply before the other panes are read, so a pane read failure keeps the reply.
         if reply:
             worker.CompletionArtifacts(parent, run).reply(path, reply)
@@ -2051,6 +2059,47 @@ def report_quota_refusals() -> list[str]:
                 progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
         except (OSError, ValueError) as error:
             lines.append(f"anomaly: {row.name}: quota refusal not reported: {' '.join(str(error).splitlines())}")
+    return lines
+
+
+def report_ended_turns() -> list[str]:
+    """Tell the director once when the last turn of an open Codex pass ended with no reply (List 2830).
+
+    Codex runs no Stop hook for a turn that ends with an error, so no completion notice follows.
+    The Stop hook already reports a turn that left reply text with no DONE.
+    """
+    record = staff.local_snapshot()
+    lines: list[str] = []
+    for row in record.rows:
+        parent = record.parent_of(row)
+        recorded = progress_history.recorded_dispatch_run(row.id)
+        if (row.kind != "worker" or parent is None or not isinstance(staff.backend(row), staff.CodexBackend)
+                or not isinstance(recorded, progress_history.RecordedDispatchRun)):
+            continue
+        try:
+            passed = worker_panes.worker_pass(row, recorded.directory, record=record)
+            instance = pass_recorder.string(passed.get("instance_id"))
+            delivery = pass_recorder.dispatch_delivery(passed)
+            if passed.get("status") not in ("active", "refused") or not instance or not delivery.line:
+                continue
+            receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=recorded.directory,
+                                              require_transcript=True)
+            if (not isinstance(receipt, worker.DispatchSubmitted) or receipt.reply.strip()
+                    or not isinstance(receipt.turn, worker.TranscriptTurn)):
+                continue
+            reason = " ".join(worker.turn_left(receipt))
+            text = (f"{row.name}: the last turn of pass {instance} ended with no DONE. {send.one_line(reason)}\n"
+                    f"Run worker.py end {row.name} to save this in the reply file and end the pass.")
+            options = send.parse(session_send.send_arguments(
+                "--to", str(parent.id), "--from", "worker-turn-end", "--text", text,
+                "--key", f"worker-turn-ended:{row.id}:{instance}", "--once-per-key",
+                "--recipient-key", f"staff:{parent.id}", urgent=False,
+            ))
+            result = send.send(options)
+            if result.outcome not in ("sent", "queued", "kept", "skipped"):
+                lines.append(f"anomaly: {row.name}: ended turn notice {result.outcome}: {result.detail}")
+        except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
+            lines.append(f"anomaly: {row.name}: ended turn not reported: {' '.join(str(error).splitlines())}")
     return lines
 
 

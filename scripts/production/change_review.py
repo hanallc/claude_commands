@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, Ty
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_destination
 from scripts.console_text import check as console_text
 from scripts.notify.review import ConsoleDraft
 
@@ -76,7 +77,7 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.production import list_exchange
+from scripts.production import list_exchange, list_records
 from scripts.production.item_refs import (
     LIST_ITEM as _LIST_ITEM,
     LIST_NUMBER as _LIST_NUMBER,
@@ -2085,7 +2086,13 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             change = changes[index]
             if isinstance(change, PublicationChange) and change.entry_fill:
                 # add-entries: the line fills the entry of its item that has no check steps, else it does nothing.
-                if (fill := _enrich_entry(path, lines, change.item, merged)) is not None and fill:
+                try:
+                    fill = _enrich_entry(path, lines, change.item, merged)
+                except ChangeReviewError as error:
+                    # A line image that is gone stops only this fill; the entry waits and the other rows go on.
+                    on_image_problem(change, str(error))
+                    continue
+                if fill:
                     filled.append(fill)
                 settled_indices.append(index)
                 continue
@@ -3692,7 +3699,7 @@ class _BackfillLinkStamp(Protocol):
 
 class _BackfillListItem(Protocol):
     @property
-    def destination(self) -> investigation.ListDestination: ...
+    def destination(self) -> list_destination.ListDestination: ...
 
     @property
     def keeper(self) -> staff.StaffId: ...
@@ -3724,9 +3731,9 @@ class _ListItemsAPI(Protocol):
 
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
 
-    def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+    def link_published_change(self, destination: list_destination.ListDestination, key: str) -> None: ...
 
-    def unlink_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+    def unlink_published_change(self, destination: list_destination.ListDestination, key: str) -> None: ...
 
     def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> _PublishedListMove: ...
 
@@ -3740,7 +3747,7 @@ class _ListItemsAPI(Protocol):
     def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> StrEnum: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
-                                   ) -> investigation.ListDestination | investigation.NoListDestination: ...
+                                   ) -> list_destination.ListDestination | investigation.NoListDestination: ...
 
     def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
 
@@ -3755,10 +3762,6 @@ class _ListItemsAPI(Protocol):
     def lock_change_backfill(self) -> AbstractContextManager[None]: ...
 
     def change_backfill_keeper(self) -> staff.StaffId: ...
-
-    def folder(self, keeper: staff.StaffId) -> Path: ...
-
-    def list_folder_identity(self, keeper: staff.StaffId) -> Path: ...
 
     def reserve_change_backfill_numbers(self, keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]: ...
 
@@ -4355,7 +4358,7 @@ def _save_backfill_backup(folder: Path, rows: list[_ApprovedBackfillRow]) -> Non
     table_paths = sorted({Path(row["path"]) for row in rows})
     list_paths = {list_items.change_backfill_item_path(staff.StaffId(target["keeper"]), row["preview"]["item"])
                   for row in rows if (target := row["target"])["kind"] == "existing"}
-    list_paths.update(list_items.folder(keeper) / name for name in (".next-number", ".list-allocation-only"))
+    list_paths.update(list_records.folder(keeper) / name for name in (".next-number", ".list-allocation-only"))
     files: dict[str, _BackfillSavedFile] = {}
     for path in [*table_paths, *sorted(list_paths)]:
         if (content := _backfill_file_bytes(path)) is not None:
@@ -4433,10 +4436,9 @@ def _backfill_reverse_state(pair: _BackfillPair, records: _BackfillListRecords, 
         return _BackfillLinkState.CHANGED
     if item is None:
         return _BackfillLinkState.BEFORE if target["kind"] == "new" else _BackfillLinkState.CHANGED
-    list_items = _list_items_api()
     if (item.created != pair.created
             or item.keeper != pair.keeper and
-            list_items.list_folder_identity(item.keeper) != list_items.list_folder_identity(pair.keeper)):
+            list_records.list_folder_identity(item.keeper) != list_records.list_folder_identity(pair.keeper)):
         return _BackfillLinkState.CHANGED
     stamp = item.link_stamp(pair.key)
     linked = pair.key in item.reviews
@@ -4842,8 +4844,11 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
-        _require_row_image(image or current_image, row)
-        resolved_image = _row_image(image or current_image, row)
+        # List 2607: a record entry is text only, so its check steps can go on it with no image.
+        entry = not image and not current_image and record_entry(_plain(cells.get(CHECK, "")), hidden=False)
+        if not entry:
+            _require_row_image(image or current_image, row)
+        resolved_image = "" if entry else _row_image(image or current_image, row)
         _add_column(path, lines, SECTION, IMAGE)
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
@@ -5135,7 +5140,7 @@ def _verdict_write(
                 saved = _plain(cells.get(ITEM, ""))
                 destination = _list_items_api().file_change_verdict_report(
                     saved, f"{_owner(path)}/{row}", words.strip(), title=title)
-                identity = f"L{destination.number}" if isinstance(destination, investigation.ListDestination) else ""
+                identity = f"L{destination.number}" if isinstance(destination, list_destination.ListDestination) else ""
                 if identity == saved:
                     return
                 _add_column(path, lines, REVIEWED, ITEM)

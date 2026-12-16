@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 import fcntl
@@ -28,12 +28,12 @@ from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_laun
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
-from scripts.message import codex_daemon, sessions
+from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
 from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
-from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_main_checkout_fixture
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production import staff, unit_config
@@ -563,17 +563,17 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_codex_retry_checks_the_live_staff_session_when_the_claim_names_an_old_session(self) -> None:
         self.assert_codex_stop_then_retry(replacement=True)
 
-    def test_codex_retry_names_only_the_staff_stop_for_a_daemon_session(self) -> None:
+    def test_codex_retry_waits_for_the_daemon_to_release_a_thread_without_a_process(self) -> None:
         native = staff.native_id(fixture_runtime_id("daemon-only-unit"))
         member = staff.StaffRow(native, "test_unit", "fixture-daemon-unit", staff.StaffRoot(), current_session=native)
-        daemon = codex_daemon.CodexDaemon(self.root, self.root / "control.sock")
-        loaded = codex_daemon.DaemonSession(native, str(self.checkout), "idle")
-        with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", ())),
-              patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(daemon, [loaded])]) as reads,
-              self.assertRaisesRegex(add_unit.EnrolledCodexConversationRunning, f"Run agents stop {member.id}") as refusal):
+        with patch.object(herdr, "read_conversation", side_effect=(
+                herdr.LiveConversation("codex", ()), herdr.StoppedConversation())):
+            with self.assertRaisesRegex(add_unit.EnrolledCodexConversationRunning,
+                                        f"the Codex account daemon still holds conversation {native}") as refusal:
+                add_unit.require_stopped_codex_unit(member.name, member)
             add_unit.require_stopped_codex_unit(member.name, member)
-        self.assertNotIn("app-server daemon stop", str(refusal.exception))
-        reads.assert_not_called()
+        self.assertIn("Repeat Add Unit after the daemon releases it.", str(refusal.exception))
+        self.assertNotIn("agents stop", str(refusal.exception))
 
     def test_codex_retry_resumes_the_retained_session_after_agents_stop(self) -> None:
         self.assert_codex_stop_then_retry()
@@ -1043,20 +1043,25 @@ class AddUnitRerunTests(AddUnitTestCase):
             return False
 
         with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
+            record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
+            with (patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(staff, "local_snapshot", return_value=record)):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
         self.assertNotIn(key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_prune_requires_the_peer_to_confirm_the_pilot_is_absent(self) -> None:
-        key = "unit.i1716-orphan.model"
+        key = "unit.retired-test-pilot.model"
         registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
         identity = staff.native_id(fixture_runtime_id("remote-production"))
         parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
                                 current_session=identity, doc=staff.LiveDoc("mac", self.doc))
+        record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset((key,)))
         with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
               patch.object(sys, "platform", "linux"),
               patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((parent,))),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "local_snapshot", return_value=record),
               patch.object(remote, "run_remote") as peer):
             for reply in ((255, ""), (1, "unavailable"), (0, "unknown"), (0, "active"), (0, "absent")):
                 with self.subTest(reply=reply):
@@ -1067,6 +1072,29 @@ class AddUnitRerunTests(AddUnitTestCase):
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
                     self.assertEqual(key in roles, reply != (0, "absent"))
 
+    def test_prune_clears_an_absent_unit_key_only_after_the_peer_checks_all_profiles(self) -> None:
+        key = "unit.retired-pilot.model"
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {}})
+        identity = staff.native_id(fixture_runtime_id("remote-production"))
+        parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
+                                current_session=identity, doc=staff.LiveDoc("mac", self.doc))
+        record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset((key,)))
+        environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        with (patch.dict(os.environ, environment), patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=True), patch.object(staff, "clear_retired_test_model_keys") as clear,
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(remote, "run_remote") as peer):
+            for reply in ((0, "active"), (2, "unsupported"), (0, "absent")):
+                with self.subTest(reply=reply):
+                    peer.reset_mock()
+                    clear.reset_mock()
+                    peer.return_value = reply
+                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    peer.assert_called_once_with(["_pilot-intent-active", key])
+                    expected: frozenset[str] = frozenset((key,)) if reply == (0, "absent") else frozenset()
+                    clear.assert_called_once_with(expected)
+
     def test_prune_reports_an_unreachable_mac_and_removes_local_rows(self) -> None:
         remote_id = staff.native_id(fixture_runtime_id("remote-production"))
         peer_parent = staff.StaffRow(remote_id, "test_showrunner", "remote-production", staff.StaffRoot(),
@@ -1074,12 +1102,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         local_id = staff.native_id(fixture_runtime_id("local-production"))
         local_parent = staff.StaffRow(local_id, "showrunner", "local-production", staff.StaffRoot(),
                                       current_session=local_id, doc=staff.LiveDoc("natedev", self.root / "local-production.md"))
-        kept = ("unit.i1716-orphan.model", "unit.remote-production/i1716-orphan.model")
-        pruned = ("unit.local-production/i1716-orphan.model", f"unit.%00/{fixture_runtime_id('retired-test-unit')}.model")
+        kept = ("unit.orphan.model", "unit.remote-production/orphan.model")
+        pruned = ("unit.local-production/orphan.model", f"unit.%00/{fixture_runtime_id('retired-test-unit')}.model")
+        record = staff.StaffSnapshot((peer_parent, local_parent), retired_test_model_keys=frozenset((*kept, *pruned)))
         registry = write_registry(self.root / "prune-models.conf", {"roles": dict.fromkeys((*kept, *pruned), PILOT_PROFILE)})
         environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
         arguments = ["prune-test-state"]
-        with (patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((peer_parent, local_parent))),
+        with (patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "local_snapshot", return_value=record),
               patch.object(staff, "is_owner", return_value=True), patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "other_machine", return_value="mac"),
@@ -1093,8 +1123,32 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], dict.fromkeys(kept, PILOT_PROFILE))
         self.assertCountEqual([call.args[0][1] for call in peer.call_args_list], kept)
 
+    def test_prune_reports_an_unknown_document_host_or_a_failed_intent_check(self) -> None:
+        key = "unit.retired-pilot.model"
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        identity = staff.native_id(fixture_runtime_id("remote-production"))
+        environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        for host, calls, reason in (
+            ("other-host", 0, "the pilot intent check has no route to other-host"),
+            ("mac", 1, "the pilot intent check failed"),
+        ):
+            parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
+                                    current_session=identity, doc=staff.LiveDoc(host, self.doc))
+            record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset((key,)))
+            stderr = io.StringIO()
+            with (self.subTest(host=host), patch.dict(os.environ, environment),
+                  patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "run_remote", side_effect=OSError("fixture check failed")) as peer,
+                  redirect_stderr(stderr)):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                self.assertEqual(stderr.getvalue(), f"Kept {key} because {reason}.\n")
+                self.assertEqual(peer.call_count, calls)
+                self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], PILOT_PROFILE)
+
     def test_prune_keeps_a_replaced_profile_without_a_checked_reservation(self) -> None:
-        key = "unit.i1716-replaced.model"
+        key = "unit.replaced.model"
         updated = "codex:gpt-6-astra:high"
         registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
 
@@ -1104,7 +1158,10 @@ class AddUnitRerunTests(AddUnitTestCase):
             return False
 
         with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
+            record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
+            with (patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(staff, "local_snapshot", return_value=record)):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], updated)
 
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
@@ -1164,22 +1221,22 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
         with self.subTest(operation="prune after the production document moves"):
             moved = replace(pilot.parent, doc=staff.LiveDoc("mac", self.root / "moved-production.md"))
+            record = staff.StaffSnapshot((moved,), retired_test_model_keys=frozenset((profile_key,)))
             with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
-                  patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((moved,))),
+                  patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
                 models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(pilot.registry.read_bytes(), before_prune)
             peer.assert_not_called()
-        with self.subTest(operation="prune after the launch intent is gone"):
+        with self.subTest(operation="prune without retirement evidence or a launch intent"):
             saved_intent = intent.read_bytes()
             intent.unlink()
             try:
                 with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                       patch.object(remote, "run_remote", return_value=(0, "absent"))):
                     models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
-                self.assertNotIn(profile_key, models_registry.parse_registry(pilot.registry.read_text())["roles"])
+                self.assertEqual(pilot.registry.read_bytes(), before_prune)
             finally:
-                _ = pilot.registry.write_bytes(before_prune)
                 _ = intent.write_bytes(saved_intent)
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())
@@ -1202,7 +1259,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         with main_push_lock.merge_lock(registry_checkout, "pilot-retry-test"):
             pending_publication = pilot_cli(self, pilot.name, *options)
         self.assertIn("publication is pending", pending_publication.stderr)
-        self.assertIn("merge", pending_publication.stderr)
+        self.assertIn("A merge of pilot-retry-test runs now. Run the same command again when it ends.",
+                      pending_publication.stderr)
         self.assertEqual(intent.read_bytes(), saved_intent)
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())
@@ -1354,6 +1412,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             fixture = set_up_fixture(scope.callback, AssignLauncherFixture())
             from scripts.production.staff_test_support import use_test_tree
 
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
             unit = use_test_tree(fixture.native.fixture.parent)
             prior_parent = staff.local_snapshot().parent_of(unit)
             assert prior_parent is not None

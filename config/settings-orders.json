@@ -24,7 +24,7 @@
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
-    "removal.mode": 120,
+    "removal.mode": 136,
     "roots.gate.mac-linux": 105
   },
   "build_targets": {
@@ -33,7 +33,7 @@
     "cap.hana-gpu.hana.gpu_tests": 75,
     "enabled.claude-aws": 124,
     "enabled.hana-gpu": 3,
-    "enabled.mac": 113,
+    "enabled.mac": 137,
     "enabled.mac-linux": 117,
     "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
@@ -42,6 +42,8 @@
     "lanes.natedev.claude_commands": 130,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 129,
+    "lanes.natedev.nateroids": 138,
+    "lanes.natedev.obsidian_knife": 139,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
     "needs.hana-gpu.hana.gpu_tests": 75

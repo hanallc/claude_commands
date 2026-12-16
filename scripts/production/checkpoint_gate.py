@@ -257,9 +257,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
-        start = copies.gate_program_start(command)
-        with copies.gate_target_environment(copies.gate_assignments(command[:start])):
-            return gate_targets(command[start:], folder).names
+        return gate_targets(command[copies.gate_program_start(command):], folder).names
     except FirstStepRefused as error:
         reason = str(error)
         raise Stop("test", "blocked", reason, reason) from error
@@ -407,6 +405,13 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env=supervisor_environment(os.environ))
+        if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
+            # Give the prepared assignment to one Verify process. Later commands request their own placement.
+            environment = dict(os.environ)
+            for name in ("BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE"):
+                _ = os.environ.pop(name, None)
+            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                                  env=environment)
         return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks)
     except OSError as error:
         if raise_start_errors and not use_copy:
@@ -983,8 +988,10 @@ class BumpGateRecord(TypedDict):
     proc_start: str
     # The transient unit under builds.slice that holds the gate; older records have none.
     scope: NotRequired[str]
-    # True after the one run again that a placement fault allows.
+    # True after the one run again that a placement fault or a failure before the first test step allows.
     placement_retry: NotRequired[bool]
+    # False when the gate ended before its first test step; older records have none (L2915).
+    tests_started: NotRequired[bool]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
@@ -1059,7 +1066,8 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> bool:
+def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
+                  tests_started: bool | None = None) -> bool:
     """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
@@ -1068,6 +1076,8 @@ def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "
             return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
+        if tests_started is not None:
+            current["tests_started"] = tests_started
         save_record(path, current)
     send_result(path, current)
     return True

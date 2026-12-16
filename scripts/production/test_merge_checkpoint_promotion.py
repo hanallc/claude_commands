@@ -79,6 +79,9 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.git("rev-parse", f"{tip}^2"), checkpoint)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [
+            f"send alpha: phase 2 on main {tip}; continue with the next step",
+        ])
 
     def test_behavior_refusal_keeps_live_main_and_its_worktree(self) -> None:
         path = "test_promotion.py"

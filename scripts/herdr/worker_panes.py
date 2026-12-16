@@ -41,7 +41,7 @@ from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
 from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
@@ -1272,6 +1272,33 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
     return False
 
 
+def transcript_tail_torn(path: Path) -> bool:
+    """The last transcript line has no newline yet, so a write is in progress; False for an archive or a read error."""
+    from scripts.lib import transcripts
+
+    try:
+        source = transcripts.transcript_source(path)
+        if source.suffix == ".zst":
+            return False
+        with source.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if not size:
+                return False
+            _ = stream.seek(size - 1)
+            return stream.read(1) != b"\n"
+    except (OSError, ValueError):
+        return False
+
+
+def transcript_turn_error(fields: dict[str, object]) -> str:
+    """Give the error text of a Codex turn end record; "" when the record has no error."""
+    payload = fields.get("payload")
+    failure = cast(dict[str, object], payload).get("error") if isinstance(payload, dict) else None
+    if not isinstance(failure, dict):
+        return ""
+    return str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
+
+
 @dataclass(frozen=True)
 class TranscriptTurnEvent:
     """A Codex turn start (error None) or turn end (error "" when the turn ended without one)."""
@@ -1301,10 +1328,7 @@ def transcript_turn_events(source: Path, identity: str, since: float) -> tuple[T
             if message.get("type") == "task_started":
                 events.append(TranscriptTurnEvent(at.timestamp(), None))
             elif transcript_turn_boundary(fields):
-                failure = message.get("error")
-                events.append(TranscriptTurnEvent(at.timestamp(), (
-                    str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
-                    if isinstance(failure, dict) else "")))
+                events.append(TranscriptTurnEvent(at.timestamp(), transcript_turn_error(fields)))
         return tuple(events) if file_lock.device_key(source) == identity else None
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         return None
@@ -1633,6 +1657,7 @@ class ParkWaitingPass:
 class CloseEndedPane(Enum):
     CHECK = "use the normal closure rules"
     STOPPED_AWAITING_DONE = "also close a stopped worker pane whose pass waits only for its DONE line"
+    PROCESS_ENDED = "close a stopped worker pane unless a live detached run waits on it; the pass record stays"
 
 
 class LegacyPassCloseProof(Enum):
@@ -1690,6 +1715,13 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
         return CloseAllowed()
     directory = run.directory if isinstance(run, DispatchRun) else worker_run(worker.row, record=record)
     state = worker_dispatch_state(worker.row, directory, lock)
+    if park is CloseEndedPane.PROCESS_ENDED and isinstance(worker, StoppedWorker):
+        # List 2966: the pane holds no process. A later resume opens a new pane from the pass record.
+        if not isinstance(lock, WorkerLockHold) or not lock.owns(worker.row):
+            return Kept("the worker lock is unavailable for an ended process")
+        if isinstance(state, DispatchHoldsWorker) and state.reason == "a detached run is live":
+            return Kept(state.blocker)
+        return CloseAllowed()
     if isinstance(state, DispatchHoldsWorker):
         # The state reads live detached runs first, so this hold has no live run. A dead process sends no DONE.
         if (park is CloseEndedPane.STOPPED_AWAITING_DONE and isinstance(worker, StoppedWorker)
@@ -1821,7 +1853,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             settings = role_launch_settings(role, "assigned", configuration)
         if model_override is not None:
             settings = model_override(settings)
-        configured = _configured_worker_profile(row, settings, name=name.value)
+        configured = _configured_worker_profile(row, settings, test_role=is_test_kind(owner.kind))
         if configured.account.tool != settings.kind:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
@@ -1842,8 +1874,8 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
 
 def _configured_worker_profile(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings, *,
-                               local_only: bool = False, name: str = "") -> member_launch.ConfiguredLaunch:
-    if row is None and is_test_role(name):
+                               local_only: bool = False, test_role: bool = False) -> member_launch.ConfiguredLaunch:
+    if row is None and test_role:
         group = "workers" if settings.kind == "codex" else "showrunners"
         pin = moves.test_member_account(group)
         return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
@@ -2695,7 +2727,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     elif refreshed is not None:
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
-    kind = refreshed.kind if refreshed is not None else staff.admission_kind("worker", allowed.name)
+    kind = (refreshed.kind if refreshed is not None
+            else staff.admission_kind("worker", allowed.name, parent_kind=owner.kind))
     if kind not in ("worker", "test_worker"):
         return AdmissionRefused("the admitted row is not a worker")
     if isinstance(binding, WorkerLaunchBinding):
@@ -2827,7 +2860,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
         elif row is None and kind == "test_worker":
-            configured = _configured_worker_profile(row, policy.settings, name=name.value)
+            configured = _configured_worker_profile(row, policy.settings, test_role=True)
         elif row is not None and row.role == staff.KnownWorkerRole(role):
             configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
         else:

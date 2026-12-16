@@ -28,6 +28,7 @@ from unittest import mock
 
 
 from scripts.alerts import switch
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
@@ -4426,10 +4427,9 @@ sys.exit(7)
         failure, = saved.charge_read_failures
         self.assertEqual((failure.at, failure.query_usd), (self.now, Decimal('0.02')))
         self.assertIn('AccessDeniedException', failure.reason)
-        self.assertEqual(saved.charge_read_notice, ledger.ChargeReadNoticeDelivered(self.now))
-        allowed.assert_called_once_with(73)
-        sender.assert_called_once()
-        self.assertEqual(sender.call_args.args[1], f'aws-cost-read-failed:{self.now}')
+        self.assertEqual(saved.charge_read_notice, ledger.NoChargeReadNotice())
+        allowed.assert_not_called()
+        sender.assert_not_called()
         self.assertIn('get-cost-and-usage: fail (AccessDeniedException)', output.getvalue())
 
     def test_gate_setup_reports_the_daily_cost_read_cap_and_utc_reset(self) -> None:
@@ -4647,7 +4647,7 @@ sys.exit(7)
         execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
         subject = deploy.Deployment(self.settings, self.state, self.bundle, execute=execute)
         with (mock.patch.dict(os.environ),
-              mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.root),
+              mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.root),
               mock.patch.object(gpu_size_trial, 'validate_prepared', return_value=manifest)):
             _ = os.environ.pop('XDG_RUNTIME_DIR', None)
             self.assertTrue(subject.gpu_size_trial(folder, approve_resources=True))
@@ -4692,7 +4692,7 @@ sys.exit(7)
         vcpu_grants: list[tuple[object, object]] = []
         for row in gpu_statements:
             action = row['Action']
-            actions = (action,) if isinstance(action, str) else gpu_size_trial.string_list(action)
+            actions = (action,) if isinstance(action, str) else gpu_trial_records.string_list(action)
             if 'ec2:DescribeInstanceTypes' in actions:
                 vcpu_grants.append((row['Effect'], row['Resource']))
         self.assertEqual(vcpu_grants, [('Allow', '*')])

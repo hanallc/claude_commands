@@ -415,19 +415,42 @@ For each output that stays whole, the sweep lists the target folder parts that n
 A held Cargo lock keeps the parts of its profile with no notice.
 Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
 The row has the part as its path, the output as its anchor, the kind as its reason, and a fingerprint.
+One walk of each part (`removal_guard.survey`) gives its fingerprint, size, newest mtime, root stamp and mounts.
+`removal_guard.accept_survey` checks that walk against the checked entry, so the list needs no second walk.
+A walk is kept for the run (`target_leftovers.WALKS`). The kind 3 rule reads the newest mtime of a sibling from it while the sibling keeps its inode.
+The sweep works output by output (`sweep.sweep_output_parts`, L2901):
+
+1. Judge the parts of the output and add its rows.
+2. Publish the list.
+3. In `remove` mode, remove the rows of that output (`removal_guard.remove_listed_rows`).
+4. Print one line: `sweep parts of <output>: N listed (G GiB), M removed (G GiB), longest Cargo lock hold X s; kept n: <reason>`.
+
+The next output is judged only after this. A run cut in the middle leaves no removal without its list row.
+An output whose owner is not the sweep user is not judged; its line is `sweep parts of <output>: not judged, owned by <user>`.
+The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner user owns them, and the sweep user can only read them.
+A held publication name or a `PermissionError` holds for each part of the output (`sweep.ends_output`).
+The first one ends the removal of the output, and the line ends with `stopped at row k of N: <cause>`.
+No line is printed for each row, and the output gets one failure notice.
+The parts step runs last, after whole outputs, finished worktrees, ended sessions and idle copies, because its backlog has no fixed end.
+SIGTERM (`sweep.stop_on_signal`) asks the sweep to stop. The part in work finishes and gets its build-log record.
+No further row, worktree or copy starts. The sweep prints `stopped by a signal after N outputs`, publishes the list and its notices, and returns.
+The sweep prints each line when it is made, so the journal time of each line is its real time.
+The last line gives the seconds of each step: `sweep steps: judge X s, outputs X s, worktrees X s, sessions X s, copies X s, parts X s`.
+`OldUnitProofTests` proves the held name, the refused write and the stop signal in bubblewrap.
 In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
-Under the locks it checks the part rule and the fingerprint again, then removes the part.
+Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
-Until then remove mode prints `kept <path>: kind 3 rows wait for the old-unit proof record` for each kind 3 row.
+Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.
 With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
 `sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
 A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
 Cargo selects units and crate folders only under its locks, and the rule runs again under them.
 Before the lock it checks that no process of this user uses a path in the part. The process scan runs once for each profile in one removal list run (`sweep.profile_uses`, about 0.35 s on natedev).
-Under the locks it checks the rule and the fingerprint again, then removes the part. Each removal prints `removed <path>: Cargo lock held <seconds> s`.
+Under the locks it checks the rule and the fingerprint again, then removes the part. The line of the output gives the longest Cargo lock hold.
 `OldUnitProofTests` proves report mode, remove mode without the record, and remove mode with the record while the output lease is held. A held Cargo lock keeps its profile.
+It also proves the order: each row is listed before its removal, and the second output is judged after each part of the first output is gone.
 A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
 `finished_output.fixed_build_folders` names these folders. A folder in one of them is no worktree output.
 The guard accepts such a folder only as a part anchor (`Form.FIXED` in `check_part`). `check` refuses it, so no sweep removes the whole folder.

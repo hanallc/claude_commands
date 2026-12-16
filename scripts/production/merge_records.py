@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.production import list_records
 from scripts.lib import conf, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import change_review
@@ -29,7 +30,7 @@ from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
 from scripts.production.delivery_store import MergeRecordRefused as MergeRecordRefused
 from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
-from scripts.production.delivery_store import load, record_path, records_for_merge, save
+from scripts.production.delivery_store import load, planned as planned_records, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
 from scripts.production.item_refs import phase_item as phase_item
 from scripts.production.item_refs import ItemConflict, explicit_work_items
@@ -146,7 +147,7 @@ def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> 
 
     try:
         listed = the_list.change_item_records()
-    except (the_list.ListError, OSError) as error:
+    except (list_records.ListError, OSError) as error:
         raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
     # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
     if not listed:
@@ -737,8 +738,9 @@ def add_entries(repo: Path, production: Path, since: str, *, write: bool,
                   if record.backfilled and record.merge in on_main and not record.review_lines}
     day = change_review.now().date()
     selection = change_review.AddBeforePush(merges, fills)
+    before = _row_ids()
     if not write:
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, planned_records(planned):
             rehearsal = change_review.ListRehearsal.of(Path(folder))
             written = (change_review.list_ready_rows(repo, production, "main", selection=selection, rehearsal=rehearsal)
                        if merges else [])
@@ -746,12 +748,12 @@ def add_entries(repo: Path, production: Path, since: str, *, write: bool,
                                                             folder=rehearsal.folder)
             rows = _written_rows(written, rehearsal.copy)
             missing = _missing(pending, change_review.entry_keys(rehearsal.paths()))
-        return AddedEntries(_entry_report(len(pending), rows, closed, missing, write=False), missing)
+        return AddedEntries(_entry_report(len(pending), rows, before, closed, missing, write=False), missing)
     written = change_review.list_ready_rows(repo, production, "main", selection=selection) if merges else []
     closed = change_review.close_backfilled_entries(backfilled, EARLIER_VERDICT, production, day)
     missing = _missing(pending, change_review.entry_keys())
-    return AddedEntries(_entry_report(len(pending), _written_rows(written, lambda path: path), closed, missing,
-                                      write=True), missing)
+    return AddedEntries(_entry_report(len(pending), _written_rows(written, lambda path: path), before, closed,
+                                      missing, write=True), missing)
 
 
 def _written_rows(written: Sequence[change_review.WrittenReviewRow],
@@ -767,21 +769,36 @@ def _written_rows(written: Sequence[change_review.WrittenReviewRow],
     return found
 
 
+def _row_ids() -> set[str]:
+    """Each row on a change list as owner/number: a written row with one of these numbers was filled, not added."""
+    folder = change_review.lists_directory()
+    return {f"{path.stem.removeprefix(change_review.PREFIX)}/{row['#']}"
+            for path in (sorted(folder.glob(change_review.PREFIX + "*.md")) if folder.is_dir() else [])
+            for row in change_review.review_rows(path) if row.get("#")}
+
+
 def _missing(pending: Sequence[EntryAdd], keys: Collection[tuple[str, str]]) -> tuple[str, ...]:
     return tuple(f"{row.record.item} {row.record.merge[:10]}" for row in pending if not _added(row.record, keys))
 
 
-def _entry_report(wanted: int, rows: Sequence[tuple[str, dict[str, str]]], closed: Sequence[str],
-                  missing: Sequence[str], *, write: bool) -> list[str]:
-    """One line for each written row: Reviewed when the close moves it, then the totals and the missing entries."""
+def _entry_report(wanted: int, rows: Sequence[tuple[str, dict[str, str]]], before: Collection[str],
+                  closed: Sequence[str], missing: Sequence[str], *, write: bool) -> list[str]:
+    """One line for each written row, then the totals and the missing entries.
+
+    A row is filled when its number was on the list before the run, else added; Reviewed when the close moves it.
+    """
     shut = set(closed)
     lines: list[str] = []
+    filled = 0
     for owner, row in rows:
         key = f"{owner}/{row['#']}"
         state = "Reviewed" if key in shut or row.get("Verdict") else "open"
-        lines.append(f"{state}\t{key}\t{row.get(change_review.ITEM, '')}\t{row.get('Merged', '')}\t{row.get('Change', '')}")
-    verb = "added" if write else "would add"
-    lines.append(f"{wanted} entry(s) not added: {verb} {len(rows)} row(s); "
+        kind = "filled" if key in before else "added"
+        filled += kind == "filled"
+        lines.append(f"{kind}\t{state}\t{key}\t{row.get(change_review.ITEM, '')}\t{row.get('Merged', '')}\t"
+                     + row.get('Change', ''))
+    verb, fill_verb = ("added", "filled") if write else ("would add", "would fill")
+    lines.append(f"{wanted} entry(s) not added: {verb} {len(rows) - filled} row(s); {fill_verb} {filled} row(s); "
                  + f"{'closed' if write else 'a write would close'} {len(closed)} row(s) as {EARLIER_VERDICT}: "
                  + (", ".join(closed) or "none"))
     lines.append(f"{len(missing)} entry(s) still not on their item: " + (", ".join(missing) or "none"))

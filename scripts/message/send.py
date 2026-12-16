@@ -145,6 +145,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -452,6 +453,14 @@ class RelayRetryBlocked(PostmasterOwner):
 class RelayTranscriptReceipt(TypedDict):
     session: str
     text: str
+    body_sha256: NotRequired[str]
+    sent_at: NotRequired[str]
+
+
+class RelayTranscriptCursor(TypedDict):
+    file: str
+    offset: int
+    done: NotRequired[Literal[True]]
 
 
 class NoRelayTranscriptReceipt(Enum):
@@ -463,6 +472,7 @@ class RelayAcceptanceUnconfirmed(PostmasterOwner):
 
     stage: Literal["relay-unconfirmed"]
     transcript_receipt: NotRequired[RelayTranscriptReceipt]
+    transcript_offsets: NotRequired[dict[str, RelayTranscriptCursor]]
 
 
 class ResolvedPostmaster(PostmasterOwner):
@@ -493,6 +503,8 @@ BatchSubmission = PreparedBatchSubmission | SubmittingBatch
 class PendingDelivery(TypedDict):
     started: str
     limit_seconds: float
+    relay_tries: NotRequired[int]
+    relay_failed: NotRequired[Literal[True]]
     accepted_before: NotRequired[str]
     owner_pid: NotRequired[int]
     owner_start: NotRequired[str]
@@ -585,6 +597,11 @@ SenderStamp = ClaudeSender | CodexSender | UnavailableSender
 @dataclass(frozen=True)
 class RuntimeSender:
     """Read the sender identity from this process."""
+
+
+@dataclass(frozen=True)
+class BatchSender:
+    """Use the process identity only to select the relay account."""
 
 
 @dataclass(frozen=True)
@@ -881,10 +898,17 @@ class Message:
     review_ask: str = ""
     review_queue_recipient: str = ""
     relay_membership: staff.StaffSnapshot | None = field(default=None, compare=False, repr=False)
+    relay_sender_stamp: SenderStamp | None = field(default=None, compare=False, repr=False)
+    kept_batch_text: bool = False
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
             object.__setattr__(self, "shown_sender", self.sender)
+
+    @property
+    def has_batch_text(self) -> bool:
+        """Keep the generated sender lines in new and replayed batches."""
+        return self.review_batch or self.kept_batch_text
 
 
 @dataclass(frozen=True)
@@ -1038,7 +1062,11 @@ class WorkerResultNotReady(Result):
 
 
 class WorkerInputBoxNotReady(WorkerResultNotReady):
-    """The Codex input box is not shown or holds other text; the detail names the reason and the screen."""
+    """Codex does not show an empty input box."""
+
+
+class WorkerInputDraft(WorkerInputBoxNotReady):
+    """The worker has a draft in its input box."""
 
 
 class WorkerResultUnconfirmed(Result):
@@ -1404,7 +1432,7 @@ class Options(NamedTuple):
     human: bool = False
     no_accounting: bool = False
     report_recipient: bool = False
-    sender_origin: RuntimeSender | ForwardedSender = RuntimeSender()
+    sender_origin: RuntimeSender | ForwardedSender | BatchSender = RuntimeSender()
     due: str = ""
     reference: push_reference.PushReference = push_reference.NO_REFERENCE
 
@@ -1423,6 +1451,8 @@ class Options(NamedTuple):
     owner_generation: int = 0
     delivery_id: str = ""
     broadcast_retry: bool = False
+    kept_batch_text: bool = False
+    kept_entry: QueuedMessage | None = None
 
     @property
     def to(self) -> str:
@@ -1488,13 +1518,14 @@ def read_key_states(*, require_readable: bool = False) -> KeyStates:
 
 
 @contextmanager
-def key_states(*, require_readable: bool = False) -> Generator[KeyStates]:
+def key_states(*, require_readable: bool = False, changed_keys: tuple[str, ...] = ()) -> Generator[KeyStates]:
     """The key states, under the lock, written back on exit when changed."""
     with locked():
         states = read_key_states(require_readable=require_readable)
-        before = json.dumps(states, sort_keys=True)
+        before = deepcopy(tuple(states.get(key) for key in changed_keys) if changed_keys else states)
         yield states
-        if json.dumps(states, sort_keys=True) != before:
+        after = tuple(states.get(key) for key in changed_keys) if changed_keys else states
+        if after != before:
             write_key_states(states)
 
 
@@ -1696,7 +1727,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["claude_recipient"] = saved
     if isinstance(order, QueueOrder):
         entry["send_order"] = order.value
-    if message.review_batch:
+    if message.has_batch_text:
         entry["review_batch"] = True
     if message.review_delivery and message.review_queue_recipient:
         entry["review_recipient"] = message.review_queue_recipient
@@ -1737,6 +1768,14 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         _write_queue(path, kept)
         if message.once_per_key and message.key is not None and not director_group:
             record_once_locked((message.key,))
+        elif kept_after_busy and not director_group and message.key is not None and isinstance(recipient, StableRecipient):
+            states = read_key_states(require_readable=True)
+            state = states.setdefault(message.key, {"last": {}})
+            previous = state["last"].get(recipient.value)
+            if previous is None or previous < entry["time"]:
+                state["last"][recipient.value] = entry["time"]
+                save_key_handoff(state, recipient.value, entry["time"], HandoffWait.QUEUED)
+                write_key_states(states)
         if message.key is not None and isinstance(recipient, StableRecipient):
             for previous, entries in queues[1:]:
                 remaining = [old for old in entries
@@ -2176,11 +2215,12 @@ def is_key_window_skip(detail: str, key: str) -> bool:
     return detail.startswith(f"key {key!r} last sent to ")
 
 
-def record_once_locked(keys: Iterable[str], *, require_readable: bool = False) -> None:
+def record_once_locked(keys: Iterable[str], *, require_readable: bool = False, states: KeyStates | None = None) -> None:
     keys = tuple(keys)
     if not keys:
         return
-    states = read_key_states(require_readable=require_readable)
+    if states is None:
+        states = read_key_states(require_readable=require_readable)
     changed = False
     for key in keys:
         state = states.setdefault(key, {"last": {}})
@@ -2403,7 +2443,10 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
             for address in dict.fromkeys(addresses):
                 last = state["last"].get(address)
                 attempt = pending.get(address)
-                if last is None or attempt is not None and attempt["started"] == last:
+                reservation = attempt.get("postmaster") if attempt is not None else None
+                if last is None or (attempt is not None and attempt["started"] == last
+                        and not (reservation is not None and reservation["stage"] == "resolved"
+                                 and reservation["outcome"] == "delivered")):
                     continue
                 if expired_review_guard_hold(message, state, address, last, at):
                     continue
@@ -2456,7 +2499,7 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
 def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
                               wait: HandoffWait | None = None) -> None:
     keyed = tuple(entry for entry in entries if (key := entry["key"])
-                  and (entry.get("review_recipient") or key.startswith("review:")))
+                  and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")))
     if not keyed:
         return
     states = read_key_states(require_readable=True)
@@ -2465,7 +2508,14 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
         key = entry["key"]
         assert key is not None
         state = states.get(key)
-        if state is None:
+        if entry.get("kept_after_busy"):
+            address = _saved_mailbox_key(entry)
+            state = states.setdefault(key, {"last": {}})
+            if address not in state["last"]:
+                state["last"][address] = entry["time"]
+                save_key_handoff(state, address, entry["time"], wait)
+                changed = True
+        elif state is None:
             continue
         addresses = {entry["to"], _saved_mailbox_key(entry), entry.get("review_recipient", "")}
         if owner is not None:
@@ -2570,6 +2620,29 @@ class RepeatUnconfirmed(RepeatPending):
     """Publication can have happened even when its evidence no longer exists."""
 
 
+class RelayTriesExhausted(RepeatPending):
+    """The saved relay claim blocks all further sends."""
+
+
+RELAY_FAILED = "The relay exhausted its delivery attempts without a receipt. Delivery failed."
+
+
+def count_unconfirmed_relay(pending: PendingDelivery, *, review_delivery: bool, first: bool = False) -> bool:
+    """Count the original send and subsequent receipt checks under the key lock."""
+    tries = 1 if first else pending.get("relay_tries", 1) + 1
+    pending["relay_tries"] = tries
+    limit = (conf.read("review_links").whole("delivery_tries") if review_delivery
+             else 1 + conf.read("detached_runs").whole("result_push_retries"))
+    if tries < limit:
+        return False
+    claim = pending.get("postmaster")
+    assert claim is not None
+    pending["postmaster"] = ResolvedPostmaster(stage="resolved", outcome="failed", entry_id=claim["entry_id"],
+        owner_pid=claim["owner_pid"], owner_start=claim["owner_start"])
+    pending["relay_failed"] = True
+    return True
+
+
 class BatchSubmissionUnconfirmed(RepeatUnconfirmed):
     """The batch owner stopped after submission started."""
 
@@ -2644,19 +2717,158 @@ def resolve_postmaster_claim(states: KeyStates, key: str, recipient: str,
     return resolved
 
 
+def transcript_relay_envelope(content: str) -> re.Match[str] | None:
+    """Claude adds a peer notice around the wire envelope in the transcript."""
+    prefix = "Another Claude session sent a message:\n"
+    if content.startswith(prefix):
+        return CLAUDE_RELAY_ENVELOPE.match(content, len(prefix))
+    return CLAUDE_RELAY_ENVELOPE.fullmatch(content)
+
+
 def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     from scripts.production import worker_admission
 
     try:
+        operation_deadline.check()
         for source in sessions.transcript_locations(receipt["session"]):
-            for record in worker_admission.transcript_records(source):
-                if isinstance(record, worker_admission.TornTranscriptRecord):
-                    continue
-                entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
-                if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
-                    return True
-    except (OSError, ValueError):
+            operation_deadline.check()
+            timeout = operation_deadline.remaining()
+            with closing(worker_admission.transcript_records(
+                    source, decode_timeout=None if timeout == math.inf else timeout)) as records:
+                for record in records:
+                    operation_deadline.check()
+                    if isinstance(record, worker_admission.TornTranscriptRecord):
+                        continue
+                    entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+                    if not entry.startswith("user:\n"):
+                        continue
+                    if "body_sha256" not in receipt:
+                        if receipt["text"] in entry.splitlines():
+                            return True
+                        continue
+                    envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
+                    if envelope is None or hashlib.sha256(envelope[1].encode()).hexdigest() != receipt["body_sha256"]:
+                        continue
+                    sent_at = receipt.get("sent_at")
+                    timestamp = as_str(record.get("timestamp"))
+                    if sent_at is None:
+                        continue
+                    try:
+                        if datetime.fromisoformat(timestamp) > datetime.fromisoformat(sent_at):
+                            return True
+                    except (TypeError, ValueError):
+                        continue
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    return False
+
+
+def relay_body_receipt(message: Message, session: str, sent_at: str) -> RelayTranscriptReceipt:
+    body = _encode_claude_relay_body(agent_text(message, via_relay=True))
+    return RelayTranscriptReceipt(session=session, text="", sent_at=sent_at, body_sha256=hashlib.sha256(body.encode()).hexdigest())
+
+
+def relay_recovery_receipt(message: Message, options: Options, result: Result, sent_at: str
+                           ) -> RelayTranscriptReceipt | None:
+    attempt = message.claude_attempt
+    if (isinstance(result, UncertainRelayDelivery) and message.key is not None
+            and (options.kept_entry is not None or message.key.startswith("worker-completion:"))
+            and isinstance(attempt, ClaudeDeliveryAttempt) and not isinstance(attempt.recipient, RelayProcessRecipient)):
+        return relay_body_receipt(message, conversation_recipient(attempt.recipient).conversation, sent_at)
+    return None
+
+
+def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float) -> bool:
+    """Confirm a transcript match only if the saved attempt still matches."""
+    key = message.key
+    if key is None:
+        return False
+    pending = pending_deliveries(read_key_states().get(key, {"last": {}}))
+    with operation_deadline.within(time.monotonic() + timeout):
+        for address in addresses:
+            attempt = pending.get(address)
+            reservation = attempt.get("postmaster") if attempt is not None else None
+            if reservation is not None and reservation["stage"] == "resolved" and reservation["outcome"] == "delivered":
+                return True
+            if attempt is None or reservation is None or reservation["stage"] != "relay-unconfirmed":
+                continue
+            receipt = reservation.get("transcript_receipt")
+            if receipt is None and key.startswith("worker-completion:"):
+                target = attempt.get("recipient")
+                session = (target["conversation"] if target is not None and target["kind"] != "relay-process"
+                           else address.removeprefix(SESSION_PREFIX) if address.startswith(SESSION_PREFIX) else "")
+                if session:
+                    previous = replace(message, sent_header=sent_line(datetime.fromisoformat(attempt["started"])))
+                    receipt = relay_body_receipt(previous, session, attempt["started"])
+            elif receipt is not None and "sent_at" not in receipt:
+                receipt = receipt.copy()
+                receipt["sent_at"] = attempt["started"]
+            if receipt is None or "body_sha256" not in receipt or not relay_transcript_received(receipt):
+                continue
+            with locked():
+                states = read_key_states(require_readable=True)
+                state = states.get(key, {"last": {}})
+                if pending_deliveries(state).get(address) != attempt:
+                    continue
+                for slot in (address, stable.value):
+                    last = state["last"].get(slot)
+                    if last is None or last <= attempt["started"]:
+                        state["last"][slot] = attempt["started"]
+                        save_key_handoff(state, slot, attempt["started"], None)
+                if attempt.get("once_per_key"):
+                    state["once_accepted"] = True
+                _ = resolve_postmaster_claim(states, key, address, reservation, "delivered")
+                return True
+    return False
+
+
+def scan_fallback_transcripts(receipt: RelayTranscriptReceipt, offsets: dict[str, RelayTranscriptCursor]) -> bool:
+    """Resume at the last complete line checked in each transcript."""
+    from scripts.production import worker_admission
+
+    try:
+        operation_deadline.check()
+        sources = sessions.transcript_locations(receipt["session"])
+    except (OSError, ValueError):
+        return False
+    for source in sources:
+        try:
+            operation_deadline.check()
+            path = transcripts.transcript_source(source)
+            compressed = path.suffix == ".zst"
+            if compressed:
+                status = path.stat()
+                file = f"{status.st_dev}:{status.st_ino}:{status.st_size}:{status.st_mtime_ns}"
+            else:
+                file = file_lock.device_key(path)
+            address = str(source)
+            cursor = offsets.get(address)
+            if cursor is not None and cursor["file"] != file:
+                cursor = None
+            if compressed and cursor is not None and cursor.get("done"):
+                continue
+            timeout = operation_deadline.remaining()
+            with transcripts.open_transcript(path, decode_timeout=None if timeout == math.inf else timeout) as stream:
+                size = os.fstat(stream.fileno()).st_size
+                offset = cursor["offset"] if cursor is not None else 0
+                offset = offset if 0 <= offset <= size else 0
+
+                def checkpoint(position: int) -> None:
+                    offsets[address] = RelayTranscriptCursor(file=file, offset=position)
+                    if not compressed or position < size:
+                        operation_deadline.check()
+
+                for record in worker_admission.transcript_stream_records(stream, offset=offset, checkpoint=checkpoint):
+                    if isinstance(record, dict):
+                        entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+                        if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
+                            return True
+            if compressed:
+                offsets[address] = RelayTranscriptCursor(file=file, offset=size, done=True)
+        except TimeoutError:
+            break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
     return False
 
 
@@ -2842,9 +3054,11 @@ def director_relay_limit_reached(pending: PendingDelivery) -> bool:
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                      review_delivery: bool = False,
+                     receipt_query: bool = False,
                      director_batch: bool = False,
                      director_receipt_found: bool | None = None,
-                     director_timeout: float | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
+                     director_timeout: float | None = None,
+                     scan_transcript: bool = True) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Advance only from the saved stage or a definite receipt."""
     state = states.get(key, {"last": {}})
     pending = pending_deliveries(state).get(recipient)
@@ -2852,6 +3066,8 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return ClaimGranted()
     if "postmaster" not in pending:
         return ClaimGranted()
+    if pending.get("relay_failed"):
+        return RelayTriesExhausted(RELAY_FAILED)
     reservation = pending["postmaster"]
     accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
     if director_receipt_found is not None and not accepted:
@@ -2882,22 +3098,28 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return RepeatPending(POSTMASTER_UNCONFIRMED)
     if reservation["stage"] == "relaying" or reservation["stage"] == "relay-unconfirmed":
         owner_released = _owner_released(reservation)
-        if (reservation["stage"] == "relay-unconfirmed" and "transcript_receipt" in reservation
+        receipt = reservation.get("transcript_receipt") if reservation["stage"] == "relay-unconfirmed" else None
+        batch_receipt = receipt if receipt is not None and "body_sha256" not in receipt else None
+        if (scan_transcript and batch_receipt is not None
                 and (owner_released or key.startswith(DIRECTOR_FALLBACK_PREFIX))
-                and relay_transcript_received(reservation["transcript_receipt"])):
+                and relay_transcript_received(batch_receipt)):
             _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
             state["last"][recipient] = pending["started"]
             state["once_accepted"] = True
             return RepeatAccepted("the transcript contains the relay receipt")
+        if (reservation["stage"] == "relay-unconfirmed" and not receipt_query and not director_batch
+                and "batch_submission" not in state and (owner_released or "relay_tries" in pending)
+                and count_unconfirmed_relay(pending, review_delivery=review_delivery)):
+            return RelayTriesExhausted(RELAY_FAILED)
         if not owner_released:
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
                     if review_delivery and reservation["stage"] == "relay-unconfirmed"
                     else RepeatPending(POSTMASTER_UNCONFIRMED))
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
-                (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
-            present = (not director_batch and "transcript_receipt" in reservation
-                       and relay_transcript_received(reservation["transcript_receipt"]))
+                (batch is not None and batch["stage"] == "submitting") or batch_receipt is not None):
+            present = (scan_transcript and not director_batch and batch_receipt is not None
+                       and relay_transcript_received(batch_receipt))
             if present:
                 _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
                 state["last"][recipient] = pending["started"]
@@ -3182,7 +3404,8 @@ def finish_postmaster_claim(message: Message, entry_id: str,
 
 
 def complete_postmaster_fallback(message: Message, recipient: StableRecipient, entry_id: str,
-                                 at: datetime, result: Result) -> bool:
+                                 at: datetime, result: Result, *,
+                                 receipt: RelayTranscriptReceipt | None = None) -> bool | RelayTriesExhausted:
     """Record the relay result before releasing ownership."""
     if message.key is None:
         return True
@@ -3198,8 +3421,14 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             return False
         if isinstance(result, UncertainRelayDelivery):
             if reservation["stage"] != "relay-unconfirmed":
-                marker["postmaster"] = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=entry_id,
+                reservation = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=entry_id,
                     owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
+                marker["postmaster"] = reservation
+            if receipt is not None and "transcript_receipt" not in reservation:
+                reservation["transcript_receipt"] = receipt
+            if (not message.review_batch
+                    and count_unconfirmed_relay(marker, review_delivery=message.review_delivery, first=True)):
+                return RelayTriesExhausted(RELAY_FAILED)
             return True
         if result.outcome == "failed" or isinstance(result, RefusedRelayRequest):
             release_postmaster_claim(state, message.to, marker)
@@ -4137,6 +4366,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         rewrites: list[tuple[Path, list[QueueRow]]] = []
         socket_outcomes: dict[str, SocketReplyOutcome] | None = None
         sent_kept_receipts: list[str] = []
+        kept_states: KeyStates | None = None
         candidates = list(dict.fromkeys([*paths, *(STATE / "queue").glob("*.jsonl")]))
         for path in candidates:
             selected: list[QueuedMessage] = []
@@ -4178,6 +4408,16 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     identified.append(row)
                     sent_kept_receipts.append(kept_receipt)
                     continue
+                if matches and entry.get("kept_after_busy") and (key := entry["key"]) is not None:
+                    if kept_states is None:
+                        kept_states = read_key_states(require_readable=True)
+                    status = kept_key_status(entry, kept_states.get(key, {"last": {}}),
+                                             (*stable_values, owner, native))
+                    if isinstance(status, RepeatAccepted):
+                        identified.append(row)
+                        continue
+                    if isinstance(status, RepeatPending):
+                        matches = False
                 if matches and (entry["to"].startswith("uds:") or path.match("uds__*.sock.jsonl")):
                     if socket_outcomes is None:
                         socket_outcomes = socket_reply_outcomes()
@@ -4249,7 +4489,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             + shown_sender_line(entry["from"], entry.get("shown_sender", entry["from"]))
             + queued_sent_line(entry["time"]),
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
-            review_batch=entry.get("review_batch", False))
+            batch_text=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
         if emit and text:
@@ -4872,7 +5112,9 @@ def resolve_recipient(
             return QueuedStaffRecipient(address, member.name, str(member.current_session))
         if to.startswith("session:"):
             return ClaudeRecipient(to)
-        reason = f"no staff row or live session for {to!r}"
+        renamed = [row for row in membership.rows if to in row.former_names]
+        reason = (f"{to} is now {renamed[0].name}; send to {renamed[0].name}" if len(renamed) == 1
+                  else f"no staff row or live session for {to!r}")
         print(f"send.py: {reason}", file=sys.stderr)
         raise RecipientNameMissing(reason)
 
@@ -5898,7 +6140,7 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     membership = message.relay_membership
     if membership is None and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
         membership = staff.StaffSnapshot(())
-    member = _relay_sender_row(message.stamp, membership)
+    member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
     if isinstance(member, NoStaffSender):
         return accounts.account_for_unscoped_launch(os.environ)
 
@@ -6306,6 +6548,8 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
         return Result("pending", f"Cannot verify the Codex pane delivery record: {error}")
     if isinstance(reservation, RepeatAccepted):
         return reservation.skipped()
+    if isinstance(reservation, RelayTriesExhausted):
+        return Result("failed", reservation.reason)
     if isinstance(reservation, RepeatPending):
         return Result("pending", reservation.reason)
     confirmation_error = ""
@@ -7038,7 +7282,7 @@ def parse(argv: list[str]) -> Options:
     get = {name: attr(args, name) for name in Options._fields
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
                            "reference", "recipient_identity", "silence_policy", "producer_release", "director_release",
-                           "acceptance", "owner_generation", "delivery_id"}}
+                           "acceptance", "owner_generation", "delivery_id", "kept_batch_text", "kept_entry"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
@@ -7186,10 +7430,10 @@ def queued_sent_line(stored_time: str) -> str:
         return ""
 
 
-def stamped_text(first: str, rest: str, stamp: SenderStamp, *, review_batch: bool = False) -> str:
+def stamped_text(first: str, rest: str, stamp: SenderStamp, *, batch_text: bool = False) -> str:
     preview, separator, remainder = quote_sender_lines(first).partition("\n")
     return (preview + f"\nSender native id: {sender_native_id(stamp)}" + separator + remainder
-            + (rest if review_batch else quote_sender_lines(rest)))
+            + (rest if batch_text else quote_sender_lines(rest)))
 
 
 def delivery_preview(text: str, *, urgent: bool) -> str:
@@ -7204,12 +7448,13 @@ def relay_batch_receipt_text(claim: DirectRelayClaim) -> str:
 
 def agent_text(message: Message, *, via_relay: bool = False) -> str:
     """Format caller text and add the sending machine's display and native stamp."""
-    text = message.text if message.review_batch else quote_sender_lines(message.text)
+    batch_text = message.has_batch_text
+    text = message.text if batch_text else quote_sender_lines(message.text)
     first, separator, rest = text.partition("\n")
     sender = relay_session_name(message.sender) if via_relay else message.sender
     preview = delivery_preview(first, urgent=message.urgent)
     body = stamped_text(preview + shown_sender_line(sender, message.shown_sender) + message.sent_header,
-                        separator + rest, message.stamp, review_batch=message.review_batch)
+                        separator + rest, message.stamp, batch_text=batch_text)
     claim = message.direct_relay_claim
     if (via_relay and isinstance(claim, DirectRelayClaim)
             and (message.review_batch or claim.key.startswith(DIRECTOR_FALLBACK_PREFIX))):
@@ -7225,7 +7470,7 @@ def delivered_text(message: Message, entry_id: str) -> str:
         shown = "\n" + MESSAGE_LINE_BREAK.sub(" ", shown.removeprefix("\n"))
     preview = delivery_preview(f"{name}: {summary}", urgent=message.urgent)
     return stamped_text(f"{preview}{shown}{message.sent_header}\nTag: {entry_id[:8]}",
-                        "\n\n" + message.text, message.stamp, review_batch=message.review_batch)
+                        "\n\n" + message.text, message.stamp, batch_text=message.has_batch_text)
 
 
 # The GitHub keys cold and Refused or needs go rows on the Alerts page (scripts/alerts/registry.py).
@@ -7346,6 +7591,9 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                 own_deadline = scan_deadline if at_limit else scan_started + seconds_left
                 with operation_deadline.within(own_deadline):
                     result = director_relay_transcript_received(receipt) if receipt is not None else None
+                    if (not at_limit and receipt is not None and (result is False or result is DirectorScanIncomplete.MISS)
+                            and relay_transcript_received(receipt)):
+                        result = True
                 if result is False:
                     retry_misses[address] = attempt
                 seconds_left = director_relay_seconds_left(attempt)
@@ -7494,7 +7742,7 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                            retry_misses: dict[str, PendingDelivery], director_kind: staff.Kind | None,
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
-    with key_states(require_readable=require_readable) as states:
+    with key_states(require_readable=require_readable, changed_keys=(key,)) as states:
         state = states.get(key, {"last": {}})
         if director:
             if state.get("director_relay_expired"):
@@ -7537,8 +7785,10 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                     and release_stopped_director_claims(key, state, pending, director[0], director[1], director_kind)):
                 return ClaimGranted()
             prior = postmaster_claim(states, key, address, director_batch=director_batch or director is not None,
-                                     director_receipt_found=receipt_found, director_timeout=director_timeout)
-            if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
+                                     receipt_query=receipt_query,
+                                     director_receipt_found=receipt_found, director_timeout=director_timeout,
+                                     scan_transcript=director is None)
+            if isinstance(prior, (RepeatAccepted, RelayTriesExhausted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
                 return prior
             if isinstance(prior, RepeatPending):
                 status = prior
@@ -7691,6 +7941,8 @@ def send_once(options: Options, key: str) -> Result:
         return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
+    if isinstance(prior, RelayTriesExhausted):
+        return Result("failed", prior.reason)
     if isinstance(prior, RepeatPending):
         return Result("pending", prior.reason)
     return _send_once_attempt(options, key)
@@ -8045,7 +8297,7 @@ class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
 
 
 class _CodexInputBoxFailure(_WorkerResultReadinessFailure):
-    """The Codex input box is not shown or holds other text."""
+    """The Codex input box is not shown."""
 
 
 _CODEX_INPUT_OCCUPIED = "the Codex input box holds other text"
@@ -8062,7 +8314,7 @@ def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
     if isinstance(composer, herdr.NoComposer):
         raise _CodexInputBoxFailure("the Codex input box is not shown")
     if composer.text.strip():
-        raise _CodexInputBoxFailure(_CODEX_INPUT_OCCUPIED)
+        raise herdr.CodexInputOccupied(_CODEX_INPUT_OCCUPIED)
 
 
 def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
@@ -8193,6 +8445,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         current = _current_staff_session(selection, ExpectedStaffSession(worker.current_session))
                         if isinstance(current, RecipientLookupFailed):
                             return Result("failed", current.reason)
+                    if isinstance(receipt, WorkerResultSubmission) and isinstance(staff.backend(worker), staff.CodexBackend):
+                        _require_empty_codex_input(prompt_client, state.pane)
                     checking_target = True
                     prompt_text = review_text or text
                     proof = herdr.SubmitStarts(int(timeout * 1000))
@@ -8216,8 +8470,12 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) or type(error).__name__
-                    if isinstance(receipt, WorkerResultSubmission) and isinstance(error, herdr.CodexInputOccupied):
-                        return WorkerInputBoxNotReady("retry", _CODEX_INPUT_OCCUPIED)
+                    draft_blocks_target = (checking_target and isinstance(staff.backend(worker), staff.CodexBackend)
+                        and isinstance(error, herdr_types.HerdrFailure) and error.code == "wrong_target"
+                        and reason.startswith("would overwrite unsaved input in session "))
+                    if isinstance(receipt, WorkerResultSubmission) and (
+                            isinstance(error, herdr.CodexInputOccupied) or draft_blocks_target):
+                        return WorkerInputDraft("retry", _CODEX_INPUT_OCCUPIED)
                     if isinstance(receipt, WorkerResultSubmission) and isinstance(error, _CodexInputBoxFailure):
                         return WorkerInputBoxNotReady("retry", reason)
                     if isinstance(receipt, WorkerResultSubmission) and (
@@ -8353,7 +8611,8 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         if options.broadcast_retry and isinstance(ownership, NoStaffRecipient):
             return Result("skipped", BROADCAST_RECIPIENT_CHANGED)
         delivery_id = options.delivery_id
-        if not delivery_id and options.key and (options.once_per_key or options.key.startswith("worker-completion:")):
+        if (not delivery_id and options.kept_entry is None and options.key
+                and (options.once_per_key or options.key.startswith("worker-completion:"))):
             delivery_id = options.key
         if (isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped)) and delivery_id
                 and not options.owner_generation and staff.delivery_recorded(ownership.owner.staff_id, delivery_id)):
@@ -8417,7 +8676,27 @@ def _send_staff_owned(options: Options, ownership: staff.StaffOwner, delivery_id
                     return RecipientNotReached("failed", "the recipient has no owner generation")
                 ownership = updated
             case "unproved":
+                if _recover_staff_relay(options, ownership, pending):
+                    return _staff_accepted_skip(options, ownership, delivery_id)
                 return Result("pending", _staff_delivery_uncertainty(delivery_id))
+
+
+def _recover_staff_relay(options: Options, ownership: staff.StaffOwner, pending: staff.DeliveryReservation) -> bool:
+    # The staff receipt identifies the replay. The original key identifies the relay attempt.
+    origin = options.sender_origin
+    key = options.key
+    if not isinstance(origin, ForwardedSender) or key is None:
+        return False
+    if options.kept_entry is None and not key.startswith("worker-completion:"):
+        return False
+    address = staff_queue_key(ownership.staff_id)
+    sender = options.sender or default_sender()
+    shown = options.shown_sender.text if isinstance(options.shown_sender, ShownSender) else sender
+    message = Message(address, sender, "", body_text(options).rstrip("\n"), key, shown,
+                      stamp=origin.stamp, urgent=options.urgent)
+    if not recover_relay_body(message, StableRecipient(address), (address, ownership.native_address), options.timeout):
+        return False
+    return staff.mark_delivery_proof(pending, "accepted") and _confirm_reserved_delivery(pending)
 
 
 def _staff_delivery_uncertainty(delivery_id: str) -> str:
@@ -8570,7 +8849,16 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True,
                                              report_limit_stdout=report_limit_stdout)
     identity = staff.StaffId(key.value)
-    with review_hold.pause_lock(identity):
+    if timer_unit:
+        report_overdue_messages(key)
+    with ExitStack() as locks:
+        if timer_unit:
+            try:
+                _ = locks.enter_context(review_hold.pause_lock(identity, timeout=0))
+            except TimeoutError as error:
+                return Result("failed", str(error))
+        else:
+            _ = locks.enter_context(review_hold.pause_lock(identity))
         membership = staff.authority_snapshot()
         row = membership.by_id(identity)
         if row is not None:
@@ -8617,9 +8905,13 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
             if not review_hold.producer_timer_fired(key, unit):
                 return Result("skipped", "the timer has no director group ready to release")
     except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(key)
         result = DirectorBatchLockBusy("failed", str(error))
     else:
         result = release_producer_batch(key, report_limit_stdout=True)
+    if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("pending", "retry", "failed"):
+        report_overdue_messages(key)
     report_group_wait(f"director group timer for {key.value}", result,
                       f"Retry every {review_hold.batch_retry_seconds()} seconds.")
     return result
@@ -8689,24 +8981,28 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
                            director_kind: staff.Kind | None = None,
                            completion: ExitStack | None = None
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending | DirectorBatchUndeliverable:
+    queued = False
     with locked():
-        state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
+        states = read_key_states(require_readable=True)
+        state = states.get(batch.receipt, {"last": {}})
         at_limit = state.get("director_relay_expired") or director_group_has_pending_claim(state)
         if not at_limit:
             if director_batch_queues(session, owner, batch.receipt):
                 sync_folder(STATE / "queue")
-                record_once_locked((batch.receipt,), require_readable=True)
-                if not isinstance(owner, review_hold.NoDirectorBatchOwner):
-                    membership = staff.authority_snapshot()
-                    if membership.by_id(owner) is None:
-                        if owner in membership.retirement_cleanup:
-                            return RepeatPending("retirement must recover the director's unread group")
-                        return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
+                record_once_locked((batch.receipt,), states=states)
+                queued = True
+            elif state.get("once_accepted") or state.get("once_confirmed"):
                 return RepeatAccepted(ONCE_ACCEPTED)
-            if state.get("once_accepted") or state.get("once_confirmed"):
-                return RepeatAccepted(ONCE_ACCEPTED)
-            if state.get("once_remote") or state.get("once_delivery_interrupted"):
+            elif state.get("once_remote") or state.get("once_delivery_interrupted"):
                 return RepeatPending("the earlier group delivery is unconfirmed")
+    if queued:
+        if not isinstance(owner, review_hold.NoDirectorBatchOwner):
+            membership = staff.authority_snapshot()
+            if membership.by_id(owner) is None:
+                if owner in membership.retirement_cleanup:
+                    return RepeatPending("retirement must recover the director's unread group")
+                return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
+        return RepeatAccepted(ONCE_ACCEPTED)
     return once_relay_status(batch.receipt, require_readable=True, director=(session, owner, state),
                              director_kind=director_kind, completion=completion)
 
@@ -8746,7 +9042,8 @@ def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: s
     timeout = operation_deadline.remaining(delivery_timeout())
     options = Options(RosterLookup(mailbox.address), "send.py", "Grouped messages", receipt, None,
                       LocalOnly(), timeout, "note", NoUserRecipient(), text,
-                      None, once_per_key=True, review_delivery=True, director_release=target)
+                      None, once_per_key=True, review_delivery=True, director_release=target,
+                      sender_origin=BatchSender())
     with operation_deadline.within(time.monotonic() + timeout):
         return send(options)
 
@@ -8791,6 +9088,35 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
     return sorted(notices), complete
 
 
+def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
+    """Keep the group and use a separate receipt for each late message."""
+    try:
+        owner, messages = review_hold.overdue_messages(key, now().timestamp())
+        if not messages:
+            return
+        membership = staff.authority_snapshot()
+        if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+            row = (membership.by_current_session(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
+                   if isinstance(owner, review_hold.NoDirectorBatchOwner) else membership.by_id(owner))
+        else:
+            row = membership.by_id(staff.StaffId(key.value))
+        receiver = row.name if row else key.value
+    except (OSError, ValueError, staff.StaffRefused):
+        return
+    for message in messages:
+        recipients, _ = director_notice_recipients((message,), membership)
+        for identity in recipients:
+            preview = " ".join(message.text.split()[:10])[:120]
+            body = f"Delivery to {receiver} missed the release time. I will retry your message. It starts with “{preview}”."
+            receipt = message.message_id or hashlib.sha256(
+                f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
+            notice_key = f"group-delay:{receipt}"
+            with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+                _ = send(Options(RosterLookup(staff_queue_key(identity)), "send.py", "Grouped message delivery failed",
+                                 notice_key, None, LocalThenPeer(), delivery_timeout(), "note", NoUserRecipient(),
+                                 body, None, once_per_key=True))
+
+
 def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch, path: Path, reason: str,
                                        recipients: list[staff.StaffId], *, timeout: float | None = None) -> bool:
     complete = True
@@ -8818,7 +9144,7 @@ def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch,
 
 def remove_undeliverable_director_queue(session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner,
                                        receipt: str, *, relay_limit_reached: bool = False) -> None:
-    with key_states(require_readable=True) as states:
+    with key_states(require_readable=True, changed_keys=(receipt,)) as states:
         queues = director_batch_queues(session, owner, receipt)
         for path, rows in queues.items():
             _rewrite_queue(path, [row for row in rows if not is_director_queue_entry(row, receipt)])
@@ -8837,28 +9163,70 @@ def director_fallback_receipt(message: review_hold.ReviewMessage) -> str:
 def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, session: str,
                                   owner: staff.StaffId | review_hold.NoDirectorBatchOwner
                                   ) -> tuple[review_hold.ReviewMessage, ...]:
-    remaining: list[review_hold.ReviewMessage] = []
-    with key_states(require_readable=True) as states:
-        for message in batch.messages:
-            key = director_fallback_receipt(message)
+    keys = tuple(director_fallback_receipt(message) for message in batch.messages)
+    snapshot = read_key_states(require_readable=True)
+    receipts: dict[tuple[str, str], tuple[PendingDelivery, RelayAcceptanceUnconfirmed]] = {}
+    for key in keys:
+        state = snapshot.get(key, {"last": {}})
+        if state.get("once_accepted"):
+            continue
+        for recipient, attempt in pending_deliveries(state).items():
+            claim = attempt.get("postmaster")
+            if claim is not None and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim:
+                receipts[key, recipient] = (attempt, claim)
+    scans: dict[tuple[str, str], tuple[bool, dict[str, RelayTranscriptCursor]]] = {}
+    if receipts:
+        with operation_deadline.within(time.monotonic() + delivery_timeout()):
+            for target, (_, claim) in receipts.items():
+                receipt = claim.get("transcript_receipt")
+                if receipt is None:
+                    continue
+                offsets = dict(claim.get("transcript_offsets", {}))
+                found = scan_fallback_transcripts(receipt, offsets)
+                scans[target] = (found, offsets)
+    with key_states(require_readable=True, changed_keys=keys) as states:
+        for (key, address), (found, offsets) in scans.items():
             state = states.get(key, {"last": {}})
-            if state.get("once_accepted"):
+            attempt = pending_deliveries(state).get(address)
+            if attempt is None or attempt != receipts[key, address][0]:
                 continue
-            pending = pending_deliveries(state)
-            if pending and director_batch_queues(session, owner, key):
-                sync_folder(STATE / "queue")
-                state["once_accepted"] = True
+            claim = attempt.get("postmaster")
+            if claim is None or claim["stage"] != "relay-unconfirmed":
                 continue
-            for recipient in pending:
-                proof = postmaster_claim(states, key, recipient, director_batch=True)
-                if isinstance(proof, RepeatAccepted):
-                    break
-                if isinstance(proof, RepeatPending):
-                    raise DirectorFallbackUnconfirmed(proof.reason)
-            else:
-                if state.get("once_delivery_interrupted"):
-                    raise DirectorFallbackUnconfirmed("the earlier fallback delivery was interrupted")
-                remaining.append(message)
+            if found:
+                _ = postmaster_claim(states, key, address, director_batch=True, director_receipt_found=True)
+            elif offsets:
+                claim["transcript_offsets"] = offsets
+        try:
+            return director_messages_without_fallback_receipts(batch, keys, session, owner, states)
+        except DirectorFallbackUnconfirmed as error:
+            blocked = error
+    raise blocked
+
+
+def director_messages_without_fallback_receipts(batch: review_hold.ReservedMessageBatch, keys: tuple[str, ...],
+                                                session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner,
+                                                states: KeyStates) -> tuple[review_hold.ReviewMessage, ...]:
+    remaining: list[review_hold.ReviewMessage] = []
+    for key, message in zip(keys, batch.messages, strict=True):
+        state = states.get(key, {"last": {}})
+        if state.get("once_accepted"):
+            continue
+        pending = pending_deliveries(state)
+        if pending and director_batch_queues(session, owner, key):
+            sync_folder(STATE / "queue")
+            state["once_accepted"] = True
+            continue
+        for recipient in pending:
+            proof = postmaster_claim(states, key, recipient, director_batch=True, scan_transcript=False)
+            if isinstance(proof, RepeatAccepted):
+                break
+            if isinstance(proof, RepeatPending):
+                raise DirectorFallbackUnconfirmed(proof.reason)
+        else:
+            if state.get("once_delivery_interrupted"):
+                raise DirectorFallbackUnconfirmed("the earlier fallback delivery was interrupted")
+            remaining.append(message)
     return tuple(remaining)
 
 
@@ -8993,15 +9361,18 @@ def retired_director_groups_pending(identity: staff.StaffId, current: str = "") 
 
 def release_director_batch(session: str, *, force: bool = False, stopped: bool = False,
                            retired: staff.StaffRow | None = None, schedule: bool = True,
-                           report_limit_stdout: bool = False) -> Result:
+                           report_limit_stdout: bool = False, wait_for_message_state: bool = True) -> Result:
     """Release the group to the director's current conversation."""
     try:
         schedule = schedule and not stopped
         key = review_hold.BatchRecipientKey.director(session)
         released = Result("skipped", "no director messages are due")
+        blocked: Result | None = None
+        attempted: set[str] = set()
         if not key.state_path.exists():
             return released
-        with review_hold.try_director_release_locks(), ExitStack() as locks, ExitStack() as completion:
+        with (review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped),
+              ExitStack() as locks, ExitStack() as completion):
             operation_deadline.check()
             review_hold.scan_director_batches().require_complete()
             caller_deadline = worker_lifecycle.effective_deadline()
@@ -9021,27 +9392,33 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             if row is not None:
                 if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
                     return Result("retry", "the director who owns the group is uncertain")
-                _ = locks.enter_context(review_hold.pause_lock(row.id, timeout=0))
+                _ = locks.enter_context(review_hold.director_release_lock(row.id, key, wake_on_unlock=not stopped))
                 membership = staff.authority_snapshot()
                 current = membership.by_id(row.id)
                 if current is None or current.kind != row.kind or current.awaits_legacy_removal:
                     return Result("retry", "the director changed during group release")
                 row = current
-            _ = locks.enter_context(review_hold.pause_lock(staff.StaffId(key.value), timeout=0))
+            _ = locks.enter_context(review_hold.director_release_lock(staff.StaffId(key.value), key,
+                                                                      wake_on_unlock=not stopped))
             at = now().timestamp()
             hold = review_hold.director_pause(row, directory=STATE) if row is not None else review_hold.NoDirectorPause()
             review_hold.record_resumed_producer_batches(key, at, STATE, schedule=schedule)
             pending = row.resume_pending if row is not None else staff.NoPendingResume()
             while True:
+                completion.close()
+                if blocked is not None and time.monotonic() >= caller_deadline:
+                    return blocked
                 operation_deadline.check()
                 if review_hold.recover_batch_pause_transfer(
                         key, hold, at, STATE, pending_resume=pending.key if isinstance(pending, staff.ResumePending) else ""):
                     return Result("pending", "the group is in a pending pause follow-up")
                 batch = review_hold.reserve_producer_batch(
-                    key, now().timestamp(), force=force or stopped or isinstance(hold, review_hold.DirectorPauseHold),
-                    schedule=schedule)
+                    key, now().timestamp(),
+                    force=(force and blocked is None) or stopped or isinstance(hold, review_hold.DirectorPauseHold),
+                    schedule=schedule, attempted=attempted)
                 if isinstance(batch, review_hold.NoReservedMessageBatch):
-                    return released
+                    return blocked or released
+                attempted.add(batch.receipt)
                 archive = key.state_path.with_suffix(".undeliverable") / file_name(batch.receipt)
                 report_timeout: float | None = None
                 try:
@@ -9056,10 +9433,16 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         report_timeout = prior.timeout
                         prior = DirectorBatchUndeliverable("failed", prior.reason)
                     if isinstance(prior, RepeatPending):
-                        return Result("pending", prior.reason)
-                    remaining = replace(batch, messages=undelivered_director_messages(batch, session, owner))
+                        blocked = blocked or Result("pending", prior.reason)
+                        continue
+                    try:
+                        remaining = replace(batch, messages=undelivered_director_messages(batch, session, owner))
+                    except DirectorFallbackUnconfirmed as error:
+                        blocked = blocked or Result("pending", str(error))
+                        continue
                 except (OSError, ValueError) as error:
-                    return Result("retry", f"the undeliverable group record is unreadable at {archive}: {error}")
+                    blocked = blocked or Result("retry", f"the undeliverable group record is unreadable at {archive}: {error}")
+                    continue
                 else:
                     remaining = replace(batch, messages=archived.messages)
                     relay_limit_reached = archived.relay_limit_reached
@@ -9144,14 +9527,22 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         remove_undeliverable_director_queue(session, owner, batch.receipt, relay_limit_reached=True)
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                        return DirectorLimitUndeliverable("failed", report if new_archive else "the archived group is settled")
+                        if not isinstance(blocked, DirectorLimitUndeliverable):
+                            blocked = DirectorLimitUndeliverable(
+                                "failed", report if new_archive else "the archived group is settled")
+                        continue
                     if notice_complete:
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                    return DirectorBatchUndeliverable("failed", report)
+                    blocked = blocked or DirectorBatchUndeliverable("failed", report)
+                    continue
                 if not transferred and result.outcome not in ("sent", "queued") and not (
                             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
-                    return Result("failed", result.detail) if result.outcome in ("kept", "skipped", "replaced") else result
+                    blocked = blocked or (Result("failed", result.detail)
+                                          if result.outcome in ("kept", "skipped", "replaced") else result)
+                    if time.monotonic() >= caller_deadline:
+                        return blocked
+                    continue
                 if not transferred:
                     fallback = f"session:{row.current_session if row is not None else session}"
                     record_released_acceptances(remaining.messages, fallback, now().timestamp())
@@ -9161,12 +9552,12 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     released = result
                 completion.close()
                 if isinstance(prior, RepeatAccepted) and time.monotonic() >= caller_deadline:
-                    return released
-    except DirectorFallbackUnconfirmed as error:
-        return Result("pending", str(error))
+                    return blocked or released
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return DirectorBatchLockBusy("failed", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
@@ -9198,16 +9589,14 @@ def release_due_director_batches(session: str, *, timer: bool = False, report_li
 def release_director_conversations(conversations: tuple[str, ...], *, schedule: bool = True,
                                    report_limit_stdout: bool = False) -> Result:
     result = Result("skipped", "no director messages are due")
-    with review_hold.try_director_release_locks():
-        for conversation in conversations:
-            attempt = release_director_batch(conversation, schedule=schedule, report_limit_stdout=report_limit_stdout)
-            if attempt.outcome not in ("sent", "queued", "kept", "skipped"):
-                return attempt
-            if attempt.outcome != "skipped":
-                result = attempt
-            if review_hold.director_batch_has_pending_delivery(review_hold.BatchRecipientKey.director(conversation)):
-                break
-    return result
+    blocked: Result | None = None
+    for conversation in conversations:
+        attempt = release_director_batch(conversation, schedule=schedule, report_limit_stdout=report_limit_stdout)
+        if attempt.outcome not in ("sent", "queued", "kept", "skipped"):
+            blocked = blocked or attempt
+        elif attempt.outcome != "skipped":
+            result = attempt
+    return blocked or result
 
 
 def recover_director_groups(row: staff.StaffRow) -> Result:
@@ -9240,7 +9629,6 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False)
                   if stopped else release_director_batch(conversation, force=True))
         if not isinstance(result, DirectorBatchUndeliverable) and result.outcome not in ("sent", "queued", "kept", "skipped"):
             print(f"director group for {conversation}: {one_line(result.detail)}", file=sys.stderr)
-            break
 
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, previous_session: str = "") -> Result:
@@ -9334,6 +9722,80 @@ def keep_after_busy_lock(message: Message, options: Options, director: staff.Sta
     return Result("queued", reason)
 
 
+def kept_key_status(entry: QueuedMessage, state: KeyState, addresses: Iterable[str]) -> ClaimGranted | RepeatAccepted | RepeatPending:
+    """Check the original key for evidence of delivery after the queue entry was saved."""
+    if "acknowledged" in state:
+        return RepeatAccepted(ONCE_ACCEPTED)
+    pending = pending_deliveries(state)
+    status: ClaimGranted | RepeatPending = ClaimGranted()
+    for address in addresses:
+        attempt = pending.get(address)
+        reservation = attempt.get("postmaster") if attempt is not None else None
+        if reservation is not None:
+            if reservation["stage"] == "resolved" and reservation["outcome"] == "delivered":
+                return RepeatAccepted(ONCE_ACCEPTED)
+            if reservation["stage"] != "resolved":
+                status = RepeatPending(POSTMASTER_UNCONFIRMED)
+                continue
+        last = state["last"].get(address)
+        if (last is not None and last >= entry["time"] and accepted_wait(state, address, last) is None
+                and (attempt is None or attempt["started"] != last)):
+            return RepeatAccepted(ONCE_ACCEPTED)
+    return status
+
+
+def staff_key_before_wait(message: Message, options: Options, director: staff.StaffRow | NoStaffRecipient,
+                          recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox, attempt: StableRecipient,
+                          stable: StableRecipient, window: timedelta | None, at: datetime, *,
+                          eligible: bool, after_wait: bool = False) -> Result | None:
+    """Check the delivery claim for the selected recipient."""
+    key = message.key
+    if not eligible or key is None or not isinstance(director, staff.StaffRow):
+        return None
+    kept = options.kept_entry
+    worker_notice = key.startswith("worker-completion:")
+    addresses = (attempt.value,)
+    if kept is not None or worker_notice and stable.value == staff_queue_key(director.id):
+        native = (conversation_recipient(recipient).address if isinstance(recipient, StaffClaudeRecipient)
+                  else SESSION_PREFIX + str(director.current_session))
+        addresses = tuple(dict.fromkeys((attempt.value, staff_queue_key(director.id), native)))
+        _ = recover_relay_body(message, stable, addresses, options.timeout)
+    with key_states(changed_keys=(key,)) as states:
+        state = states.get(key, {"last": {}})
+        if kept is not None and isinstance(kept_key_status(kept, state, addresses), RepeatAccepted):
+            return Result("skipped", ONCE_ACCEPTED)
+        for address in addresses:
+            if address != attempt.value and not worker_notice:
+                marker = pending_deliveries(state).get(address)
+                if marker is None or "recipient" in marker:
+                    continue
+            prior = postmaster_claim(states, key, address, review_delivery=message.review_delivery, scan_transcript=False)
+            if isinstance(prior, RepeatAccepted):
+                if kept is None:
+                    return prior.skipped(review_delivery=message.review_delivery)
+                if prior.wait is not HandoffWait.QUEUED:
+                    return Result("skipped", ONCE_ACCEPTED)
+            elif isinstance(prior, RelayTriesExhausted):
+                return Result("failed", prior.reason)
+            elif isinstance(prior, RepeatUnconfirmed):
+                return UnconfirmedPostmasterDelivery("failed", prior.reason)
+            elif isinstance(prior, RepeatPending):
+                return Result("pending", prior.reason)
+    if kept is None and isinstance(recipient, StaffClaudeRecipient):
+        prior = _legacy_staff_reservation(key, recipient)
+        if isinstance(prior, RelayTriesExhausted):
+            return Result("failed", prior.reason)
+        if isinstance(prior, RepeatAccepted):
+            return prior.skipped(review_delivery=message.review_delivery)
+        if isinstance(prior, RepeatPending):
+            return Result("pending", prior.reason)
+    if kept is None and window is not None and (worker_notice or after_wait):
+        prior = recorded_delivery(replace(message, to=stable.value), window, at, aliases=addresses)
+        if isinstance(prior, RepeatAccepted):
+            return prior.skipped(review_delivery=message.review_delivery)
+    return None
+
+
 def deliver_kept(identity: staff.StaffId) -> int:
     """Send the messages kept after a busy conversation lock when the lock is free (List 2315).
 
@@ -9389,7 +9851,8 @@ def _deliver_kept_locked(identity: staff.StaffId) -> int:
     failures = 0
     for path, entry in claimed:
         receipt = entry.get("kept_receipt", "")
-        result = _send_kept(entry, receipt)
+        key = entry["key"] or receipt
+        result = Result("skipped", ONCE_ACCEPTED) if once_accepted(receipt) else _send_kept(entry, receipt)
         delivered = result.outcome == "sent" or result.outcome == "skipped" and is_once_accepted_skip(result.detail)
         if delivered or result.outcome in ("queued", "kept"):
             with locked():
@@ -9401,7 +9864,7 @@ def _deliver_kept_locked(identity: staff.StaffId) -> int:
                     _forget_kept_receipts_locked([receipt])
                 elif result.outcome == "queued":
                     # The send queued a plain copy under the receipt key: keep it in the kept set.
-                    _keep_queued_copy_locked(folder, owner, receipt)
+                    _keep_queued_copy_locked(folder, owner, key)
             if result.outcome == "queued":
                 failures += 1
         else:
@@ -9412,12 +9875,12 @@ def _deliver_kept_locked(identity: staff.StaffId) -> int:
     return EXIT["failed"] if failures else 0
 
 
-def _keep_queued_copy_locked(folder: Path, owner: str, receipt: str) -> None:
+def _keep_queued_copy_locked(folder: Path, owner: str, key: str) -> None:
     for path in sorted(folder.glob("*.jsonl")):
         rows = _read_queue_rows(path)
         updated: list[QueueRow] = []
         for row in rows:
-            if (isinstance(row, ReadableQueueRow) and row.message.get("key") == receipt
+            if (isinstance(row, ReadableQueueRow) and row.message.get("key") == key
                     and row.message.get("stable_recipient") == owner and not row.message.get("kept_after_busy")):
                 entry = row.message.copy()
                 entry["kept_after_busy"] = True
@@ -9438,13 +9901,14 @@ def _forget_kept_receipts_locked(receipts: list[str]) -> None:
 
 
 def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
-    """Send one kept message again with its claim as a once key, so a second try after a crash is skipped."""
-    # The conversation lock is a local file, so the recipient is on this machine.
-    # The queue keeps the text without its sender header: the relay adds the header once.
-    # The first send recorded the original key and its once state, so only the receipt key goes here.
-    # A kept director group goes again as one plain send of its text. A kept message has no reference (a user push only).
-    options = parse(["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
-                     "--text", entry["text"], "--key", receipt, "--once-per-key"])
+    """Send a kept message with its original key, or assign a once key if it has none."""
+    arguments = ["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
+                 "--text", entry["text"], "--key", entry["key"] or receipt]
+    if entry["key"] is None:
+        arguments.append("--once-per-key")
+    else:
+        arguments.extend(("--recipient-key", _saved_mailbox_key(entry)))
+    options = parse(arguments)
     if entry.get("urgent"):
         # The command line refuses --urgent with --once-per-key for a pause continuation; this is an ordinary send.
         options = options._replace(urgent=True)
@@ -9452,8 +9916,14 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
         stamp = read_sender_stamp(entry.get("sender_native_id", "unavailable"))
     except ValueError:
         stamp = UnavailableSender()
-    return send(options._replace(sender_origin=ForwardedSender(stamp),
-                                 shown_sender=ShownSender(entry.get("shown_sender", entry["from"]))))
+    result = send(options._replace(sender_origin=ForwardedSender(stamp),
+                                   shown_sender=ShownSender(entry.get("shown_sender", entry["from"])),
+                                   kept_batch_text=entry.get("review_batch", False),
+                                   kept_entry=entry if entry["key"] is not None else None,
+                                   delivery_id=receipt if entry["key"] is not None else ""))
+    if isinstance(result, CheckedRelayRejection):
+        return result._replace(detail=BEFORE_ACCEPTANCE + result.detail)
+    return result
 
 
 def urgent_joins_group(key: review_hold.BatchRecipientKey) -> bool:
@@ -9498,6 +9968,7 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
     try:
         options = Options(selection, "send.py", summary, batch.receipt, None, LocalOnly(), delivery_timeout(),
                           "note", NoUserRecipient(), body, None, once_per_key=True, review_delivery=True,
+                          sender_origin=BatchSender(),
                           producer_release=LegacyReviewDelivery(batch, key) if legacy else batch)
         result = send(options)
         confirmed = result.outcome in ("sent", "kept", "queued") or (
@@ -9528,11 +9999,18 @@ def director_message_is_urgent(message: Message, options: Options) -> bool:
     return options.urgent or message.text.upper().startswith(("URGENT:", "FAULT:", "OUTAGE:", "BLOCKED:"))
 
 
-def batch_message(message: Message, recipient: StableRecipient, started: datetime, *, urgent: bool) -> review_hold.ReviewMessage:
-    return review_hold.ReviewMessage(message.shown_sender, started.timestamp(),
-        delivery_preview(message.text, urgent=urgent), sender_native_id(message.stamp),
-        key=message.key or "", key_recipient=recipient.value if message.key is not None else "",
-        once_per_key=message.once_per_key)
+def batch_message(message: Message, recipient: StableRecipient, started: datetime, membership: staff.StaffSnapshot,
+                  *, urgent: bool) -> review_hold.ReviewMessage:
+    stamp = message.stamp
+    fields = (message.shown_sender, started.timestamp(), delivery_preview(message.text, urgent=urgent),
+              sender_native_id(stamp), message.key or "", recipient.value if message.key is not None else "",
+              message.once_per_key)
+    if isinstance(stamp, (ClaudeSender, CodexSender)):
+        identity = stamp.session_id if isinstance(stamp, ClaudeSender) else stamp.thread_id
+        source = membership.by_current_session(identity)
+        if source is not None:
+            return review_hold.DirectorReviewMessage(*fields, sender_staff_id=source.id)
+    return review_hold.ReviewMessage(*fields)
 
 
 def director_batch_message(message: Message, options: Options, membership: staff.StaffSnapshot,
@@ -9577,10 +10055,21 @@ class DirectorBatchFallback:
     receipt: str
 
 
+def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_hold.NoReservedMessageBatch) -> BatchHandoff:
+    reason = f"saved for the batch to {name}"
+    if isinstance(release, review_hold.ProducerReleaseTime):
+        with suppress(OSError, ValueError):
+            at = datetime.fromtimestamp(math.ceil(release.epoch / 60) * 60, user_zone())
+            offset = at.strftime("%z")
+            zone = offset[:3] if offset[3:] == "00" else f"{offset[:3]}:{offset[3:]}"
+            return BatchHandoff("kept", f"{reason}; release by {at:%H:%M} {zone}")
+    return BatchHandoff("kept", reason + "; release time unavailable")
+
+
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
-                       saved: review_hold.ReviewMessage | None = None
+                       saved: review_hold.ReviewMessage
                        ) -> Result | repeat_guard.Decision | DirectorBatchFallback | None:
     is_director = wait is review_hold.BatchWait.DIRECTOR
     batch_key = (review_hold.BatchRecipientKey.director(str(row.current_session)) if is_director
@@ -9588,7 +10077,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
     held: repeat_guard.Decision | None = None
     try:
         if is_director:
-            _ = release_director_batch(str(row.current_session))
+            _ = release_director_batch(str(row.current_session), wait_for_message_state=False)
         elif not urgent:
             _ = release_producer_batch(batch_key)
         prior = recorded_delivery(replace(message, to=stable.value), window, started,
@@ -9597,9 +10086,8 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
             return Result("pending", prior.reason)
-        saved = saved or batch_message(message, stable, started, urgent=urgent)
         if is_director and not review_hold.director_batch_fits(batch_key, saved):
-            _ = release_director_batch(str(row.current_session), force=True)
+            _ = release_director_batch(str(row.current_session), force=True, wait_for_message_state=False)
             if not review_hold.director_batch_fits(batch_key, saved):
                 return None
         held = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
@@ -9640,7 +10128,11 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 try:
                     if review_hold.producer_message_is_saved(batch_key, saved):
                         _save_transport_proof(message.acceptance, "accepted")
-                        return BatchHandoff("kept", f"saved for the next batch to {row.name}")
+                        release: review_hold.ProducerReleaseTime | review_hold.NoReservedMessageBatch = (
+                            review_hold.NoReservedMessageBatch.EMPTY)
+                        with suppress(OSError, ValueError):
+                            release = review_hold.producer_batch_release_time(batch_key)
+                        return kept_for_batch(row.name, release)
                 except (OSError, ValueError) as error:
                     print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
                     return DirectorBatchFallback(held, director_fallback_receipt(saved))
@@ -9661,12 +10153,28 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 result = release_producer_batch(batch_key, urgent_id=saved.message_id)
             if result.outcome in ("sent", "kept") and not review_hold.producer_message_is_saved(batch_key, saved):
                 return result
-        return BatchHandoff("kept", f"saved for the next batch to {row.name}")
+        return kept_for_batch(row.name, kept)
     except (OSError, ValueError, staff.StaffRefused) as error:
         if is_director:
             print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
             return held
         return Result("failed", f"producer batch for {row.name}: {error}")
+
+
+def release_legacy_before_send(route: DeliveryRoute, recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox,
+                               membership: staff.StaffSnapshot) -> None:
+    if (isinstance(route, (RemoteDelivery, UserDelivery, RecipientAbsent, RecipientClosed))
+            or isinstance(recipient, RelayProcessRecipient)):
+        return
+    conversation = (route.thread_id if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
+                    else str(route.row.current_session) if isinstance(route, PaneWorkerRecipient)
+                    else conversation_recipient(recipient).conversation
+                    if not isinstance(recipient, NoRelayReplyMailbox) else "")
+    if conversation:
+        try:
+            _ = release_legacy_review(conversation, membership)
+        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+            print(f"saved review messages: {error}", file=sys.stderr)
 
 
 def _send_with_review(options: Options, membership: staff.StaffSnapshot,
@@ -9705,7 +10213,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if reads_registry:
         membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in running))
     records = [record for record in running if sessions.messaging_socket_exists(record)]
-    stamp = (options.sender_origin.stamp if isinstance(options.sender_origin, ForwardedSender) else sender_stamp())
+    origin = options.sender_origin
+    source_stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
+    batch_sender = isinstance(origin, BatchSender)
+    stamp = UnavailableSender() if batch_sender else source_stamp
     fixed = isinstance(options.selection, FixedStaffLookup)
     native = isinstance(owner, UnqualifiedStaffLookup) and not fixed and target.startswith("session:")
     local_recipient = ""
@@ -9816,7 +10327,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
                       once_per_key=options.once_per_key, message_kind=options.message_kind,
-                      acceptance=options.acceptance, review_ask=options.review_ask)
+                      acceptance=options.acceptance, review_ask=options.review_ask,
+                      relay_sender_stamp=source_stamp if batch_sender else None,
+                      kept_batch_text=options.kept_batch_text)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)
@@ -9887,19 +10400,15 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     pause_delivery = PauseDelivery.ORDINARY if options.urgent or announcement_to_open_session else _pause_delivery(message)
     keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
     waits_for_input = False
-    if (not announcement and not batch_delivery and not options.director_release
-            and pause_delivery is PauseDelivery.ORDINARY
-            and not isinstance(route, (RemoteDelivery, UserDelivery, RecipientAbsent, RecipientClosed))
-            and not isinstance(recipient, RelayProcessRecipient)):
-        conversation = (route.thread_id if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
-                        else str(route.row.current_session) if isinstance(route, PaneWorkerRecipient)
-                        else conversation_recipient(recipient).conversation
-                        if not isinstance(recipient, NoRelayReplyMailbox) else "")
-        if conversation:
-            try:
-                _ = release_legacy_review(conversation, membership)
-            except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
-                print(f"saved review messages: {error}", file=sys.stderr)
+    ordinary_delivery = (not announcement and not batch_delivery and not options.director_release
+                         and pause_delivery is PauseDelivery.ORDINARY)
+    key_check = partial(staff_key_before_wait, message, options, director, recipient, attempt_recipient,
+                        stable, window, started, eligible=ordinary_delivery)
+    report = partial(report_routed_send, options, message, plan, started, native_address=native_address, fixed=fixed)
+    if (prior := key_check()) is not None:
+        return report(prior)
+    if ordinary_delivery:
+        release_legacy_before_send(route, recipient, membership)
     if keyed_pause and not isinstance(director, staff.StaffRow) and not isinstance(route, RemoteDelivery):
         return Result("failed", "the pause message requires a staff director")
     if (isinstance(director, staff.StaffRow) and not options.director_release
@@ -9908,6 +10417,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             try:
                 _ = delivery_access.enter_context(review_hold.pause_lock(director.id, timeout=options.timeout))
             except TimeoutError as error:
+                if (prior := key_check(after_wait=True)) is not None:
+                    return report(prior)
                 return keep_after_busy_lock(message, options, director, membership, started, str(error),
                                             keeps=not batch_delivery and pause_delivery is PauseDelivery.ORDINARY)
             current = staff.authority_snapshot().by_id(director.id)
@@ -9921,7 +10432,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       or isinstance(current.exited, staff.Exited)
                       or isinstance(current.resume_pending, staff.ResumePending)
                       or current.current_session != director.current_session or current.kind != director.kind):
-                    release_director_batch_for_lifecycle(session)
+                    with review_hold.try_director_release_locks():
+                        release_director_batch_for_lifecycle(session)
                 elif isinstance(plan, RelayAttempt) and pause_delivery is PauseDelivery.ORDINARY and not waits_for_input:
                     saved = director_batch_message(message, options, membership, started)
                     if isinstance(saved, review_hold.DirectorReviewMessage):
@@ -10047,7 +10559,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
-                                        urgent=urgent, wait=wait)
+                                        urgent=urgent, wait=wait,
+                                        saved=batch_message(message, producer_recipient, started, membership, urgent=urgent))
             assert isinstance(result, Result)
             address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
                           else SESSION_PREFIX}{director.current_session}"
@@ -10080,7 +10593,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     cold_check = options.clears_when if options.text_id == "github.keys_cold" else ""
     identity = replace(message, to=stable.value)
     push_identity = PushIdentity(sender, key, options.reference) if key is not None and message.to == USER else None
-    postmaster_identity = replace(message, to=attempt_recipient.value)
+    postmaster_identity: Message = replace(message, to=attempt_recipient.value)
     # The producer's machine starts the repeat window when the batch arrives.
     recorded = ClaimGranted() if remote_producer else reserve_postmaster_claim(postmaster_identity, started, options.timeout)
     if (isinstance(recorded, ClaimGranted) and key is not None and claude_route
@@ -10122,6 +10635,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                                   else Result("pending", claim_result.reason))
         else:
             new_message_result = claim_result.skipped(review_delivery=options.review_delivery)
+    elif isinstance(claim_result, RelayTriesExhausted):
+        new_message_result = Result("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatUnconfirmed):
         new_message_result = UnconfirmedPostmasterDelivery("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatCodexPanePending):
@@ -10193,7 +10708,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             assert isinstance(result, Result)
         else:
             claude_started = time.monotonic()
-            def relay_and_queue(relay_message: Message, timeout: float) -> Result:
+            def relay_and_queue(relay_message: Message, timeout: float) -> tuple[Message, Result]:
                 if options.director_release:
                     timeout = operation_deadline.remaining(timeout)
                 if not isinstance(relay_message.acceptance, StaffTransportAcceptance):
@@ -10204,19 +10719,19 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 if fixed and relayed_result.outcome == "sent":
                     attempt = delivery_message.claude_attempt
                     assert isinstance(attempt, ClaudeDeliveryAttempt) and isinstance(attempt.recipient, StaffClaudeRecipient)
-                    return relayed_result._replace(receiver=attempt.recipient.current.address)
+                    return delivery_message, relayed_result._replace(receiver=attempt.recipient.current.address)
                 if relayed_result.outcome != "queued":
-                    return relayed_result
+                    return delivery_message, relayed_result
                 failure = RecipientNotReached if isinstance(relayed_result, RecipientNotReached) else Result
                 if fixed or pause_delivery is not PauseDelivery.ORDINARY:
-                    return failure("failed", relayed_result.detail)
+                    return delivery_message, failure("failed", relayed_result.detail)
                 attempt = delivery_message.claude_attempt
                 assert isinstance(attempt, ClaudeDeliveryAttempt)
                 if options.director_release:
-                    return relayed_result._replace(outcome="failed")
+                    return delivery_message, relayed_result._replace(outcome="failed")
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
-                    return failure("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
+                    return delivery_message, failure("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
                                          review_queue_recipient=stable.value)
                 if isinstance(relay_message.acceptance, StaffTransportAcceptance):
@@ -10224,15 +10739,22 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 enqueue(queued_message, relayed_result.detail, started, order=order,
                         membership=membership, mailbox=queue_recipient)
                 _save_transport_proof(relay_message.acceptance, "accepted")
-                return relayed_result
+                return delivery_message, relayed_result
 
             def relay_with_claim(attempt: Message, timeout: float, entry_id: str) -> Result:
                 nonlocal claim_result
                 if postmaster_identity.once_per_key and postmaster_identity.key is not None:
                     attempt = replace(attempt, direct_relay_claim=DirectRelayClaim(
                         postmaster_identity.key, postmaster_identity.to, entry_id))
-                relayed = relay_and_queue(attempt, timeout)
-                if not complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed):
+                # The claim clock rounds to seconds. Two relay attempts can start in the same second.
+                relay_started = datetime.now(timezone.utc).isoformat()
+                delivered_message, relayed = relay_and_queue(attempt, timeout)
+                receipt = relay_recovery_receipt(delivered_message, options, relayed, relay_started)
+                completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt)
+                if isinstance(completed, RelayTriesExhausted):
+                    claim_result = completed
+                    return Result("failed", completed.reason)
+                if not completed:
                     claim_result = RepeatPending("a later send took the key")
                 elif postmaster_identity.key is not None and relayed.outcome in ("sent", "queued"):
                     return RecordedDeliveryAcceptance(*relayed)
@@ -10270,7 +10792,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     raise
                 if not isinstance(reservation, ClaimGranted):
                     claim_result = reservation
-                    if isinstance(reservation, RepeatUnconfirmed):
+                    if isinstance(reservation, RelayTriesExhausted):
+                        result = Result("failed", reservation.reason)
+                    elif isinstance(reservation, RepeatUnconfirmed):
                         result = UnconfirmedPostmasterDelivery("failed", reservation.reason)
                     elif isinstance(reservation, RepeatAccepted):
                         result = reservation.skipped(review_delivery=options.review_delivery)
@@ -10363,6 +10887,13 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         wait=result_wait(result))
     if message.to == USER and (result.outcome == "failed" or (result.outcome == "held" and isinstance(result.failure, FailedPush))):
         result = user_failure(message, options.action, result, options.need, options.text_id)
+    return report_routed_send(options, message, plan, started, result, native_address=native_address,
+                              fixed=fixed, log_route=log_route)
+
+
+def report_routed_send(options: Options, message: Message, plan: RelayAttempt | SessionIdWithoutLiveRecipient | ClaudeRoutingFailed,
+                       started: datetime, result: Result, *, native_address: str, fixed: bool,
+                       log_route: Route = NO_CLAUDE_ROUTE) -> Result:
     reported_to = native_address if isinstance(plan, SessionIdWithoutLiveRecipient) else message.to
     if isinstance(plan, RelayAttempt) and isinstance(plan.message.claude_attempt, ClaudeDeliveryAttempt):
         recipient = plan.message.claude_attempt.recipient
@@ -10493,6 +11024,9 @@ def main(argv: list[str]) -> int:
             if not isinstance(result, DirectorLimitUndeliverable):
                 print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
+        case ["release-director-batch", session, "--under-lock", identity] | ["release-under-lock", identity, session]:
+            review_hold.release_under_lock(staff.StaffId(identity), session, sys.stdin.fileno())
+            return 0
         case ["release-director-batch", session]:
             result = release_due_director_batches(session)
             print(f"{result.outcome.upper()}: {result.detail}")
@@ -10624,6 +11158,9 @@ def main(argv: list[str]) -> int:
                 print("send.py: failed push JSON: " + json.dumps(record), file=sys.stderr)
             return EXIT[outcome]
     return 0
+
+
+review_hold.release_marked_group = release_director_batch
 
 
 if __name__ == "__main__":

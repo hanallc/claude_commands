@@ -316,11 +316,7 @@ def _unit_admission_kind(production: Production, name: str, record: staff.StaffS
     for kind in ("unit", "test_unit"):
         if any(row.name == name and row.kind == kind for row in members):
             return kind
-    kinds = ("unit", "test_unit") if development_roles.is_test_kind(production.owner.kind) else ("unit",)
-    for kind in kinds:
-        if any(row.name == name for row in record.find(kind=kind)):
-            return kind
-    return staff.admission_kind("unit", name)
+    return staff.admission_kind("unit", name, parent_kind=production.owner.kind)
 
 
 def launch_request(args: argparse.Namespace, *,
@@ -760,13 +756,15 @@ def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.Ro
     name = address.components[-1]
     if not name or Path(name).name != name or name in (".", ".."):
         raise ValueError("invalid pilot unit name")
+    scope = address.components[0] if len(address.components) == 2 else ""
     return tuple(row for row in record.rows if row.kind == "test_showrunner"
                  and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
-                 and (len(address.components) == 1 or address.components[0] in row.current_and_former_names))
+                 and (not scope or scope in row.current_and_former_names
+                      or scope == models_registry.TEST_UNIT_PROFILE_SCOPE + row.id))
 
 
 def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows.RoleKey, value: str) -> bool:
-    """Check the saved intent on this host."""
+    """Check the saved intent on this host. An empty value checks any profile at the address."""
     parents = _pilot_intent_parents(record, address)
     name = address.components[-1]
     for parent in parents:
@@ -789,8 +787,8 @@ def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows
             raise ValueError(str(error)) from error
         if (isinstance(intent, member_launch.UnitLaunchIntent)
                 and intent.intent_id
-                and (intent.parent_id, intent.name, intent.profile.key, intent.profile.triple.value())
-                == (parent.id, name, address.encoded(), value)):
+                and (intent.parent_id, intent.name, intent.profile.key) == (parent.id, name, address.encoded())
+                and (not value or intent.profile.triple.value() == value)):
             return True
     return False
 
@@ -802,6 +800,7 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
     parents = _pilot_intent_parents(record, address)
     if not parents:
         return False
+    key = address.encoded()
     peer = remote.other_machine()
     for parent in parents:
         doc = parent.doc
@@ -809,9 +808,12 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
                 doc.machine, remote.local_machine()):
             continue
         if not staff.same_worktree_host(doc.machine, peer):
+            print(f"Kept {key} because the pilot intent check has no route to {doc.machine}.", file=sys.stderr)
             return True
-    key = address.encoded()
-    status, output = remote.run_remote(["_pilot-intent-active", key, value])
+    arguments = ["_pilot-intent-active", key]
+    if value:
+        arguments.append(value)
+    status, output = remote.run_remote(arguments)
     if status == 255:
         print(f"Kept {key} because {peer} did not answer the pilot intent check.", file=sys.stderr)
     elif status or output not in ("active", "absent"):
@@ -1482,7 +1484,8 @@ class UnitAdmissionOptions(TypedDict, total=False):
     unit_process: staff.UnitProcess
 
 
-class UnitResumeOptions(TypedDict, total=False):
+class UnitLaunchOptions(TypedDict, total=False):
+    test_role: bool
     retained_owner: staff.StaffRow
 
 
@@ -1707,6 +1710,7 @@ def launch_session(
     autocompact_window: str = "",
     intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent = member_launch.NO_UNIT_LAUNCH_INTENT,
     retained_owner: staff.StaffRow | None = None,
+    test_role: bool = False,
 ) -> herdr.PromptSubmitOutcome:
     """Start the selected director in a tab of the shared Herdr session."""
     from scripts.accounts import accounts
@@ -1751,7 +1755,7 @@ def launch_session(
         owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
                   member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
-                  else member_launch.director_launch("unit"))
+                  else member_launch.director_launch("unit", test_role=test_role))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
               + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
@@ -1854,9 +1858,11 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
         raise EnrolledCodexConversationRunning(f"{detail} More than one process hosts this conversation.")
     if enrolled.kind != "test_unit":
         raise EnrolledCodexConversationRunning(detail)
-    command = shlex.join(["agents", "stop", enrolled.id])
     if not observed.pids:
-        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to request a stop for the enrolled unit.")
+        raise EnrolledCodexConversationRunning(
+            f"{unit}: the Codex account daemon still holds conversation {identity}. "
+            + "Repeat Add Unit after the daemon releases it.")
+    command = shlex.join(["agents", "stop", enrolled.id])
     raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
 
 
@@ -2666,6 +2672,28 @@ def ensure_staff_unit(production: Production, unit: str, *,
                                                   worktree=worktree, runtime_id=runtime_id, unit_type=unit_type,
                                                   unit_process=unit_process))
 
+
+def _retry_without_profile(argv: list[str]) -> str:
+    arguments = iter(argv)
+    retry = [str(SCRIPTS / "lib/py"), str(Path(__file__).resolve())]
+    for argument in arguments:
+        if argument == "--":
+            retry.extend((argument, *arguments))
+            break
+        option, equals, _value = argument.partition("=")
+        if option.startswith("--prof") and "--profile".startswith(option):
+            if not equals:
+                _ = next(arguments)
+        else:
+            retry.append(argument)
+    return shlex.join(retry)
+
+
+def _retry_drop_intent(production: str) -> str:
+    return shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()),
+                       "--production", production, "TEST_UNIT", "--drop-launch-intent"])
+
+
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--production", required=True)
@@ -2705,8 +2733,16 @@ def _main(argv: list[str]) -> int:
         candidate = cast(str, args.profile)
         drop_intent = cast(bool, args.drop_launch_intent)
         if not test_role and (candidate or drop_intent):
-            option = "--drop-launch-intent" if drop_intent else "--profile"
-            raise Refusal(f"{option} requires a test unit name")
+            live_parent = not development_roles.is_test_kind(production.owner.kind)
+            reason = (f"The production {production.owner.name} is live." if live_parent
+                      else f"The staff record classifies {unit} as a live unit.")
+            if drop_intent:
+                target = "TEST_PRODUCTION" if live_parent else cast(str, args.production)
+                retry = _retry_drop_intent(target)
+                names = ("a test production and unit for TEST_PRODUCTION and TEST_UNIT"
+                         if live_parent else "a test unit name for TEST_UNIT")
+                raise Refusal(f"{reason} Substitute {names} and run {retry}.")
+            raise Refusal(f"{reason} Run {_retry_without_profile(argv)}.")
         if candidate and (cast(str | None, args.resume) is not None or cast(str | None, args.attach) is not None):
             raise Refusal("--profile requires a new unit")
         claim = sha256(unit.encode()).hexdigest() if test_role else ""
@@ -2718,7 +2754,9 @@ def _main(argv: list[str]) -> int:
             with staff.slot_operation(claim, unit):
                 locked_record = staff.authority_snapshot()
                 if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
-                    raise Refusal("--drop-launch-intent requires a test unit")
+                    retry = _retry_drop_intent(cast(str, args.production))
+                    raise Refusal(f"The staff record classifies {unit} as a live unit. "
+                                  + f"Substitute a test unit name for TEST_UNIT and run {retry}.")
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
@@ -2747,7 +2785,8 @@ def _main(argv: list[str]) -> int:
             test_role = development_roles.is_test_kind(
                 _unit_admission_kind(request.production, request.unit_id, identity_record, native))
             if candidate and not test_role:
-                raise Refusal("--profile requires a test unit")
+                raise Refusal(f"The staff record classifies {request.unit_id} as a live unit. "
+                              + f"Run {_retry_without_profile(argv)}.")
             named_launch = named_launch and test_role
             if named_launch:
                 _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
@@ -2841,13 +2880,13 @@ def _main(argv: list[str]) -> int:
                 registry = snapshot.path if snapshot is not None else models_registry.registry_path()
                 intent = save_director_intent(request, registry, preparation, intent_id, unit_account, prior_intent, login, pilot)
             request = ready.launch
-            resume_options: UnitResumeOptions = {}
+            launch_options: UnitLaunchOptions = {"test_role": True} if test_role else {}
             if test_role and isinstance(request.session, ResumedSession):
                 owner = identity_record.by_current_session(request.session.session_id)
                 if (owner is not None and development_roles.base_kind(owner.kind) == "unit" and owner.name == request.unit_id
                         and owner.parent == staff.ReportsTo(request.production.owner.id)
                         and isinstance(owner.run, staff.OpenRun)):
-                    resume_options["retained_owner"] = owner
+                    launch_options["retained_owner"] = owner
             if isinstance(intent, member_launch.UnitLaunchIntent):
                 ready = ready._replace(director=director_agent(request, intent=intent))
             if isinstance(unit_account, accounts.CodexWorkersAccount):
@@ -2857,7 +2896,7 @@ def _main(argv: list[str]) -> int:
                 try:
                     recovered_codex = recover_codex_unit(request, intent)
                     outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
-                                              **resume_options)
+                                              **launch_options)
                                if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
                     if isinstance(outcome, herdr.PromptNotSubmitted):
                         raise Refusal(outcome.publication_error or outcome.reason)
@@ -2918,10 +2957,10 @@ def _main(argv: list[str]) -> int:
                 target = unit_account.label if isinstance(request.session, ResumedSession) else ""
                 if isinstance(intent, member_launch.UnitLaunchIntent):
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **resume_options)
+                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **launch_options)
                 else:
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact, **resume_options)
+                        model=explicit_model, autocompact_window=resume_autocompact, **launch_options)
             elif opening_record(request.production, request.unit_id).exists():
                 recovered = finish_opening(request, labeled_session, intent=intent)
                 if not isinstance(recovered, NoPendingOpening):

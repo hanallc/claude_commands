@@ -66,7 +66,7 @@ TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "script
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
                      "scripts/lib/build_folder_names.py",
-                     "scripts/lib/copy_record.py", "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
+                     "scripts/lib/copy_record.py", "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py", "scripts/lib/file_lock.py",
                      "scripts/lib/cargo_target_config.py", "scripts/lib/gate_state_paths.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py", "scripts/agents/staff_record.py",
                      "scripts/buildlog/repository.py", "scripts/buildlog/store.py", "scripts/production/staff.py",
@@ -83,6 +83,11 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 _MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
 _DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
 _DIRECT_TEST_MAX_CASES = 1
+MULTI_TEST_REFUSAL = (
+    "More than one test. Run the affected gate.\n"
+    + "~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> "
+    + "--commit <sha> --item <item> -- ./scripts/lib/py scripts/production/gate.py --affected"
+)
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 _WATCHDOG_READY = b"ready\n"
 DATACLASS_CODE_FILENAME = "<string>"
@@ -372,8 +377,7 @@ def _unittest_boundary(module: ModuleType) -> None:
         nonlocal direct_folder
         begin()
         if enforce_case_count and _has_multiple_gate_tests(test):
-            print("more than one test: run it with copies.py --affected or --module",
-                  file=sys.stderr, flush=True)
+            print(MULTI_TEST_REFUSAL, file=sys.stderr, flush=True)
             raise SystemExit(1)
         folder = direct_folder
         if folder is not None:

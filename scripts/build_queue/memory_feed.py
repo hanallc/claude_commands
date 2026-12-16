@@ -43,6 +43,7 @@ if __name__ == "__main__":
 
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
+from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code
 
@@ -50,8 +51,7 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
-from scripts.aws_target import gate_dispatch, gpu_size_trial, ledger, run_cost
-from scripts.aws_target.aws_target import gpu_price_sizes
+from scripts.aws_target import gate_dispatch, gpu_trial_records, ledger, machines, run_cost
 from scripts.aws_target.config import default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
@@ -64,9 +64,10 @@ from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, gate_targets, targets
-from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
+from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
+from scripts.build_queue import admission_alerts
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
@@ -85,18 +86,20 @@ from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, Not
 from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
+from scripts.copies import remote_copy_records
 from scripts.herdr import herdr
 from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, the_list
+from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
 from scripts.lib import agent_program, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
-from scripts.review_links import console, console_theme, item_links, page_frame, review_link, setting_controls
+from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
+from scripts.review_links.console_paths import console_place_url
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -779,10 +782,10 @@ class AdmissionStateUnavailable:
 
 @lru_cache(maxsize=1)
 def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
-                       ) -> admission_service.ServiceState | AdmissionStateUnavailable:
+                       ) -> admission_state.ServiceState | AdmissionStateUnavailable:
     """Read the saved assignments for this version of the queue state."""
     try:
-        return admission_service.read_state(admission)
+        return admission_state.read_state(admission)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return AdmissionStateUnavailable()
 
@@ -790,7 +793,7 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
 @lru_cache(maxsize=1)
 def running_cost_bookings(directory: Path, _stamp: conf.ConfigurationStamp) -> tuple[ledger.GateReservation, ...]:
     """Read open bookings for this version of the cost ledger."""
-    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+    return tuple(row for row in ledger.CostLedger(directory).read_open_gate_evidence().gate_reservations
                  if isinstance(row.state, (ledger.GateLaunchPending, ledger.GateRunning)))
 
 
@@ -826,7 +829,7 @@ class RunningAwsPrices:
     read_at: float
 
     @cached_property
-    def state(self) -> admission_service.ServiceState | AdmissionStateUnavailable:
+    def state(self) -> admission_state.ServiceState | AdmissionStateUnavailable:
         stamp = conf.file_stamp(self.admission / "state.json")
         if not isinstance(stamp, conf.ConfigurationStamp):
             return AdmissionStateUnavailable()
@@ -850,7 +853,7 @@ class RunningAwsPrices:
                    provider: Literal["scaler", "ssh"]
                    ) -> tuple[admission_records.SavedPlacementAssignment, wire.PlacementRequest] | None:
         run = step.owner_run
-        if not isinstance(state := self.state, admission_service.ServiceState):
+        if not isinstance(state := self.state, admission_state.ServiceState):
             return None
         if key := step.assignment_key:
             saved = state.assignments.get(key)
@@ -910,22 +913,22 @@ class RunningAwsPrices:
         except ValueError:
             pass
         try:
-            for size in gpu_price_sizes(settings):
+            for size in machines.listed("gpu", settings):
                 kinds[size] = "gpu"
         except conf.Unusable:
             pass
         return kinds
 
     @cached_property
-    def placement_by_move_id(self) -> dict[str, admission_service.WaiterPlace]:
-        if not isinstance(state := self.state, admission_service.ServiceState):
+    def placement_by_move_id(self) -> dict[str, admission_state.WaiterPlace]:
+        if not isinstance(state := self.state, admission_state.ServiceState):
             return {}
         return {place.move_id: place for place in state.places.values() if place.move_id}
 
     def waiting_hana_kind(self, waiter: admission_records.WaitingStep, move_id: str) -> AwsMachineKindReading:
         state = self.state
         place = self.placement_by_move_id.get(move_id)
-        if (not isinstance(state, admission_service.ServiceState) or place is None
+        if (not isinstance(state, admission_state.ServiceState) or place is None
                 or (place.owner.pid, place.since) != (waiter.pid, waiter.since)):
             return "unavailable"
         request = state.placement_requests.get(place.episode)
@@ -998,7 +1001,7 @@ class RunningAwsPrices:
             saved, request = match
             command_kind = hana_command_machine_kind(request.constraints)
             claim = placement.assigned_claim_reference(saved.assignment)
-            trial = gpu_size_trial.trial_root() / claim.claim_id
+            trial = aws_config.gpu_trial_root() / claim.claim_id
             fields = self.gpu_trials.get(claim.claim_id)
             if fields is None:
                 fields = self.gpu_trial_fields(trial, claim.claim_id, command_kind, zone)
@@ -1007,8 +1010,8 @@ class RunningAwsPrices:
                 return fields
             kind_fields = {**fields, **self.hana_kind_fields("", command_kind)}
             try:
-                request = gpu_size_trial.read_json(trial / "request.json")
-                sizes = gpu_size_trial.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
+                request = gpu_trial_records.read_json(trial / "request.json")
+                sizes = gpu_trial_records.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
                 size, = sizes
                 if EC2_INSTANCE_TYPE.fullmatch(size):
                     return {**kind_fields, "machine_name": size}
@@ -1032,7 +1035,7 @@ class RunningAwsPrices:
 
     def gpu_holder_text(self, path: Path, region: str, key: str, zone: tzinfo) -> str:
         try:
-            row = gpu_size_trial.read_json(path)
+            row = gpu_trial_records.read_json(path)
             if row.get("region") == region and row.get("key") == key and gpu_lock_process_is_live(row):
                 since = datetime.fromtimestamp(ledger.instant(row, "since"), zone)
                 action = ledger.text(row, "action")
@@ -1045,7 +1048,7 @@ class RunningAwsPrices:
     def gpu_input_wait(self, trial: Path, zone: tzinfo) -> GpuInputLockWait | NoGpuTrialWait:
         waiter = trial / "input-wait.json"
         try:
-            row = gpu_size_trial.read_json(waiter)
+            row = gpu_trial_records.read_json(waiter)
             region, key = ledger.text(row, "region"), ledger.text(row, "key")
             if not gpu_lock_process_is_live(row):
                 return NoGpuTrialWait()
@@ -1066,7 +1069,7 @@ class RunningAwsPrices:
             if deadline <= self.now or number == 0:
                 return NoGpuTrialWait()
             path = trial / f"capacity-round-{number}.json"
-            receipt = gpu_size_trial.read_json(path)
+            receipt = gpu_trial_records.read_json(path)
             outcome = ledger.text(receipt, "outcome")
             if (ledger.nonnegative_integer(receipt, "round") != number
                     or outcome in ("stop time reached", "budget stop", "launched")):
@@ -1086,7 +1089,7 @@ class RunningAwsPrices:
         fields: RunningMachineFields = {}
         wait = self.gpu_input_wait(trial, zone)
         try:
-            online = gpu_size_trial.read_json(trial / "online.json")
+            online = gpu_trial_records.read_json(trial / "online.json")
         except FileNotFoundError:
             bookings = self.running_gpu_bookings(claim_id)
             if len(bookings) == 1:
@@ -1098,8 +1101,8 @@ class RunningAwsPrices:
         else:
             if online.get("trial") == claim_id:
                 try:
-                    size, = gpu_size_trial.string_list(online.get("types"))
-                    attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+                    size, = gpu_trial_records.string_list(online.get("types"))
+                    attempt = gpu_trial_records.online_gpu_attempt_id(online, size)
                     fields.update(self.gpu_box_fields(trial, claim_id, size, attempt, command_kind))
                 except (ValueError, KeyError, TypeError, RecursionError):
                     pass
@@ -1133,14 +1136,14 @@ class RunningAwsPrices:
         try:
             if not EC2_INSTANCE_TYPE.fullmatch(size):
                 return {}
-            box = gpu_size_trial.gpu_box(trial, claim_id, size, attempt)
+            box = gpu_trial_records.gpu_box(trial, claim_id, size, attempt)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return {}
 
         fields: RunningMachineFields = {"machine_name": size}
         reported_type = size if fallback is not None else ""
         try:
-            launch = gpu_size_trial.read_json(box / "launch.json")
+            launch = gpu_trial_records.read_json(box / "launch.json")
             region = ledger.text(launch, "region")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return {**fields, **self.hana_kind_fields(reported_type, command_kind)}
@@ -1172,7 +1175,7 @@ class RunningAwsPrices:
         return fields
 
     def legacy(self, cloud: wire.CloudRow, command: Sequence[str]) -> RunningMachineFields:
-        if not isinstance(state := self.state, admission_service.ServiceState):
+        if not isinstance(state := self.state, admission_state.ServiceState):
             return self.requested_gate(command)
         sidecars = {row.sidecar for row in state.reservations.values()
                     if isinstance(row.place, wire.CloudPlace) and row.owner == cloud.owner and row.sidecar}
@@ -1255,16 +1258,14 @@ class RunningAwsPrices:
 
 @dataclass(frozen=True)
 class RunsOn:
-    """The machines in the route and the recorded reason for a restriction."""
+    """The machines that can take the step and the recorded reason for a restriction."""
 
     targets: tuple[str, ...]
     reason: str = ""
 
     def text(self) -> str:
-        """Name the allowed machines without the reason."""
-        words = " or ".join(self.targets)
-        words += " only" if len(self.targets) == 1 else ""
-        return words
+        """Name the machines that can take the step, without the reason (nate, L2918: no "only")."""
+        return " or ".join(self.targets)
 
 
 def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMacTarget) -> RunsOn:
@@ -1276,15 +1277,21 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
     return RunsOn((LOCAL_TARGET,))
 
 
-# A run that asks for natedev: the plain words of the local caller route.
-RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
+def candidate_runs_on(candidates: Sequence[placement.CandidateEligibility]) -> tuple[str, ...]:
+    """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
+    names = (candidate.destination.target for candidate in candidates
+             if not isinstance(candidate.eligibility, placement.FixedExclusion))
+    return tuple(dict.fromkeys(names))
 
 
 def step_runs_on(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
-                 package: str | admission_records.PackageNotRecorded) -> RunsOn:
-    """The targets that can take a natedev queue step: a route that limits the step first, else the Mac routes."""
+                 package: str | admission_records.PackageNotRecorded, *,
+                 candidates: Sequence[placement.CandidateEligibility] = ()) -> RunsOn:
+    """The targets that can take a queue step: the queue's candidates, else the route and the Mac routes."""
+    if named := candidate_runs_on(candidates):
+        return RunsOn(named, route.reason if isinstance(route, target_config.LocalRequired) else "")
     if isinstance(route, target_config.LocalRequired):
-        return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
+        return RunsOn((LOCAL_TARGET,), route.reason)
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
     if isinstance(route, target_config.MacOnly):
@@ -1311,7 +1318,7 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                  package: str | admission_records.PackageNotRecorded, *,
                  candidates: Sequence[placement.CandidateEligibility] = (), waiting_session: str = "") -> TargetNotes:
     """State the route reason once and name any Mac hold."""
-    runs_on = step_runs_on(route, routes, step, folder, package)
+    runs_on = step_runs_on(route, routes, step, folder, package, candidates=candidates)
     route_excludes_mac = isinstance(route, target_config.LocalRequired) or (
         isinstance(route, target_config.PinnedTarget) and not routes.is_mac(route.target))
     owns_hold = mac_hold_owned_by(routes, waiting_session)
@@ -1365,7 +1372,7 @@ def gate_machine(destination: placement.PlacementDestination) -> str:
         return placement.SCALER_GATE_REASON_LABEL
     if destination.provider == "local":
         return placement.LOCAL_GATE_REASON_LABEL
-    if admission_service.is_mac_linux_guest(destination):
+    if admission_state.is_mac_linux_guest(destination):
         return placement.GUEST_GATE_REASON_LABEL
     return destination.target if destination.target != placement.SCALER_GATE_REASON_LABEL else ""
 
@@ -1435,7 +1442,7 @@ def gate_placement_route(step: admission_records.WaitingStep | admission_records
                                if not isinstance(item.eligibility, placement.FixedExclusion)))
     selection = step.gate_targets
     if selection is None and not old_claude_gate(step.step, step.folder, step.project):
-        if any(admission_service.is_mac_linux_guest(item.destination) and item.destination.target in names
+        if any(admission_state.is_mac_linux_guest(item.destination) and item.destination.target in names
                for item in candidates):
             return GatePlacementRoute(names, (placement.GUEST_GATE_REASON_LABEL,))
         return NoGatePlacementRoute()
@@ -1692,9 +1699,20 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
+# The land line serves only this repository (nate via dwight, Dec 12, List 2696: the hover names it).
+MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
+
+
 class MergeGroup(TypedDict):
     id: str
     subset: str
+    # The wall time in the group ID, the merge unit that runs the group, and the number of units that sent changes.
+    since: float
+    runner: str
+    units: int
+    repository: str
+    # The Now line of the hover; empty for a group that no row shows.
+    now: str
     changes: int
     active: int
     merged: int
@@ -1767,7 +1785,7 @@ def _merge_group_part(group: merge_group_record.GroupRecord, tested: int) -> Lit
     return "all" if tested == counts.changes and not counts.merged and not counts.sent_back else "search"
 
 
-def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, the_list.ScannedListRow], *,
+def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, list_records.ScannedListRow], *,
                       waiting: bool) -> MergeGroup:
     """Show the current subset and the outcome of each member."""
     counts = group.counts
@@ -1783,14 +1801,17 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
         target = None
         if linked is not None:
             target = item_links.ItemLinkTarget(linked.keeper, linked.item.number, title,
-                                               closed=linked.item.state is the_list.ItemState.CLOSED)
+                                               closed=linked.item.state is list_records.ItemState.CLOSED)
         elif match := _LIST_ITEM_KEY.fullmatch(member.item):
             target = item_links.ItemLinkTarget(match[1], int(match[2][1:]), title, closed=False)
         if target is not None:
             row["item_key"] = f"{target.keeper}/L{target.number}"
-            row["item_url"] = console.place_url("studio", target.studio_url())
+            row["item_url"] = console_place_url("studio", target.studio_url())
         members.append(row)
-    return {"id": group.group_id, "subset": group.subset_id, "changes": counts.changes, "active": len(active),
+    since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
+    return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
+            "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
+            "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
             "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": _earlier_rounds(group),
@@ -2051,6 +2072,16 @@ class FeedStaff:
             return None
         return {"unit": unit.name, "showrunner": labels.showrunner}
 
+    def merge_unit(self, merge_branch: str) -> tuple[str, str]:
+        """The merge unit that serves the production of a merge branch, and its showrunner.
+
+        A production with no merge unit shows the production name alone.
+        """
+        production = next((row for row in staff.active(self.members, "showrunner") if row.name == merge_branch), None)
+        unit = staff.serving_merge_unit(production.id, self.members) if production is not None else None
+        parent = self.members.parent_of(unit) if unit is not None else None
+        return (unit.name, parent.name if parent is not None else "") if unit is not None else (merge_branch, "")
+
     def fixed_owner_labels(self, staff_id: staff.StaffId) -> unit_labels.UnitLabels | None:
         return self.labels_by_id.get(staff_id)
 
@@ -2118,37 +2149,107 @@ class _WaitingMergeGroup(WaitRow):
     place: Literal[0]
 
 
-def _merge_group_wait_row(key: str, group: MergeGroup) -> _WaitingMergeGroup:
-    """A claimed merge group waits as one row from the time in its group ID."""
-    reason = "waits to run" if group["waiting"] else "starts"
-    since = datetime.strptime(key[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
-    return {**process_row_labels(ProcessName("Merge group")), "key": f"land-group:{key}",
-            "item": admission_records.MISSING_ITEM, "showrunner": "", "unit": "", "pid": 0, "detail": "",
-            "need": 0.0, "since": since, "reason": reason, "fits": False, "why": reason, "machine_waits": [],
+# nate via dwight, Dec 11 (List 2696): a held group says what releases it.
+_MERGE_RELEASE_WORDS: dict[merge_group_record.Release, str] = {
+    merge_group_record.Release.ITEMS_CLOSED: "its failure items to close",
+    merge_group_record.Release.RESEND: "the merge unit to send the merge group again",
+    merge_group_record.Release.RESUME_GROUP: "the merge unit to resume the merge group",
+}
+
+
+def _merge_group_stops() -> dict[str, land_runs.LandResult]:
+    """The newest land result of each group, kept only when that land failed."""
+    newest: dict[str, land_runs.LandResult] = {}
+    for result in land_runs.last_results().values():
+        group_id = result.get("group_id", "")
+        if group_id and (group_id not in newest or result["time"] > newest[group_id]["time"]):
+            newest[group_id] = result
+    return {group_id: result for group_id, result in newest.items() if result["state"] == "failed"}
+
+
+def _merge_stop_words(stop: land_runs.LandResult) -> str:
+    if stop["step"] == "promote":
+        copy = "the copy to the Mac" if stop["detail"].startswith("mac ") else "the copy to the live folders"
+        return f"stopped, because {copy} failed at the last step"
+    return f"stopped, because the merge run failed in its {stop['step']} step"
+
+
+@dataclass(frozen=True)
+class _MergeLine:
+    """What a merge group can wait for: a failed land, a bump, or the group that runs now."""
+
+    stops: dict[str, land_runs.LandResult]
+    bump: str
+    running_changes: int
+
+
+def _merge_run_words(view: MergeGroup) -> str:
+    """What the running test run tests, with each count named (nate via dwight, Dec 12 08:09, List 2696)."""
+    run, waiting = view["round"], view["pending"]
+    # The user, Dec 15 (List 2696): the Now line reads as one plain sentence.
+    match view["part"]:
+        case "all":
+            return f"Test run {run} runs now. It tests all {view['changes']} changes together."
+        case "main":
+            return f"Test run {run} runs now. It tests main with none of the waiting changes."
+        case "search" if view["active"] == waiting:
+            return f"Test run {run} runs now. It tests the {waiting} waiting changes together."
+        case "search":
+            return (f"Test run {run} runs now. "
+                    f"It tests {view['active']} of the {waiting} waiting changes to find the change that fails.")
+        case "preparing":
+            return f"The merge unit prepares test run {run + 1}."
+
+
+def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
+                       line: _MergeLine) -> str:
+    """The Now line of the hover: the real state of the group and its cause (nate via dwight, Dec 12, List 2696)."""
+    if running:
+        return _merge_run_words(view)
+    if group.hold is not None:
+        return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
+    if (stop := line.stops.get(group.group_id)) is not None:
+        return _merge_stop_words(stop)
+    if line.bump:
+        return f"waits for the bump of {line.bump} to merge first"
+    if line.running_changes:
+        return f"waits for the merge group of {line.running_changes} changes to finish"
+    return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
+
+
+def _merge_group_wait_row(key: str, group: MergeGroup, state: str, members: FeedStaff) -> _WaitingMergeGroup:
+    """A claimed merge group waits as one row: its merge unit and showrunner, timed from the time in its group ID."""
+    # The user, Dec 15 (List 2696): the row names the merge unit and its showrunner; the merge icon marks a merge.
+    name = f"Merge group: {group['changes']} changes"
+    since = group["since"]
+    unit, showrunner = members.merge_unit(group["runner"])
+    return {**process_row_labels(ProcessName(name)), "key": f"land-group:{key}",
+            "item": admission_records.MISSING_ITEM, "showrunner": showrunner, "unit": unit, "pid": 0, "detail": "",
+            "need": 0.0, "since": since, "reason": state, "fits": False, "why": state, "machine_waits": [],
             "merge_group": group, "place": 0}
 
 
-def _list_items_for(references: set[str]) -> dict[str, the_list.ScannedListRow]:
+def _list_items_for(references: set[str]) -> dict[str, list_records.ScannedListRow]:
     """Read each requested file once, including when two keys name the same file."""
-    loaded: dict[tuple[Path, str], the_list.ListItem | None] = {}
+    loaded: dict[tuple[Path, str], list_records.ListItem | None] = {}
 
     @lru_cache(maxsize=None)
     def folder(keeper: staff.StaffId) -> Path:
-        return the_list.list_folder_identity(keeper)
+        return list_records.list_folder_identity(keeper)
 
-    def read(keeper: staff.StaffId, number: str) -> the_list.ScannedListRow | None:
+    def read(keeper: staff.StaffId, number: str) -> list_records.ScannedListRow | None:
         try:
             identity = (folder(keeper), number)
             if identity not in loaded:
                 loaded[identity] = None
                 if (identity[0] / f"{number}.md").is_file():
-                    loaded[identity] = the_list.load(keeper, number)
-        except (OSError, the_list.ListError):
+                    loaded[identity] = list_records.load(keeper, number)
+        except (OSError, list_records.ListError):
             return None
         item = loaded[identity]
-        return the_list.ScannedListRow(keeper, item) if item is not None else None
+        return list_records.ScannedListRow(keeper, item) if item is not None else None
 
-    found: dict[str, the_list.ScannedListRow] = {}
+    found: dict[str, list_records.ScannedListRow] = {}
     for reference in references:
         destination = land_queue._item_destination(reference)  # pyright: ignore[reportPrivateUsage]
         if destination is not None and (item := read(destination.keeper, f"L{destination.number}")) is not None:
@@ -2166,7 +2267,7 @@ def _list_items_for(references: set[str]) -> dict[str, the_list.ScannedListRow]:
             if owner.is_dir() and not owner.is_symlink():
                 keeper = staff.StaffId(owner.name)
                 _ = keepers.setdefault(folder(keeper), keeper)
-        except (OSError, the_list.ListError):
+        except (OSError, list_records.ListError):
             continue
     for number in numbers:
         matches = (item for keeper in keepers.values() if (item := read(keeper, number)) is not None)
@@ -2201,7 +2302,7 @@ def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _L
     return _LandMatch.NO_RECORD
 
 
-def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
+def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
     """Read the land line and give each active group one view."""
     lands = {(land["pid"], land["start"]): land.get("group_id", "") for land in land_runs.running_land_records()}
     running = {group_id for group_id in lands.values() if group_id}
@@ -2225,7 +2326,13 @@ def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[Wa
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key]) for key in visible if key in claimed]
+    bump = land_queue.pending_bump() if claimed - running else None
+    line = _MergeLine(_merge_group_stops() if claimed - running else {}, bump["label"] if bump is not None else "",
+                      sum(views[key]["changes"] for key in running if key in views))
+    for key in views:
+        views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
+    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], views[key]["now"], members)
+                           for key in visible if key in claimed]
     land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
                                 if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
     return land_groups, rows, finished
@@ -2836,13 +2943,11 @@ def between_steps_run_row(step: admission_records.RunningStep, memory: admission
 def mac_build_units(builds: Sequence[queue_view.MacBuild],
                     mac_claims: Sequence[claim_state.HeldClaim]) -> Mapping[int, unit_labels.UnitLabels]:
     """Use claims that match the build's checkout or submitting session."""
-    from scripts.copies import copies
-
     if not builds:
         return {}
     claims = [claim.record for claim in mac_claims
               if claim.record.get("remote_host", "mac").rsplit("@", 1)[-1] == "mac"]
-    leases = [lease for lease in copies.held_remote_mirrors()
+    leases = [lease for lease in remote_copy_records.held_remote_mirrors()
               if lease.identity.host.rsplit("@", 1)[-1] == "mac"]
     labels = unit_labels.unit_labels_for([claim["submitting_session"] for claim in claims], os.environ)
 
@@ -3153,7 +3258,7 @@ def aws_first_lines(step: admission_records.WaitingStep) -> tuple[str, ...]:
     if not held:
         return ()
     full = isinstance(step.aws_gate_refusal, admission_records.AwsGateLimitReached) or any(
-        candidate.destination.provider == "scaler" and candidate.eligibility == admission_service.CLOUD_SLOTS_FULL
+        candidate.destination.provider == "scaler" and candidate.eligibility == admission_state.CLOUD_SLOTS_FULL
         for candidate in step.placement_candidates)
     machines = held[0] if len(held) == 1 else ", ".join(held[:-1]) + " and " + held[-1]
     return (AWS_SLOTS_FULL_WAIT if full else AWS_SLOT_WAIT, f"{machines} take Claude gates only while AWS is off.")
@@ -3198,8 +3303,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
 
 def route_reason(reason: str) -> str:
     """Use a phrase for the route restriction."""
-    phrases = {"step writes the tree": "edits the tree", RUN_ASKS_TEXT: "requested by the caller",
-               "a direct cargo command runs where it starts": "direct cargo command"}
+    phrases = {"step writes the tree": "edits the tree", "a direct cargo command runs where it starts": "direct cargo command"}
     phrase = phrases.get(reason, reason.strip().removeprefix("it "))
     return phrase.rstrip(".!?")
 
@@ -5110,7 +5214,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         return step_job(step.step, step.pid, PROC, start_time=start)
 
     processes: dict[int, gate.ProcessIdentity] | None = None
-    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive())
+    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive(), members)
     has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
 
     @lru_cache(maxsize=None)
@@ -5385,7 +5489,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             guest = step.confirmed_guest
             assigned_destination = next((row.destination for row in step.placement_candidates
                                          if row.destination.target == step.assignment_target), None)
-            assigned_guest = (admission_service.is_mac_linux_guest(assigned_destination)
+            assigned_guest = (admission_state.is_mac_linux_guest(assigned_destination)
                               if assigned_destination is not None and assigned_destination.provider != "mac"
                               else placement.is_legacy_gate_guest_target(step.assignment_target))
             unconfirmed = guest is None and assigned_guest and step.started_at > 0
@@ -5463,11 +5567,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if assigned_destination is not None:
                 remote_row.setdefault("target_providers", {})[remote_row.get("machine", machine)] = assigned_destination.provider
             cleanup_unconfirmed = (guest_gate and isinstance(evidence, execution_identity.ExecutionEvidenceUnavailable)
-                                   and evidence.reason == admission_service.GUEST_CLEANUP_UNCONFIRMED)
+                                   and evidence.reason == admission_state.GUEST_CLEANUP_UNCONFIRMED)
             if (guest or cleanup_unconfirmed) and step.mac_placement:
                 guest_placements.add(step.mac_placement)
             if cleanup_unconfirmed:
-                guest_cleanup.append(f"{named.name} · {admission_service.GUEST_CLEANUP_UNCONFIRMED}")
+                guest_cleanup.append(f"{named.name} · {admission_state.GUEST_CLEANUP_UNCONFIRMED}")
                 replace_hold_with_remote_row(step.owner_run, remote_row)
                 continue
             if guest:
@@ -5492,7 +5596,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif unconfirmed:
                 if guest_start_limit_seconds is None:
                     report_timeout = conf.read("build_admission").number("query_timeout_seconds")
-                    guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
+                    guest_start_limit_seconds = MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
             elif not step.mac_placement and (hana_gpu or step.started_at > 0
@@ -5590,7 +5694,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-    numbered_view = admission_service.numbered_waiting_view(parsed)
+    numbered_view = gate.numbered_waiting_view(parsed)
     numbered_waiters = numbered_view.view.waiting
     numbered_places = {(step.pid, step.since): place for place, step in enumerate(numbered_waiters, 1)}
     move_line = parsed.view.move_line
@@ -5655,7 +5759,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 unnamed_targets[place] = gate_route.targets
             else:
                 unnamed_targets[place] = targets or step_runs_on(
-                    waiter.route, routes, waiter.step, waiter.folder, waiter.package).targets
+                    waiter.route, routes, waiter.step, waiter.folder, waiter.package,
+                    candidates=waiter.placement_candidates).targets
             continue
         route = waiter.route
         note_routes = mac_routes_by_target.get(route.target, routes) if isinstance(route, target_config.PinnedTarget) else routes
@@ -6042,14 +6147,14 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
         script = build.script_source
         if script is None:
             continue
-        source = admission_service.SourceLocation(build.repository, build.folder)
-        command = admission_service.source_command_text(build.command)
-        process = f"{build.pid} {admission_service.source_observed_program(build.command)}"
-        parent = f"{script.parent_pid} {admission_service.source_observed_program(script.parent_command)}"
-        message = admission_service.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
+        source = admission_alerts.SourceLocation(build.repository, build.folder)
+        command = admission_alerts.source_command_text(build.command)
+        process = f"{build.pid} {admission_alerts.source_observed_program(build.command)}"
+        parent = f"{script.parent_pid} {admission_alerts.source_observed_program(script.parent_command)}"
+        message = admission_alerts.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
             command=command, process=process, parent=parent)
-        admission_service.start_source_refusal_alert(
-            admission_service.SourceAlert(source.alert_key("", script.program), message))
+        admission_alerts.start_source_refusal_alert(
+            admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
 def main(argv: Sequence[str]) -> int:

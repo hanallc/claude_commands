@@ -39,6 +39,7 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
@@ -934,7 +935,7 @@ class Deployment:
         notification = read_budget_notification_address(self.settings_path)
         parameters = self._parameters(settings, notification)
         book = ledger.CostLedger(self.directory)
-        state = book.read_snapshot() if book.path.exists() else ledger.LedgerEvidence()
+        state = book.read_account_evidence() if book.path.exists() else ledger.LedgerEvidence()
         resources = state.inventories[-1].resources if state.inventories else ()
         if not state.inventories:
             book.record_inventory(ledger.ResourceInventory(now, resources, 'Budget foundation', builder_removed=True))
@@ -2291,7 +2292,7 @@ class Deployment:
         home = regions[0]
         candidates = set(values.words('spot_candidate_regions'))
         subnets = ledger.rows(home, 'subnets')
-        types = gpu_size_trial.string_list(manifest['gpu_instance_types'])
+        types = gpu_trial_records.string_list(manifest['gpu_instance_types'])
         bucket = ledger.text(manifest, 'bucket')
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())

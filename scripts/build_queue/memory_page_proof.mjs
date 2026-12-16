@@ -530,7 +530,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       }
       const missingLane = await evaluate(`(() => {
         const sample = latest.waiters.find(row => row.key === 'gate-proof-aws-off');
-        const row = {...sample, runs_on:'natedev only', targets:['natedev'],
+        const row = {...sample, runs_on:'natedev', targets:['natedev'],
           why:'1 of 1 claude_commands runs on natedev',
           because:'mac-linux: busy · aws: The lane is missing. Set lanes.claude-aws.claude_commands in build_targets.conf.'};
         const probe = document.createElement('div');
@@ -542,7 +542,10 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           const value = name.nextElementSibling.textContent ? name.nextElementSibling
             : name.nextElementSibling.nextElementSibling;
           const style = getComputedStyle(value);
-          return [value.textContent, style.gridColumnStart, style.gridColumnEnd];
+          // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+          const words = value.cloneNode(true);
+          words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+          return [words.textContent, style.gridColumnStart, style.gridColumnEnd];
         };
         const result = ['Waits for', 'Because', 'Details'].map(field);
         probe.remove();
@@ -550,7 +553,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       })()`);
       assert.deepEqual(missingLane, [
         ['1 of 1 claude_commands runs on natedev', '1', '-1'],
-        ['mac-linux: busy · AWS: no lane set', '1', '-1'],
+        ['[mac-linux] busy · [aws] no lane set', '1', '-1'],
         ['lanes.claude-aws.claude_commands in build_targets.conf', '1', '-1'],
       ], `The missing AWS lane hover differs at ${width} px.`);
     }
@@ -2034,11 +2037,14 @@ try {
             const cells = document.querySelector('tr.wait');
             const box = chart.getBoundingClientRect();
             const right = cells.getBoundingClientRect().right;
-            return {text:note.textContent, fits:note.scrollWidth <= note.clientWidth,
+            // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+            const words = note.cloneNode(true);
+            words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+            return {text:words.textContent, fits:note.scrollWidth <= note.clientWidth,
               width:innerWidth, scale:devicePixelRatio, dark:matchMedia('(prefers-color-scheme: dark)').matches,
               clip:{x:box.left + scrollX,y:box.top + scrollY,width:right - box.left,height:box.height,scale:1}};
           })()`);
-          assert.equal(row.text, 'natedev: memory pressure · mac: busy');
+          assert.equal(row.text, '[natedev] memory pressure · [mac] busy');
           assert.deepEqual([row.fits, row.width, row.scale, row.dark], [true, 1440, 1, true], JSON.stringify(row));
           const {data} = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:row.clip});
           await writeFile(join(folder, 'waiting-reasons-dark.png'), Buffer.from(data, 'base64'));
@@ -3202,7 +3208,7 @@ try {
                 ['Step','nextest'],['Folder','/Mac/hana']]);
               const {row, facts, staff} = result;
               assert.deepEqual([staff.title, staff.unit, staff.visible], ['builder', 'builder', true]);
-              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev only');
+              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev');
               assert.equal(row.find(field => field.label === 'Because').value, 'creates a Linux install');
               assert.equal(row.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
               assert.equal(facts.call, "verify final sample --local 'creates a Linux install'");
@@ -3379,7 +3385,8 @@ try {
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
               assert.equal(rows.keptStep, 'test all');
-              assert.match(rows.keptNote, /last run failed in test all/);
+              // The failed job is the Step cell, so the note does not repeat it (List 2696).
+              assert.match(rows.keptNote, /its last run failed$/);
               assert.doesNotMatch(rows.keptNote, /\bgate\b/);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
@@ -3402,7 +3409,10 @@ try {
                   const box = tooltip.getBoundingClientRect();
                   const viewport = document.documentElement;
                   const labels = [...tooltip.querySelectorAll('dt')];
-                  const fields = Object.fromEntries(labels.map(cell => [cell.textContent, cell.nextElementSibling.textContent]));
+                  // nate, 12-16 (L2918): Runs on shows machine icons; read each icon by its name.
+                  const shown = cell => cell.textContent || [...cell.querySelectorAll('[role=img]')]
+                    .map(icon => icon.getAttribute('aria-label')).join(' ');
+                  const fields = Object.fromEntries(labels.map(cell => [cell.textContent, shown(cell.nextElementSibling)]));
                   const card = document.querySelector('#walk').closest('.card').getBoundingClientRect();
                   const left = Math.min(card.left, box.left), top = Math.min(card.top, box.top);
                   const right = Math.max(card.right, box.right), bottom = Math.max(card.bottom, box.bottom);
@@ -4403,7 +4413,10 @@ try {
           tip.innerHTML = pageTooltipHtml(${JSON.stringify('wait:' + key)}, displayedQueue);
           const because = [...tip.content.querySelectorAll('dt')].find(label => label.textContent === 'Because');
           const value = because?.nextElementSibling;
-          return value?.textContent || value?.nextElementSibling?.textContent || '';
+          const shown = value?.textContent ? value : value?.nextElementSibling;
+          // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+          shown?.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+          return shown?.textContent || '';
         })()`);
         await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
         await navigate('memory_live.html', false);
@@ -4414,7 +4427,7 @@ try {
             ['aws','1st','AWS slot']],
           icons:['natedev', 'mac', 'mac-linux', 'aws'],
           aligned:true, widest:true, oldWait:false, because:false, extraReasons:false});
-        assert.equal(await rowTip(), 'aws: cloud slots full');
+        assert.equal(await rowTip(), '[aws] cloud slots full');
         if (waitingMachineShot) {
           const clip = await evaluate(`(() => {
             const bounds = ${row}.getBoundingClientRect();
@@ -4437,7 +4450,7 @@ try {
         assert.deepEqual(await tooltip(), {...before,
           waits:[['natedev','1st','its turn'], ['mac','3rd','the target is busy'], ['aws','1st','AWS slot']],
           icons:['natedev', 'mac', 'aws']});
-        assert.equal(await rowTip(), 'mac-linux: the target does not support this repository · aws: cloud slots full');
+        assert.equal(await rowTip(), '[mac-linux] the target does not support this repository · [aws] cloud slots full');
         servedReading = readings.machine_waits_empty;
         await evaluate('pageRefresh.refresh(true)');
         assert.ok(await evaluate(`Boolean(${row})`));
@@ -7236,7 +7249,7 @@ try {
           }
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-          const lines=['natedev or mac','natedev only','natedev only (Mac state unknown)'];
+          const lines=['natedev or mac','natedev','natedev (Mac state unknown)'];
           for (const [index,line] of lines.entries()) {
             const reading=structuredClone(after);
             reading.waiters[0].runs_on=line;
@@ -7268,8 +7281,8 @@ try {
           const cloud=structuredClone(readings.cloud.waiters.find(row=>row.kind==='cloud')||readings.step_owners.waiters.find(row=>row.kind==='cloud'));
           Object.assign(cloud,{since:fixtureTime-3*60,name:'claude gate',unit:'builds',reason:'waits for a cloud slot: 9 of 9 in use',
             runs_on:'AWS (natedev only when AWS cannot start the gate)'});
-          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:oldRoom},behind,cloud]],
-            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:room},second,cloud]]];
+          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:oldRoom},behind,cloud]],
+            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:room},second,cloud]]];
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const [version,path,waiters] of cases) {
@@ -7486,8 +7499,9 @@ try {
         }
         await navigate('memory_live.html');
         await show(readings.macroute);
+        // nate, 12-16 (L2918): the machines show as icons, so the first row lists the natedev and mac icons.
         const routeLines = [
-          'natedev or mac',
+          ['natedev', 'mac'],
           'edits the tree',
           'direct cargo command'];
         const routeTips = [];
@@ -7495,9 +7509,11 @@ try {
           await evaluate(`showTip(proofTip('wait',${index}),700,420)`);
           const tip = await evaluate(`(() => {
             const node=document.querySelector('#tip');
-            return {text:node.innerText,html:${comparisonImages} ? node.innerHTML : undefined};
+            return {text:node.innerText,html:${comparisonImages} ? node.innerHTML : undefined,
+              icons:[...node.querySelectorAll('dd [role=img]')].map(icon => icon.getAttribute('aria-label'))};
           })()`);
-          assert.ok(tip.text.includes(line),tip.text);
+          if (Array.isArray(line)) assert.deepEqual(tip.icons.filter(name => line.includes(name)), line, tip.text);
+          else assert.ok(tip.text.includes(line),tip.text);
           if(index>0) assert.ok(!tip.text.includes("Mac: no,"),tip.text);
           if (comparisonImages) routeTips.push(tip.html);
         }
@@ -7663,7 +7679,10 @@ try {
                 const tip=document.querySelector('#tip'), rect=tip.getBoundingClientRect();
                 return {grids:tip.querySelectorAll('dl.tip').length,rows:tooltipRows(${JSON.stringify(key)},latest),
                   text:tipText(${JSON.stringify(key)},latest),
-                  htmlText:[...tip.querySelectorAll('dd')].map(cell=>cell.previousElementSibling?.tagName==='DT'?
+                  // nate, 12-16 (L2918): a cell with machine icons shows no words, so the text check skips it.
+                  iconLabels:[...tip.querySelectorAll('dd')].filter(cell=>cell.querySelector('[role=img]')
+                    && cell.previousElementSibling?.tagName==='DT').map(cell=>cell.previousElementSibling.textContent),
+                  htmlText:[...tip.querySelectorAll('dd')].filter(cell=>!cell.querySelector('[role=img]')).map(cell=>cell.previousElementSibling?.tagName==='DT'?
                     (cell.previousElementSibling.textContent+'  '+cell.textContent).trimEnd():cell.textContent).join('\\n'),
                   values:[...tip.querySelectorAll('dd:not(.caption):not(.long)')].map(cell=>({
                   text:cell.textContent,align:getComputedStyle(cell).textAlign,
@@ -7676,7 +7695,8 @@ try {
               assert.equal(alignment.rows.filter(row=>row.kind==='title').length,1);
               assert.ok(!alignment.rows.some(row=>/:$/.test(row.label)||/[a-z]\.$/.test(row.value)),
                 `${kind} ${key}: sentence punctuation`);
-              assert.equal(alignment.htmlText,alignment.text.filter(Boolean).join('\n'));
+              assert.equal(alignment.htmlText,alignment.text.filter(Boolean).join('\n').split('\n')
+                .filter(line=>!alignment.iconLabels.some(label=>line===label||line.startsWith(label+'  '))).join('\n'));
               for(const row of alignment.rows) if(row.kind==='caption') assert.ok(row.value.length<=44);
               assert.equal(new Set(alignment.rows.map(row=>row.label+'  '+row.value)).size,alignment.rows.length,
                 `${kind} ${key}: a repeated row`);
@@ -7697,7 +7717,7 @@ try {
               const node=document.querySelector('#tip'), rect=node.getBoundingClientRect();
               return {text:node.innerText,left:rect.left,right:rect.right};
             })()`);
-            assert.ok(tip.text.includes('natedev only') && tip.text.includes(localReason),tip.text);
+            assert.ok(tip.text.includes('natedev') && tip.text.includes(localReason),tip.text);
             assert.equal(tip.text.split(localReason).length-1,1,tip.text);
             assert.ok(!tip.text.includes('Mac: no,'),tip.text);
             const memory=await evaluate(`Object.fromEntries(tooltipRows(proofTip('wait', 2),latest).map(row=>[row.label,row.value]))`);
@@ -7730,7 +7750,7 @@ try {
               {label:'− Builds',gib:10.2},
               {label:'− Build reserved',gib:8.1},{label:'= Free',gib:0}]}},
           {name:'cables build',unit:'cables',showrunner:'hana',since:shotAt-51*3600,
-            place:2,why:'its turn',need:1,free:0,runs_on:'natedev only',because:localReason}];
+            place:2,why:'its turn',need:1,free:0,runs_on:'natedev',because:localReason}];
         const waitingState = {...mockState,waiters:[{...mockState.waiters[1],place:1,why:'memory',
           first_in_line:true,because:'edits the merged checkout'}]};
         mockState.walk = [{name:'cables build',unit:'cables',showrunner:'hana',runner:'worker',worker:'codex2',

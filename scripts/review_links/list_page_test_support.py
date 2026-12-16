@@ -23,6 +23,8 @@ from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedD
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
@@ -54,12 +56,12 @@ DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "
                         current_session=staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"))
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
-    the_list.ItemState.NEW: list_page.ListChip.NEW,
-    the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
-    the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
-    the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
-    the_list.ItemState.QUEUED: list_page.ListChip.NEW,
+    list_records.ItemState.NEW: list_page.ListChip.NEW,
+    list_records.ItemState.WORKING: list_page.ListChip.WORKING,
+    list_records.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
+    list_records.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
+    list_records.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
+    list_records.ItemState.QUEUED: list_page.ListChip.NEW,
 }
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
@@ -67,11 +69,10 @@ LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",s
 DELIVERED_SEEN_FETCH_STUB = f"""
 function withDeliveredSeenResponse(fetchAction){{
  return (path,options)=>{{
-  if(options?.method==='POST'){{
-   const target=new URL(path,location.href);
-   if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}
-    && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)}) return Promise.resolve(Response.json({{}}));
-  }}
+  const target=new URL(path,location.href);
+  if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}){{
+   if(options?.method==='POST' && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)})
+    return Promise.resolve(Response.json({{}}));  }}
   return fetchAction(path,options);
  }};
 }}
@@ -345,9 +346,9 @@ class ListPageFixture(unittest.TestCase):
 
     def check_studio_delta_refresh(self, browser: Literal["chrome", "firefox"]) -> None:
         for number in range(1, 25):
-            kind = the_list.ItemType.BUG if number == 12 else the_list.ItemType.TASK
+            kind = list_records.ItemType.BUG if number == 12 else list_records.ItemType.TASK
             _ = self.add(f"Studio item {number}", number=number, item_type=kind)
-        removed = the_list.folder(MORTY.id) / "L2.md"
+        removed = list_records.folder(MORTY.id) / "L2.md"
         results: list[object] = []
         complete = threading.Event()
         clock_due = threading.Event()
@@ -478,13 +479,13 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional)
+                super().studio_response(page, delivery, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -558,7 +559,7 @@ class ListPageFixture(unittest.TestCase):
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
         self.assertEqual(results, [[]], "\n".join(refresh_trace))
-        self.assertEqual(the_list.load(MORTY.id, "L12").title, "Edit the kept Studio row")
+        self.assertEqual(list_records.load(MORTY.id, "L12").title, "Edit the kept Studio row")
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:
@@ -740,8 +741,8 @@ class ListPageFixture(unittest.TestCase):
             first_status, first = saved[0]
             self.assertEqual(first_status, 200)
             self.assertEqual((first["id"], first["list_number"]), (record.id, row.number))
-            assert isinstance(row.report, the_list.ListReport)
-            report_kind = the_list.ReportKind.BUG if kind == "bug" else the_list.ReportKind.INVESTIGATION
+            assert isinstance(row.report, list_records.ListReport)
+            report_kind = list_records.ReportKind.BUG if kind == "bug" else list_records.ReportKind.INVESTIGATION
             self.assertEqual((row.report.kind, row.report.evidence_key), (report_kind, first["key"]))
             if lose_reply:
                 _, fallback, retry = saved
@@ -850,11 +851,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "clickCount": 0 if kind == "mouseMoved" else 1,
         }, browser.session)
 
-    def add_after(self, item: the_list.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
+    def add_after(self, item: list_records.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
         """Make an item come After the named items, as the Order choice saves it."""
         _ = the_list.update(MORTY.id, item.id, {
-            "related_to": related, "marks": frozenset({the_list.ItemMark.BLOCKED}),
-            "blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
+            "related_to": related, "marks": frozenset({list_records.ItemMark.BLOCKED}),
+            "blocked_by": tuple(list_records.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
         }, source="morty")
 
     def linked_overlay_fixture(self) -> list_page.ListRecord:
@@ -865,7 +866,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         source = self.add("Studio result with two checks", number=18)
         missing = self.add("An item to remove from the fixture", number=99)
         _ = the_list.update(MORTY.id, middle.id, {"related_to": (leaf.number, missing.number)}, source="morty")
-        (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
+        (list_records.folder(MORTY.id) / f"{missing.id}.md").unlink()
         source = the_list.update(MORTY.id, source.id, {"related_to": (middle.number,)}, source="morty")
         return list_page.ListRecord(MORTY.id, source)
 
@@ -873,11 +874,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
                                                    "last-run-state", "no-scoped-receipt"]) -> None:
         last_run = case in ("last-run", "last-run-state")
         if case in ("scoped", "no-scoped-receipt") or last_run:
-            start = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
+            start = list_records.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
             rule = repeat_rule.parse("FREQ=DAILY;COUNT=1" if last_run else "FREQ=DAILY")
-            series = the_list.ScheduledSeries(start, rule, the_list.series_run_limit())
+            series = list_records.ScheduledSeries(start, rule, list_records.series_run_limit())
             item = the_list.add(MORTY.id, "Check the figures", owner=OWNER.id, source="nate",
-                                changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
+                                changes={"state": list_records.ItemState.SCHEDULED, "schedule": series})
         else:
             item = self.add("Check the figures")
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
@@ -1611,10 +1612,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
 
-    def linked_change_records(self, item: the_list.ListItem | None = None) -> tuple[
-            the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
+    def linked_change_records(self, item: list_records.ListItem | None = None) -> tuple[
+            list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
         if item is None:
-            item = self.add("Keep the New item window usable", the_list.ItemState.DELIVERED, owner=OTHER.id,
+            item = self.add("Keep the New item window usable", list_records.ItemState.DELIVERED, owner=OTHER.id,
                             evidence="Check the window from each console page.")
         identity = item.id
         root = self.root / "reviews"
@@ -1636,9 +1637,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         return item, change_page.ReviewPage(listing, doc, (), ''), change_page.DeliveryStatus(root)
 
     @contextmanager
-    def studio_linked_changes_fixture(self, item: the_list.ListItem | None = None, *,
+    def studio_linked_changes_fixture(self, item: list_records.ListItem | None = None, *,
                                       delivery_finished: threading.Event | None = None) -> Generator[
-            tuple[the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
+            tuple[list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
         item, page, status = self.linked_change_records(item)
         deliveries: list[change_page.MessageDelivery] = []
         refresh = "else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);"
@@ -1792,7 +1793,7 @@ window.fixtureRefreshList=async()=>{
         assert isinstance(request, change_page.OpenQuestion)
         self.assertTrue(change_page.answer_item('sdlc/' + row, words, request.question_id, status))
 
-    def save_linked_change_request(self, item: the_list.ListItem, status: change_page.DeliveryStatus,
+    def save_linked_change_request(self, item: list_records.ListItem, status: change_page.DeliveryStatus,
                                    row: str, outcome: Literal['question', 'validate'], words: str) -> None:
         key = 'sdlc/' + row
         browser = list_page.change_card_browser(status.root)
@@ -1813,7 +1814,7 @@ window.fixtureRefreshList=async()=>{
         change_review.record_review_log(page.review_list, 'C1', 'question: ' + words, page.production,
                                         feedback_request_id=question.question_id)
 
-    def answered_list_question(self) -> the_list.ListItem:
+    def answered_list_question(self) -> list_records.ListItem:
         key = "submission/question/with-change"
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OTHER.id,
@@ -1821,11 +1822,11 @@ window.fixtureRefreshList=async()=>{
         with the_list.lock_exchange_source(key) as source:
             row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                           owner=OTHER.id, members=staff.snapshot())
-        item = the_list.load(row.keeper, f"L{row.number}")
-        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        item = list_records.load(row.keeper, f"L{row.number}")
+        self.assertIs(item.state, list_records.ItemState.ANSWERED)
         return item
 
-    def rendered_list_read(self, item: the_list.ListItem, status: change_page.DeliveryStatus) -> dict[str, str]:
+    def rendered_list_read(self, item: list_records.ListItem, status: change_page.DeliveryStatus) -> dict[str, str]:
         saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
         detail = saved.get('detail_html', '')
         self.assertIn('value="read">Mark read</button>', detail)
@@ -1834,7 +1835,7 @@ window.fixtureRefreshList=async()=>{
                   re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, 'action': 'read', 'words': '', 'until': ''}
 
-    def read_answered_list_question(self) -> the_list.ListItem:
+    def read_answered_list_question(self) -> list_records.ListItem:
         key = "submission/question/read-answer"
         reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
@@ -1845,9 +1846,9 @@ window.fixtureRefreshList=async()=>{
             row = the_list.file_exchanges(source, (reply, pending), reply.question, linked=the_list.NextNumber.AVAILABLE,
                                           owner=OWNER.id, members=staff.snapshot())
         identity = f"L{row.number}"
-        path = the_list.folder(row.keeper) / f"{identity}.md"
+        path = list_records.folder(row.keeper) / f"{identity}.md"
         _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
-        return the_list.load(row.keeper, identity)
+        return list_records.load(row.keeper, identity)
 
     def ask_first_linked_change_question(self) -> None:
         self.check_studio_linked_changes(r"""
@@ -1912,7 +1913,7 @@ window.fixtureRefreshList=async()=>{
             _ = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                         owner=OWNER.id, members=members)
 
-    def studio_question_with_followup(self, *, two_followups: bool = False) -> the_list.ListItem:
+    def studio_question_with_followup(self, *, two_followups: bool = False) -> list_records.ListItem:
         asked = NOW - timedelta(minutes=18)
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/updates", "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which width should the Review page use?", asked, list_exchange.Nate.USER,
@@ -1928,17 +1929,17 @@ window.fixtureRefreshList=async()=>{
         if two_followups:
             questions += (question_record.Question("Q2", (NOW - timedelta(minutes=8)).isoformat(),
                                                    "Do the controls fit on mobile?"),)
-        path = the_list.folder(destination.keeper) / f"{identity}.md"
+        path = list_records.folder(destination.keeper) / f"{identity}.md"
         stored = path.read_text().replace("\n---\n", "\nquestions: "
                                          + json.dumps(json.dumps([question_record.stored(question)
                                                                   for question in questions])) + "\n---\n", 1)
         _ = path.write_text(stored)
-        item = the_list.load(destination.keeper, identity)
-        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        item = list_records.load(destination.keeper, identity)
+        self.assertIs(item.state, list_records.ItemState.ANSWERED)
         self.assertEqual(item.questions, questions)
         return item
 
-    def answer_studio_followup(self, item: the_list.ListItem, *,
+    def answer_studio_followup(self, item: list_records.ListItem, *,
                                question_id: str = "Q1", words: str = "Yes. All controls fit at 800 pixels.",
                                minutes_ago: int = 2) -> None:
         moment = NOW - timedelta(minutes=minutes_ago)
@@ -2049,7 +2050,7 @@ window.fixtureRefreshList=async()=>{
             destination = the_list.file_exchanges(source, (shown,), exchange.question,
                 linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
         identity = f"L{destination.number}"
-        shown_item = the_list.load(destination.keeper, identity)
+        shown_item = list_records.load(destination.keeper, identity)
         self.assertEqual(shown_item.questions, ())
         root = self.root / "reviews"
         initial = self.render_card_fixture(root, include_counts=False).decode()
@@ -2057,11 +2058,11 @@ window.fixtureRefreshList=async()=>{
             incoming = first if scenario == "first answer" else second
             _ = the_list.file_exchanges(source, (incoming,), exchange.question, linked=destination,
                                         owner=OWNER.id, members=members)
-        self.assertEqual(the_list.load(destination.keeper, identity).questions, ())
+        self.assertEqual(list_records.load(destination.keeper, identity).questions, ())
         updated = self.render_card_fixture(root, include_counts=False).decode()
         refusal = ""
         if scenario == "stale read":
-            with self.assertRaises(the_list.ListError) as rejected:
+            with self.assertRaises(list_records.ListError) as rejected:
                 _ = list_page.submit(root, urlencode(self.fields(shown_item, "read")))
             refusal = str(rejected.exception)
             self.assertEqual(refusal, "A new answer arrived. Read it, then press Mark read again.")
@@ -2158,7 +2159,7 @@ window.fixtureRefreshList=async()=>{
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace('ASK_AVAILABLE', json.dumps(ask_available))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
 
-    def browser_studio_retries_followup_after_answer(self, item: the_list.ListItem) -> None:
+    def browser_studio_retries_followup_after_answer(self, item: list_records.ListItem) -> None:
         words = "Do the controls fit on mobile?"
         answer = "All controls fit on mobile."
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
@@ -2189,7 +2190,7 @@ window.fixtureRefreshList=async()=>{
  check(form.querySelector('[data-send-status]').textContent.includes('Fixture lost response'),
   'Studio leaves the first follow-up unconfirmed.');
 """.replace("FOLLOWUP_WORDS", json.dumps(words)))
-            saved = the_list.load(MORTY.id, item.id)
+            saved = list_records.load(MORTY.id, item.id)
             self.assertEqual([(question.question_id, question.words) for question in saved.questions
                               if question.words == words], [("Q2", words)])
             self.answer_studio_followup(item, question_id="Q2", words=answer, minutes_ago=1)
@@ -2209,7 +2210,7 @@ window.fixtureRefreshList=async()=>{
  await until(()=>!form?.dataset.sending);
  check(followupPosts.length===3 && form.elements.words.value==='','Retry confirms the saved follow-up.');
 """.replace("FOLLOWUP_ANSWER", json.dumps(answer)))
-            saved = the_list.load(MORTY.id, item.id)
+            saved = list_records.load(MORTY.id, item.id)
             self.assertEqual([(question.question_id, question.words) for question in saved.questions
                               if question.words == words], [("Q2", words)])
             send.assert_called_once()
@@ -2219,7 +2220,7 @@ window.fixtureRefreshList=async()=>{
   'Both retries use the original signed request.');
 """)
 
-    def studio_team_question(self) -> the_list.ListItem:
+    def studio_team_question(self) -> list_records.ListItem:
         members = staff.snapshot()
         parts = update_registration.QuestionParts(
             ask="Which layout should the Review page use?",
@@ -2238,7 +2239,7 @@ window.fixtureRefreshList=async()=>{
         item, = the_list.records(MORTY.id)
         return item
 
-    def answered_team_question(self) -> the_list.ListItem:
+    def answered_team_question(self) -> list_records.ListItem:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
         prompt = replace(prompt, answer=list_exchange.ExchangeAnswer(
@@ -2247,31 +2248,31 @@ window.fixtureRefreshList=async()=>{
             list_exchange.Direction.ANSWER_TO_NATE, "Will the controls fit?", NOW - timedelta(minutes=9),
             list_exchange.Nate.USER, OWNER.id, list_exchange.ExchangeAnswer(
                 "Yes, with the new spacing.", NOW - timedelta(minutes=5), list_exchange.AnswerRead.UNREAD))
-        destination = investigation.ListDestination(MORTY.id, item.number)
+        destination = list_destination.ListDestination(MORTY.id, item.number)
         members = staff.snapshot()
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), item.title, linked=destination, owner=OWNER.id, members=members)
             _ = the_list.file_exchanges(source, (prompt, reply), item.title, linked=destination, owner=OWNER.id, members=members)
         answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
-        self.assertIs(answered.state, the_list.ItemState.ANSWERED)
+        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
         return answered
 
     def render_item_links_panel(self, entry: list_page.ListRecord, sections: str, today: datetime,
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
-                                schedule: list_page.DisplayedSchedule = the_list.NoSchedule.UNSET) -> str:
+                                schedule: list_page.DisplayedSchedule = list_records.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
         return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
                                       progress, schedule=schedule)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
-        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
         body, marker, _ = path.read_text().partition("## Log\n\n")
         _ = path.write_text(body + marker + "\n".join(lines) + "\n")
         rendered = self.render_card_fixture(self.root / "reviews").decode()
         return rendered.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
 
-    def long_log_item(self, entries: int = 30) -> the_list.ListItem:
+    def long_log_item(self, entries: int = 30) -> list_records.ListItem:
         item = self.add("Long log", number=1, evidence="")
         for update in range(entries):
             _ = the_list.update(MORTY.id, item.id, {"next_step": f"Check result {update}."}, source="morty")
@@ -2311,38 +2312,38 @@ window.fixtureRefreshList=async()=>{
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
         _ = change_page.console_folder(self.root / "reviews")
 
-    def assign_legacy_producer(self, item: the_list.ListItem, identity: staff.StaffId) -> the_list.ListItem:
+    def assign_legacy_producer(self, item: list_records.ListItem, identity: staff.StaffId) -> list_records.ListItem:
         producer = replace(MORTY, id=identity)
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((producer,))):
             return the_list.update(MORTY.id, item.id, {"producer": identity}, source="morty")
 
-    def add(self, title: str, state: the_list.ItemState = the_list.ItemState.WORKING, *,
-            owner: the_list.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
-            next_check: the_list.NextCheck = the_list.NoTimestamp.UNSET,
+    def add(self, title: str, state: list_records.ItemState = list_records.ItemState.WORKING, *,
+            owner: list_records.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
+            next_check: list_records.NextCheck = list_records.NoTimestamp.UNSET,
             evidence: str = "Read https://example.invalid/proof?x=1&y=2.",
-            marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS,
-            item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.TASK) -> the_list.ListItem:
+            marks: frozenset[list_records.ItemMark] = list_records.NO_ITEM_MARKS,
+            item_type: list_records.ItemType | list_records.NoItemType = list_records.ItemType.TASK) -> list_records.ListItem:
         changes: the_list.ItemChanges = {
             "state": state, "marks": marks, "next_check": next_check, "next_step": "Read the result and check the page.",
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
-            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
-        if isinstance(item_type, the_list.ItemType):
+            "eta": list_records.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
+        if isinstance(item_type, list_records.ItemType):
             changes["item_type"] = item_type
         item = the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
-        if isinstance(item_type, the_list.ItemType):
+        if isinstance(item_type, list_records.ItemType):
             return item
         # Item 753: only a record from before the type field has no type.
-        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
         _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
         the_list.publish_list_replacements((path,))
-        return the_list.load(MORTY.id, item.id)
+        return list_records.load(MORTY.id, item.id)
 
-    def fixture_items(self) -> list[the_list.ListItem]:
-        paused = self.add("Shared documentation structure", number=41, marks=frozenset({the_list.ItemMark.PAUSED}))
+    def fixture_items(self) -> list[list_records.ListItem]:
+        paused = self.add("Shared documentation structure", number=41, marks=frozenset({list_records.ItemMark.PAUSED}))
         removed = self.add("Removed task", number=54)
-        waiting = self.add("Remove the mesh code", number=58, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
-        done = self.add("Read the delivered page", the_list.ItemState.DELIVERED, number=63)
+        waiting = self.add("Remove the mesh code", number=58, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        done = self.add("Read the delivered page", list_records.ItemState.DELIVERED, number=63)
         status = self.add("Console status", number=105, owner=OTHER.id, next_check=NOW - timedelta(minutes=10))
         latest = self.add("The List in the console Straße", number=106, next_check=NOW + timedelta(hours=1))
         items = [waiting, status, latest, paused, done, removed]
@@ -2353,7 +2354,7 @@ window.fixtureRefreshList=async()=>{
         _ = the_list.close(MORTY.id, items[5].id, "The user removed this task.", source="nate")
         return items
 
-    def fields(self, item: the_list.ListItem, action: str, **changes: str) -> dict[str, str]:
+    def fields(self, item: list_records.ListItem, action: str, **changes: str) -> dict[str, str]:
         folder = change_page.console_folder(self.root / "reviews")
         secret = change_browser.browser_manifest(folder)[0]
         replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
@@ -2363,8 +2364,8 @@ window.fixtureRefreshList=async()=>{
                   re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
-    def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
-        item = self.add("Read the waiting result", number=107, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+    def waiting_dwight_item(self) -> tuple[list_records.ListItem, dict[str, str]]:
+        item = self.add("Read the waiting result", number=107, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         return item, self.fields(item, "read")
 
@@ -2380,24 +2381,24 @@ window.fixtureRefreshList=async()=>{
             yield
 
     @staticmethod
-    def finish_next_scheduled_run(identity: str) -> the_list.ListItem:
-        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", the_list.ListError)
+    def finish_next_scheduled_run(identity: str) -> list_records.ListItem:
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", list_records.ListError)
         with store.locked():
-            schedule = the_list.load(MORTY.id, identity).schedule
-            assert isinstance(schedule, the_list.ScheduledSeries)
+            schedule = list_records.load(MORTY.id, identity).schedule
+            assert isinstance(schedule, list_records.ScheduledSeries)
             selected = schedule.next_run()
-            assert isinstance(selected, the_list.SeriesRun)
+            assert isinstance(selected, list_records.SeriesRun)
             finished = schedule.finish_runs((selected.number,))
             fields, body = store.read(identity)
             saved = cast(dict[str, object], json.loads(fields["schedule"]))
             saved.update(runs_used=finished.runs_used, finished_runs=sorted(finished.finished_runs))
             fields["schedule"] = json.dumps(saved)
             store.write(identity, fields, body)
-            return the_list.load(MORTY.id, identity)
+            return list_records.load(MORTY.id, identity)
 
     def browser_waiting_parking_refresh(self, *, unpark: bool, active_park: bool = False,
                                         lost: bool = False) -> None:
-        item = self.add("Keep a draft while waiting", number=3, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+        item = self.add("Keep a draft while waiting", number=3, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         if unpark:
@@ -2528,7 +2529,7 @@ window.fixtureRefreshList=async()=>{
         for number in range(1, 18):
             _ = self.add(f"List item {number}", number=number)
         before = self.render_card_fixture(root, include_counts=False).decode()
-        _ = the_list.update(MORTY.id, "L1", {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
+        _ = the_list.update(MORTY.id, "L1", {"marks": frozenset({list_records.ItemMark.BLOCKED})}, source="morty")
         after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const main=document.querySelector('main'),firstContent=main.firstElementChild;
@@ -2574,7 +2575,7 @@ window.fixtureRefreshList=async()=>{
         assert isinstance(delivery, change_page.PageQuestionSend)
         assert isinstance(delivery.job, change_page.QuestionJob)
         claimed = delivery.job.record
-        current = the_list.load(MORTY.id, item.id)
+        current = list_records.load(MORTY.id, item.id)
         saved = change_page.list_question_target(Path(claimed.source.path), current.id, current.number, current.title,
                                                  MORTY.id, keeper=MORTY.id).saved(current.questions[0])
         before_keeper = saved.message.replace(f" --keeper {shlex.quote(MORTY.id)}", "")
@@ -2588,14 +2589,14 @@ window.fixtureRefreshList=async()=>{
         return path, change_page.read_question_attempt(path), saved
 
     def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
-                             kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
+                             kind: list_records.ReportKind = list_records.ReportKind.BUG) -> list_records.ListItem:
         native = investigation.write_record(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
-        report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
+        report = list_records.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")
         identity = f"L{destination.number}"
-        _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="dwight")
-        return the_list.update(MORTY.id, identity, {"state": the_list.ItemState.DELIVERED, "next_step": instructions},
+        _ = the_list.update(MORTY.id, identity, {"state": list_records.ItemState.WORKING}, source="dwight")
+        return the_list.update(MORTY.id, identity, {"state": list_records.ItemState.DELIVERED, "next_step": instructions},
                                source="dwight")
 
     def studio_evaluate(self, expression: str) -> object:
@@ -2636,10 +2637,26 @@ window.fixtureRefreshList=async()=>{
  }
  return true;
 })()""".replace("CONDITION", condition))
-        self.assertIs(result, True, condition)
+        if result is not True:
+            self.fail(f"{condition}\n{self.studio_wait_state(condition)}")
 
-    def answer_studio_question(self, item: the_list.ListItem) -> None:
-        question, = the_list.load(MORTY.id, item.id).questions
+    def studio_wait_state(self, condition: str) -> object:
+        """Describe the rows the condition names, the selected chips and the last Studio requests."""
+        numbers = sorted(set(re.findall(r'data-number="(\d+)"', condition)))
+        return self.studio_evaluate("""(()=>{
+ const rows=Object.fromEntries(NUMBERS.map(number=>{
+  const row=document.querySelector('[data-list-item][data-number="'+number+'"]');
+  return [number,row ? {hidden:row.hidden,...row.dataset} : null];
+ }));
+ const chips=[...document.querySelectorAll('[data-filter-row] [aria-pressed="true"]')].map(button=>button.id);
+ const requests=performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/'))
+  .slice(-8).map(entry=>({path:new URL(entry.name).pathname+new URL(entry.name).search,
+   status:entry.responseStatus,start:Math.round(entry.startTime),ms:Math.round(entry.duration)}));
+ return JSON.stringify({now:Math.round(performance.now()),hash:location.hash,chips,rows,requests});
+})()""".replace("NUMBERS", json.dumps(numbers)))
+
+    def answer_studio_question(self, item: list_records.ListItem) -> None:
+        question, = list_records.load(MORTY.id, item.id).questions
         recipient = staff.snapshot().by_id(question.recipient_id(MORTY.id))
         assert recipient is not None
         with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
@@ -2647,15 +2664,15 @@ window.fixtureRefreshList=async()=>{
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
                                             "--text", "The check passed."]), 0)
 
-    def answered_item(self, title: str) -> the_list.ListItem:
+    def answered_item(self, title: str) -> list_records.ListItem:
         item = self.add(title)
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
         self.answer_studio_question(item)
-        return the_list.load(MORTY.id, item.id)
+        return list_records.load(MORTY.id, item.id)
 
-    def held_action_steps(self, item: the_list.ListItem, action: str, words: str, before: str, show: str) -> list[str]:
+    def held_action_steps(self, item: list_records.ListItem, action: str, words: str, before: str, show: str) -> list[str]:
         """Sample the row every 25 ms after the action; return each step at which it shows again."""
         selector = json.dumps(f'[data-number="{item.number}"]')
         delivered = threading.Event()
@@ -2696,7 +2713,7 @@ window.fixtureRefreshList=async()=>{
         left = next((index for index, step in enumerate(shown) if step.startswith("false")), len(shown))
         return [step for step in shown[left:] if step.startswith("true")] + ([] if left < len(shown) else ["never left"])
 
-    def open_not_fixed_probe(self, origin: str, item: the_list.ListItem, *, show: str = "all") -> None:
+    def open_not_fixed_probe(self, origin: str, item: list_records.ListItem, *, show: str = "all") -> None:
         self.open_studio_review_fixture(origin, f"?show={show}")
         selector = json.dumps(f'[data-number="{item.number}"]')
         _ = self.studio_evaluate(f"""
@@ -2758,7 +2775,7 @@ window.fixtureRefreshList=async()=>{
             finally:
                 release.set()
 
-    def check_not_fixed_retry_after_reload(self, root: Path, item: the_list.ListItem, words: str,
+    def check_not_fixed_retry_after_reload(self, root: Path, item: list_records.ListItem, words: str,
                                           *, scenario: Literal["temporary failure", "lost hold result", "tell"]) -> None:
         lose_hold_result = scenario == "lost hold result"
         tell_after_failure = scenario == "tell"
@@ -2919,26 +2936,26 @@ window.fixtureRefreshList=async()=>{
         self.assertEqual(posted, [posted[0]] * len(posted))
         self.assertEqual(posted[0]["words"], [words])
         request, = posted[0]["request"]
-        feedback = the_list.feedback_requests(the_list.load(MORTY.id, item.id))
+        feedback = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
         if tell_after_failure:
             self.assertEqual(len(tells), 1)
             self.assertEqual([entry.words for entry in feedback.values() if entry.action == "tell"], [tell_words])
             self.assertEqual(len(feedback), 2)
-            self.assertEqual(feedback[request].action, the_list.ReportVerdict.NOT_FIXED)
+            self.assertEqual(feedback[request].action, list_records.ReportVerdict.NOT_FIXED)
         else:
             self.assertEqual(list(feedback), [request])
         self.assertEqual((feedback[request].state, feedback[request].words), ("sent", words))
         self.assertCountEqual([recipient for recipient, _ in accepted], (OWNER.id, DWIGHT.id))
         self.assertEqual(len({key for _, key in accepted}), 1)
 
-    def add_item_with_failed_question(self) -> the_list.ListItem:
+    def add_item_with_failed_question(self) -> list_records.ListItem:
         root = self.root / "reviews"
         item = self.add("Keep the row with a failed question", number=1)
         delivery = list_page.submit(root, urlencode(self.fields(item, "question", words="Which check failed?")))
         with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "Producer offline")),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(delivery)
-        return the_list.load(MORTY.id, item.id)
+        return list_records.load(MORTY.id, item.id)
 
     def browser_answer_visibility(self, markup: str, setup: str, probe: str, *,
                                   viewport_height: int | None = None, reload_markup: str = "",
@@ -3163,7 +3180,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
         failures = cast(list[str], json.loads(html.unescape(result.stdout.split(marker, 1)[1].split('</p>', 1)[0])))
         self.assertEqual(failures, [])
 
-    def page_action_messages(self, item: the_list.ListItem, action: str, **fields: str
+    def page_action_messages(self, item: list_records.ListItem, action: str, **fields: str
                              ) -> list[tuple[staff.StaffId, str]]:
         with patch.object(change_page, "send_to_staff") as send:
             submission, _ = list_page.save_action(
@@ -3488,9 +3505,9 @@ async function applyActionWords(""", 1)
         write_list = cast(Callable[..., None], getattr(the_list, "_save"))
         sync_errors = 0
         sync = atomic_file.sync_folder
-        list_folder = the_list.folder(MORTY.id)
+        list_folder = list_records.folder(MORTY.id)
 
-        def save_list(store: object, current: the_list.ListItem, **options: object) -> None:
+        def save_list(store: object, current: list_records.ListItem, **options: object) -> None:
             nonlocal prepare_failed
             if mode == "prepare-failure" and not prepare_failed and the_list.feedback_requests(current):
                 prepare_failed = True
@@ -3500,7 +3517,7 @@ async function applyActionWords(""", 1)
         def sync_words(folder: Path) -> None:
             nonlocal sync_errors
             if mode == "sync" and folder == list_folder and sync_errors < 2:
-                current = the_list.load(MORTY.id, item.id)
+                current = list_records.load(MORTY.id, item.id)
                 if any(notice.action == "action-words" and notice.can_deliver()
                        for notice in the_list.feedback_requests(current).values()):
                     sync_errors += 1
@@ -3592,8 +3609,8 @@ async function applyActionWords(""", 1)
             self.assertTrue(prepare_failed)
         if mode == "sync":
             self.assertEqual(sync_errors, 2)
-            saved, = the_list.feedback_requests(the_list.load(MORTY.id, item.id)).values()
-            assert isinstance(saved.priority, the_list.PriorityWordsRequest)
+            saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+            assert isinstance(saved.priority, list_records.PriorityWordsRequest)
             self.assertTrue(send.call_args.kwargs["key"] == saved.priority.delivery_key.value)
             self.assertTrue(saved.form_words in send.call_args.args[2])
         if mode == "lost":

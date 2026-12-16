@@ -227,10 +227,10 @@ When you have no text for nate, end the turn with `—` alone.
     auto-mode refusal, an order relayed from a unit tab) goes in For you at
     once. A question in your own tab alone is not enough: the user may not
     look there. File it:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
     The add refuses tab directions in the command and sentences that fail the text check.
     Withdraw it the moment the word arrives or the wait ends:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
+    `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
     (List 1068, 2026-12-01).
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
@@ -856,7 +856,7 @@ files for a small fix checkpoint. Log each point and its result. Pass
 **Mac run.** After every green CI on the merge branch, run its sha on the Mac
 in the background: `HANA_TEST_PURPOSE="CI promotion smoke" zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
 Each Mac run needs a producer's permission for the Mac first. Ask the producer to run
-`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the run waits and the queue asks the producer.
+`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the queue refuses the run.
 The run builds in a numbered copy under `~/build/hana/<unit>/<n>` on the Mac.
 It runs Hana for 60 s and each configured demo example for 20 s.
 The run returns the copy after SSH input closes and the checkout passes its process check.
@@ -1020,11 +1020,11 @@ Use `cargo-berth sequence` for merge order.
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
-   Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+   Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
    File a For you question when a refusal stops work and you need Nate.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
    Use `--question` for the decision Nate must make. End it with a question mark.
    Use `--action` for what the unit tried and `--why` for why it tried it.
    Put the exact command in backticks in an answer that asks Nate to run it.

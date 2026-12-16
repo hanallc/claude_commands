@@ -197,6 +197,20 @@ class NativeHookEntryTests(unittest.TestCase):
 
 @final
 class PassNoticeOrderTests(unittest.TestCase):
+    def test_a_queued_notice_settles_before_the_next_retry(self) -> None:
+        with TemporaryDirectory() as folder:
+            run = Path(folder)
+            route = pass_notices.Route("pass", staff.StaffId("director"), "worker")
+            notice = pass_notices.Notice("The work is complete.", "codex:worker", pass_notices.NoticeKind.RESULT)
+            pass_notices.stage_result(run, route, "done", notice, legacy=pass_notices.LegacyNoticeStamp("", ""))
+
+            with patch.object(pass_notices, "_send", return_value=send.Result("queued", "kept for delivery")) as transport:
+                pass_notices.deliver(run, route.instance_id, ("done",))
+                pass_notices.retry_result(run, route.instance_id, "done")
+
+            transport.assert_called_once()
+            self.assertTrue(pass_notices.is_settled(run, route.instance_id, "done"))
+
     def test_repeated_turn_delivers_the_pending_notice_once(self) -> None:
         with TemporaryDirectory() as folder:
             run = Path(folder)
@@ -777,6 +791,36 @@ class TurnEndTests(unittest.TestCase):
                 entry = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
                 self.assertEqual((entry["thread_id"], entry["worker_name"], entry["reason"]),
                     (row.current_session, name, "the hook completion is already finished"))
+
+    def test_a_codex_turn_that_ended_with_an_error_and_no_reply_reaches_the_director(self) -> None:
+        # List 2830: Codex runs no Stop hook for an error turn, so the agent notes job tells the director.
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
+                                     self.case.fixture.root / "conf/accounts.conf")
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"])
+        sent: list[send.Options] = []
+
+        def capture(options: send.Options) -> send.Result:
+            sent.append(options)
+            return send.Result("sent", "")
+
+        message = "This content was flagged for possible cybersecurity risk."
+        with patch.object(send, "send", side_effect=capture):
+            self.assertEqual(turn_end.report_ended_turns(), [])
+            self.assertEqual(sent, [])
+            self.case.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(),
+                "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
+                                                 "error": {"message": message, "codex_error_info": "cyber_policy"}}})
+            self.assertEqual(turn_end.report_ended_turns(), [])
+        notice, = sent
+        self.assertEqual((notice.key, notice.text), (f"worker-turn-ended:{row.id}:{instance}",
+            f"{row.name}: the last turn of pass {instance} ended with no DONE. {worker.TURN_ERROR_LINE}{message}\n"
+            + f"Run worker.py end {row.name} to save this in the reply file and end the pass."))
+        self.assertIn(str(self.case.fixture.parent.id), str(notice.selection))
 
     def test_a_codex_quota_refusal_is_reported_once_with_its_stopped_command(self) -> None:
         for shared_sessions in (False, True):
@@ -1429,6 +1473,66 @@ class TurnEndTests(unittest.TestCase):
         _ = detached_runs.reap_orphans(str(run))
         self.assertEqual(self.case.agent.notices, ["\n".join(("impl: phase 8: done", other_notice, diagnostic))])
         self.assertTrue(pass_notices.is_settled(run, instance, "done"))
+
+    def test_result_retry_keeps_the_done_notice_after_the_pane_closes(self) -> None:
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        run = self.case.run_dir
+        instance = str(worker_panes.worker_pass(row, run)["instance_id"])
+        self.case.agent.notice_failures = 1
+        with self.assertRaisesRegex(ValueError, "director message failed"):
+            _ = self.case.finish()
+        self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
+        saved = pass_notices.read(run, instance)
+        assert saved is not None
+        self.case.fixture.world.remove_pane(pane)
+
+        pass_notices.retry_result(run, instance, "done")
+        pass_notices.retry_result(run, instance, "done")
+
+        self.assertEqual(self.case.agent.notices, [saved.notices["done"].text])
+        settled = pass_notices.read(run, instance)
+        assert settled is not None
+        self.assertTrue(settled.notices["done"].settled)
+        self.assertFalse(settled.notices["done"].ended)
+
+    def test_result_retry_sends_the_saved_result_once_for_an_ended_worker(self) -> None:
+        for state in ("exited", "replaced"):
+            with self.subTest(state=state):
+                opened = self.case.opened(state)
+                row = opened.row
+                run = self.case.run_dir
+                instance = progress_history.begin_dispatch(run, slot=state, phase="8", role="impl",
+                    worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"],
+                    prompt=self.case.prompt, kind="impl", lens="")
+                progress_history.complete_dispatch(run, state, instance)
+                route = pass_notices.Route(instance, self.case.fixture.parent.id, row.name)
+                sender = f"codex:{row.current_session}"
+                original = "The check passed."
+                notice = pass_notices.Notice(original, sender, pass_notices.NoticeKind.RESULT)
+                pass_notices.stage_result(run, route, "done", notice, legacy=pass_notices.LegacyNoticeStamp("", ""))
+                if state == "exited":
+                    _ = staff.set_hold(row.id, staff.Exited("TEST", "TEST", "End the worker."))
+                else:
+                    new_session = staff.native_id(fixture_runtime_id("replacement conversation"))
+                    replacement = staff.update_current_session(row.current_session, new_session)
+                    self.assertEqual(replacement.id, row.id)
+
+                before = len(self.case.agent.notices)
+                pass_notices.retry_result(run, instance, "done")
+                pass_notices.retry_result(run, instance, "done")
+                pass_notices.retry(run)
+
+                delivered, = self.case.agent.notices[before:]
+                saved = pass_notices.read(run, instance)
+                assert saved is not None
+                self.assertEqual(tuple(saved.notices), ("done",))
+                self.assertTrue(saved.notices["done"].settled)
+                self.assertTrue(saved.notices["done"].ended)
+                self.assertEqual(saved.notices["done"].text, original)
+                expected = f"{original}\n{row.name}: the worker conversation ended; this result is final."
+                self.assertEqual(delivered, expected)
 
     def test_a_director_or_an_idle_worker_hook_changes_no_pass(self) -> None:
         opened = self.case.opened()

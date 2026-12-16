@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.production import list_records
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard
@@ -24,7 +25,8 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.production import (
     land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, production_doc, staff, the_list, unit_phases,
 )
-from scripts.production.land_queue import BlockingCause, ListDestination
+from scripts.production.land_queue import BlockingCause
+from scripts.production.list_destination import ListDestination
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.staff_test_support import isolated_staff_file
@@ -91,9 +93,9 @@ class LandQueueTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, settings))
         self.enterContext(isolated_staff_file(staff_file, settings))
 
-    def _blocker(self, title: str) -> the_list.ListItem:
+    def _blocker(self, title: str) -> list_records.ListItem:
         return the_list.add(OTHER.id, title, owner=RUNNER.id, source="test",
-                            changes={"item_type": the_list.ItemType.BUG, "tags": (the_list.Tag("merge blocking"),)})
+                            changes={"item_type": list_records.ItemType.BUG, "tags": (list_records.Tag("merge blocking"),)})
 
     def _add_approved_legacy(self, label: str, commit: str, *options: str) -> None:
         self.assertEqual(self.run_line("add", label, "--commit", commit, *options), (0, "", ""))
@@ -183,9 +185,9 @@ class LandQueueTests(unittest.TestCase):
         self._private_list()
         item = self._blocker("Main fails a test")
         former = staff.StaffId("former-keeper")
-        former_folder = the_list.folder(former)
+        former_folder = list_records.folder(former)
         former_folder.mkdir(parents=True)
-        _ = (the_list.folder(OTHER.id) / f"{item.id}.md").rename(former_folder / f"{item.id}.md")
+        _ = (list_records.folder(OTHER.id) / f"{item.id}.md").rename(former_folder / f"{item.id}.md")
 
         self._add_approved("builds ordinary", "a" * 40, item="L2")
         self._add_approved("builds fix", "b" * 40, item=item.id)
@@ -208,6 +210,29 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(words[4:], [*shlex.split(self._invocation("builds fix", "c" * 40, red.id)), "--bump"])
         self.assertEqual(list(self._rows()), ["urgent l1", "builds ordinary"])
 
+    def test_take_bump_reports_a_damaged_bare_list_id(self) -> None:
+        self._private_list()
+        self._add_approved("builds fix", "c" * 40, item="L1")
+        self.assertEqual(self._rows()["builds fix"].get("item"), "L1")
+        red = self._blocker("Main fails a test")
+        path = list_records.folder(OTHER.id) / f"{red.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(b"missing frontmatter")
+        before = self._rows()
+
+        status, output, error = self.run_line("take-bump")
+
+        self.assertEqual(self._rows(), before)
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(red.id, error)
+        self.assertIn("missing frontmatter", error)
+        _ = path.write_bytes(original)
+        unrelated = self._blocker("Another test fails")
+        _ = (path.parent / f"{unrelated.id}.md").write_bytes(b"missing frontmatter")
+        status, output, error = self.run_line("take-bump")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("c" * 40, output)
+
     def test_a_closed_blocking_item_makes_no_red_fix(self) -> None:
         self._private_list()
         red = self._blocker("Main fails a test")
@@ -217,7 +242,7 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.take_bump(), "")
         self.assertEqual(list(self._rows()), ["builds fix"])
 
-    def _held_behind_a_red_fix(self) -> tuple[the_list.ListItem, the_list.ListItem]:
+    def _held_behind_a_red_fix(self) -> tuple[list_records.ListItem, list_records.ListItem]:
         """Hold one row on a main-red item and one on another item; claim the red fix as a bump."""
         self._private_list()
         red = self._blocker("Main fails a test")
@@ -239,7 +264,7 @@ class LandQueueTests(unittest.TestCase):
         rows = self._rows()
         self.assertEqual(rows["builds held"].get("held_on"), [])
         self.assertEqual(rows["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
-        self.assertIsNot(the_list.load(OTHER.id, red.id).state, the_list.ItemState.CLOSED)
+        self.assertIsNot(list_records.load(OTHER.id, red.id).state, list_records.ItemState.CLOSED)
         self.assertEqual(land_queue.release_red_fix_holds("c" * 40), "")
 
     def test_a_gate_of_another_commit_keeps_the_holds(self) -> None:
@@ -270,10 +295,10 @@ class LandQueueTests(unittest.TestCase):
     def test_a_closed_copy_does_not_release_a_row_held_on_the_open_item(self) -> None:
         self._private_list()
         item = self._blocker("Main fails a test")
-        original = the_list.folder(OTHER.id) / f"{item.id}.md"
+        original = list_records.folder(OTHER.id) / f"{item.id}.md"
         open_contents = original.read_bytes()
         _ = the_list.close(OTHER.id, item.id, "The test passes.", source="test")
-        former_folder = the_list.folder(staff.StaffId("former-keeper"))
+        former_folder = list_records.folder(staff.StaffId("former-keeper"))
         former_folder.mkdir(parents=True)
         _ = (former_folder / original.name).write_bytes(original.read_bytes())
         _ = original.write_bytes(open_contents)
@@ -289,7 +314,7 @@ class LandQueueTests(unittest.TestCase):
         self._private_list()
         item = self._blocker("Main fails a test")
         unrelated = self._blocker("Main fails another test")
-        _ = (the_list.folder(OTHER.id) / f"{unrelated.id}.md").write_bytes(b"\xff")
+        _ = (list_records.folder(OTHER.id) / f"{unrelated.id}.md").write_bytes(b"\xff")
 
         self._add_approved("builds held", "a" * 40)
         self._add_approved("builds ready", "b" * 40)
@@ -370,7 +395,7 @@ class LandQueueTests(unittest.TestCase):
                                           group_id="second", log=second_log)
 
         calls: list[tuple[str, Path, str, BlockingCause]] = []
-        records: dict[BlockingCause, the_list.ListItem] = {}
+        records: dict[BlockingCause, list_records.ListItem] = {}
 
         def file(failed_module: str, saved_log: Path, saved_group: str, cause: BlockingCause) -> land_queue.FiledBlockingItem:
             calls.append((failed_module, saved_log, saved_group, cause))

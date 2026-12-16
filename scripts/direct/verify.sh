@@ -35,6 +35,7 @@
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
+#   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
 #   --env <name>         Mac pin: forward a variable; repeat for more
 #   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
@@ -156,9 +157,10 @@
 #
 # Help build:
 # Usage: verify build [<package>] [--bin <name> | --example <name>]
-#                     [--release] [--features <list>] [--attached]
+#                     [--release] [--features <list>] [--attached] [--linux-only]
 #
 # Build binaries on an eligible target. A producer's pin moves the step.
+# --linux-only: the output must be Linux. The queue picks a Linux machine.
 # --bin selects one binary. --example selects one example.
 # Enable the example's required features when building an example.
 # --release selects the release profile.
@@ -338,6 +340,7 @@ parse_routing_arguments() {
     MAC_FETCH=""
     MAC_FETCH_GIVEN=0
     PINNED_TARGET=""
+    LOCAL_FACT=""
     GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
@@ -352,6 +355,14 @@ parse_routing_arguments() {
                         echo 'verify.sh: --attached is a build flag: verify.sh build <package> --attached.' >&2
                         exit 2
                     fi
+                    ;;
+                --linux-only)
+                    # L2602 part a (bob, section 4a): the worker states the Linux output fact; the queue picks the machine.
+                    if [[ "$CMD" != build ]]; then
+                        echo 'verify.sh: --linux-only is a build flag: verify.sh build <package> --linux-only.' >&2
+                        exit 2
+                    fi
+                    LOCAL_FACT=linux-only
                     ;;
                 *)
                     ARGS+=("$1")
@@ -1453,7 +1464,7 @@ verify_helper() {
             mapfile -d '' -t verify_helper_environment
         } < <(command env -0 && printf '\0')
     fi
-    local input="" helper_mode=$1 status output errors entry
+    local input="" helper_mode=$1 status output errors="" entry sent=0
     local forwarded=()
     shift
     if [[ "$helper_mode" == --stdin ]]; then
@@ -1482,19 +1493,30 @@ verify_helper() {
             printf '\0%s\0' "$input"
             if [[ ${#forwarded[@]} -gt 0 ]]; then printf '%s\0' "${forwarded[@]}"; fi
             printf '\0'
-        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null \
-            && IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
-            && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
-            && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
-            exec 72>&-
-            if [[ "$status" =~ ^[0-9]+$ ]]; then
-                printf '%s' "$output"
-                printf '%s' "$errors" >&2
-                return "$status"
+        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null; then
+            # The helper has the whole request, so the call can have run.
+            sent=1
+            if IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
+                if [[ "$status" =~ ^[0-9]+$ ]]; then
+                    exec 72>&-
+                    printf '%s' "$output"
+                    printf '%s' "$errors" >&2
+                    return "$status"
+                fi
+                # The helper returns fallback only when the program did not start.
+                [[ "$status" != fallback ]] || sent=0
             fi
-        else
-            exec 72>&-
         fi
+        exec 72>&-
+    fi
+    if [[ "$sent" == 1 ]]; then
+        # A second run can repeat a change, and its error hides the first error.
+        printf 'verify.sh: the Python helper stopped during %s %s; the call was not run again\n' \
+            "${1##*/}" "${2:-}" >&2
+        printf '%s' "$errors" >&2
+        return 2
     fi
     if [[ "$helper_mode" == --require-helper ]]; then
         printf 'verify.sh: the Python helper could not run %s %s\n' "${1##*/}" "${2:-}" >&2
@@ -3536,13 +3558,17 @@ LINT_COPY_ALLOCATION="" LINT_COPY_IDENTITY=""
 LINT_COPY_ARGS=()
 
 forward_mac_runner_signal() {
-    local signal_name=$1 exit_status=$2 runner_pid
+    local signal_name=$1 exit_status=$2 stop_context=${3:-attached} runner_pid
     # TERM stops the child even while Bash ignores INT.
     if [[ "$signal_name" == INT ]]; then signal_name=TERM; fi
     find_mac_runner_pid
     stop_tree_watch
     remove_tree_watch
-    trap - INT TERM HUP
+    if [[ "$stop_context" == resumed ]]; then
+        trap '' INT TERM HUP
+    else
+        trap - INT TERM HUP
+    fi
     if [[ -n "$runner_pid" ]]; then
         collect_child "$runner_pid" "$signal_name"
         if [[ -n "${MAC_RUNNER_SUPERVISOR_PID:-}" ]]; then
@@ -3561,6 +3587,8 @@ forward_mac_runner_signal() {
         if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
     fi
+    # The wait exec removed the original EXIT trap.
+    if [[ "$stop_context" == resumed ]]; then verify_interrupted "$((exit_status - 128))"; fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
     finish_hana_gpu_cost
     exit "$exit_status"
@@ -3667,7 +3695,6 @@ try_mac_test() {
         local runner_args=(run --repo-root "$runner_root"
             --package "$PKG" --call-id "$BUILDLOG_CALL_ID" --settings "$1"
             --assignment-file "$PLACEMENT_ASSIGNMENT_FILE")
-        runner_args+=(--target "$selected_target")
         if [[ -n "${BUILDLOG_RUN:-}" ]]; then runner_args+=(--run-id "$BUILDLOG_RUN"); fi
         if [[ -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
             local reserved_target reserved_settings
@@ -4178,9 +4205,9 @@ run_natedev_followup() {
         restore+=$(declare -p "$name" 2>/dev/null || printf 'unset %s' "$name")$'\n'
     done
     local VERIFY_STEP_RESTORE=$restore${VERIFY_STEP_RESTORE:-}
-    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code' LOCAL_FACT=linux-only
+    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, bob 11:22).
+    local LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 VERIFY_NATEDEV_FOLLOWUP=1
-    local -x BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
     "$@"
 }
 
@@ -4190,7 +4217,7 @@ route_compiling_step() {
         if [[ "$MAC_PASSED" == 1 ]]; then
             STEP_RAN_ON_MAC=1
             BUILDLOG_PLACEMENT_PREPARED=0
-        elif [[ "$CMD" == test && "${LOCAL_ONLY:-0}" == 0 && -z "${COPY_WATCH_PID:-}" ]]; then
+        elif [[ "$CMD" == test && "${LOCAL_ONLY:-0}" == 0 && -z "${LOCAL_FACT:-}" && -z "${COPY_WATCH_PID:-}" ]]; then
             start_copy_watch
         fi
     }
@@ -4530,9 +4557,9 @@ continue_verify_wait() {
     fi
     if [[ "$VERIFY_WAIT_KIND" == mac-runner ]]; then
         case "$end" in
-            'stopped INT') forward_mac_runner_signal INT 130 ;;
-            'stopped HUP') forward_mac_runner_signal HUP 129 ;;
-            'stopped TERM') forward_mac_runner_signal TERM 143 ;;
+            'stopped INT') forward_mac_runner_signal INT 130 resumed ;;
+            'stopped HUP') forward_mac_runner_signal HUP 129 resumed ;;
+            'stopped TERM') forward_mac_runner_signal TERM 143 resumed ;;
         esac
     fi
     case "$end" in
@@ -4804,23 +4831,20 @@ placement_once() {
     if [[ -n "$parent_run" && ( -z "${VERIFY_COPY_SOURCE:-}" || "${PLACEMENT_ADOPTED_ASSIGNMENT:-0}" == 0 ) ]]; then
         placement_args+=(--run "$parent_run")
     fi
-    if [[ -n "${PINNED_TARGET:-}" ]]; then
-        placement_args+=(--target "$PINNED_TARGET")
-    elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
-        # The code needs macOS (a lint repair of macOS cfg code); the queue picks the macOS target (List 2602).
+    # No caller names a machine: the queue applies a producer's pin itself (L2602 part a).
+    if [[ "${STEP_FORCE_MAC:-0}" != 0 || "${MAC_ONLY:-0}" == 1 ]]; then
+        # The code needs macOS (a lint repair of macOS cfg code), or the queue answered a producer's Mac pin.
+        # The step states the macos fact; the queue picks the macOS target (List 2602).
         placement_args+=(--needs macos)
     fi
-    if [[ "${LOCAL_ONLY:-0}" == 1 && -n "${LOCAL_FACT:-}" ]]; then
+    if [[ -n "${LOCAL_FACT:-}" ]]; then
         placement_args+=(--needs "$LOCAL_FACT")
-    elif [[ "${LOCAL_ONLY:-0}" == 1 ]]; then
-        placement_args+=(--local-only --local-reason "$LOCAL_REASON")
     fi
     # The Hana GPU assignment holds capacity for local lint. It does not send the repair to the box.
     if [[ "${STEP_WRITES_TREE:-0}" == 1 && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
         placement_args+=(--writes-tree)
     fi
     [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
-    [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         if (( ${VERIFY_STEP_NUMBERED:-1} == 0 )); then record_verify_step_plan || return $?; fi
         LINT_QUEUE_LEAVE_HOOK=$queue_leave_hook BUILDLOG_MAC_IDLE_HOOK="" \
@@ -5526,7 +5550,7 @@ cache_lookup() {
         done <<< "$record_text"
         if [[ "$kind" == pass ]]; then
             # Pass records must match the requested host.
-            if [[ ( "$LOCAL_ONLY" == 1 && "$host" == mac ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
+            if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && "$host" == mac ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
                 continue
             fi
             outcome=reused word=PASS
@@ -6957,8 +6981,8 @@ invoke_judging_clippy() {
     local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} LOCAL_FACT=${LOCAL_FACT:-}
     local STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
     case "$LINT_HELD_CLIPPY_TARGET" in
-        # natedev compiles the Linux cfg code that clippy failed on.
-        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' LOCAL_FACT=linux-only STEP_FORCE_MAC=0 ;;
+        # A Linux machine compiles the Linux cfg code that clippy failed on.
+        natedev) LOCAL_FACT=linux-only STEP_FORCE_MAC=0 ;;
         mac) STEP_FORCE_MAC=1 ;;
     esac
     invoke_clippy "$@" || status=$?

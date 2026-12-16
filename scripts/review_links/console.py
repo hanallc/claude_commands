@@ -37,8 +37,6 @@ PHONE_QUERY = "(max-width:680px)"
 PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
-# The console script's placeKey uses the same prefix for the place it keeps for each page.
-PLACE_PREFIX = new_item_dialog.CONSOLE_PLACE_PREFIX
 REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
@@ -560,16 +558,6 @@ def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[Conso
     return tuple(pages)
 
 
-def place_query(identity: str, place: str) -> str:
-    """Return the console query that opens a page at a place in it, such as one image."""
-    return new_item_dialog.console_place_query(identity, place)
-
-
-def place_url(identity: str, place: str) -> str:
-    """Open a place inside the console."""
-    return new_item_dialog.console_place_url(identity, place)
-
-
 def read_rebuilds() -> AvailablePage | UnavailablePage:
     """Resolve the page that lists open rebuild needs for the rebuild link."""
     return resolve("rebuilds.url", conf.read("console").values().get("rebuilds.url", ""))
@@ -701,6 +689,35 @@ def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid:
     """Read the new rows without changing the seen record."""
     seen = _read_seen(root / change_page.CONSOLE_FOLDER, recover_invalid=recover_invalid)
     return _unseen_items(seen, scope, items)
+
+
+def seen_items(root: Path, scope: str, first: Callable[[], frozenset[str]], *,
+               recover_invalid: bool = False) -> frozenset[str]:
+    """Read the seen keys of one scope. The first read of a scope saves the first keys as seen."""
+    # The browser token stays unwritten: a cached Studio page records its absence.
+    folder = root / change_page.CONSOLE_FOLDER
+
+    def read() -> dict[str, frozenset[str]] | None:
+        try:
+            return _read_seen(folder)
+        except (ValueError, RecursionError):
+            # An invalid record has no seen keys, so each current key stays new until a save replaces it.
+            if recover_invalid:
+                return None
+            raise
+
+    if (seen := read()) is None:
+        return frozenset()
+    if scope in seen:
+        return seen[scope]
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        if (seen := read()) is None:
+            return frozenset()
+        if scope not in seen:
+            seen[scope] = first()
+            _write_seen(folder, seen)
+        return seen[scope]
 
 
 def update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,

@@ -5,7 +5,8 @@ from __future__ import annotations
 import fcntl
 from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 from queue import Queue
@@ -18,9 +19,10 @@ import unittest
 from typing import NamedTuple, final, override
 from unittest.mock import Mock, call, patch
 
+from scripts.production import list_records
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.build_queue.admission_records import ItemRecord
-from scripts.production import change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, merge_records, staff, the_list
+from scripts.production import change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, merge_records, promotion, staff
 from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
 from scripts.production.production_doc import ProductionDocument, read_production
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner, unit_membership
@@ -434,8 +436,9 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         if outcome == "follow fails":
                             self.assertIn("--follow-published", actions)
                             self.assertIn("CI follow: warning", result.stdout)
-                    for unit, merge in zip(("alpha", "beta"), merges):
-                        self.assertEqual(result.stdout.count(f"send {unit}: phase 2 merged and pushed as {merge};"), 1)
+                    main = self.git("rev-parse", "main", cwd=self.origin)
+                    for unit in ("alpha", "beta"):
+                        self.assertEqual(result.stdout.count(f"send {unit}: phase 2 on main {main};"), 1)
                     self.assertEqual([call[call.index("--unit") + 1] for call in self.events("review_regime.py")],
                                      ["alpha", "beta"])
                     if outcome in ("stop during review publication", "publisher exits before writing",
@@ -703,11 +706,11 @@ signal.pause()
     def assert_shared_publication_once(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count(f"into: {self.promote} (main)"), 1, result.stdout)
-        for unit in ("alpha", "beta"):
-            self.assertEqual(result.stdout.count(f"send {unit}: phase 2 merged and pushed as "), 1, result.stdout)
         tip = self.git("rev-parse", "production", cwd=self.origin)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+        for unit in ("alpha", "beta"):
+            self.assertEqual(result.stdout.count(f"send {unit}: phase 2 on main {tip};"), 1, result.stdout)
 
     def test_resume_runs_the_shared_publication_steps_once_for_all_rows(self) -> None:
         lines = self.merged_rows_with_failed_promotion()
@@ -729,7 +732,7 @@ signal.pause()
         self.assertEqual(calls, ["alpha", "beta"])
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         self.assertNotIn(f"into: {self.promote} (main)", stopped.stdout)
-        self.assertNotIn("merged and pushed", stopped.stdout)
+        self.assertNotIn("phase 2 on main", stopped.stdout)
         self.assertIn("fixture stop; send this checkpoint again", stopped.stdout)
         self.assertNotIn("send alpha", stopped.stdout)
         self.assert_shared_publication_once(self.land_batch(lines))
@@ -1700,7 +1703,7 @@ raise SystemExit(1)
         result = self.land_batch([self.batch_line("alpha", "2", "origin/production^2")])
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"send alpha: phase 2 merged and pushed as {published};", result.stdout)
+        self.assertIn(f"send alpha: phase 2 published to production as {published}, not on main;", result.stdout)
         self.assertEqual(self.git("rev-parse", "origin/production^2"), checkpoint)
         self.assertEqual(self.git("rev-parse", "HEAD"), published)
 
@@ -2401,7 +2404,8 @@ raise SystemExit(1)
             result = self.run_checkpoint(alpha).process
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tip = self.git("rev-parse", "production", cwd=self.origin)
-        success = f"send alpha: phase 2 merged and pushed as {tip}; continue with the next step"
+        success = (f"send alpha: phase 2 published to production as {tip}, not on main; "
+                   + "wait for the on-main notice before the next step")
         self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [success])
         self.assertIn("fixture cannot write the completion marker", result.stdout)
         with patch.dict("os.environ", self.env):
@@ -2562,9 +2566,9 @@ class GroupBatchFixture(MergeCheckpointFixture):
     def entries(self) -> set[tuple[str, str]]:
         return change_review.entry_keys((self.review,)) if self.review.is_file() else set()
 
-    def blocking_items(self) -> tuple[the_list.ScannedListRow, ...]:
+    def blocking_items(self) -> tuple[list_records.ScannedListRow, ...]:
         with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": self.env["SHOWRUNNER_STATE_DIR"]}):
-            return tuple(row for row in the_list.scan_list_records() if the_list.Tag("merge blocking") in row.item.tags)
+            return tuple(row for row in list_records.scan_list_records() if list_records.Tag("merge blocking") in row.item.tags)
 
     def outcomes(self, **expected: merge_bisect.Outcome) -> None:
         record = self.group()
@@ -3579,6 +3583,8 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
 
     def test_a_group_publish_wakes_the_merge_unit_of_its_destination(self) -> None:
         # List 2467 (Dec 14): a group published to cargo-liner-merges-integration, and its CI and land began 54 min late.
+        self.promotions = ""
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         wakes: list[tuple[str, str, str, str]] = []
@@ -3587,13 +3593,30 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
             wakes.append((production, branch, group_id, tip))
 
         with self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake):
-            _ = self.batch(alpha, beta)
+            result = self.batch(alpha, beta)
 
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
         group = self.group()
-        tips = {member.published_tip for member in group.members}
-        self.assertEqual(len(tips), 1)
-        self.assertEqual(wakes, [(group.pinned.production, group.pinned.merge_branch, group.group_id, *tips)])
+        tip = self.origin_tip("production")
+        self.assertEqual({member.published_tip for member in group.members}, {tip})
+        self.assertEqual(wakes, [(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)])
+        self.assertEqual(self.origin_tip(), self.start)
+        self.assertCountEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [
+            f"send {member.row.unit}: phase 2 published to production as {member.completion_receipt}, not on main; "
+            + "wait for the on-main notice before the next step" for member in group.members
+        ])
+
+        def install(approved: promotion.ApprovedPromotion) -> None:
+            _ = approved.land(self.checkout)
+
+        with patch.dict(os.environ, self.env, clear=True), redirect_stdout(StringIO()) as output:
+            for _ in range(2):
+                _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
+        self.assertEqual(self.origin_tip(), tip)
+        self.assertCountEqual([line for line in output.getvalue().splitlines() if line.startswith("send ")], [
+            f"send {row.unit}: phase 2 on main {tip}; continue with the next step" for row in (alpha, beta)
+        ])
 
     def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
         # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.
@@ -3748,6 +3771,9 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
         self.assertFalse(self.blocking_items())
         self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.MERGED] * 3)
         self.assertEqual(group.members[1].published_tip, main)
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("send beta:")], [
+            f"send beta: phase 2 on main {main}; continue with the next step",
+        ])
         # The row on main gets an entry for its --list-item too (List 2467 rule A2).
         self.assertCountEqual([item for item, _ in self.entries()], [alpha.item, beta.item, delta.item])
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):

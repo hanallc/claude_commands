@@ -13,10 +13,12 @@ Claude applies the deny rules to its tool calls.
 from __future__ import annotations
 
 import ast
+import json
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 import re
+from typing import cast
 from unittest import TestCase
 
 
@@ -93,6 +95,149 @@ def calls(tree: ast.AST, target: str) -> list[ast.Call]:
 
 
 class DenyRuleReachTests(TestCase):
+    def test_delegate_ask_rule_reaches_the_skill_command(self) -> None:
+        from scripts.production.delegate import DELEGATE_ASK_RULE
+        from scripts.production.stall_watch import PendingTool, delegate_command
+
+        root = SCRIPTS.parent
+        guide = (root / "docs/as-built/showrunner-automation.md").read_text(encoding="utf-8")
+        skill = (root / "commands/delegate.md").read_text(encoding="utf-8")
+        match, = re.finditer(r"^\S+ \S+/delegate\.py --to .+$", skill, flags=re.MULTILINE)
+        command = match.group()
+        command = command.replace("<agent>", "builds").replace("<exact words>", "go check Mac")
+        self.assertEqual(DELEGATE_ASK_RULE, "Bash(*scripts/production/delegate.py*)")
+        self.assertIn(f'`"{DELEGATE_ASK_RULE}"`', guide)
+        self.assertTrue(fnmatchcase(command, DELEGATE_ASK_RULE[5:-1]))
+        pending = PendingTool("toolu_delegate", "Bash", {"command": command}, 0)
+        self.assertEqual(delegate_command(pending), (command, "builds"))
+        self.assertIsNone(delegate_command(pending._replace(input={"command": f'echo "{command}"'})))
+
+    def test_top_priority_ask_rules_are_installed(self) -> None:
+        from scripts.production.stall_watch import TOP_PRIORITY_ASK_RULES
+
+        settings = cast(dict[str, dict[str, list[str]]],
+                        json.loads((SCRIPTS.parent / "settings.json").read_text(encoding="utf-8")))
+        asks = settings["permissions"]["ask"]
+        if not all(rule in asks for rule in TOP_PRIORITY_ASK_RULES):
+            self.skipTest("Nate must install the new top priority ask rules in settings.json.")
+        for rule in TOP_PRIORITY_ASK_RULES:
+            self.assertIn(rule, asks)
+
+    def test_top_priority_ask_rule_reaches_set_and_clear(self) -> None:
+        from scripts.production.stall_watch import TOP_PRIORITY_ASK_RULES
+
+        expected = (
+            "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py top-priority --id *)",
+            "Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/the_list.py top-priority --id *)",
+            "Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/the_list.py top-priority --id *)",
+            "Bash(/Users/natemccoy/.claude/scripts/lib/py /Users/natemccoy/.claude/scripts/production/the_list.py top-priority --id *)",
+            "Bash(scripts/lib/py scripts/production/the_list.py top-priority --id *)",
+            "Bash(./scripts/lib/py scripts/production/the_list.py top-priority --id *)",
+        )
+        self.assertEqual(TOP_PRIORITY_ASK_RULES, expected)
+        for rule in TOP_PRIORITY_ASK_RULES:
+            prefix = rule[5:-3]
+            for action in (" --user-words 'Set priority'", " --clear --user-words 'Clear priority'"):
+                command = f"{prefix} L1{action}"
+                with self.subTest(command=command):
+                    self.assertTrue(fnmatchcase(command, rule[5:-1]))
+            self.assertFalse(fnmatchcase(prefix.removesuffix(" --id"), rule[5:-1]))
+
+    def test_top_priority_ask_rules_match_real_compound_parts_and_ignore_quotes(self) -> None:
+        from scripts.production.stall_watch import PendingTool, TOP_PRIORITY_ASK_RULES, top_priority_command
+
+        globs = tuple(rule[5:-1] for rule in TOP_PRIORITY_ASK_RULES)
+        for glob in globs:
+            command = glob.removesuffix("*") + 'L1 --user-words "Set priority"'
+            for other in (
+                f"grep -F 'Bash({glob})' settings.json",
+                f"{PYTHON} ~/.claude/scripts/message/send.py --to builds --text '{command}'",
+                f"{PYTHON} ~/.claude/scripts/production/the_list.py record <<'WORDS'\n{command}\nWORDS",
+                f"echo {command}",
+                f"echo '{command}'",
+                f"'{command}'",
+            ):
+                with self.subTest(other=other):
+                    self.assertFalse(any(fnmatchcase(other, pattern) for pattern in globs))
+                    self.assertIsNone(top_priority_command(PendingTool("toolu_1", "Bash", {"command": other}, 0)))
+            for separator in (" && ", " ; ", " | "):
+                # Claude Code matches each simple command in these compound calls.
+                parts = f"cd x{separator}{command}".split(separator)
+                self.assertEqual([part for part in parts if fnmatchcase(part, glob)], [command])
+
+    def test_top_priority_ask_rule_reaches_cd_and_env_forms(self) -> None:
+        from scripts.production.stall_watch import PendingTool, TOP_PRIORITY_ASK_RULES, top_priority_command
+
+        for rule in TOP_PRIORITY_ASK_RULES:
+            glob = rule[5:-1]
+            for tail in ("L1 --user-words 'Set priority'", "L1 --clear --user-words 'Clear priority'"):
+                command = glob.removesuffix("*") + tail
+                for prefix in ("cd x && ", "FOO=1 ", "env ", "/usr/bin/env ", "env -C x ",
+                               "cd x && FOO=1 /usr/bin/env -C '/work tree' "):
+                    wrapped = prefix + command
+                    with self.subTest(command=wrapped):
+                        # Claude Code 2.1.334 checks the command after these prefixes.
+                        self.assertTrue(fnmatchcase(wrapped.removeprefix(prefix), glob))
+                        self.assertEqual(top_priority_command(PendingTool("toolu_1", "Bash", {"command": wrapped}, 0)),
+                                         wrapped)
+
+    def test_top_priority_watcher_matches_the_ask_rule(self) -> None:
+        from scripts.production.stall_watch import PendingTool, TOP_PRIORITY_ASK_RULES, top_priority_command
+
+        for rule in TOP_PRIORITY_ASK_RULES:
+            prefix = rule[5:-3]
+            for tail in ("L1 --user-words 'Set priority'", "L1 --clear --user-words 'Clear priority'"):
+                command = f"{prefix} {tail}"
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                with self.subTest(command=command):
+                    self.assertEqual(top_priority_command(call), command)
+                    self.assertIsNone(top_priority_command(call._replace(name="Edit")))
+        self.assertIsNone(top_priority_command(None))
+
+    def test_top_priority_watcher_requires_the_executable_and_id_option(self) -> None:
+        from scripts.production.stall_watch import PendingTool, top_priority_command
+
+        command = f"{PYTHON} ~/.claude/scripts/production/the_list.py top-priority"
+        for other in (
+            f"echo {command} --id L1", f"'{command} --id L1'", f"env -C '{command} --id L1'",
+            "python3 scripts/production/the_list.py top-priority --id L1",
+            "/other/scripts/lib/py /other/scripts/production/the_list.py top-priority --id L1",
+            f"{command} --identifier L1", f"{command} --id=L1", f"{command} -- --id L1",
+            f"{command} --user-words 'Set priority' --id L1", f"cd x && echo '{command} --id L1'",
+        ):
+            with self.subTest(other=other):
+                self.assertIsNone(top_priority_command(PendingTool("toolu_1", "Bash", {"command": other}, 0)))
+
+    def test_top_priority_watcher_preserves_quoted_shell_operators(self) -> None:
+        from scripts.production.stall_watch import PendingTool, top_priority_command
+
+        prefix = f"{PYTHON} ~/.claude/scripts/production/the_list.py top-priority"
+        for words in ("--user-words ';'", '--user-words "||"', r"--user-words \;", "--user-words='a; b'"):
+            command = f"{prefix} --id L1 {words}"
+            with self.subTest(command=command):
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                self.assertEqual(top_priority_command(call), command)
+        for operator in (";", "&&", "|", "\n"):
+            command = f"{prefix} {operator} echo --id L1"
+            with self.subTest(command=command):
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                self.assertIsNone(top_priority_command(call))
+
+    def test_top_priority_watcher_keeps_hashes_and_substitutions_in_user_words(self) -> None:
+        from scripts.production.stall_watch import PendingTool, top_priority_command
+
+        prefix = f"{PYTHON} ~/.claude/scripts/production/the_list.py top-priority"
+        for value in ("Priority#1", "$(printf Priority)", "\"$(printf '%s' \"$(printf Priority)\")\""):
+            command = f"{prefix} --id L1 --clear --user-words={value}"
+            with self.subTest(command=command):
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                self.assertEqual(top_priority_command(call), command)
+        for words in ("--user-words=Priority#1 # --id L1", "--user-words=$(printf --id L1)"):
+            command = f"{prefix} {words}"
+            with self.subTest(command=command):
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                self.assertIsNone(top_priority_command(call))
+
     def test_only_herdr_client_runs_pane_text_and_key_commands(self) -> None:
         self.assertEqual(command_sites(PANE_COMMAND), {HERDR})
         client = python_source(HERDR)

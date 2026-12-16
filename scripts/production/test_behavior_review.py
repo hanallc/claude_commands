@@ -18,6 +18,7 @@ from unittest import mock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
 from scripts.lib import file_lock, process_start, prompt_ledger, transcripts, unit_runs
@@ -994,10 +995,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         question = records[0]
         item, = the_list.records(self.keeper.id)
         origin = item.native_question
-        assert isinstance(origin, the_list.NativeQuestionItem)
+        assert isinstance(origin, list_records.NativeQuestionItem)
         self.assertEqual(origin.source_key, review_items.question_record_key(question))
-        self.assertIs(item.state, the_list.ItemState.NEW)
-        self.assertIn(the_list.ItemMark.NEEDS_ME, item.marks)
+        self.assertIs(item.state, list_records.ItemState.NEW)
+        self.assertIn(list_records.ItemMark.NEEDS_ME, item.marks)
         self.assertEqual(question.item.get("parts"), parts)
         self.assertIn(finding["quote"], (self.folder / "completed-reply.txt").read_text())
         self.assertNotIn("scripts/direct/assign.py", question.item.get("question", ""))

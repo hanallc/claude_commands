@@ -42,6 +42,7 @@ from types import FrameType
 from typing import IO, Literal, NamedTuple, Never, cast, overload, override
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.lib import step_report
 
 
@@ -200,7 +201,7 @@ from scripts.production import (behavior_check, change_record_alert, change_revi
 from scripts.production import merge_group_record, production_log, promotion, the_list
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.gate_modules import GateRefused
-from scripts.production.investigation import ListDestination
+from scripts.production.list_destination import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, ssh_connect
@@ -2871,7 +2872,8 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)
-    print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")
+    promotion.report_checkpoint_publication(showrunner_checkout(request.production), request.production.merge_branch,
+                                            promotion.CheckpointMainNotice(request.unit.name, request.phase, merge_head))
     try:
         promotion_done.parent.mkdir(parents=True, exist_ok=True)
         promotion_done.touch()
@@ -3498,12 +3500,12 @@ def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *
     description = f"Test {module} failed in a merge group."
     evidence = f"Group {group_id}. Test log {log}."
     with record_store.list_destination_lock():
-        for row in the_list.scan_list_records():
+        for row in list_records.scan_list_records():
             item = row.item
-            if item.state is the_list.ItemState.CLOSED or not item.log:
+            if item.state is list_records.ItemState.CLOSED or not item.log:
                 continue
             added = item.log[0]
-            if (added.source != source or not isinstance(added.what, the_list.FieldChange)
+            if (added.source != source or not isinstance(added.what, list_records.FieldChange)
                     or added.what.fields.get("description") != description):
                 continue
             if evidence not in item.evidence.splitlines():
@@ -3511,8 +3513,8 @@ def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *
                     # Append under the List edit lock to keep any other evidence.
                     _ = the_list._update(row.keeper, item.id, {}, source=source, schedule_edits={},  # pyright: ignore[reportPrivateUsage]
                                          add_evidence=evidence)
-                except the_list.ListError:
-                    if the_list.load(row.keeper, item.id).state is not the_list.ItemState.CLOSED:
+                except list_records.ListError:
+                    if list_records.load(row.keeper, item.id).state is not list_records.ItemState.CLOSED:
                         raise
                     continue
             return FiledBlockingItem(row.destination)
@@ -3531,7 +3533,7 @@ def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *
             failure = "under load" if _blocking_under_load(module, run) else "intermittently"
             title = f"Test {module} fails {failure}"
         item = the_list.add(route.keeper, title, owner=owner, source=source, changes={
-            "item_type": the_list.ItemType.BUG, "tags": (the_list.Tag("merge blocking"),),
+            "item_type": list_records.ItemType.BUG, "tags": (list_records.Tag("merge blocking"),),
             "producer": route.producer, "unit": route.unit, "description": description, "evidence": evidence,
         })
         return FiledBlockingItem(ListDestination(route.keeper, item.number))
@@ -5079,7 +5081,11 @@ def _complete_group_rows_on_main(batch: _GroupBatch, group: merge_group_record.G
         receipts = {row: _record_row_on_main(batch, members[row], main) for row in rows}
         for row in rows:
             _group_land_receipt(batch.requests[row], group, landed=True, step="", state="", detail="")
-        return group.complete_on_main(frozenset(rows), main, receipts)
+        group = group.complete_on_main(frozenset(rows), main, receipts)
+        if not promotion.is_main_branch(batch.production.merge_branch):
+            for row in rows:
+                promotion.CheckpointMainNotice(row.unit, row.phase, row.commit).on_main(main)
+        return group
 
 
 def _main_delivery(checkout: Path, commit: str, main: str) -> tuple[str, str]:
@@ -5561,7 +5567,7 @@ def _group_hold_open(hold: merge_group_record.Hold) -> bool:
     for receipt in hold.items:
         try:
             destination = _group_list_destination(receipt)
-            if the_list.load(destination.keeper, f"L{destination.number}").state is not the_list.ItemState.CLOSED:
+            if list_records.load(destination.keeper, f"L{destination.number}").state is not list_records.ItemState.CLOSED:
                 return True
         except (OSError, ValueError):
             return True

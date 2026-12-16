@@ -31,13 +31,13 @@ import unittest
 from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
-from scripts.accounts import accounts, role_map
+from scripts.accounts import accounts, role_map, worker_names
 from scripts.accounts.nix_env_fake import installed_program
 from scripts.buildlog import treekey
 from scripts.herdr import test_worker_panes as pane_fixtures
@@ -6229,6 +6229,9 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertIn("Result: FAIL (exit 7)", saved)
                 self.assertIn("The check recorded a failure.", saved)
                 self.assertFalse(saved.rstrip().endswith(f"DONE {instance}"))
+                # Only a closed or stopped pane is unavailable; an idle pane ended its turn (List 2830).
+                self.assertTrue(saved.rstrip().endswith(
+                    worker.END_AFTER_TURN if pane_state == "idle" else worker.END_WITHOUT_DONE))
 
     def test_end_keeps_waiting_pass_when_worker_or_run_is_live(self) -> None:
         self.agent.finish_after = 1
@@ -6297,7 +6300,101 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
         saved = self.reply.read_text()
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
-        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        # The pane was open and idle, so the end line names the ended turn, not an unavailable pane.
+        self.assertIn(worker.END_AFTER_TURN, saved)
+        self.assertNotIn(worker.END_WITHOUT_DONE, saved)
+
+    def assert_end_saves_what_an_ended_turn_left(self, error: dict[str, object] | None, line: str) -> None:
+        # List 2830: a pass whose last turn ended with no DONE, for any reason, can be stopped.
+        def commentary_only(pane: str) -> None:
+            # The live turn left only a commentary line, which is no reply.
+            self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "phase": "commentary",
+                            "content": [{"type": "output_text", "text": "I will read the new prompt."}]}})
+            self.fixture.world.locations[pane]["agent_status"] = "done"
+
+        with patch.object(self.agent, "complete", side_effect=commentary_only):
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": None} | ({"error": error} if error else {})})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        self.assertEqual(self.reply.read_text(), f"{line}\n\n{worker.END_AFTER_TURN}\n")
+
+    def test_end_stops_a_pass_whose_turn_ended_with_an_error_and_no_reply(self) -> None:
+        # The live case: Codex ended the turn with a cyber_policy error and no reply; end refused with exit 7.
+        message = "This content was flagged for possible cybersecurity risk."
+        self.assert_end_saves_what_an_ended_turn_left({"message": message, "codex_error_info": "cyber_policy"},
+                                                      worker.TURN_ERROR_LINE + message)
+
+    def test_end_keeps_a_pass_whose_transcript_shows_a_live_turn_while_the_pane_shows_idle(self) -> None:
+        # List 2830: the pane state can lag; a task_started record with no turn end is a live turn.
+        def started_turn(pane: str) -> None:
+            self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+                                                  "payload": {"type": "task_started"}})
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+
+        with patch.object(self.agent, "complete", side_effect=started_turn):
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn(f"{row.name}: the worker transcript shows a live turn (task_started at ", errors)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertEqual(staff.by_id(row.id), row)
+
+    def ended_turn_pass(self) -> tuple[str, staff.StaffRow, str]:
+        self.agent.without_done = True
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+                                              "payload": {"type": "task_complete", "last_agent_message": None}})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        return pane, row, instance
+
+    def test_end_keeps_a_pass_whose_transcript_has_a_torn_last_line(self) -> None:
+        # List 2830: a torn last line proves a write in progress, also when the pane shows idle.
+        _, row, instance = self.ended_turn_pass()
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        receipt = self.receipt()
+        # The worker writes after the receipt read.
+        with (patch.object(worker, "dispatch_receipt", return_value=receipt),
+              source.open("a", encoding="utf-8") as stream):
+            _ = stream.write('{"type": "event_msg", "payload": {"type": "agent_mess')
+            stream.flush()
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.KEPT, f"{row.name}: the last worker transcript line is torn "
+                                          + "(a write is in progress); run end again after the turn ends\n"))
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertEqual(staff.by_id(row.id), row)
+
+    def test_end_stops_a_pass_whose_transcript_is_missing_when_the_pane_is_idle(self) -> None:
+        # List 2830: a missing transcript is a read error, not a torn tail; the idle pane state decides.
+        _, row, instance = self.ended_turn_pass()
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        receipt = self.receipt()
+        worker_admission.transcript_source(row, backend).unlink()
+        with patch.object(worker, "dispatch_receipt", return_value=receipt):
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        self.assertIsNone(staff.by_id(row.id))
+
+    def test_end_stops_a_pass_whose_turn_left_no_reply(self) -> None:
+        self.assert_end_saves_what_an_ended_turn_left(None, worker.NO_TURN_REPLY)
 
     def failed_turn_after_result(self, final: str, run_ids: tuple[str, ...] = ("late-result",)) -> tuple[staff.StaffRow, str]:
         """Open a pass whose worker took results, and whose turn then ended with an error (List 2840)."""
@@ -6371,7 +6468,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("The work is complete.", saved)
         self.assertIn("Detached run: late-result\n", saved)
         self.assertIn("private verification", saved)
-        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertIn(worker.END_AFTER_TURN, saved)
         self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
         text = notices[0][1]
         self.assertIn("Detached run late-result. The worker took the result, and its turn ended with an error.", text)
@@ -6381,7 +6478,7 @@ class WorkerCommandTests(unittest.TestCase):
     def test_end_saves_the_result_of_a_failed_turn_with_a_blank_reply(self) -> None:
         saved, _ = self.end_after_failed_turn("")
         self.assertIn("Detached run: late-result\n", saved)
-        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertIn(worker.END_AFTER_TURN, saved)
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -9069,7 +9166,26 @@ class WorkerCommandTests(unittest.TestCase):
         self.fixture.dispatch(opened.row, "review", completed=True)
         self.assertEqual(self.text_command("list")[1][0][3], "impl")
 
-    def test_list_waiting_on_uses_live_detached_run_labels_only(self) -> None:
+    def test_list_waiting_on_shows_held_results_in_text_and_json(self) -> None:
+        row = self.opened().row
+        path, record = self.detached_record(row, "draft-run")
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        _ = detached_runs._save_delivery(path, detached_runs.DRAFT_WORKER_RESULT)  # pyright: ignore[reportPrivateUsage]
+        expected = "private verification (result held: a draft is in the input box)"
+        for scope in ((), ("--all-parents",)):
+            with (self.subTest(scope=scope),
+                  patch.object(detached_run_process, "supervisor_records", return_value={path: frozenset({1})}),
+                  patch.object(worker_lifecycle, "read_json_object", wraps=worker_lifecycle.read_json_object) as reads):
+                code, rows, errors = self.text_command("list", *scope)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(rows[0][-1], expected)
+                self.assertEqual(sum(call.args == (path,) for call in reads.call_args_list), 1)
+                code, output, errors = self.command("list", "--json", *scope)
+                self.assertEqual(code, 0, errors)
+                listing = cast(list[dict[str, object]], json.loads(output))
+                self.assertEqual(listing[0]["waiting_on"], expected)
+
+    def test_list_waiting_on_omits_finished_results_without_a_hold(self) -> None:
         opened = self.opened("impl")
         other = self.opened("test", "test")
         self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
@@ -9850,6 +9966,10 @@ class WorkerCommandTests(unittest.TestCase):
         from scripts.production.staff_test_support import use_test_tree
 
         _ = use_test_tree(self.fixture.parent)
+        routes = fixture_groups_file(Path.home())
+        selections = cast(dict[str, object], json.loads(routes.read_text()))
+        selections["showrunners"] = "claude3"
+        atomic_file.write_text_atomic(routes, json.dumps(selections))
         claude = self.fixture.worker("i1716-00e4a339-6-claude")
         codex = self.fixture.worker("i1716-00e4a339-6-codex")
         _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
@@ -9873,7 +9993,9 @@ class WorkerCommandTests(unittest.TestCase):
         code, _, errors = self.command("add", "impl", "--name", claude.name)
         self.assertEqual(code, worker.ExitCode.OK, errors)
         self.assertEqual(len(self.fixture.world.launches), before + 1)
-        self.assertEqual(self.fixture.world.requests[-1][0], "claude")
+        family, _, environment = self.fixture.world.requests[-1]
+        self.assertEqual(family, "claude")
+        self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(Path.home() / ".claude2"))
         _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "claude:opus:high"}}, update=True)
         state = self.run_dir / "progress_history_state.json"
         command = ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", codex.name,
@@ -9905,6 +10027,8 @@ class WorkerCommandTests(unittest.TestCase):
         from scripts.production.staff_test_support import use_test_tree
 
         _ = use_test_tree(self.fixture.parent)
+        workers = worker_names.migrated_accounts_state(Path.home()).file
+        atomic_file.write_text_atomic(workers, '{"workers":"codex2"}')
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")
         current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
@@ -9921,8 +10045,9 @@ class WorkerCommandTests(unittest.TestCase):
             row = staff.by_id(current.id)
             assert row is not None
             saved = pane_record.launch_for_session(str(row.current_session))
-        family, arguments, _ = self.fixture.world.requests[-1]
+        family, arguments, environment = self.fixture.world.requests[-1]
         self.assertEqual(family, "codex")
+        self.assertEqual(environment["CODEX_HOME"], str(Path.home() / ".codex1"))
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-explicit")
         self.assertIn('model_reasoning_effort="medium"', arguments)
         assert saved is not None

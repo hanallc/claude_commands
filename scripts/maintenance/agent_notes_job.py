@@ -167,7 +167,7 @@ def _perform(part: Part) -> int:
                 print(f"role activity: {' '.join(str(error).split())}")
             else:
                 from scripts.agents import remote
-                # The List lives on natedev, so only natedev files fault bugs.
+                # Only natedev sends Accounts fault alerts.
                 if remote.this_machine() == "natedev":
                     try:
                         for line in account_faults.run(reading.notes, reading.hand_steps, now, reading.zone):
@@ -221,6 +221,8 @@ def _perform(part: Part) -> int:
         from scripts.herdr import turn_end
 
         for line in turn_end.report_quota_refusals():
+            print(line)
+        for line in turn_end.report_ended_turns():
             print(line)
     elif part is Part.WATCHDOG:
         from scripts.accounts import unit_watchdog

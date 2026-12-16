@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from functools import lru_cache
 from dataclasses import dataclass
 from enum import StrEnum
@@ -123,6 +125,22 @@ def load(path: Path) -> DeliveryRecord:
                           saved["made_at"], saved.get("repo", ""), saved.get("backfilled", False))
 
 
+# A rehearsal reads its planned records as saved ones and writes no file (List 2607).
+_planned: tuple[DeliveryRecord, ...] = ()
+
+
+@contextmanager
+def planned(added: Sequence[DeliveryRecord]) -> Generator[None]:
+    """Each read in the block also gets the records that a write would save first."""
+    global _planned
+    before = _planned
+    _planned = (*before, *added)
+    try:
+        yield
+    finally:
+        _planned = before
+
+
 def records() -> list[DeliveryRecord]:
     """Every readable record, read again only when the folder changes (an atomic write renames into it)."""
     root = folder()
@@ -130,7 +148,7 @@ def records() -> list[DeliveryRecord]:
         stamp = root.stat().st_mtime_ns
     except OSError:
         stamp = 0
-    return list(_records_at(root, stamp))
+    return [*_records_at(root, stamp), *_planned]
 
 
 @lru_cache(maxsize=1)

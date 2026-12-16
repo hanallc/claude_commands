@@ -27,6 +27,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text, real_review_question
 from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
@@ -342,14 +344,14 @@ class NewItemTests(ServerFixture):
                     self.assertEqual(len(the_list.records(MORTY.id)), number - 1)
                     code, output, errors = self.run_main(*arguments)
                     self.assertEqual(code, 0)
-                    item = the_list.load(MORTY.id, f"L{number}")
-                    self.assertIs(item.state, the_list.ItemState.SCHEDULED)
+                    item = list_records.load(MORTY.id, f"L{number}")
+                    self.assertIs(item.state, list_records.ItemState.SCHEDULED)
                     self.assertIs(item.new_item_draft_id, review_submissions.NoNewItemDraft.ABSENT)
                     schedule = item.schedule
-                    if isinstance(schedule, the_list.ScheduledSeries):
+                    if isinstance(schedule, list_records.ScheduledSeries):
                         run, rrule = schedule.first, schedule.rule.rrule
                     else:
-                        assert isinstance(schedule, the_list.ScheduledRun)
+                        assert isinstance(schedule, list_records.ScheduledRun)
                         run, rrule = schedule, ""
                     self.assertEqual((item.owner, run.words, run.start.isoformat(), rrule),
                                      (owner.id, instruction, stamp, rule))
@@ -394,7 +396,7 @@ class NewItemTests(ServerFixture):
                 for receipt in receipts:
                     receipt.unlink()
                 self.assertEqual(new_item.submit_scheduled(request, live_words_limit=100), saved)
-                self.assertEqual(the_list.load(MORTY.id, saved.id), closed)
+                self.assertEqual(list_records.load(MORTY.id, saved.id), closed)
                 self.assertEqual(closed.new_item_draft_id, review_submissions.NewItemDraft(draft_id, saved.claim))
                 self.assertCountEqual(the_list.records(MORTY.id, include_closed=True), [*before, closed])
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
@@ -1239,8 +1241,8 @@ class NewItemServerTests(unittest.TestCase):
                     added, = (item for item in the_list.records(keeper.id) if item.id not in before)
                     self.assertIn(f"List item {added.number}.", output.getvalue())
                     if item_type == "scheduled":
-                        self.assertIsInstance(added.schedule, the_list.ScheduledRun)
-                        assert isinstance(added.schedule, the_list.ScheduledRun)
+                        self.assertIsInstance(added.schedule, list_records.ScheduledRun)
+                        assert isinstance(added.schedule, list_records.ScheduledRun)
                         self.assertEqual(added.schedule.words, words)
                     else:
                         expected = f"Efficiency: {words}" if item_type == new_item.ItemType.EFFICIENCY else words
@@ -1302,7 +1304,7 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertEqual(response.status, 200, response.body)
                         filed = cast(dict[str, object], json.loads(response.body))
                     number = filed["list_number"]
-                    item = the_list.load(keeper.id, f"L{number}")
+                    item = list_records.load(keeper.id, f"L{number}")
                     self.assertEqual(item.title, review_submissions.submission_title(prefix + title))
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
                     replay = server.new_item_http(body, finished=True)
@@ -1353,7 +1355,7 @@ class NewItemServerTests(unittest.TestCase):
                     response = server.new_item_http(server.new_item_body(request), finished=True)
                     self.assertEqual(response.status, 200, response.body)
                     number = cast(dict[str, object], json.loads(response.body))["list_number"]
-                    item = the_list.load(keeper.id, f"L{number}")
+                    item = list_records.load(keeper.id, f"L{number}")
                     # A long first line is cut at its last full word and ends with an ellipsis.
                     self.assertEqual(item.title, prefix + "Show the next check…")
                     self.assertIn(first_line, the_list.item_description(item))
@@ -1381,7 +1383,7 @@ class NewItemServerTests(unittest.TestCase):
         response = server.new_item_http(body, finished=True)
         self.assertEqual(response.status, 200, response.body)
         identity = cast(dict[str, str], json.loads(response.body))["id"]
-        self.assertEqual(the_list.load(keeper.id, identity).title, title)
+        self.assertEqual(list_records.load(keeper.id, identity).title, title)
         _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
         replay = server.new_item_http(body, finished=True)
         self.assertEqual((replay.status, replay.body), (200, response.body))
@@ -1530,7 +1532,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(reply.status, 200, reply.body)
                     receipt = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual(receipt["reply_owner"], owner.id)
-                    row = the_list.load(morty.id, f"L{receipt['list_number']}")
+                    row = list_records.load(morty.id, f"L{receipt['list_number']}")
                     self.assertEqual((row.owner, row.producer), (assignee.id, owner.id))
                     window_owner, command = next_delivery(request.words)
                     self.assertEqual(window_owner, f"session:{owner.current_session}")
@@ -1611,12 +1613,12 @@ class NewItemServerTests(unittest.TestCase):
                         outcome = new_item.main(arguments)
                     self.assertEqual((outcome, errors.getvalue()), (new_item.Outcome.FILED, ""))
                     server.finish_new_item_posts()
-                    item = the_list.load(owner.id, f"L{number}")
+                    item = list_records.load(owner.id, f"L{number}")
                     nate = requester == "nate"
                     suffix = " (nate's words)" if nate else ""
                     self.assertEqual(item.requested_by, requester)
                     self.assertEqual(item.log[0].source, f"{source} via /new_item{suffix}")
-                    assert isinstance(item.report, the_list.ListReport)
+                    assert isinstance(item.report, list_records.ListReport)
                     expected_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}" if nate else words
                     self.assertEqual(item.report.words, expected_words)
                     card = cache.get().body(item.report.evidence_key)
@@ -1651,10 +1653,10 @@ class NewItemServerTests(unittest.TestCase):
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
               mock.patch.object(change_page, "send_to_staff") as send):
-            cases: tuple[tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, the_list.ReportKind, str], ...] = (
-                (new_item_dialog.SubmissionKind.BUG, the_list.ReportKind.BUG, "\n\n" + new_item_dialog.MOCKUP_FIRST),
-                ("enhancement", the_list.ReportKind.ENHANCEMENT, "\n\n" + new_item_dialog.MOCKUP_FIRST),
-                ("task", the_list.ReportKind.TASK, ""))
+            cases: tuple[tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, list_records.ReportKind, str], ...] = (
+                (new_item_dialog.SubmissionKind.BUG, list_records.ReportKind.BUG, "\n\n" + new_item_dialog.MOCKUP_FIRST),
+                ("enhancement", list_records.ReportKind.ENHANCEMENT, "\n\n" + new_item_dialog.MOCKUP_FIRST),
+                ("task", list_records.ReportKind.TASK, ""))
             for kind, report_kind, mockup in cases:
                 with self.subTest(kind=kind):
                     send.reset_mock()
@@ -1668,13 +1670,13 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(response.status, 200, response.body)
                     fields = cast(dict[str, object], json.loads(response.body))
                     key = cast(str, fields["key"])
-                    item = the_list.load(keeper.id, f'L{fields["list_number"]}')
-                    self.assertIsInstance(item.report, the_list.ListReport)
-                    assert isinstance(item.report, the_list.ListReport)
+                    item = list_records.load(keeper.id, f'L{fields["list_number"]}')
+                    self.assertIsInstance(item.report, list_records.ListReport)
+                    assert isinstance(item.report, list_records.ListReport)
                     self.assertEqual((item.report.kind, item.report.evidence_key, item.report.words),
                                      (report_kind, key, words + mockup))
-                    self.assertEqual((the_list.item_type(item), item.owner), (the_list.TYPE_BY_REPORT[report_kind], owner.id))
-                    self.assertIs(item.state, the_list.ItemState.NEW)
+                    self.assertEqual((list_records.item_type(item), item.owner), (list_records.TYPE_BY_REPORT[report_kind], owner.id))
+                    self.assertIs(item.state, list_records.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
                     record = snapshot.records[key]
@@ -1687,7 +1689,7 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertIn(b"Open List item", card)
                         self.assertNotIn(b"Mark as read", card)
                     else:
-                        destination = investigation.ListDestination(keeper.id, item.number)
+                        destination = list_destination.ListDestination(keeper.id, item.number)
                         studio_url = review_page.report_url(destination) + "&reveal=1"
                         redirect = server.request(review_page.card_url(key))
                         self.assertEqual((redirect.status, redirect.headers.get("location")), (303, studio_url))
@@ -1771,9 +1773,9 @@ class NewItemServerTests(unittest.TestCase):
                     retry = server.new_item_http(server.new_item_body(request), finished=True)
                     self.assertEqual(retry.status, 200, retry.body)
                     destination = investigation.load(keeper.id, native.id).list_destination
-                    assert isinstance(destination, investigation.ListDestination)
-                    recovered = the_list.load(keeper.id, f"L{destination.number}")
-                    assert isinstance(recovered.report, the_list.ListReport)
+                    assert isinstance(destination, list_destination.ListDestination)
+                    recovered = list_records.load(keeper.id, f"L{destination.number}")
+                    assert isinstance(recovered.report, list_records.ListReport)
                     self.assertEqual((recovered.report.evidence_key, recovered.report.words),
                                      (key, f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
                     self.assertEqual(json.loads(retry.body)["list_number"], count + 1)
@@ -1831,7 +1833,7 @@ class NewItemServerTests(unittest.TestCase):
             send.assert_called_once()
             native = investigation.load(successor, saved.id)
             destination = native.list_destination
-            assert isinstance(destination, investigation.ListDestination)
+            assert isinstance(destination, list_destination.ListDestination)
             self.assertEqual(destination.keeper, keeper.id)
             self.assertEqual([item.number for item in the_list.records(keeper.id)], [destination.number])
             sent = cast(str, send.call_args.args[2])
@@ -1840,6 +1842,52 @@ class NewItemServerTests(unittest.TestCase):
             self.assertIn(f"http://console/console/studio.html#item={item_key}", sent.splitlines())
             review_actions.recover_submission_deliveries(status, review_page.PAGE_PATH)
             send.assert_called_once()
+
+    def test_an_answered_item_never_sends_its_new_item_notice_again(self) -> None:
+        # List 2985: a QUEUED notice stays pending, and each Review restart sent it again.
+        case = test_review_submissions.ReviewSubmissionTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
+        with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
+            saved = review_submissions.submit(request)
+        status = change_page.DeliveryStatus(case.root / "review")
+        row = saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX
+        assignee = staff.StaffId("assignee-fixture")
+        message = f"New bug {saved.id}. You are the assignee."
+        record: change_page.StoredReviewMessage = {
+            "source": str(saved.path), "row": row, "saved": True, "owner": assignee,
+            "message": message, "submission_request": row,
+        }
+        page = change_page.ReviewMessagePage(saved.path, saved.path.parent, (row,), "", record)
+        intent = change_page.DeliveryIntent(uuid4().hex, "verdict", recipients=(assignee,))
+        with status.locked():
+            status.write_slots(page, row, status.slots(page, row).updated("verdict", intent))
+        delivery = change_page.MessageDelivery(page, row, intent.recipients, message, intent.attempt, (assignee,))
+
+        def notices(send: mock.MagicMock) -> int:
+            return sum(call.args[2] == message for call in send.call_args_list)
+
+        with (mock.patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as send,
+              redirect_stderr(io.StringIO())):
+            change_page.deliver(delivery, status)
+            self.assertEqual(notices(send), 1)
+            # An open item still gets its unconfirmed notice again after a restart.
+            change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            self.assertEqual(notices(send), 2)
+            self.assertTrue(investigation.answer_submission(
+                saved.path, new_item_dialog.read_submission_key(saved.key), "The answer.", saved.details.reply_token,
+                owner=saved.owner))
+            for _ in range(2):
+                change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            self.assertEqual(notices(send), 2)
+        restarted = change_page.DeliveryStatus(status.root)
+        stored = restarted.metadata_page(page)
+        assert isinstance(stored, change_page.ReviewMessagePage)
+        self.assertTrue(stored.delivery_confirmed())
+        self.assertIsInstance(restarted.failed_delivery(page, row), change_page.NoFailedDelivery)
+        self.assertEqual(restarted.slots(page, row).intents(), ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_review_recovers_two_report_drafts_after_reload(self) -> None:
@@ -1973,15 +2021,15 @@ function storedRecipient(id) {
         self.assertEqual(output.getvalue().splitlines(), ["Bug → bob. List item 1.", "Bug → bob. List item 2."])
         first, second = the_list.records(morty.id, include_closed=True)
         self.assertEqual((first.number, second.number), (1, 2))
-        assert isinstance(first.report, the_list.ListReport)
-        assert isinstance(second.report, the_list.ListReport)
+        assert isinstance(first.report, list_records.ListReport)
+        assert isinstance(second.report, list_records.ListReport)
         self.assertNotEqual(first.report.evidence_key, second.report.evidence_key)
         snapshot = cache.get()
         queued_keys = {entry["key"] for entry in snapshot.entries}
         for item, report in ((first, first.report), (second, second.report)):
             key = report.evidence_key
             self.assertEqual((item.owner, item.producer, item.unit, item.title), (bob.id, bob.id, "", words))
-            self.assertEqual((report.kind, report.words), (the_list.ReportKind.BUG, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
+            self.assertEqual((report.kind, report.words), (list_records.ReportKind.BUG, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
             self.assertEqual(item.reviews, ())
             self.assertNotIn(key, queued_keys)
             self.assertIn(b"Open List item", snapshot.body(key))
@@ -2030,10 +2078,10 @@ function storedRecipient(id) {
               mock.patch("platform.system", return_value="Linux")):
             for number, (caller, relay, requester, label, route) in enumerate((
                     (builds, (), builds.id, "builds", "producer"),
-                    (builds, ("--for-nate",), the_list.RequestedBy.NATE, "nate", "producer"),
-                    (dwight, (), the_list.RequestedBy.DWIGHT, "dwight", "producer"),
+                    (builds, ("--for-nate",), list_records.RequestedBy.NATE, "nate", "producer"),
+                    (dwight, (), list_records.RequestedBy.DWIGHT, "dwight", "producer"),
                     (builds, (), builds.id, "builds", "selected"),
-                    (builds, (), the_list.RequestedBy.NATE, "nate", "selected replay"),
+                    (builds, (), list_records.RequestedBy.NATE, "nate", "selected replay"),
                     (builds, (), builds.id, "builds", "selected retry")), 1):
                 with self.subTest(requester=label, route=route):
                     scope = "" if route == "selected replay" else builds.current_session
@@ -2066,19 +2114,19 @@ function storedRecipient(id) {
                     self.assertEqual(result, new_item.Outcome.FILED, output.getvalue() + errors.getvalue())
                     server.finish_new_item_posts()
                     self.assertEqual(len(the_list.records(morty.id)), number)
-                    item = the_list.load(morty.id, f"L{number}")
+                    item = list_records.load(morty.id, f"L{number}")
                     self.assertEqual(item.requested_by, requester)
                     added, = the_list.log_field_changes(item)
                     self.assertEqual(added["requested_by"], requester)
-                    suffix = " (nate's words)" if requester is the_list.RequestedBy.NATE else ""
+                    suffix = " (nate's words)" if requester is list_records.RequestedBy.NATE else ""
                     self.assertEqual(item.log[0].source, f"{caller.id} via /new_item{suffix}")
                     names = staff_names.StaffNames(staff.snapshot())
                     names.colors["role.showrunner"] = "#86aacc"
                     self.assertIn("<span", names.html(builds.id))
                     self.assertEqual(label, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names))
-                    assert isinstance(item.report, the_list.ListReport)
+                    assert isinstance(item.report, list_records.ListReport)
                     expected = (f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
-                                if requester is the_list.RequestedBy.NATE else words)
+                                if requester is list_records.RequestedBy.NATE else words)
                     self.assertEqual(item.report.words, expected)
                     source = investigation.list_evidence_record(item.report.evidence_key)
                     self.assertEqual(source.question, expected)
@@ -2093,7 +2141,7 @@ function storedRecipient(id) {
         failure = review_submissions.ReviewSaveFailure(
             review_page.PAGE_PATH, "page-owner/C1", "The card changed.", "Keep this draft.", uuid4().hex)
         number = new_item.file_review_save_bug(failure)
-        row = the_list.load(keeper.id, f"L{number}")
+        row = list_records.load(keeper.id, f"L{number}")
         bug, = investigation.records(keeper.id)
         key = review_items.investigation_record_key(bug)
         self.assertEqual(row.reviews, (key,))

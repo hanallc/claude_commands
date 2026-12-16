@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.agents import remote
 
 import hashlib
 import json
 import os
 import subprocess
+import threading
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -17,6 +19,7 @@ from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
 
+from scripts.lib import file_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import proposal_issue, proposals_folder, record_store, refused_actions, staff, the_list
 from scripts.message import send
@@ -102,7 +105,7 @@ class RegistrationTests(RegistrationFixture):
 
     def test_studio_filing_distinguishes_the_list_write_lock(self) -> None:
         busy = BlockingIOError(EAGAIN, "The lock is busy.")
-        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", the_list.ListError)
+        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", list_records.ListError)
         with mock.patch.object(record_store, "exclusive", side_effect=busy), self.assertRaises(OSError) as held:
             with store.locked():
                 self.fail("The List lock must fail before the write.")
@@ -131,6 +134,39 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(for_you_page.question_link(row), expected)
             saved = replace(row, studio_filing_error=registration.StudioFilingReason(stored))
             self.assertEqual(for_you_page.question_link(saved), expected)
+
+    def test_a_filed_refusal_clears_its_fault_after_a_busy_question_lock(self) -> None:
+        members = staff.snapshot()
+        folder = record_store.default_question_folder(self.owner_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        record = registration.QuestionRecord(
+            folder / f"question-{self.owner_id}-refusal-fixture.md", self.owner_id, self.owner_id,
+            registration.OutstandingItem(since="2026-12-05T00:00", text="Archive the draft", asked_by=self.owner_id,
+                                         question="Where should the draft go?", permission_refusals=["fixture"],
+                                         studio_filing_error="The List file could not be read."), "open")
+        registration.write_question_record(record)
+        lock = registration.outstanding_path_for_owner(self.owner_id).with_suffix(".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        held, release = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with file_lock.exclusive(lock):
+                held.set()
+                _ = release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(10))
+        timer = threading.Timer(0.2, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with staff.supplied_snapshot(members), mock.patch.object(the_list, "refusal_needs_filing", return_value=False):
+            registration.file_open_refusal_in_studio(record, members)
+        self.assertNotIn("studio_filing_error", record.item)
+        stored = registration.read_question_record(record.path, record.owner)
+        self.assertNotIn("studio_filing_error", stored.item)
 
     def isolate_pushes(self) -> None:
         _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "send.conf")

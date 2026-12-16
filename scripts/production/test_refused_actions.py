@@ -20,12 +20,14 @@ from typing import BinaryIO, cast, final, override
 from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
 from scripts.notify import review
-from scripts.production import investigation, issues, record_store, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.production import issues, record_store, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import answer_sources, change_browser, for_you_page, review_events, review_items
@@ -249,6 +251,7 @@ class RefusedActionTests(RefusedActionFixture):
 
         self.assertEqual(self.questions(), [])
         self.assertEqual(len(self.alerts), 4)
+        notice_command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
         for tool_id, refused in (("close", close), ("resume", resume)):
             identity = self.identity(tool_id)
             messages = [command for command in self.alerts
@@ -262,8 +265,8 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
-                self.assertIn(f"resumed {identity}", message)
-                self.assertIn(f"file {identity} --question", message)
+                self.assertIn(f"\n{notice_command} resumed {identity}\n", message)
+                self.assertIn(f"\n{notice_command} file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:
@@ -377,9 +380,9 @@ class RefusedActionTests(RefusedActionFixture):
         key = review_items.question_record_key(question)
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
-        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
         self.assertEqual(item.title, question.item["text"])
-        self.assertEqual(item.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+        self.assertEqual(item.native_question, list_records.NativeQuestionItem(list_records.QuestionItemKind.TO_NATE, key))
         self.assertTrue(the_list.has_open_question_to_nate(item))
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.question, body)
@@ -560,7 +563,7 @@ class RefusedActionTests(RefusedActionFixture):
         route = the_list.exchange_reservation(review_items.question_record_key(first))
         assert isinstance(route, the_list.ExchangeDestination)
         withdrawal = update_registration.ListQuestionWithdrawal(
-            route.destination, PRODUCER.id, the_list.PAGE_SOURCE, "Close item",
+            route.destination, PRODUCER.id, list_records.PAGE_SOURCE, "Close item",
             datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
         with update_registration.wrap_question_locks(first.owner):
             closed = update_registration.save_list_question_withdrawal(first, withdrawal)
@@ -580,7 +583,7 @@ class RefusedActionTests(RefusedActionFixture):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         first_text = first.path.read_bytes()
-        first_item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        first_item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
 
         _ = self.path.rename(self.path.with_suffix(".saved"))
         self.call("move", {"code": "move('archive')"}, NOW - MINUTE, tool="REPL", reason="The archive needs approval.")
@@ -597,7 +600,7 @@ class RefusedActionTests(RefusedActionFixture):
         identity = first.item.get("review_id", "")
         self.assertEqual(error.getvalue(), f"Question {identity} is open for this refusal. Withdraw it, then file again.\n")
         self.assertEqual(first.path.read_bytes(), first_text)
-        self.assertEqual(the_list.load(route.destination.keeper, first_item.id), first_item)
+        self.assertEqual(list_records.load(route.destination.keeper, first_item.id), first_item)
         self.assertEqual(self.questions(), [first])
 
         withdrawal = update_registration.ListQuestionWithdrawal(
@@ -607,7 +610,7 @@ class RefusedActionTests(RefusedActionFixture):
             withdrawn = update_registration.save_list_question_withdrawal(first, withdrawal)
         with patch.object(the_list, "_notify_question_asker"):
             self.scan()
-        self.assertIs(the_list.load(route.destination.keeper, first_item.id).state, the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, first_item.id).state, list_records.ItemState.CLOSED)
         withdrawn_text = first.path.read_bytes()
         with redirect_stdout(io.StringIO()):
             self.run_command(*words)
@@ -742,7 +745,7 @@ class RefusedActionTests(RefusedActionFixture):
     def test_file_reports_a_list_read_failure(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              patch.object(the_list, "scan_list_records", side_effect=the_list.IncompleteListScan("Cannot read the List.")),
+              patch.object(list_records, "scan_list_records", side_effect=list_records.IncompleteListScan("Cannot read the List.")),
               redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
             self.assertEqual(refused_actions.main(self.file_words("move")), 1)
         self.assertIn("Cannot read the List.", errors.getvalue())
@@ -811,7 +814,7 @@ class RefusedActionTests(RefusedActionFixture):
                 route = the_list.exchange_reservation(key)
                 assert isinstance(route, the_list.ExchangeDestination)
                 destination = route.destination
-                item = the_list.load(destination.keeper, f"L{destination.number}")
+                item = list_records.load(destination.keeper, f"L{destination.number}")
                 self.assertTrue(the_list.has_open_question_to_nate(item))
                 self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
                 rows = the_list.records(destination.keeper, include_closed=True)
@@ -849,7 +852,7 @@ class RefusedActionTests(RefusedActionFixture):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         destination = route.destination
-        item = the_list.load(destination.keeper, f"L{destination.number}")
+        item = list_records.load(destination.keeper, f"L{destination.number}")
         self.assertTrue(the_list.has_open_question_to_nate(item))
         self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
         rows = the_list.records(destination.keeper, include_closed=True)
@@ -962,7 +965,7 @@ class RefusedActionTests(RefusedActionFixture):
             self.assertNotIn("review_id", question.item)
             now = datetime.fromtimestamp(NOW, timezone.utc)
             withdrawal = update_registration.ListQuestionWithdrawal(
-                investigation.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "The request is obsolete.",
+                list_destination.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "The request is obsolete.",
                 now, update_registration.WithdrawalListState.CHECK_LOG)
             with update_registration.wrap_question_locks(question.owner):
                 saved = update_registration.save_list_question_withdrawal(question, withdrawal)
@@ -1008,16 +1011,16 @@ class RefusedActionTests(RefusedActionFixture):
             self.assertEqual(refused_actions.main(["resumed", self.identity("move")]), 1)
         closed, = self.questions()
         self.assertEqual(closed.status, "closed")
-        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(keeper, identity)))
+        self.assertTrue(the_list.has_open_question_to_nate(list_records.load(keeper, identity)))
 
         with patch.object(answer_sources, "file_saved_question", wraps=answer_sources.file_saved_question) as file:
             self.scan()
             self.scan()
 
         file.assert_called_once_with(closed, self.members, required=True)
-        repaired = the_list.load(keeper, identity)
+        repaired = list_records.load(keeper, identity)
         self.assertFalse(the_list.has_open_question_to_nate(repaired))
-        self.assertIs(repaired.state, the_list.ItemState.CLOSED)
+        self.assertIs(repaired.state, list_records.ItemState.CLOSED)
         self.assertEqual(self.questions(), [closed])
 
     def test_scan_files_open_refusals_before_rotating_through_a_bounded_closed_batch(self) -> None:
@@ -1033,7 +1036,7 @@ class RefusedActionTests(RefusedActionFixture):
         closed = [record for record in records if record.path != opened.path]
         for record in closed:
             with (update_registration.wrap_question_locks(record.owner),
-                  update_registration.save_studio_refusal_end(record, the_list.now(), the_list.PAGE_SOURCE)):
+                  update_registration.save_studio_refusal_end(record, the_list.now(), list_records.PAGE_SOURCE)):
                 pass
 
         paths = sorted(record.path for record in closed)
@@ -1080,7 +1083,7 @@ class RefusedActionTests(RefusedActionFixture):
         for record in records:
             if record.path in closed:
                 with (update_registration.wrap_question_locks(record.owner),
-                      update_registration.save_studio_refusal_end(record, the_list.now(), the_list.PAGE_SOURCE)):
+                      update_registration.save_studio_refusal_end(record, the_list.now(), list_records.PAGE_SOURCE)):
                     pass
         read = update_registration.read_question_record
         seen: list[Path] = []
@@ -1161,7 +1164,7 @@ class RefusedActionTests(RefusedActionFixture):
             marker = self.folder / "open-questions" / record.owner / record.path.name
             marker.unlink()
         with (update_registration.wrap_question_locks(first.owner),
-              update_registration.save_studio_refusal_end(first, the_list.now(), the_list.PAGE_SOURCE)):
+              update_registration.save_studio_refusal_end(first, the_list.now(), list_records.PAGE_SOURCE)):
             pass
 
         with patch.object(update_registration, "file_open_refusal_in_studio") as file:
@@ -1253,16 +1256,16 @@ class RefusedActionTests(RefusedActionFixture):
         keeper, number = route.destination.keeper, route.destination.number
         words = ("resumed", self.identity("move"))
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              patch.object(list_records, "scan_list_records", side_effect=OSError("Cannot read the List.")),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(refused_actions.main(list(words)), 1)
         self.assertIn("Cannot read the List.", errors.getvalue())
         self.assertEqual(self.questions()[0].status, "closed")
-        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(keeper, f"L{number}")))
+        self.assertTrue(the_list.has_open_question_to_nate(list_records.load(keeper, f"L{number}")))
 
         self.run_command(*words, now=NOW + MINUTE)
 
-        self.assertEqual(the_list.load(keeper, f"L{number}").state, the_list.ItemState.CLOSED)
+        self.assertEqual(list_records.load(keeper, f"L{number}").state, list_records.ItemState.CLOSED)
         self.assertEqual([event.words for event in review_events.decode(
             self.questions()[0].item.get("review_log", ""))], ["work resumed"])
         self.assertEqual(self.pending(), "")
@@ -1271,12 +1274,12 @@ class RefusedActionTests(RefusedActionFixture):
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              patch.object(list_records, "scan_list_records", side_effect=OSError("Cannot read the List.")),
               redirect_stderr(io.StringIO())):
             self.assertEqual(refused_actions.main(["resumed", self.identity("move")]), 1)
         resumed, = self.questions()
         self.assertEqual(resumed.status, "closed")
-        with (patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+        with (patch.object(list_records, "scan_list_records", side_effect=OSError("Cannot read the List.")),
               self.assertRaisesRegex(OSError, "Cannot read the List.")):
             update_registration.file_open_refusal_in_studio(resumed, self.members)
 
@@ -1307,8 +1310,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
         route = the_list.exchange_reservation(review_items.question_record_key(new))
         assert isinstance(route, the_list.ExchangeDestination)
-        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
-                      the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      list_records.ItemState.CLOSED)
 
     def test_resume_closes_the_requested_refusal_if_an_old_source_is_unreadable(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
@@ -1335,8 +1338,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
         route = the_list.exchange_reservation(review_items.question_record_key(new))
         assert isinstance(route, the_list.ExchangeDestination)
-        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
-                      the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      list_records.ItemState.CLOSED)
 
     def test_resume_closes_the_source_and_studio_item_with_a_broken_old_link(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
@@ -1358,8 +1361,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
         route = the_list.exchange_reservation(review_items.question_record_key(new))
         assert isinstance(route, the_list.ExchangeDestination)
-        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
-                      the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      list_records.ItemState.CLOSED)
 
     def test_resume_keeps_the_pending_refusal_when_its_question_is_unreadable(self) -> None:
         self.call("move", "mv draft archive", NOW - 30)
@@ -1457,7 +1460,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.file("move")
         question, = self.questions()
         withdrawal = update_registration.ListQuestionWithdrawal(
-            investigation.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "This request is obsolete.",
+            list_destination.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "This request is obsolete.",
             datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
         with update_registration.wrap_question_locks(question.owner):
             withdrawn = update_registration.save_list_question_withdrawal(question, withdrawal)

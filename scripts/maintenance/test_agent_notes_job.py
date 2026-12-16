@@ -60,9 +60,11 @@ class JobTests(unittest.TestCase):
               patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
               patch.object(stop_resume, "_stop") as stop,
               patch.object(moves, "append_move") as append,
-              patch.object(turn_end, "report_quota_refusals", return_value=[]) as quota_refusals):
+              patch.object(turn_end, "report_quota_refusals", return_value=[]) as quota_refusals,
+              patch.object(turn_end, "report_ended_turns", return_value=[]) as ended_turns):
             self.assertEqual(job._perform(Part.REFUSALS), 0)  # pyright: ignore[reportPrivateUsage]
         quota_refusals.assert_called_once_with()
+        ended_turns.assert_called_once_with()
         stop.assert_not_called()
         append.assert_not_called()
         detach.assert_called_once_with(["batch", "--target", "claude5", "--why", "auto: head", "--cause", "auto",

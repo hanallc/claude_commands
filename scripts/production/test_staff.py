@@ -1,6 +1,7 @@
 """Exercise the staff contract with isolated state and an actual fake SSH process."""
 from __future__ import annotations
 
+from scripts.copies import remote_copy_records
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker, fixture_runtime_id, legacy_producer_fixture
 
 import fcntl
@@ -9,6 +10,7 @@ import json
 import multiprocessing
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -2569,15 +2571,15 @@ class StaffTests(StaffCommandTestCase):
                                        "staff@example.invalid", {"work.txt": "merged\n"})
         origin = staff.RetiredUnitOrigin("natedev", seed.checkout, staff.OriginBranchAbsent())
         with self.subTest(publication="live owner on the other workstation"):
-            mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/peer", "fixture")
+            mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/peer", "fixture")
             with mock.patch.object(remote, "local_machine", return_value="mac"):
                 copies.precheck_copy_owner(unit.id)
                 copies.register_remote(mirror)
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
             copies.unregister_remote(mirror.host, mirror.path)
 
         with self.subTest(publication="authority does not respond"):
-            mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/offline", "fixture")
+            mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/offline", "fixture")
             failure = staff.StaffUnreadable("natedev not reached\nfixture detail")
             with (mock.patch.object(staff, "authority_snapshot", side_effect=failure) as read,
                   redirect_stderr(io.StringIO()) as errors):
@@ -2586,12 +2588,12 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(read.call_count, 2)
             self.assertEqual(len(errors.getvalue().splitlines()), 1)
             self.assertIn("natedev not reached fixture detail", errors.getvalue())
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
             copies.unregister_remote(mirror.host, mirror.path)
 
         for releases in (False, True):
             with self.subTest(publication="busy slot", releases=releases):
-                mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
+                mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
                                              f"models/busy-{releases}", "fixture")
                 lock_path = self.staff_file.parent / "rows" / f"{unit.id}.lock"
                 lock_path.parent.mkdir(exist_ok=True)
@@ -2626,11 +2628,11 @@ class StaffTests(StaffCommandTestCase):
                           mock.patch.object(copies, "write_text_atomic", side_effect=write_mirror)):
                         copies.register_remote(mirror)
                     read.assert_called_once()
-                self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+                self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
                 copies.unregister_remote(mirror.host, mirror.path)
 
         with self.subTest(publication="retirement unregisters another mirror during the slot wait"):
-            publishing = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
+            publishing = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
                                              "models/publishing", "fixture")
             retiring = replace(publishing, path="models/retiring")
             with copies.remote_lease(retiring):
@@ -2652,7 +2654,7 @@ class StaffTests(StaffCommandTestCase):
                         retirement.submit(unregister).result(timeout=5)
                     except TimeoutError:
                         self.fail("retirement could not unregister its mirror before releasing the staff slot")
-                    self.assertFalse(copies.remote_record_path(retiring).exists())
+                    self.assertFalse(remote_copy_records.remote_record_path(retiring).exists())
                     fcntl.flock(slot, fcntl.LOCK_UN)
                     acquire(handle, deadline=deadline)
 
@@ -2660,7 +2662,7 @@ class StaffTests(StaffCommandTestCase):
                       mock.patch.object(worker_lifecycle, "acquire_flock", side_effect=wait_for_slot) as wait):
                     copies.register_remote(publishing)
                 wait.assert_called_once()
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(publishing)), publishing)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(publishing)), publishing)
             copies.unregister_remote(publishing.host, publishing.path)
 
         before = self.staff_file.read_bytes()
@@ -2696,7 +2698,7 @@ class StaffTests(StaffCommandTestCase):
             staff.finish_unit_retirement(unit.id, "0" * 32)
             self.assertEqual(staff.authority_snapshot().retirement_cleanup[unit.id], receipt)
 
-        mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/mirror", "fixture")
+        mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/mirror", "fixture")
         with self.assertRaisesRegex(copies.CopyError, "copy cleanup pending"):
             copies.register_remote(mirror)
         self.assertEqual(copies.owned_remote_mirrors(unit.id), [])
@@ -2911,7 +2913,7 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), value)
                 changed = staff.rename(row.id, "changed-" + state)
                 expected = {**value, "name": changed.name}
-                if row.kind == "unit":
+                if row.kind in staff.FORMER_NAME_KINDS:
                     expected["former_names"] = [row.name]
                 stored = cast(list[dict[str, object]], json.loads(self.staff_file.read_text())["rows"])
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), expected)
@@ -3363,7 +3365,7 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(proved=proved):
                 prefix = f"i1716-{uuid4().hex[:8]}-1"
                 source = fixture_member("test_producer", name=f"{prefix}-producer")
-                name = f"{prefix}-clone"
+                name = f"fixture-clone-{prefix.removeprefix('i1716-')}"
                 identity = staff.native_id(fixture_runtime_id(name))
                 home = staff.SessionHome(self.root / name / ".codex4")
                 folder = staff.PresentWorktree("mac", self.root / name / "launch")
@@ -3806,6 +3808,19 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(unit.id), changed_again)
         self.assertEqual(staff.rename(unit.id, "catalog"), changed_again)
 
+    def test_producer_and_showrunner_renames_record_former_names(self) -> None:
+        showrunner, _, worker = self.tree()
+        producer = fixture_member("producer", name="natedev-producer")
+        for row in (producer, showrunner):
+            with self.subTest(kind=row.kind):
+                changed = staff.rename(row.id, f"{row.name}-new")
+                self.assertEqual(changed.former_names, (row.name,))
+        self.assertEqual(staff.rename(worker.id, "impl9").former_names, ())
+        _ = self.assert_rerun("add-former-name", producer.id, "--name=bobby")
+        self.assertEqual(cast(staff.StaffRow, staff.by_id(producer.id)).former_names, ("bobby", producer.name))
+        refused = self.cli("add-former-name", worker.id, "--name=older", code=2)
+        self.assertIn("unit, producer or showrunner", refused.stderr)
+
     def test_new_unit_and_rename_refuse_reserved_unit_names(self) -> None:
         _, unit, _ = self.tree()
         _ = staff.rename(unit.id, "registry")
@@ -4025,7 +4040,7 @@ class StaffTests(StaffCommandTestCase):
         renamed = staff.rename(unit.id, "registry")
         self.assertEqual(renamed, replace(unit, name="registry", former_names=(unit.name,)))
         showrunner_renamed = staff.rename(showrunner.id, "tools")
-        self.assertEqual(showrunner_renamed, replace(showrunner, name="tools"))
+        self.assertEqual(showrunner_renamed, replace(showrunner, former_names=(*showrunner.former_names, showrunner.name), name="tools"))
         self.assertIsNone(staff.by_path("sdlc/models/impl1"))
         self.assertEqual(staff.by_path("tools/registry/impl1"), worker)
         other = fixture_member("showrunner", name="natedev")
@@ -4524,6 +4539,100 @@ class StaffTests(StaffCommandTestCase):
         with staff.operation():
             row = fixture_member("showrunner", name="after-failure")
         self.assertEqual(staff.by_id(row.id), row)
+
+    def test_operation_releases_the_lock_while_a_duplicate_is_open(self) -> None:
+        path = self.staff_file.parent / "operation.lock"
+        with ExitStack() as descriptors:
+            with staff.operation():
+                descriptor = int(os.environ["STAFF_OPERATION_FD"])
+                _ = descriptors.enter_context(os.fdopen(os.dup(descriptor), "rb"))
+            with path.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+
+    def test_exported_staff_locks_survive_owner_exit_until_the_child_finishes(self) -> None:
+        root = self.staff_file.parent
+        paths = (root / "operation.lock", root / "rows" / "borrowed.lock")
+        program = """import socket, sys
+from scripts.production import staff
+with socket.socket(fileno=int(sys.argv[1])) as ready:
+    with staff.operation(), staff.slot_operation("borrowed", "borrowed"):
+        ready.sendall(b"1")
+        ready.recv(1)
+"""
+        with ExitStack() as cleanup:
+            parent, child = socket.socketpair()
+            _ = cleanup.enter_context(parent)
+            _ = cleanup.enter_context(child)
+            parent.settimeout(TEST_HANG_GUARD_SECS)
+            with staff.operation(), staff.slot_operation("borrowed", "borrowed"):
+                exported = staff.operation_fds()
+                self.assertEqual(len(exported), len(paths))
+                process = cleanup.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", program, str(child.fileno())], cwd=CHECKOUT,
+                    pass_fds=(*exported, child.fileno())))
+                _ = cleanup.callback(process.kill)
+                child.close()
+                self.assertEqual(parent.recv(1), b"1")
+            for path in paths:
+                with path.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            parent.sendall(b"1")
+            self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            for path in paths:
+                with path.open("rb") as probe:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_operation_acquires_its_own_lock_after_the_holder_releases(self) -> None:
+        path = self.staff_file.parent / "operation.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flock = fcntl.flock
+        with path.open("a") as owner, path.open("a") as unlocked:
+            flock(owner, fcntl.LOCK_EX)
+
+            def release_after_contention(lock: int | IO[bytes], flags: int) -> None:
+                try:
+                    flock(lock, flags)
+                except BlockingIOError:
+                    flock(owner, fcntl.LOCK_UN)
+                    raise
+
+            with (mock.patch.dict(os.environ, {"STAFF_OPERATION_FD": str(unlocked.fileno())}),
+                  mock.patch.object(fcntl, "flock", side_effect=release_after_contention),
+                  staff.operation()):
+                with path.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with path.open("rb") as probe:
+                flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_staff_locks_release_after_an_interruption_during_acquisition(self) -> None:
+        flock = fcntl.flock
+        root = self.staff_file.parent
+        cases: tuple[tuple[Path, Callable[[], object]], ...] = (
+            (root / "operation.lock", lambda: hold(staff.operation())),
+            (root / "rows" / "interrupted.lock", lambda: hold(staff.slot_operation("interrupted", "interrupted"))),
+            (self.staff_file.with_name(self.staff_file.name + ".lock"),
+             lambda: fixture_member("showrunner", name="interrupted")),
+        )
+
+        def hold(scope: AbstractContextManager[None]) -> None:
+            with scope:
+                self.fail("entered the interrupted lock scope")
+
+        for path, acquire in cases:
+            with self.subTest(path=path), ExitStack() as descriptors:
+                def interrupt_after_acquisition(lock: int | IO[bytes], flags: int) -> None:
+                    flock(lock, flags)
+                    if flags & fcntl.LOCK_EX:
+                        descriptor = lock if isinstance(lock, int) else lock.fileno()
+                        _ = descriptors.enter_context(os.fdopen(os.dup(descriptor), "rb"))
+                        raise KeyboardInterrupt
+
+                with (mock.patch.object(fcntl, "flock", side_effect=interrupt_after_acquisition),
+                      self.assertRaises(KeyboardInterrupt)):
+                    _ = acquire()
+                with path.open("rb") as probe:
+                    flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_operation_lock_errors_have_the_staff_unreadable_type(self) -> None:
         with mock.patch.object(fcntl, "flock", side_effect=OSError("lock failed")):

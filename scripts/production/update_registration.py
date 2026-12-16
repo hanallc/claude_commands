@@ -38,6 +38,7 @@ if __name__ == "__main__":
     # The CLI and its readers must use the same QuestionRecord class.
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
+from scripts.production import list_destination, list_records
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
@@ -46,7 +47,7 @@ from scripts.production import change_routing, delivery_state, showrunners, sess
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
 from scripts.console_text import check as console_text
-from scripts.production import investigation, new_item_answer, production_log, record_store
+from scripts.production import new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -72,7 +73,7 @@ class InputError(Exception):
     pass
 
 
-STARTED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+STARTED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?$")
 UNREADABLE_LIST = "needs-user list unreadable"
 
 @dataclass(frozen=True)
@@ -402,7 +403,7 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
                                                  key=key, recipient=recipient))
         else:
             items.append(OutstandingQuestion(since_at, text, question, timing, rank, asked_by, followups))
-    return sorted(items, key=lambda item: item.since)
+    return sorted(items, key=lambda item: item.since.replace(tzinfo=item.since.tzinfo or user_zone()).timestamp())
 
 
 class ReportItem(TypedDict):
@@ -1530,7 +1531,11 @@ def _file_question(record: QuestionRecord,
                    reply_proof: reply_tokens.ReplyProof = reply_tokens.MISSING_REPLY_PROOF
                    ) -> QuestionRecord:
     if "review_submission" in record.item and "followup" in record.item:
-        _ = record.item["followup"].setdefault("recipient", record.owner)
+        pending = record.item["followup"]
+        _ = pending.setdefault("recipient", record.owner)
+        since, sent = (datetime.fromisoformat(value) for value in (record.item["since"], pending["sent"]))
+        record.item["since"] = since.replace(tzinfo=since.tzinfo or user_zone()).astimezone(timezone.utc).isoformat(timespec="minutes")
+        pending["sent"] = sent.replace(tzinfo=sent.tzinfo or user_zone()).astimezone(timezone.utc).isoformat(timespec="minutes")
     with _question_number_lock(record.owner), question_numbers() as numbers:
         folder = record.path.parent
         names = {path.name for path in _known_question_paths(record.owner, folder, strict=True)}
@@ -1859,7 +1864,7 @@ class StudioFilingReason(StrEnum):
 def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFilingReason:
     """Get a plain reason from the type and cause of the failure."""
     list_module = import_module("scripts.production.the_list")
-    read_errors = (cast(type[OSError], list_module.IncompleteListScan),
+    read_errors = (list_records.IncompleteListScan,
                    cast(type[OSError], list_module.SavedReadFailed))
     reason = StudioFilingReason.NONE
     cause: BaseException | None = error
@@ -1886,7 +1891,7 @@ def _refusal_needs_filing(record: QuestionRecord) -> bool:
 
 
 def closed_by_nate(item: OutstandingItem) -> bool:
-    return item.get("closed_by") in (cast(str, _list_module().PAGE_SOURCE), "nate")
+    return item.get("closed_by") in (list_records.PAGE_SOURCE, "nate")
 
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
@@ -1916,9 +1921,12 @@ def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnap
 
 
 def _save_refusal_studio_error(record: QuestionRecord, reason: StudioFilingReason) -> None:
-    """Save the filing error without changing the question or its status."""
+    """Save the filing error without changing the question or its status.
+
+    Wait for the question lock: a short write by another process must not drop the fault or keep a cleared one.
+    """
     try:
-        with wrap_question_locks(record.owner, wait=False):
+        with wrap_question_locks(record.owner):
             current = _read_refusal_question(record.path, record.owner)
             if (current.status != "open" or current.owner != record.owner or current.asker != record.asker
                     or current.item.get("permission_refusals") != record.item.get("permission_refusals")):
@@ -2008,7 +2016,7 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
     choices = tuple(f"- **{answer.label}**: {answer.effect}" for answer in draft.answers)
     body = "\n".join((context, "", draft.reason, "", *choices, "", "**Refused command**", "",
                        *tool, fence, draft.command, fence, *cut))
-    item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
+    item = OutstandingItem(since=now.astimezone(timezone.utc).isoformat(timespec="minutes"), text=title, asked_by=asker.id,
                            permission_refusals=[draft.identity], question=body, refusal_card=card.fields())
     record = QuestionRecord(path, owner, asker.id, item, "open")
     with wrap_question_locks(owner, wait=False):
@@ -2254,7 +2262,7 @@ def question_review_event(item: OutstandingItem, now: datetime, who: str, words:
     """Keep the answer identity on a refusal card that reopened under the old rules."""
     event = item.get("permission_refusal_reopened_by", "") if who == "nate" and words.startswith(
         ("answer: ", "feedback sent: ")) else ""
-    return review_events.ReviewLog(now.astimezone(user_zone()), who, words, event)
+    return review_events.ReviewLog(now.astimezone(timezone.utc), who, words, event)
 
 
 def record_review_log(source: Path | QuestionRecord, words: str, who: str = "nate", *,
@@ -2630,7 +2638,10 @@ class OpenItem(NamedTuple):
             text += "\n" + (self.item.key if isinstance(self.item.timing, AwaitingReply) else self.item.read_command())
         level = urgency.cell(self.item.rank.urgency)
         asker = f", asked by {self.asker_label}" if self.asker_label else ""
-        return f"{self.name}{f' [{level}]' if level else ''}, since {self.item.since:{WHEN}}{asker}: {text}"
+        since = self.item.since
+        if since.tzinfo is not None:
+            since = since.astimezone(user_zone())
+        return f"{self.name}{f' [{level}]' if level else ''}, since {since:{WHEN}}{asker}: {text}"
 
 
 class OpenLists(NamedTuple):
@@ -2793,7 +2804,7 @@ def _ask_recipient(production: QuestionScope, text: str, parts: QuestionParts,
     folder = question_folder(document, identities)
     if isinstance(folder, QuestionOwnerUnavailable):
         raise RegistrationFailure("ask", f"{folder.document}: no showrunner staff row")
-    sent = datetime.now(production.zone).strftime("%Y-%m-%dT%H:%M")
+    sent = datetime.now(timezone.utc).isoformat(timespec="minutes")
     item = OutstandingItem(since=sent, text=text, question=outgoing.words, asked_by=folder.owner,
                            parts={**parts, "context": outgoing.words},
                            followup=PendingFollowup(text=outgoing.words, sent=sent),
@@ -2896,7 +2907,7 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
         raise RegistrationFailure("ask", f"question held for review: {text}: {refusal.findings}{retry}",
                                   rewrite_block=refusal.rewrite_block)
     now = datetime.now(production.zone)
-    entry = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=text, question=question,
+    entry = OutstandingItem(since=now.astimezone(timezone.utc).isoformat(timespec="minutes"), text=text, question=question,
                             asked_by=asker.id, parts=parts)
     if isinstance(accepted, ReviewedQuestion):
         entry["reviewed"] = accepted.reviewed
@@ -3253,7 +3264,7 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                 case "answer":
                     record_asker(item)
                     if "permission_refusals" in item:
-                        item["answered_at"] = now.isoformat()
+                        item["answered_at"] = now.astimezone(timezone.utc).isoformat()
                 case "mark-important":
                     mark_item_important(item, now)
                 case "followup":
@@ -3265,7 +3276,7 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                         followup_relay = answer_relay(
                             production, name, question_asker(item, OpenItemWithoutAsker(), identities), identities)
                     recipient = followup_relay.recipient_or_owner(selected.owner)
-                    item["followup"] = PendingFollowup(text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"),
+                    item["followup"] = PendingFollowup(text=words.strip(), sent=now.astimezone(timezone.utc).isoformat(timespec="minutes"),
                                                        recipient=recipient)
                     item["waiting_why"] = review_events.require_waiting_why(words)
 
@@ -3327,7 +3338,7 @@ class NoCloserName(Enum):
 
 @dataclass(frozen=True)
 class ListQuestionWithdrawal:
-    destination: investigation.ListDestination
+    destination: list_destination.ListDestination
     caller: staff.StaffId
     source: str
     words: str
@@ -3400,7 +3411,7 @@ def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal |
                              or closer_name.splitlines() != [closer_name]))
                         or not isinstance(legacy, bool)):
                     raise ValueError(f"{record.path}: invalid List withdrawal")
-                return ListQuestionWithdrawal(investigation.ListDestination.decode(address), staff.StaffId(caller),
+                return ListQuestionWithdrawal(list_destination.ListDestination.decode(address), staff.StaffId(caller),
                                               source, words, moment, list_state, closer_name, legacy)
         case _:
             pass
@@ -3483,7 +3494,7 @@ def record_followup_reply(entry: OutstandingItem, words: str, who: str, *,
     exchange = len(entry.get("followups", []))
     answer_followup(entry, words, review_unavailable=review_unavailable)
     entry.setdefault("reply_log_positions", {})[str(exchange)] = len(events)
-    event = review_events.ReviewLog(datetime.now().astimezone(user_zone()), who, "Answer: " + _reply_text(words))
+    event = review_events.ReviewLog(datetime.now(timezone.utc), who, "Answer: " + _reply_text(words))
     entry["answered_at"] = event.time.isoformat()
     entry["review_log"] = review_events.encode((*events, event))
 
@@ -3502,12 +3513,13 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
             mark_item_important(current.item, now)
             write_question_record(current)
             return
+        now = now.astimezone(timezone.utc)
         pending = current.item.pop("followup", None)
         events = review_events.decode(current.item.get("review_log", ""))
         if pending is not None:
             events = review_events.append(events, review_events.ReviewLog(now, "nate", "Superseded followup: " + pending["text"]))
         if action == "question":
-            current.item["followup"] = PendingFollowup(text=words, sent=now.strftime("%Y-%m-%dT%H:%M"),
+            current.item["followup"] = PendingFollowup(text=words, sent=now.isoformat(timespec="minutes"),
                                                        recipient=record.owner)
             current.item["waiting_why"] = review_events.require_waiting_why(words)
         else:
@@ -3898,7 +3910,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         raise RegistrationFailure("questions", "; ".join(refused))
     submitted_titles = Counter(_question_lookup_title(title) for title in items_by_text)
     for item in items_by_text.values():
-        entry = OutstandingItem(since=previous[item.text].since.strftime("%Y-%m-%dT%H:%M")
+        entry = OutstandingItem(since=previous[item.text].since.isoformat(timespec="minutes")
                                 if item.text in previous else since, text=item.text)
         if item.after:
             entry["after"] = item.after
@@ -3912,6 +3924,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         elif isinstance(item, QuestionForReview):
             from scripts.notify import review
 
+            entry["since"] = now.astimezone(timezone.utc).isoformat(timespec="minutes")
             key = review.QuestionKey(production.name, item.text)
             accepted = review_open_question(key, item,
                 prepare_rewrite=lambda draft: _prepare_state_question_rewrite(

@@ -12,7 +12,6 @@ from typing import cast, override
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, ASSIGNED_RUNNER_SETUP
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
-from scripts.build_targets.target_config import LocalRequired
 from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set_up_fixture
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -142,7 +141,8 @@ class VerifyStepRouteTools(VerifyMacOffloadFixture):
             replies = previous(request, connection)
             if (isinstance(request, wire.PlacementRequest)
                     and ("--fix" in request.constraints.command or self.environment.get("TEST_MAC_ALLOWED") == "0"
-                         or request.route == LocalRequired("the package has Linux-only code"))):
+                         # The client sends the linux-only fact, not a route (L2602 part a).
+                         or "linux-only" in request.identity.facts)):
                 for reply in replies:
                     if not isinstance(reply, wire.PlacementWait):
                         continue

@@ -615,7 +615,7 @@ class MacSweepProofTests(unittest.TestCase):
                     if record is not None:
                         _ = proof.write_bytes(record)
                     _ = write_config_fixture(conf.path("build_folders"), f"removal.mode={mode}\n")
-                    with (mock.patch.object(sweep, "sys", SimpleNamespace(platform="darwin")),
+                    with (mock.patch.object(sweep, "sys", SimpleNamespace(platform="darwin", stdout=io.StringIO())),
                           mock.patch.object(build_folders, "build_root", return_value=root),
                           mock.patch.object(sweep, "finished_worktree_rows", return_value=[]),
                           mock.patch.object(finished_output, "finished_build_folders",
@@ -1713,7 +1713,9 @@ class ReclamationTests(SweepCase):
                                            dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
                 info = read_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
                 if os.path.samestat(info, child_info):
-                    return os.stat_result((info.st_mode, info.st_ino, device + 1, *info[3:]))
+                    return os.stat_result((info.st_mode, info.st_ino, device + 1, *info[3:]), {
+                        name: cast(int, getattr(info, name))
+                        for name in ("st_atime_ns", "st_mtime_ns", "st_ctime_ns", "st_blocks", "st_blksize")})
                 return info
 
             def change_device_after_checks(_path: Path, _guard: removal_guard.RemovalGuard) -> str:

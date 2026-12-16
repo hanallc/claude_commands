@@ -28,7 +28,7 @@ from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import herdr, herdr_types
-from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer, user_zone
+from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
@@ -37,7 +37,7 @@ from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.statusline import assignment, codex_footer
+from scripts.statusline import codex_footer
 
 REGISTRY = """[producer_defaults]
 model=claude:fable:high
@@ -507,16 +507,14 @@ unit.director=flex
             "workspace": {"cwd": str(Path.home() / "worktrees/claude/i1716-pilot-director/worktree")},
             "model": {"display_name": "GPT-6.2 Sol", "reasoning_level": "high"}}}
 
-        def plain_row(row: str) -> dict[str, object]:
-            return {"text": codex_footer.SGR.sub("", row)}
-
-        with (patch.object(assignment, "read_footer", return_value=assignment.SessionFooter(
-                  fields, assignment.RenderSources(), False)),
-              patch.object(user_zone, "user_zone_name", return_value="America/New_York"),
-              patch.object(codex_footer, "codex_home_role_label", return_value="codex2"),
-              patch.object(codex_footer, "styled_row", side_effect=plain_row)):
-            footer = codex_footer.render(snapshot)
-        lines = [line for row in cast(list[dict[str, str]], footer["children"]) for line in wrap(row["text"], 68)]
+        payload = codex_footer.footer_payload(snapshot)
+        rendered = subprocess.run(
+            ["jq", "-nr", "--argjson", "payload", json.dumps(payload), "--arg", "pwd", payload["cwd"],
+             "--arg", "account", "codex2", *(argument for name, value in fields.items() for argument in ("--arg", name, value)),
+             "-f", str(Path(codex_footer.__file__).with_name("statusline.jq"))],
+            env={**os.environ, "TZ": "America/New_York"}, capture_output=True, text=True, check=True,
+        )
+        lines = [line for row in rendered.stdout.rstrip("\n").split("\n") for line in wrap(codex_footer.SGR.sub("", row), 68)]
         self.assertGreater(len(lines), 3)
         fixture.status = "\n  ".join(lines[:3]) + "…\n  ← for agents · ? for shortcuts    ⚠ 1 warning · f2 to view"
         self.assertNotIn("GPT-6.2 Sol", fixture.status)
@@ -1435,7 +1433,7 @@ unit.director=flex
         destination = staff.native_id(fixture_runtime_id(member.name + "-destination"))
         profiles = REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES
         _ = write_registry(self.registry, base_text=profiles)
-        fixture.select_launch_account("workers", "codex1")
+        fixture.select_launch_account("workers", "codex2")
         set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         watchdog = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]

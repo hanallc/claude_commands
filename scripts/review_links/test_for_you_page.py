@@ -21,6 +21,7 @@ from urllib.request import urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
@@ -69,7 +70,7 @@ class ForYouPageTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
               patch.object(for_you, "read_for_console", return_value=snapshot),
               patch.object(producer_map, "read_rows", wraps=producer_map.read_rows) as read_rows,
-              patch("scripts.accounts.accounts.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
+              patch("scripts.accounts.account_colors.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
             markup = for_you_page.render().decode()
         read_rows.assert_called_once_with()
         self.assertIn('data-count="2" data-count-confirmed', markup)
@@ -487,8 +488,8 @@ class ForYouStudioTests(ListPageFixture):
                 route = the_list.exchange_reservation(update_registration.staff_question_source_key(record))
                 if filed:
                     assert isinstance(route, the_list.ExchangeDestination)
-                    row = the_list.load(route.destination.keeper, f"L{route.destination.number}")
-                    self.assertIs(row.state, the_list.ItemState.CLOSED)
+                    row = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+                    self.assertIs(row.state, list_records.ItemState.CLOSED)
                     self.assertEqual(row.closing_words, "Closed in For you.")
 
     def refusal_draft(self) -> tuple[staff.StaffRow, update_registration.RefusalQuestion]:
@@ -711,11 +712,11 @@ document.dispatchEvent(new Event('visibilitychange'));
         path = self.root / "private-list.md"
         locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
         permission = PermissionError(EACCES, "Permission denied", str(path))
-        unreadable = the_list.IncompleteListScan(str(permission))
+        unreadable = list_records.IncompleteListScan(str(permission))
         unreadable.__cause__ = permission
         for error, reason in ((locked, "Another process holds a lock."),
                               (unreadable, "The List file could not be read.")):
-            with (patch.object(the_list, "scan_list_records", side_effect=error),
+            with (patch.object(list_records, "scan_list_records", side_effect=error),
                   self.assertRaises(OSError) as raised):
                 _ = update_registration.file_refusal_question(unit, NOW, draft)
             self.assertIs(raised.exception, error)
@@ -842,7 +843,12 @@ form.querySelector('[data-refusal-answer="Keep it"]').click();
                 removed = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const observer=new MutationObserver(check);
-const timer=setTimeout(()=>{observer.disconnect();done(false);},10000);
+const timer=setTimeout(()=>{observer.disconnect();done(JSON.stringify({
+ count:cards.dataset.count, actions:[...cards.querySelectorAll('[data-action]')].map(card=>card.dataset.action),
+ requests:performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/')).slice(-8)
+  .map(entry=>({path:new URL(entry.name).pathname,status:entry.responseStatus,
+   start:Math.round(entry.startTime),ms:Math.round(entry.duration)})),
+ now:Math.round(performance.now())}));},10000);
 function check(){
  if(cards.querySelector('[data-action^="question/"]') || cards.dataset.count!=='0') return;
  clearTimeout(timer);observer.disconnect();done(true);
@@ -851,7 +857,9 @@ observer.observe(cards,{childList:true,attributes:true});
 document.dispatchEvent(new Event('visibilitychange'));
 check();
 """
-                self.assertIs(run(removed), True)
+                result = run(removed)
+                if result is not True:
+                    self.fail(f"For You card stays: {result}")
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
         self.assertIn("Keep it", closed.item.get("review_log", ""))

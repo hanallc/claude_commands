@@ -1,6 +1,7 @@
 """Exercise durable cloud gates with private files and a fake AWS transport."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
 from collections.abc import Callable, Generator, Iterable, Sequence
@@ -4161,7 +4162,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as stop):
             controller.stop()
         self.assertEqual(str(stop.exception),
-                         'No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: ' + f'{unit}.')
+                         'No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: '
+                         + f"{unit}. Read {controller.record.with_suffix('.log')}.")
         booking, = self.book.read_snapshot().gate_reservations
         self.assertTrue(ledger.gate_is_open(booking))
 
@@ -5168,7 +5170,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'launched', 'error_code': '', 'reason': '', 'mode': 'gate',
             'region': 'fixture-region', 'spot_price_reads': evidence, 'cheapest_zone': 'a',
-            'skipped_capacity_pauses': [], 'gate_job': {'kind': 'GateJobNotRecorded'}},
+            'skipped_capacity_pauses': [], 'launch_confirmed': True, 'gate_job': {'kind': 'GateJobNotRecorded'}},
             {'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
              'vcpus': 32, 'result': 'finished', 'gate_s': 1.0, 'mode': 'gate', 'region': 'fixture-region',
              'gate_job': {'kind': 'GateJobNotRecorded'}}))
@@ -6497,11 +6499,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 worker = cloud_gate.GateWorker(api, self.book, self.settings, folder / 'reservation',
                                               clock=lambda: self.now, pause=self.advance)
                 resolve = self.book.resolve_gate
-                def cancel(attempt: str, state: ledger.GateRunning | ledger.GateAbsent | ledger.GateTerminated, *, instance_type: str = '') -> None:
+                def cancel(attempt: str, state: ledger.GateRunning | ledger.GateAbsent | ledger.GateTerminated,
+                           *, instance_type: str = '', unsent_client_token: str | None = None) -> None:
                     if isinstance(state, ledger.GateRunning):
                         self.assertEqual(cloud_gate.read(folder / 'launch.json')['instance'], 'i-fixture')
                         raise KeyboardInterrupt
-                    resolve(attempt, state, instance_type=instance_type)
+                    resolve(attempt, state, instance_type=instance_type, unsent_client_token=unsent_client_token)
                 trial_group = CloudGroup(folder.parent.name, 1, self.now, Owner(1, 'fixture'))
                 @contextmanager
                 def slot(_repo: Path, sidecar: Path, job: StepJob, *,
@@ -6923,6 +6926,7 @@ def create_api(*args, **kwargs):
         return reply
     return AwsCli('fixture', 'us-east-1', 1, execute=execute)
 with (mock.patch.object(aws_trial, 'AwsCli', side_effect=create_api),
+      mock.patch.object(aws_trial.launch_watch, 'start'),
       mock.patch.object(aws_trial, 'reserve_trial', side_effect=reserve),
       mock.patch.object(aws_trial, 'paired_module', side_effect=trace_worker),
       mock.patch.object(cloud_gate_run, 'cloud_reservation', side_effect=slot),
@@ -7764,7 +7768,7 @@ print('200', end='')
                                       mock.patch.object(change_review, 'missing', return_value=[]),
                                       mock.patch.object(change_review, 'unit_producer', return_value=None),
                                       # List 2607: the merge of phase l1 names L1, so L1 is on the fixture List.
-                                      mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(the_list.ScannedListRow, object())}),
+                                      mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(list_records.ScannedListRow, object())}),
                                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                                       mock.patch.object(copies, 'standing', return_value=nullcontext(repo)),
                                       mock.patch.object(gate, '_sweep_nightly_build_folders')):
@@ -8890,7 +8894,7 @@ print('200', end='')
         refused = mock.Mock(side_effect=OSError('fixture service refusal'))
         with redirect_stderr(StringIO()) as error:
             outcomes = [self.off_route_with_gate('dead-worker-start', refused)]
-            with mock.patch.object(ledger.CostLedger, 'read_snapshot',
+            with mock.patch.object(ledger.CostLedger, 'read_open_gate_evidence',
                                    side_effect=ledger.LedgerUnavailable('fixture ledger fault')):
                 outcomes.append(self.off_route(mock.Mock(return_value=0)))
         refused.assert_called_once()
@@ -9685,6 +9689,7 @@ print('200', end='')
         self.assertEqual(current['gate_job'], job_record)
         rows = book.launches()
         self.assertEqual([row['result'] for row in rows], ['launched', 'fallback', 'fallback', 'finished', 'fallback'])
+        self.assertIs(rows[0]['launch_confirmed'], True)
         self.assertTrue(all((row['attempt'], row['gate_job']) == (folder.name, job_record) for row in rows))
 
     def test_prepare_failure_preserves_the_saved_job_for_the_next_command(self) -> None:
@@ -9749,6 +9754,7 @@ print('200', end='')
                 self.assertEqual(len(fake.launches), 1)
                 rows = book.launches()[before:]
                 self.assertEqual([row['result'] for row in rows], ['fallback', 'launched', 'finished'])
+                self.assertIs(rows[1]['launch_confirmed'], True)
                 self.assertTrue(all((row['attempt'], row['gate_job']) == (folder.name, expected) for row in rows))
 
     def test_pending_attempt_reuses_only_the_same_working_tree(self) -> None:
@@ -9803,7 +9809,7 @@ print('200', end='')
                        'collected after failure', 'replacement invocation', 'replacement during stop',
                        'positive exit with live unit', 'zero exit with live unit', 'wrong receipt')
             if not paired:
-                results = (*results, 'client interrupted with journal held')
+                results = (*results, 'client interrupted with journal held', 'before send', 'after send', 'record missing')
             for index, result in enumerate(results, 1):
                 with self.subTest(paired=paired, result=result):
                     folder = self.root / 'trial with spaces' / f'{2 * index + int(paired):032x}'
@@ -9840,8 +9846,10 @@ print('200', end='')
         client_interrupted = result == 'client interrupted with journal held'
         client_status = {'collected after failure': 7, 'positive exit with live unit': 7,
                          'zero exit with live unit': 0, 'client interrupted with journal held': -signal.SIGINT}
+        token_booked = result in ('before send', 'after send', 'record missing')
+        lookup_token = {'after send': 'sent-token', 'record missing': 'booked-token'}.get(result, '')
         cleanup_runs = result in ('cleaned', 'live boxes', 'wrong receipt', 'replacement during stop',
-                                  'positive exit with live unit', 'zero exit with live unit') or client_interrupted
+                                  'positive exit with live unit', 'zero exit with live unit') or client_interrupted or token_booked
         saved_attempts: dict[str, str] = {attempt: ''}
         if result == 'live boxes':
             saved_attempts[attempt] = 'i-first'
@@ -9851,6 +9859,9 @@ print('200', end='')
             request_folder = folder / name if paired else folder
             request_folder.mkdir(exist_ok=True)
             cloud_gate.save(request_folder / 'request.json', {'attempt': name})
+        if result in ('before send', 'after send'):
+            launch: dict[str, object] = {'arguments': {'ClientToken': lookup_token}} if lookup_token else {}
+            cloud_gate.save(folder / 'launch.json', launch)
         journal = gate_dispatch.GateDispatchJournal(folder / 'dispatch.json')
         claim = placement.ProviderClaimReference('scaler', 'aws', WHOLE_MAC, 'claim', 'episode', attempt)
         holder = placement.ClaimHolderIdentity('host', 1, '1')
@@ -9860,17 +9871,26 @@ print('200', end='')
             journal.begin(binding, holder)
             journal.register(claim, holder, folder)
         fake = FakeGateAws()
+        if lookup_token:
+            fake.describe_errors = [cloud_gate.AwsServiceFailure(
+                'describe-instances', 'UnauthorizedOperation', first_attempt=False)]
         expected = ['show'] if result in ('gone', 'collected after failure', 'replacement invocation') else ['show', 'stop', 'show']
         api = AwsCli('fixture', 'us-east-2', 1, execute=fake)
         configuration = cloud_gate.settings()
         worker = ExitStack()
         description = ''
+        cleanup_log = Path()
 
         def interrupt(arguments: Sequence[str]) -> int:
-            nonlocal description
+            nonlocal description, cleanup_log
             environment.update(service_environment(arguments))
             environment['INVOCATION_ID'] = invocation
             description, = (value.removeprefix('--description=') for value in arguments if value.startswith('--description='))
+            if lookup_token:
+                prefix = '--property=StandardError=append:'
+                log, = (word.removeprefix(prefix) for word in arguments if word.startswith(prefix))
+                cleanup_log = Path(log)
+                self.assertNotIn('--pipe', arguments)
             with mock.patch.dict(os.environ, environment):
                 if result not in ('gone', 'no receipt'):
                     self.assertTrue(process_stop.start_gate_controller())
@@ -9882,7 +9902,8 @@ print('200', end='')
                     for name, instance in saved_attempts.items():
                         state = ledger.GateRunning(instance) if instance else ledger.GateLaunchPending()
                         saved.gate_reservations.append(ledger.GateReservation(
-                            name, now, now + 1200, Decimal('.8'), Decimal('.02'), state, region=api.region))
+                            name, now, now + 1200, Decimal('.8'), Decimal('.02'), state, region=api.region,
+                            client_token='booked-token' if token_booked else ''))
             if client_interrupted:
                 self.assertEqual(Path(arguments[arguments.index('--placement-journal') + 1]), journal.path)
                 self.assertIs(worker.enter_context(journal.lock()), LockResult.ACQUIRED)
@@ -9917,8 +9938,15 @@ print('200', end='')
                             status = aws_trial.paired_cleanup_main(cleanup[3:], self.settings, self.state)
                         else:
                             with mock.patch.object(sys, 'argv', list(cleanup[cleanup.index('scripts.aws_target.cloud_gate'):])):
-                                status = cloud_gate.main()
-                        self.assertEqual(status, 0)
+                                if lookup_token:
+                                    with cleanup_log.open('a') as log, redirect_stderr(log):
+                                        status = cloud_gate.main()
+                                else:
+                                    status = cloud_gate.main()
+                        self.assertEqual(status, int(bool(lookup_token)))
+                        if result == 'before send':
+                            receipt = Path(environment[process_stop.GATE_CONTROLLER_ENV]).with_suffix('.clean')
+                            self.assertEqual(receipt.read_text(), invocation + '\n')
                 return subprocess.CompletedProcess(list(arguments), 0, '', '')
             self.assertIn('--property=LoadState,ActiveState,ControlGroup,Job,InvocationID,Description', arguments)
             gone = result in ('gone', 'collected after failure') or (result != 'still running' and 'stop' in operations)
@@ -9949,12 +9977,19 @@ print('200', end='')
         self.assertEqual(operations, expected)
         self.assertEqual(timeouts, sorted(timeouts, reverse=True))
         instances = {instance for instance in saved_attempts.values() if instance}
-        if not instances:
+        if lookup_token:
+            lookup, = fake.commands
+            self.assertIn('describe-instances', lookup)
+            self.assertIn('Name=client-token,Values=' + lookup_token, lookup)
+            self.assertIn('paired cleanup: describe-instances: UnauthorizedOperation', cleanup_log.read_text())
+            self.assertIn(f'Read {cleanup_log}.', errors.getvalue())
+        elif not instances:
             self.assertEqual(fake.commands, [])
         self.assertEqual(fake.terminated_instances, instances)
         record = Path(environment[process_stop.GATE_CONTROLLER_ENV])
         if result in ('cleaned', 'gone', 'live boxes', 'replacement invocation', 'collected after failure',
-                      'replacement during stop', 'positive exit with live unit', 'zero exit with live unit') or client_interrupted:
+                      'replacement during stop', 'positive exit with live unit', 'zero exit with live unit',
+                      'before send') or client_interrupted:
             self.assertEqual(errors.getvalue(), '')
         else:
             detail = (f'{unit}: the unit did not end' if result == 'still running'
@@ -9963,7 +9998,8 @@ print('200', end='')
         if cleanup_runs:
             bookings = {row.attempt: row.state for row in book.read_snapshot().gate_reservations}
             for name, instance in saved_attempts.items():
-                self.assertIsInstance(bookings[name], ledger.GateTerminated if instance else ledger.GateAbsent)
+                self.assertIsInstance(bookings[name], ledger.GateLaunchPending if lookup_token else (
+                    ledger.GateTerminated if instance else ledger.GateAbsent))
         if client_interrupted:
             self.assertEqual(journal.settle(claim, holder), 'no launch')
         with mock.patch.dict(os.environ, environment):

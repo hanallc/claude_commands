@@ -243,12 +243,15 @@ A refused key stops queued reads and keeps the last complete result.
 Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
 A missing image or a failed AWS read sends an urgent alert to the `aws-gate-faults` duty holder on the first failed check.
 When a regional read succeeds but finds no current image, the alert says `CPU gate images are unavailable`.
-The alert lists the regions with missing images and asks the holder to run the CPU gate image step.
-A read failure lists the regions that the check could not read and gives the reason for each failure.
-If only reads fail, the alert says `The CPU gate image check cannot read AWS`.
-The image step does not run for a read failure. The worker reads AWS again at the next check.
-If the check finds both types of failure, the alert shows both groups and their actions.
-The Alerts page shows the same regions, reasons, and actions as the notice.
+The missing image group starts with `No current image` and lists the regions.
+The notice asks the holder to run the CPU gate image step.
+For failed reads, the notice says `The CPU gate image check cannot read AWS`.
+Each reason has one line with the affected regions.
+A timeout reason reads `AWS gave no answer (timeout after 30 s)` for a 30-second timeout.
+If one group covers every region, its line starts with `All N gate regions`.
+The read failure notice says `Do not build the images again. The check reads AWS again at the next check.`
+If the check finds both types of failure, the notice includes both groups and their actions.
+The Alerts page shows only the group text in What happened.
 
 `cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
 `cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
@@ -256,7 +259,7 @@ The worker repeats the latest known failures on the first tick at or after the r
 When every region passes again, the worker resets the repeat deadline.
 If the switch is on, it sends one recovery message to the `aws-gate-faults` duty holder.
 `cpu-gate-image-alert.json` records the check and alert times and the first failure time.
-It records the type and reason for each failed region.
+It records the region count and the type and reason for each failed region.
 The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
 The row shows the configured intervals and turns red while a region fails.
 Open the row to see the failed regions, their reasons, and the date and time of the first failure.
@@ -272,6 +275,21 @@ Alert 69 sends routine notices to the `aws-notices` duty holder.
 Each publication groups new AWS page read failures into one notice.
 It groups recovered reads into one recovery notice.
 A read stays failed until a good read clears it.
+Each failure notice gives the cause and the AWS error code or exception class.
+For a permission failure, the notice also gives the AWS action.
+The default publisher records notices in private state.
+The hourly publisher, the console, and `publish --notice-route=live` use the live sender.
+The settings reader starts `publish --notice-route=private`.
+
+### AWS service restart alert
+
+Alert 77 reports failure restarts of `aws-target.service` to the `aws-notices` duty holder.
+At startup, the supervisor reads `NRestarts` and checks that systemd reports its PID as `MainPID`.
+The AWS state folder holds the last count, boot identity, and supervisor PID in `aws-service-restart-alert.json`.
+Before a code-change exit, the supervisor saves its PID under the same lock.
+If the saved PID matches the previous `MainPID`, the next start records the increase without a notice.
+Each other increase starts one notice. The notice shows the count and asks the holder to check the service journal.
+The first successful tick clears the alert. The saved count remains available for the next start.
 
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
@@ -395,7 +413,11 @@ The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
 An ended invocation without a receipt preserves the record.
-The stop reports the missing receipt and gives the journal unit name.
+The stop reports the missing receipt and gives the unit name.
+For gate runs, the stop also gives the controller log path.
+The controller and its cleanup command append output to this log.
+Cleanup closes a booking as absent when its launch record has no send arguments and identifies no instance.
+When the launch record is missing, cleanup can use the booked client token to look up the instance.
 The cleanup log reports when termination is unconfirmed.
 If AWS confirms termination but the booking is open, the cleanup log reports the cause of the pending close.
 The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
@@ -825,7 +847,8 @@ If the result is missing or names another attempt, the controller treats the box
 ### AWS launch problems
 
 The minute `buildlog sample` submits the AWS launch watch to the user service manager on natedev with `systemd-run --no-block`.
-The watch reads complete rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+The watch reads complete rows from `cloud-gate-launches.jsonl` and `cpu-gate-trial-launches.jsonl` in the AWS build-targets state folder.
+The cloud gate also submits the watch after a refusal or a confirmed launch.
 On the first run, the watch saves the end of the last complete row and skips the rows already in the journal.
 It skips `launched`, `finished` and `expired` rows.
 It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
@@ -844,12 +867,15 @@ On this read, the watch skips rows at or before `replay_after`.
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
 The watch removes AWS identifiers before it saves the cause and its sample.
-When Alert 70 is on, the first row of a new cause queues one notice for the duty in `aws_target.notification_recipient`.
+Alert 70 tracks a streak for each region and instance type.
+Capacity, quota, and price refusals do not start a streak.
+The first other refusal in a streak queues one notice for the duty in `aws_target.notification_recipient` when the switch is on.
+A launch with `launch_confirmed` clears the matching streak. The Alerts page lists the open streaks in one row.
 The default duty is `aws-notices`.
 If the duty has no holder, the watch sends the notice to the console owner when available.
 The notice omits the sample row.
-The service sends pending notices in order and uses the default delivery budget from `send.delivery_timeout`.
-The service checks that the cause is open and the notice token still matches before each send.
+The service sends pending notices in order and uses `aws_target.notification_timeout_s`.
+The service checks that the streak is open and the notice token still matches before each send.
 The service releases the state lock before it sends the notice.
 The next watch retries failed sends.
 Repeats increase the count.
@@ -1056,8 +1082,12 @@ Each page and retry counts separately.
 `cost_explorer_request_retries` allows one retry per request by default.
 The request count resets at 00:00 UTC.
 The request that reaches the cap starts one notice for that UTC day.
-Alert 73 reports a failed read once per streak.
-A successful read ends the streak and clears its pending notice.
+Alert 73 sends an urgent notice after the second consecutive failed scheduled read.
+It counts the result after the pages and retries finish.
+A skipped read, a capped read, and a setup probe do not change the streak.
+The tick starts delivery in a separate service.
+The sender uses a separate lock and records delivery when `send.py` exits with status zero.
+A later tick retries a pending notice. A good scheduled read ends the streak and clears the notice.
 Alert 74 reports an overdue read after the read interval plus two refresh intervals.
 Both notices stay eligible across day and month boundaries.
 Before it calls the sender, the watch checks that the overdue notice still applies to the current read status.

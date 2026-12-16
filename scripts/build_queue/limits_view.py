@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, final
 from urllib.parse import urlsplit
 
-from scripts.aws_target import config as aws_config, gpu_size_trial, hana_placement_adapter, spend
+from scripts.aws_target import config as aws_config, gpu_trial_records, hana_placement_adapter, spend
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -577,7 +577,7 @@ def aws_routes() -> AwsRoutes | ReadingState:
                          target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    claims = gpu_size_trial.read_live_gpu_claims(paths)
+                    claims = gpu_trial_records.read_live_gpu_claims(paths)
                 except (OSError, claim_state.StateReadError):
                     occupancy = ReadingState.UNAVAILABLE
                 else:
@@ -596,15 +596,12 @@ def spending(now: float) -> Metric:
     try:
         account = conf.read("aws_target")
         limit = float(account.value("daily_limit_usd", aws_config.money, recover_invalid=False))
-        today = datetime.fromtimestamp(now, UTC).date().isoformat()
         directory = target_config.ssh_target_state_directory("aws")
-        shown = spend.read_spend(account.source, directory, int(now), today)
-        if isinstance(shown, spend.Spend):
+        day = spend.read_today_spend(account.source, directory, int(now))
+        if not isinstance(day, aws_config.MeasurementUnavailable):
             unreadable = False
-            day = next((item for item in shown.days if item.day == today), None)
-            if day is not None:
-                used = float(day.usd)
-                qualifier = "bill" if day.source == "AWS bill" else "estimate"
+            used = float(day.usd)
+            qualifier = "bill" if day.source == "AWS bill" else "estimate"
     except (OSError, ValueError, KeyError, ArithmeticError):
         pass
     return Metric("money", used, limit, "USD", qualifier, unreadable=unreadable)
@@ -917,13 +914,17 @@ def mac_state(snapshots: target_availability.Snapshots, zone: tzinfo) -> str:
     if snapshot is None:
         return ""
     state = snapshot.states[0]
+    if isinstance(state, targets.SwitchedOff):
+        return PAGE_WORDS["off"]
     if isinstance(state, targets.Held):
         if isinstance(state.end, targets.ExpiresAt):
             return PAGE_WORDS["held_until"].format(time=targets.clock(state.end.when, zone))
         return PAGE_WORDS["held"]
     if isinstance(state, targets.StateUnreadable):
         return PAGE_WORDS["not_available"]
-    return PAGE_WORDS["on"] if isinstance(state, (targets.Free, targets.Running)) else ""
+    if isinstance(state, targets.Unreachable):
+        return PAGE_WORDS["unreachable"]
+    return PAGE_WORDS["on"]
 
 
 def mac_row_name(scope: str) -> str:

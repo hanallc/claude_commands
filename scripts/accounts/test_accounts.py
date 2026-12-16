@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.accounts import account_colors
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -1950,7 +1951,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "producer_settings", return_value=configuration),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(folder)),
-              patch.object(accounts, "_session_started_at", new=started_at),
+              patch.object(accounts, "session_started_at", new=started_at),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
               patch.object(accounts.SessionModelReader, "claude", side_effect=[
                   known, known, known, known, accounts.SessionModelUnknown(), known]) as model_read):
@@ -2233,7 +2234,7 @@ class AccountsTests(unittest.TestCase):
                   process_start.Started("start"), process_start.Started("reused PID"), process_start.Started("start")]),
               patch.object(account, "process_codex_home", side_effect=[account.ProcessCodexHome(folder),
                   account.ProcessCodexHome(folder), account.ProcessEnvironmentUnread("denied")]),
-              patch.object(accounts, "_session_started_at", return_value=started) as start,
+              patch.object(accounts, "session_started_at", return_value=started) as start,
               patch.object(codex_daemon, "read_daemons", return_value=[])):
             self.assertEqual(observe({}, include_session_starts=True).running_since, {folder: started})
             self.assertEqual(observe({}, include_session_starts=True).running_since, {})
@@ -2783,7 +2784,7 @@ class AccountsTests(unittest.TestCase):
         footer = ("  long producer assignment | long folder…",)
         expected = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
         with (patch.object(upkeep, "_footer", return_value=footer),
-              patch.object(accounts, "_session_started_at", return_value=started)):
+              patch.object(accounts, "session_started_at", return_value=started)):
             self.assertEqual(upkeep.codex(home, identity, process=process), expected)
         reader = accounts.SessionModelReader()
         with (patch.object(reader, "_footer", return_value=footer),
@@ -2818,7 +2819,7 @@ class AccountsTests(unittest.TestCase):
                     duplicate.unlink(missing_ok=True)
                 reader = accounts.SessionModelReader(accounts.WorkerModelRecorder(read_footers=True))
                 with (patch.object(reader, "_footer", return_value=("long producer assignment…",)),
-                      patch.object(accounts, "_session_started_at", return_value=started)):
+                      patch.object(accounts, "session_started_at", return_value=started)):
                     self.assertIsInstance(reader.codex(home, identity, process=process), accounts.SessionModelUnknown)
 
     def test_codex_producer_model_requires_a_cut_footer_and_strict_saved_evidence(self) -> None:
@@ -2853,7 +2854,7 @@ class AccountsTests(unittest.TestCase):
         plain = compressed.with_suffix("")
         os.utime(plain, (started.timestamp(), started.timestamp()))
         recorder = accounts.WorkerModelRecorder()
-        with (patch.object(accounts, "_session_started_at", return_value=started),
+        with (patch.object(accounts, "session_started_at", return_value=started),
               patch.object(os, "walk", wraps=os.walk) as search):
             for identity, model in turns.items():
                 key = accounts.WorkerModelKey(str(home), identity, "codex", 42, "start")
@@ -2896,7 +2897,7 @@ class AccountsTests(unittest.TestCase):
         _ = path.write_text(turn(-1, "xhigh") * 512 + turn(2, "ultra", session="other-worker"), encoding="utf-8")
         key = accounts.WorkerModelKey(str(home), identity, "claude", 42, "start")
         recorder = accounts.WorkerModelRecorder()
-        with patch.object(accounts, "_session_started_at", return_value=started):
+        with patch.object(accounts, "session_started_at", return_value=started):
             with patch.object(json, "loads", wraps=json.loads) as decode:
                 recorder.observe(key)
                 self.assertNotIn(key, recorder.models)
@@ -2948,7 +2949,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr, "Herdr", return_value=world),
               patch.object(herdr, "native_process", side_effect=world.native_process),
               patch.object(herdr, "_startup_processes", side_effect=world.descendants),
-              patch.object(accounts, "_session_started_at", return_value=started),
+              patch.object(accounts, "session_started_at", return_value=started),
               patch.object(world, "run", return_value=screen) as read_screen,
               patch.object(world, "foreground_launch", return_value=launch) as read_launch):
             pane_row = next(item for item in world.panes() if item["pane_id"] == pane)
@@ -13553,10 +13554,10 @@ class SharedStatusDocumentTests(unittest.TestCase):
         from scripts.production import staff
 
         row = staff.StaffRow(staff.StaffId("producer"), "producer", "morty", staff.StaffRoot(), current_session=staff.StaffId("producer"))
-        self.assertEqual(accounts.staff_role_color(row, {"role.producer": "pink"}),
-                         accounts.StaffRoleColor(accounts.ROLE_COLOR_KEYS["producers"], "#ff87af"))
-        self.assertIsInstance(accounts.staff_role_color(row, {}), accounts.NoAccountColor)
-        self.assertIsInstance(accounts.staff_role_color(row, {"role.producer": "invalid"}), accounts.NoAccountColor)
+        self.assertEqual(account_colors.staff_role_color(row, {"role.producer": "pink"}),
+                         account_colors.StaffRoleColor(account_colors.ROLE_COLOR_KEYS["producers"], "#ff87af"))
+        self.assertIsInstance(account_colors.staff_role_color(row, {}), account_colors.NoAccountColor)
+        self.assertIsInstance(account_colors.staff_role_color(row, {"role.producer": "invalid"}), account_colors.NoAccountColor)
 
     at: datetime = datetime(2026, 10, 16, 18, tzinfo=timezone.utc)
 
@@ -13599,11 +13600,11 @@ class SharedStatusDocumentTests(unittest.TestCase):
                     else:
                         self.assertNotIn("color", item)
                         self.assertNotIn("color", span)
-                    color = accounts.account_color(span.get("color", ""))
+                    color = account_colors.account_color(span.get("color", ""))
                     if css:
-                        self.assertEqual(color, accounts.AccountColor(escape, css))
+                        self.assertEqual(color, account_colors.AccountColor(escape, css))
                     else:
-                        self.assertIsInstance(color, accounts.NoAccountColor)
+                        self.assertIsInstance(color, account_colors.NoAccountColor)
                     with patch.object(sys.stdout, "isatty", return_value=True):
                         terminal = accounts.render_status_table(reading)
                     with patch.object(sys.stdout, "isatty", return_value=False):

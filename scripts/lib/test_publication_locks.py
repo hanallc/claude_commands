@@ -42,6 +42,20 @@ class PublicationLockFileTests(unittest.TestCase):
     def lock_files(self) -> list[str]:
         return sorted(path.name for path in self.prefixes.glob("*.lock"))
 
+    def test_a_held_name_names_its_holder_and_the_asking_call(self) -> None:
+        # List 2887: a refusal that names only the key cannot prove which process held the name.
+        key = folder_publication.PublicationKey(Path("/fixture/repository"), ())
+        with self.hold("named", exclusive=True):
+            with self.assertRaises(folder_publication.PublicationNameHeld) as raised:
+                with folder_publication.publication_lock(self.state, self.prefixes / "named", exclusive=False, wait=False,
+                                                         busy=folder_publication.PublicationNameHeld(key)):
+                    pass
+        text = str(raised.exception)
+        self.assertTrue(text.startswith("/fixture/repository: the staff publication name is held; "), text)
+        self.assertIn(f"held by pid {os.getpid()} (exclusive): ", text)
+        self.assertIn("; shared use asked by test_publication_locks.py:", text)
+        self.assertIs(raised.exception.key, key)
+
     def test_release_removes_the_lock_file_that_no_process_holds(self) -> None:
         with self.hold("a", exclusive=True):
             self.assertEqual(self.lock_files(), ["a.lock"])

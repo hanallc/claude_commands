@@ -29,6 +29,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -312,7 +313,7 @@ def running_job_text(job: RunningJob,
 def format_state(name: str, state: TargetState,
                  labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels] = _NO_UNIT_LABELS) -> str:
     from scripts.build_targets.targets import (
-        ExpiresAt, Free, ReleaseEstimated, ReleaseOverdue, Running, StateUnreadable, Unreachable,
+        ExpiresAt, Free, ReleaseEstimated, ReleaseOverdue, Running, StateUnreadable, SwitchedOff, Unreachable,
     )
 
     name = display_field(name)
@@ -323,6 +324,8 @@ def format_state(name: str, state: TargetState,
                 + kept_claims_suffix(state.kept_claims, labels))
     if isinstance(state, Unreachable):
         return f"{name}: unreachable — {display_field(state.reason)}"
+    if isinstance(state, SwitchedOff):
+        return f"{name}: off"
     if isinstance(state, StateUnreadable):
         return f"{name}: state unreadable — {display_field(state.reason)}"
     since = f" since {local_time(state.since)}" if isinstance(state.since, datetime) else ", start not recorded"
@@ -339,9 +342,12 @@ def format_state(name: str, state: TargetState,
 
 
 def probe_target(target: SshTarget) -> TargetState:
-    from scripts.build_targets.targets import Unreachable
+    from scripts.build_targets import target_config
+    from scripts.build_targets.targets import SwitchedOff, Unreachable
     from scripts.mac_test import offload
 
+    if target.platform == "macos" and target_config.live_machine_switched_off(target.name):
+        return SwitchedOff()
     config = ssh_target_config(target)
     if isinstance(config, ExcludedTarget):
         return target_state(target)
@@ -358,7 +364,7 @@ class GuestSlotStatusReader(Protocol):
 def guest_slot_status(name: str, state: TargetState,
                       labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
     """Show the guest slot from the queue state, even when its claim file is gone."""
-    from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
+    from scripts.build_targets.targets import Free, StateUnreadable, SwitchedOff, Unreachable
     from scripts.buildlog import store
 
     reader = cast(GuestSlotStatusReader, cast(object, import_module("scripts.build_queue.admission_service")))
@@ -376,7 +382,7 @@ def guest_slot_status(name: str, state: TargetState,
     line = f"{name}: busy"
     for started_at, job in sorted(slots):
         line += f" · {display_field(job)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
-    if isinstance(state, (Unreachable, StateUnreadable)):
+    if isinstance(state, (Unreachable, StateUnreadable, SwitchedOff)):
         detail = format_state(name, state).removeprefix(f"{name}: ")
         return f"{line} · {detail}"
     return line + kept_claims_suffix(state.kept_claims, labels)
@@ -389,7 +395,7 @@ def command_status(probe: bool = False) -> int:
     from scripts.lib.user_zone import user_zone
     from scripts.mac_test import eligibility
     from scripts.message import roster
-    from scripts.build_targets.targets import Free, Held, HolderSession, Running, utc_now
+    from scripts.build_targets.targets import Free, Held, HolderSession, Running, SwitchedOff, utc_now
 
     try:
         targets = read_targets()
@@ -426,7 +432,7 @@ def command_status(probe: bool = False) -> int:
             print(guest)
             continue
         backoff = (eligibility.active_mirror_busy(eligibility.state_directory(), utc_now().timestamp())
-                   if name == "mac" else eligibility.NO_MIRROR_BUSY_BACKOFF)
+                   if name == "mac" and not isinstance(state, SwitchedOff) else eligibility.NO_MIRROR_BUSY_BACKOFF)
         if isinstance(backoff, eligibility.NoMirrorBusyBackoff):
             print(format_state(name, state, labels))
         else:
@@ -1124,9 +1130,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
         if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
             return ExcludedTarget(target, "backoff")
         if isinstance(probe, offload.UnavailableProbe):
-            delay = (config.unreachable_backoff_s if isinstance(config, eligibility.OffloadConfig)
-                     else config.configuration.number("unreachable_backoff_s"))
-            offload.write_backoff(time.time() + delay, name, wait=not recover_mac_backoff)
+            offload.write_backoff(time.time() + config.unreachable_backoff_s, name, wait=not recover_mac_backoff)
             return ExcludedTarget(target, "unreachable")
 
         if request_disk_recovery is not None:
@@ -1342,7 +1346,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                 continue
             _, mirror_number = claim_state.legacy_linux_claim_name(claim.path)
             mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
-            lease = copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(mirror.name),
+            lease = copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(mirror.name),
                 record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
         release = mac_test.CliArguments()
         release.pid = args.pid
@@ -2035,7 +2039,7 @@ def command_eligibility(args: CliArguments) -> int:
         marks: list[str] = []
         for target in read_targets():
             if isinstance(target, SshTarget):
-                marks.append(str(eligibility.state_directory(target.name) / "failed_probe"))
+                marks.append(str(eligibility.failed_probe_path(eligibility.state_directory(target.name))))
                 if isinstance(repository, eligibility.KnownRepository):
                     marks.append(str(eligibility.linux_version_decline_path(target.name, repository.name)))
         write_text_atomic(Path(args.probe_marks_file), "".join(path + "\n" for path in marks))

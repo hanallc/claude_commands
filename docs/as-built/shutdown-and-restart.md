@@ -47,18 +47,23 @@ Claude uses `--resume --fork-session`.
 Codex uses `codex fork`.
 The first prompt names both sessions and asks the clone to wait for a request addressed to it.
 The command refuses occupied names and reserved message addresses.
-The fork uses the source account environment.
-An absent `CLAUDE_CONFIG_DIR` stays absent.
+The fork uses the source account environment for a live producer or a standalone session.
+A producer clone inherits the stored kind of its source.
+A test producer clone uses the saved test route for the source backend.
+A fork on the source account preserves an absent `CLAUDE_CONFIG_DIR`.
 Resume and restart keep the saved implicit Claude home unless an explicit account is selected.
-The command verifies the fork before it saves the launch or adds a root `session` row.
+The command verifies the fork before it saves the launch and adds a staff row.
 It saves the launch before the staff write.
 A definite refusal closes only the fork terminal.
 The staff owner checks the name and ID together before it creates the row.
 The row stores the launch folder and account for ordinary restart and resume.
 Messages to each name resolve to that session's native ID.
 
-`agents pause NAME [--keep-workers] --why TEXT` pauses a director.
-The director finishes its current turn and holds at the prompt.
+`agents pause NAME [--keep-workers] --why TEXT` pauses a unit or a producer or showrunner tree.
+Each director finishes its current turn and holds at the prompt.
+The staff hierarchy defines the showrunner tree. The producer map defines the producer tree.
+A split showrunner continues when a producer pauses. Its units mapped to that producer pause.
+Use `agents resume NAME` with the parent of a paused tree to resume its members.
 By default, pause stops the workers.
 With `--keep-workers`, the workers continue their current work.
 The command refuses `--keep-workers` for Codex directors and offers the default pause.
@@ -529,6 +534,9 @@ For producer retirement, `--to PRODUCER` selects the recipient of open List item
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+When staff removes a test unit, it records the model keys for the unit's current and former names.
+`agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
+Prune keeps a named unit override when its only test evidence is a name prefix.
 The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
@@ -746,6 +754,11 @@ A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
 It keeps the conversation files and document folder.
 A producer clone skips the handoff.
+When staff removes a test producer, it records the model keys for the producer's current and former names.
+`agents prune-test-state` removes those model overrides after the test producer is absent.
+After the registry save succeeds, prune clears the keys for the overrides it removed.
+A later producer can use the same name and save a new override before admission.
+Prune keeps an override if an enrolled producer owns the name.
 
 ### First start
 

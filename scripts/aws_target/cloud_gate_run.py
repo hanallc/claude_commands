@@ -697,7 +697,7 @@ def reconcile_dispatch(binding: gate_dispatch.GateDispatchBinding) -> None:
         now = int(time.time())
         if not book.path.exists() or not any(
                 row.attempt in attempts and row.expires <= now and cloud_gate.cleanup_due(row, now)
-                for row in book.read_snapshot().gate_reservations):
+                for row in book.read_open_gate_evidence().gate_reservations):
             return
         command = cloud_gate.reconcile_command(binding.directory, start_only=True, account=binding.account_settings)
         cloud_gate.start_reconcile_service(command, gate_availability.settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
@@ -711,7 +711,7 @@ def end_open_gates(directory: Path, service: Callable[[Sequence[str]], int]) -> 
     try:
         book = ledger.CostLedger(directory)
         if book.path.exists():
-            _start_reconcile_if_due(directory, book.read_snapshot().gate_reservations, service)
+            _start_reconcile_if_due(directory, book.read_open_gate_evidence().gate_reservations, service)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f'The cloud gate reconcile did not start: {error}', file=sys.stderr, flush=True)
 
@@ -719,10 +719,9 @@ def end_open_gates(directory: Path, service: Callable[[Sequence[str]], int]) -> 
 def settle_incompatible_attempt(folder: Path, book: ledger.CostLedger,
                                 service: Callable[[Sequence[str]], int]) -> bool:
     def settled(*, cleanup_finished: bool) -> bool:
-        rows = book.read_snapshot().gate_reservations if book.path.exists() else ()
-        for row in rows:
-            if row.attempt == folder.name:
-                return not ledger.gate_is_open(row)
+        row = saved_booking(book, folder.name)
+        if row is not None:
+            return not ledger.gate_is_open(row)
         return cleanup_finished and not (folder / 'launch.json').exists()
 
     if settled(cleanup_finished=False):
@@ -883,7 +882,7 @@ def reconcile_previous_dispatch(record: gate_dispatch.GateDispatchRecord, servic
     book = ledger.CostLedger(binding.directory)
     if not book.path.exists():
         return False
-    open_attempts = {row.attempt for row in book.read_snapshot().gate_reservations if ledger.gate_is_open(row)}
+    open_attempts = {row.attempt for row in book.read_open_gate_evidence().gate_reservations if ledger.gate_is_open(row)}
     dispatch = AssignedCloudGate(binding, holder)
     for folder in record.folders:
         if folder.name in open_attempts:
@@ -1173,9 +1172,8 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
             and not split_gate_finished(root, folder)):
         attempt.identifier = folder.name
         return read_split(folder, saved_result)
-    ended = same_request and saved_result.get('status') != 'complete' and book.path.exists() and any(
-        row.attempt == folder.name and not ledger.gate_is_open(row)
-        for row in book.read_snapshot().gate_reservations)
+    booking = saved_booking(book, folder.name) if same_request and saved_result.get('status') != 'complete' else None
+    ended = booking is not None and not ledger.gate_is_open(booking)
     launch_path = folder / 'launch.json'
     track_send = (same_request and saved_result.get('status') != 'complete'
                   and (deadline_part or bool(previous.get('retry_launch'))))
@@ -1429,9 +1427,14 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
     def start(controller: process_stop.GateController) -> int:
         registration = [f'--setenv={process_stop.GATE_CONTROLLER_ENV}={controller.record}',
                         f'--description={controller.description}']
+        if '--paired-worker' in command:
+            return service([*command[:2], *registration, *command[2:]])
+        log = controller.log_path
+        output = [f'--property=StandardOutput=append:{log}', f'--property=StandardError=append:{log}']
+        launch = [*command[:2], *registration, *output, *(part for part in command[2:] if part != '--pipe')]
         if resume_after_wait and service is run_user_service and '--wait' in command:
-            return wait_in_shell(controller, [*command[:2], *registration, *command[2:]], dispatch)
-        return service([*command[:2], *registration, *command[2:]])
+            return wait_in_shell(controller, launch, dispatch)
+        return service(launch)
 
     return process_stop.GateController.submit(unit, stop_timeout, folder, start, registration=registration())
 
@@ -1450,10 +1453,9 @@ def wait_in_shell(controller: process_stop.GateController, command: Sequence[str
     the claim and the journal still name a live holder. The held lock descriptors stay open. At the end,
     wait.sh runs this gate command again, and run_cloud_request finishes the submission from its saved files.
     """
-    log = controller.record.with_suffix('.log')
-    output = [f'--property=StandardOutput=append:{log}', f'--property=StandardError=append:{log}']
-    launch = ['--no-block' if part == '--wait' else part for part in command[2:] if part != '--pipe']
-    status = run_user_service([*command[:2], *output, *launch])
+    log = controller.log_path
+    launch = ['--no-block' if part == '--wait' else part for part in command]
+    status = run_user_service(launch)
     if status:
         return status
     environment = {**os.environ, 'XDG_RUNTIME_DIR': process_stop.user_systemd_environment()['XDG_RUNTIME_DIR'],
@@ -1482,9 +1484,14 @@ def finish_resumed_controller(folder: Path) -> None:
         raise SystemExit(status)
 
 
+def saved_booking(book: ledger.CostLedger, attempt: str) -> ledger.GateReservation | None:
+    """Read one booking, open or ended, without the other ended bookings."""
+    return book.read_gate_booking(attempt) if book.path.exists() else None
+
+
 def booking_terminated(folder: Path, book: ledger.CostLedger) -> bool:
-    return book.path.exists() and any(row.attempt == folder.name and isinstance(row.state, ledger.GateTerminated)
-                                      for row in book.read_snapshot().gate_reservations)
+    booking = saved_booking(book, folder.name)
+    return booking is not None and isinstance(booking.state, ledger.GateTerminated)
 
 
 def run_service(repo: Path, folder: Path, request: dict[str, object], command: Sequence[str],
@@ -1502,8 +1509,8 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
             with exclusive(folder / 'controller.lock', wait=False) as access:
                 if access is LockResult.BUSY or launch.exists():
                     return
-                rows = book.read_snapshot().gate_reservations if book.path.exists() else ()
-                if not any(row.attempt == folder.name and ledger.gate_is_open(row) for row in rows):
+                booking = saved_booking(book, folder.name)
+                if booking is None or not ledger.gate_is_open(booking):
                     cloud_gate.discard_source_archive(folder)
         except (OSError, ledger.LedgerUnavailable) as error:
             print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)

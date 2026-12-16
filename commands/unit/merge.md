@@ -175,6 +175,13 @@ Start one choice with `Yes (the change goes in` and the other with `No (the chan
 Wait for exit 0 before the land.
 </BehaviorCheck>
 
+<PublicItemsCut>
+At the batch cut, before the lint, run `scripts/lib/py scripts/production/public_items_check.py --repo CHECKOUT --base ORIGIN_MAIN --commit STAGED`.
+Exit 1 lists each new public item that needs Nate's approval; `promote-main` refuses the same items at the push.
+Send each item to its owning unit and the showrunner before the lint starts.
+Take the item's tip out of the batch, or wait for the unit's non-public tip or Nate's approval.
+</PublicItemsCut>
+
 <MergeGates>
 Dispatch the production's gate commands against the exact staged commit.
 The nightly run checks types.
@@ -223,6 +230,10 @@ Preserve each completed push receipt when a later promotion step fails.
 
 Report which rows landed, returned, or stayed on hold. Verify promotion separately.
 Read every `send <unit>:` line, including on exit 0. Send each line through the authorized production route.
+For a direct push to main, the line says `merged and pushed as <hash>`.
+For an integration branch, the line reports publication and tells the unit to wait until the merge reaches main.
+Read the later promotion's `on main <hash>` lines and send them to the units.
+When main already contains the merge at completion, send the `on main <hash>` line from that run.
 When one named flaky test holds a merge, send its name and repair item to the order's showrunner under <MergeCheckpoint/>.
 </MergeResults>
 

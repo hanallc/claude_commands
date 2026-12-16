@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -38,7 +40,7 @@ class LegacyListLink:
     number: int
 
 
-type ListLink = investigation.ListDestination | LegacyListLink
+type ListLink = list_destination.ListDestination | LegacyListLink
 
 
 def _link_key(link: ListLink) -> tuple[Path, int] | LegacyListLink:
@@ -66,13 +68,13 @@ class StudioRouteOwner(StrEnum):
 
 @dataclass(frozen=True)
 class ResolvedQuestionDestination:
-    destination: investigation.ListDestination
-    origin: the_list.NativeQuestionItem | the_list.NoQuestionItem
+    destination: list_destination.ListDestination
+    origin: list_records.NativeQuestionItem | list_records.NoQuestionItem
 
 
 @dataclass(frozen=True)
 class UnfinishedQuestionReservation:
-    destination: investigation.ListDestination
+    destination: list_destination.ListDestination
 
 
 @dataclass(frozen=True)
@@ -82,9 +84,9 @@ class Exchange(list_exchange.Exchange):
     source_title: str = field(default="", kw_only=True, compare=False)
 
     @property
-    def question_origin(self) -> the_list.NativeQuestionItem | the_list.NoQuestionItem:
+    def question_origin(self) -> list_records.NativeQuestionItem | list_records.NoQuestionItem:
         route = self.question_route
-        return route.origin if isinstance(route, ResolvedQuestionDestination) else the_list.NoQuestionItem.ORDINARY
+        return route.origin if isinstance(route, ResolvedQuestionDestination) else list_records.NoQuestionItem.ORDINARY
 
 
 type ReloadExchanges = Callable[[], Iterable[Exchange]]
@@ -92,16 +94,16 @@ type ReloadExchanges = Callable[[], Iterable[Exchange]]
 
 @dataclass(frozen=True)
 class KeylessQuestionMigration:
-    destination: investigation.ListDestination
-    row: the_list.KeylessQuestionItem
-    origin: the_list.NativeQuestionItem | the_list.NoQuestionItem
+    destination: list_destination.ListDestination
+    row: list_records.KeylessQuestionItem
+    origin: list_records.NativeQuestionItem | list_records.NoQuestionItem
 
 
 @dataclass(frozen=True)
 class ExchangeInventory:
     exchanges: tuple[Exchange, ...]
-    list_items: frozenset[investigation.ListDestination]
-    filed: tuple[tuple[investigation.ListDestination, list_exchange.FiledExchange], ...] = ()
+    list_items: frozenset[list_destination.ListDestination]
+    filed: tuple[tuple[list_destination.ListDestination, list_exchange.FiledExchange], ...] = ()
     reload: dict[str, ReloadExchanges] = field(default_factory=dict, compare=False)
     unresolved: tuple[tuple[str, int], ...] = ()
     keyless: tuple[KeylessQuestionMigration, ...] = field(default=(), compare=False)
@@ -407,6 +409,7 @@ class ExchangeVerifier:
         self.zone = zone
         self.members = members
         self.filed = {value.exchange_id: value for value in history}
+        self.handoff: dict[str, list_exchange.FiledExchange] = {}
         self.history = history
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
@@ -452,6 +455,17 @@ class ExchangeVerifier:
             if saved.exchange_id.startswith("question:"):
                 self.saved_slots[saved.exchange_id.removeprefix("question:")].add(saved.exchange_id)
         self.slot = self._change_slot(source if native else source.source)
+
+    def _native_time(self, stamp: str | datetime, identity: str, *, answer: bool = False) -> datetime:
+        """Use a confirmed receipt for a legacy time with the same saved clock time."""
+        parsed = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+        if parsed.tzinfo is None and (saved := self.handoff.get(identity)) is not None:
+            receipt = saved.asked_at
+            if answer:
+                receipt = saved.answer.time if isinstance(saved.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
+            if isinstance(receipt, datetime) and parsed == receipt.replace(tzinfo=None):
+                return receipt
+        return review_items.aware(parsed, self.zone)
 
     def _normalize_author(self, author: str | RecordedAnswerer) -> staff.StaffId | RecordedAnswerer:
         reference = author.name if isinstance(author, RecordedAnswerer) else author
@@ -663,7 +677,7 @@ class ExchangeVerifier:
         saved_binding = saved.binding if saved is not None else UnboundExchange.LEGACY
         origin = saved_binding.reply if isinstance(saved_binding, ExchangeBinding) else ReplyWithoutEvent.NATIVE_RECORD
         stamp = pair.get("replied_at") or (fields.get("answered_at") if index == len(replies) - 1 else None)
-        time = review_items.moment(stamp, self.zone) if stamp is not None else TimeNotRecorded.ABSENT
+        time = self._native_time(stamp, identity, answer=True) if stamp is not None else TimeNotRecorded.ABSENT
         initial = (index == 0 and "review_submission" in fields and _same_prompt(fields.get("question", fields["text"]), text))
         proof = ReplyProof.INTERVAL if isinstance(proof, InferReplyProof) else proof
         request = self._native_request(text, tag, proof, initial=initial)
@@ -823,20 +837,21 @@ class ExchangeVerifier:
         record = self.source
         assert isinstance(record, update_registration.QuestionRecord)
         fields = record.item
-        zone, members, log = self.zone, self.members, self.log
+        members, log = self.members, self.log
         source = Source.SCOPED_REPLY if "review_submission" in fields else Source.STAFF_QUESTION
         initial = fields.get("question", fields["text"])
-        filed = review_items.moment(fields["since"], zone)
+        identity = update_registration.staff_question_exchange_id(fields) if source is Source.STAFF_QUESTION else "followup:1"
+        filed = self._native_time(fields["since"], identity)
         closed = record.status == "closed"
         if source is Source.STAFF_QUESTION:
             episode = fields.get("permission_refusal_reopened_by", "")
-            identity = update_registration.staff_question_exchange_id(fields)
             refusal = "permission_refusals" in fields
-            answers = {
-                update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
-                    ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
-                for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
-            }
+            answers: dict[str, ExchangeAnswer] = {}
+            for event in review_events.decode(fields.get("review_log", "")):
+                if event.who == Nate.USER and event.words.startswith("answer: "):
+                    episode_id = update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial"
+                    answers[episode_id] = ExchangeAnswer(event.words[8:],
+                        self._native_time(event.time, episode_id, answer=True), AnswerRead.NOT_TRACKED)
             if episode and not self.filed:
                 for previous_id, previous_answer in answers.items():
                     if previous_id == identity:
@@ -883,6 +898,7 @@ class ExchangeVerifier:
                 unresolved.append((key, count))
         read_times = tuple(_read_times(log))
         for index, reply in enumerate(replies):
+            identity = f"followup:{index + 1}"
             verified = positions.get(index)
             if verified is None and (saved := self._retained_native_pair(index)) is not None:
                 yield _saved_scoped_exchange(saved, links, read_times, closed)
@@ -891,7 +907,7 @@ class ExchangeVerifier:
             stamp = reply.get("replied_at")
             if stamp is None and position is None and index == len(replies) - 1:
                 stamp = fields.get("answered_at")
-            answered_at = (log[position].time if position is not None else review_items.moment(stamp, zone)
+            answered_at = (log[position].time if position is not None else self._native_time(stamp, identity, answer=True)
                            if stamp is not None else TimeNotRecorded.ABSENT)
             start = verified.request.start if verified is not None else _SyntheticRequest.UNLOCATED
             asked_at = (log[start].time if isinstance(start, int) else filed
@@ -900,7 +916,6 @@ class ExchangeVerifier:
             answer = ExchangeAnswer(reply["reply"], answered_at, _read_state(answered_at, read_times, acknowledged=closed))
             event = log[position] if position is not None else None
             author = _answerer(event.who, members) if event is not None else record.owner
-            identity = f"followup:{index + 1}"
             binding = verified.binding if verified is not None else ExchangeBinding(
                 QuestionRecord(identity), ReplyWithoutEvent.NATIVE_RECORD)
             self.verified_handoff_ids.add(identity)
@@ -910,7 +925,7 @@ class ExchangeVerifier:
         if not closed and (pending := fields.get("followup")) is not None:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, pending["text"],
-                           review_items.moment(pending["sent"], zone), Nate.USER, pending.get("recipient", record.owner),
+                           self._native_time(pending["sent"], identity), Nate.USER, pending.get("recipient", record.owner),
                            QuestionWithoutAnswer.OPEN, links,
                            binding=ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER))
         elif (closed and source is Source.STAFF_QUESTION and (saved := self.filed.get(identity)) is not None
@@ -1255,9 +1270,10 @@ class ExchangeVerifier:
                 return author
         return list_exchange.UNRECORDED_ANSWERER
 
-    def review_handoff(self, item: review_items.ReviewItem, key: str, destination: investigation.ListDestination,
+    def review_handoff(self, item: review_items.ReviewItem, key: str, destination: list_destination.ListDestination,
                        saved: tuple[list_exchange.FiledExchange, ...]
                        ) -> review_items.FiledReviewExchange | review_items.NoFiledReviewExchange:
+        self.handoff = {value.exchange_id: value for value in saved}
         source = self.source
         native = isinstance(source, update_registration.QuestionRecord)
         accepted = self.resolve(key, ())
@@ -1432,9 +1448,9 @@ _REVIEW_SOURCE_KINDS = (*review_items.QUESTION_TYPES, *review_items.INVESTIGATIO
 
 @dataclass
 class ReviewListLinks:
-    current: dict[str, list[the_list.ScannedListRow]] = field(default_factory=lambda: defaultdict(list))
-    created: dict[str, list[the_list.ScannedListRow]] = field(default_factory=lambda: defaultdict(list))
-    keyless: dict[investigation.ListDestination, the_list.KeylessQuestionItem] = field(default_factory=dict)
+    current: dict[str, list[list_records.ScannedListRow]] = field(default_factory=lambda: defaultdict(list))
+    created: dict[str, list[list_records.ScannedListRow]] = field(default_factory=lambda: defaultdict(list))
+    keyless: dict[list_destination.ListDestination, list_records.KeylessQuestionItem] = field(default_factory=dict)
     filed_sources: set[str] = field(default_factory=set)
 
 
@@ -1471,7 +1487,7 @@ def _review_item_exchanges(item: review_items.ReviewItem, links: ReviewListLinks
         return _native_question_exchanges(source.record, key, links, zone, members, history, unresolved, filing=filing)
     destinations = _linked_destinations(links.current, (item.key,))
     if (isinstance(source, review_items.InvestigationSource)
-            and isinstance(destination := source.record.list_destination, investigation.ListDestination)):
+            and isinstance(destination := source.record.list_destination, list_destination.ListDestination)):
         destinations = the_list.unique_destinations((destination, *destinations))
     return ExchangeVerifier(item, zone, members, history).resolve(key, destinations, unresolved)
 
@@ -1491,9 +1507,9 @@ def _native_question_exchanges(record: update_registration.QuestionRecord, key: 
                                              for exchange in accepted))
 
 
-def _studio_question_route(folder: Path, origin: the_list.NativeQuestionItem,
-                           verified: tuple[investigation.ListDestination, ...],
-                           current: tuple[investigation.ListDestination, ...]
+def _studio_question_route(folder: Path, origin: list_records.NativeQuestionItem,
+                           verified: tuple[list_destination.ListDestination, ...],
+                           current: tuple[list_destination.ListDestination, ...]
                            ) -> ResolvedQuestionDestination | Literal[QuestionRoute.NEW, QuestionRoute.STAGED_STUDIO]:
     """Read the saved Studio route and its List reservation."""
     destination = the_list.review_reservation(folder / "list-number",
@@ -1502,7 +1518,7 @@ def _studio_question_route(folder: Path, origin: the_list.NativeQuestionItem,
     if not record_store.saved_path_exists(path):
         if destination is the_list.NextNumber.AVAILABLE:
             return QuestionRoute.NEW
-        raise the_list.ListError(f"Cannot find the List route for request {folder.name}.")
+        raise list_records.ListError(f"Cannot find the List route for request {folder.name}.")
     fields = cast(object, json.loads(path.read_text(encoding="utf-8")))
     match fields:
         case {"skipped": str()} if destination is the_list.NextNumber.AVAILABLE:
@@ -1516,7 +1532,7 @@ def _studio_question_route(folder: Path, origin: the_list.NativeQuestionItem,
         case {"unavailable": str()} if destination is the_list.NextNumber.AVAILABLE:
             return QuestionRoute.STAGED_STUDIO
         case _:
-            raise the_list.ListError(f"Invalid List route for request {folder.name}.")
+            raise list_records.ListError(f"Invalid List route for request {folder.name}.")
 
 
 def _moved_question_link(path: Path, record: update_registration.QuestionRecord,
@@ -1550,37 +1566,37 @@ class NativeQuestionRecord(StrEnum):
 
 
 def _native_question_origin(record: update_registration.QuestionRecord,
-                            sources: list[Path] | None = None) -> the_list.NativeQuestionItem:
+                            sources: list[Path] | None = None) -> list_records.NativeQuestionItem:
     if isinstance(sources, review_items.ReviewSourceStamps) and 'review_submission' in record.item:
         review_items.track_reply_proof(sources, new_item_dialog.read_submission(record.item['review_submission']),
                                        record.item.get('review_id', ''))
     submission = review_submissions.native_origin(record)
     if isinstance(submission, new_item_dialog.ReviewSubmission):
-        return the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE,
+        return list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE,
                                            f"submission/question/{submission.request_id}")
-    return the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, review_items.question_record_key(record))
+    return list_records.NativeQuestionItem(list_records.QuestionItemKind.TO_NATE, review_items.question_record_key(record))
 
 
 def _resolve_current_question_destination(
-    record: update_registration.QuestionRecord, origin: the_list.NativeQuestionItem,
+    record: update_registration.QuestionRecord, origin: list_records.NativeQuestionItem,
     *, studio: StudioRouteOwner = StudioRouteOwner.OTHER_WRITER,
 ) -> ResolvedQuestionDestination | UnfinishedQuestionReservation | QuestionRoute:
     """Read the List under the caller's question filing locks."""
     try:
         entries = _strict_list_entries()
-    except the_list.IncompleteListScan as error:
-        raise the_list.IncompleteListScan(f"Incomplete List destination check for {origin.source_key}: {error}") from error
+    except list_records.IncompleteListScan as error:
+        raise list_records.IncompleteListScan(f"Incomplete List destination check for {origin.source_key}: {error}") from error
     route = resolve_legacy_question_destination(origin, _list_review_links(entries), record=record,
                                                 filing=the_list.QuestionFiling.LIVE, studio=studio)
     if isinstance(route, ResolvedQuestionDestination) and not any(
-            the_list.same_destination(investigation.ListDestination(entry.keeper, entry.item.number), route.destination)
+            the_list.same_destination(list_destination.ListDestination(entry.keeper, entry.item.number), route.destination)
             for entry in entries):
         return UnfinishedQuestionReservation(route.destination)
     return route
 
 
 def resolve_legacy_question_destination(
-    origin: the_list.NativeQuestionItem, links: ReviewListLinks, *,
+    origin: list_records.NativeQuestionItem, links: ReviewListLinks, *,
     record: update_registration.QuestionRecord | NativeQuestionRecord = NativeQuestionRecord.ABSENT,
     filing: the_list.QuestionFiling = the_list.QuestionFiling.HISTORY,
     studio: StudioRouteOwner = StudioRouteOwner.OTHER_WRITER,
@@ -1589,7 +1605,7 @@ def resolve_legacy_question_destination(
     request = origin.source_key.removeprefix("submission/question/")
     folder: Path | None = None
     studio_route = QuestionRoute.NEW
-    if origin.kind is the_list.QuestionItemKind.FROM_NATE:
+    if origin.kind is list_records.QuestionItemKind.FROM_NATE:
         try:
             folder = review_submissions._request_folder(request)  # pyright: ignore[reportPrivateUsage]
             source_keys = [origin.source_key]
@@ -1619,7 +1635,7 @@ def resolve_legacy_question_destination(
     move_markers: set[str] = set()
     if isinstance(record, update_registration.QuestionRecord):
         keys = tuple(dict.fromkeys((*keys, review_items.question_record_key(record))))
-        if origin.kind is the_list.QuestionItemKind.FROM_NATE:
+        if origin.kind is list_records.QuestionItemKind.FROM_NATE:
             keys += (new_item_dialog.submission_key(
                 new_item_dialog.SubmissionKind.QUESTION, record.owner, record.item.get("review_id", ""), request),)
         move_markers = {event.words for event in review_events.decode(record.item.get("review_log", ""))
@@ -1631,13 +1647,13 @@ def resolve_legacy_question_destination(
         return ResolvedQuestionDestination(created[0], origin)
 
     if move_markers:
-        reports = the_list.unique_destinations(investigation.ListDestination(entry.keeper, entry.item.number)
+        reports = the_list.unique_destinations(list_destination.ListDestination(entry.keeper, entry.item.number)
                    for key in keys for entry in links.current.get(key, ())
-                   if isinstance(report := entry.item.report, the_list.ListReport)
-                   and report.kind is the_list.ReportKind.QUESTION and report.evidence_key == key
+                   if isinstance(report := entry.item.report, list_records.ListReport)
+                   and report.kind is list_records.ReportKind.QUESTION and report.evidence_key == key
                    and f"moved to List item {entry.item.number}" in move_markers)
         if len(reports) == 1:
-            return ResolvedQuestionDestination(next(iter(reports)), the_list.NoQuestionItem.ORDINARY)
+            return ResolvedQuestionDestination(next(iter(reports)), list_records.NoQuestionItem.ORDINARY)
         if reports:
             return QuestionRoute.UNRESOLVED
 
@@ -1665,7 +1681,7 @@ def resolve_legacy_question_destination(
                         created = _linked_destinations(links.created, (original,))
                         original_rows = created or _linked_destinations(links.current, (original,))
                         if len(original_rows) == 1:
-                            primary = origin if created else the_list.NoQuestionItem.ORDINARY
+                            primary = origin if created else list_records.NoQuestionItem.ORDINARY
                             return ResolvedQuestionDestination(original_rows[0], primary)
                         # A verified transfer can resume a Studio send before its first List row.
                         staged_transfer = (not original_rows and studio is StudioRouteOwner.STUDIO_SEND
@@ -1679,7 +1695,7 @@ def resolve_legacy_question_destination(
                                                    or receipt.original_path.name != record.path.name)
 
     if isinstance(exchange, the_list.ExchangeDestination):
-        return ResolvedQuestionDestination(exchange.destination, the_list.NoQuestionItem.ORDINARY)
+        return ResolvedQuestionDestination(exchange.destination, list_records.NoQuestionItem.ORDINARY)
     if move_markers or (transferred and not staged_transfer):
         return QuestionRoute.UNRESOLVED
     if origin.source_key in links.filed_sources or the_list.exchange_filing_started(origin.source_key):
@@ -1688,16 +1704,16 @@ def resolve_legacy_question_destination(
         return studio_route if studio_route is QuestionRoute.STAGED_STUDIO else QuestionRoute.UNRESOLVED
     current = _linked_destinations(links.current, keys)
     if len(current) == 1 and studio_route is QuestionRoute.NEW:
-        return ResolvedQuestionDestination(current[0], the_list.NoQuestionItem.ORDINARY)
+        return ResolvedQuestionDestination(current[0], list_records.NoQuestionItem.ORDINARY)
     return QuestionRoute.UNRESOLVED if current else studio_route
 
 
-def _list_exchanges(entry: the_list.ScannedListRow, members: staff.StaffSnapshot, zone: ZoneInfo) -> Iterator[Exchange]:
+def _list_exchanges(entry: list_records.ScannedListRow, members: staff.StaffSnapshot, zone: ZoneInfo) -> Iterator[Exchange]:
     item = entry.item
-    unread = the_list.unread_answer_ids(item)
+    unread = list_records.unread_answer_ids(item)
     answerers = {event.what.question_id: event.source for event in item.log
-                 if isinstance(event.what, the_list.QuestionAnswered)}
-    link = investigation.ListDestination(entry.keeper, item.number)
+                 if isinstance(event.what, list_records.QuestionAnswered)}
+    link = list_destination.ListDestination(entry.keeper, item.number)
     for question in item.questions:
         if (answer := question.answer) is None:
             continue
@@ -1720,10 +1736,10 @@ def _picture_links(record: image_store.ImageRecord, keepers: dict[int, list[staf
         return ()
     number = int(record["list_item"][1:])
     if "list_keeper" in record:
-        return (investigation.ListDestination(staff.StaffId(record["list_keeper"]), number),)
+        return (list_destination.ListDestination(staff.StaffId(record["list_keeper"]), number),)
     candidates = keepers.get(number, [])
     if len(candidates) == 1:
-        return (investigation.ListDestination(candidates[0], number),)
+        return (list_destination.ListDestination(candidates[0], number),)
     return (LegacyListLink(number),)
 
 
@@ -1762,10 +1778,10 @@ def _picture_exchanges(root: Path, keepers: dict[int, list[staff.StaffId]], zone
 def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnapshot,
                  zone: ZoneInfo) -> Iterator[Exchange]:
     try:
-        item = the_list.load(keeper, identity)
+        item = list_records.load(keeper, identity)
     except FileNotFoundError:
         return
-    yield from _list_exchanges(the_list.ScannedListRow(keeper, item), members, zone)
+    yield from _list_exchanges(list_records.ScannedListRow(keeper, item), members, zone)
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
@@ -1790,14 +1806,14 @@ def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInven
 def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                     reviews: Iterable[review_items.ReviewItem]) -> ExchangeInventory:
     entries, links = _migration_list_records()
-    list_items: set[investigation.ListDestination] = set()
+    list_items: set[list_destination.ListDestination] = set()
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
     for entry in entries:
         item = entry.item
-        destination = investigation.ListDestination(entry.keeper, item.number)
+        destination = list_destination.ListDestination(entry.keeper, item.number)
         list_items.add(destination)
         keepers[item.number].append(entry.keeper)
-    filed = tuple((investigation.ListDestination(entry.keeper, entry.item.number), exchange)
+    filed = tuple((list_destination.ListDestination(entry.keeper, entry.item.number), exchange)
                   for entry in entries for exchange in entry.item.filed_exchanges)
     previous: dict[str, list[list_exchange.FiledExchange]] = defaultdict(list)
     for _, exchange in filed:
@@ -1812,7 +1828,7 @@ def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
     for destination, row in links.keyless.items():
         origin = _keyless_question_origin(destination, links, review_questions, row)
         keyless.append(KeylessQuestionMigration(destination, row, origin))
-    unresolved_rows = [migration for migration in keyless if migration.origin is the_list.NoQuestionItem.ORDINARY]
+    unresolved_rows = [migration for migration in keyless if migration.origin is list_records.NoQuestionItem.ORDINARY]
     unresolved_paths = {the_list.destination_key(migration.destination) for migration in unresolved_rows}
     blocked = {origin.source_key for migration in unresolved_rows for origin in migration.row.candidate_origins}
     for item in reviews:
@@ -1880,7 +1896,7 @@ class FilingPlan:
     previously_filed: bool
 
     @property
-    def question_origin(self) -> the_list.NativeQuestionItem | the_list.NoQuestionItem:
+    def question_origin(self) -> list_records.NativeQuestionItem | list_records.NoQuestionItem:
         return self.exchanges[0].question_origin
 
     @property
@@ -1888,9 +1904,9 @@ class FilingPlan:
         return self.exchanges[0].question_route in (QuestionRoute.STAGED_STUDIO, QuestionRoute.UNRESOLVED)
 
 
-def _plans(exchanges: Iterable[Exchange], filed: Iterable[tuple[investigation.ListDestination, list_exchange.FiledExchange]]
+def _plans(exchanges: Iterable[Exchange], filed: Iterable[tuple[list_destination.ListDestination, list_exchange.FiledExchange]]
            ) -> Iterator[FilingPlan]:
-    existing: dict[str, dict[tuple[Path, int], investigation.ListDestination]] = defaultdict(dict)
+    existing: dict[str, dict[tuple[Path, int], list_destination.ListDestination]] = defaultdict(dict)
     for destination, exchange in filed:
         _ = existing[exchange.source_key].setdefault(the_list.destination_key(destination), destination)
     sources: dict[str, list[Exchange]] = defaultdict(list)
@@ -1917,8 +1933,8 @@ class NoExchangeFiling(StrEnum):
 
 def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges, *,
                 question_filing: the_list.QuestionFiling = the_list.QuestionFiling.LIVE,
-                submission_question: the_list.NativeQuestionItem | the_list.NoQuestionItem = the_list.NoQuestionItem.ORDINARY
-                ) -> investigation.ListDestination | NoExchangeFiling:
+                submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem = list_records.NoQuestionItem.ORDINARY
+                ) -> list_destination.ListDestination | NoExchangeFiling:
     """Read the current source under its filing lock before saving to the List."""
     planned = plan.exchanges[0]
     key = planned.source_key
@@ -1946,24 +1962,24 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
         else:
             destinations = ()
         if len(destinations) > 1 or any(isinstance(link, LegacyListLink) for link in destinations):
-            raise the_list.ListError("The source has no unique List destination.")
+            raise list_records.ListError("The source has no unique List destination.")
         link = destinations[0] if destinations else the_list.NextNumber.AVAILABLE
         assert not isinstance(link, LegacyListLink)
         actor = first.asker if first.direction is Direction.QUESTION_TO_NATE else first.answerer
-        if (not isinstance(link, investigation.ListDestination)
+        if (not isinstance(link, list_destination.ListDestination)
                 and isinstance(actor, RecordedAnswerer) and isinstance(current, AcceptedExchanges)
                 and first.exchange_id == current.current_slot_exchange):
             owner = current.change_list_owner
             if isinstance(owner, NoChangeListOwner):
                 owner = the_list.report_route(staff.StaffId(""), members).keeper
-        elif not isinstance(link, investigation.ListDestination) and isinstance(actor, (Nate, RecordedAnswerer)):
-            raise the_list.ListError("The source has no staff ID for the List owner.")
+        elif not isinstance(link, list_destination.ListDestination) and isinstance(actor, (Nate, RecordedAnswerer)):
+            raise list_records.ListError("The source has no staff ID for the List owner.")
         else:
             owner = staff.StaffId(actor) if not isinstance(actor, RecordedAnswerer) else staff.StaffId("")
         if not first.question.strip():
-            raise the_list.ListError("The source question has no text.")
+            raise list_records.ListError("The source question has no text.")
         title = first.source_title or review_submissions.submission_title(first.question)
-        if submission_question is the_list.NoQuestionItem.ORDINARY:
+        if submission_question is list_records.NoQuestionItem.ORDINARY:
             submission_question = first.question_origin
         try:
             conflicts: frozenset[str] = current.conflicting_ids if isinstance(current, AcceptedExchanges) else frozenset()
@@ -1983,8 +1999,8 @@ class _LiveFiling(StrEnum):
 def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, *,
                filing: _LiveFiling = _LiveFiling.BEST_EFFORT) -> None:
     try:
-        entries = _strict_list_entries()
-        filed = ((investigation.ListDestination(entry.keeper, entry.item.number), exchange)
+        entries = the_list.scan_exchange_destinations(key)
+        filed = ((list_destination.ListDestination(entry.keeper, entry.item.number), exchange)
                  for entry in entries for exchange in entry.item.filed_exchanges if exchange.source_key == key)
         plans = tuple(_plans(reload(), filed))
     except (OSError, ValueError) as error:
@@ -1993,7 +2009,7 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, 
         print(f"List exchange {key}: {error}", file=sys.stderr)
         return
     if not plans and filing is _LiveFiling.REQUIRED:
-        raise the_list.ListError("The refusal question has no Studio item.")
+        raise list_records.ListError("The refusal question has no Studio item.")
     for plan in plans:
         key = plan.exchanges[0].source_key
         try:
@@ -2004,42 +2020,42 @@ def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, 
             print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
             if isinstance(result, NoExchangeFiling) and filing is not _LiveFiling.BEST_EFFORT:
-                raise the_list.ListError(str(result))
+                raise list_records.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
 
 
-def _list_review_links(entries: Iterable[the_list.ScannedListRow]) -> ReviewListLinks:
+def _list_review_links(entries: Iterable[list_records.ScannedListRow]) -> ReviewListLinks:
     links = ReviewListLinks()
     for entry in entries:
         links.filed_sources.update(exchange.source_key for exchange in entry.item.filed_exchanges)
         keys = set(entry.item.reviews)
-        if isinstance(entry.item.report, the_list.ListReport):
+        if isinstance(entry.item.report, list_records.ListReport):
             keys.add(entry.item.report.evidence_key)
         for key in keys:
             links.current[key].append(entry)
         if key := the_list.original_question_link(entry.item):
             links.created[key].append(entry)
-            if isinstance(origin := the_list.question_origin_from_link(key), the_list.NativeQuestionItem):
+            if isinstance(origin := the_list.question_origin_from_link(key), list_records.NativeQuestionItem):
                 links.created[origin.source_key].append(entry)
     return links
 
 
-def _strict_list_entries() -> list[the_list.ScannedListRow]:
-    return list(the_list.scan_list_records())
+def _strict_list_entries() -> list[list_records.ScannedListRow]:
+    return list(list_records.scan_list_records())
 
 
-def _migration_list_records() -> tuple[list[the_list.ScannedListRow], ReviewListLinks]:
+def _migration_list_records() -> tuple[list[list_records.ScannedListRow], ReviewListLinks]:
     entries = _strict_list_entries()
     links = _list_review_links(entries)
-    links.keyless.update({investigation.ListDestination(entry.keeper, entry.item.number):
-                          the_list.KeylessQuestionItem(entry.item) for entry in entries
-                          if isinstance(entry.item.keyless_question_kind, the_list.QuestionItemKind)})
+    links.keyless.update({list_destination.ListDestination(entry.keeper, entry.item.number):
+                          list_records.KeylessQuestionItem(entry.item) for entry in entries
+                          if isinstance(entry.item.keyless_question_kind, list_records.QuestionItemKind)})
     return entries, links
 
 
 def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff.StaffSnapshot,
-                       owner: staff.StaffId) -> investigation.ListDestination | investigation.NoListDestination:
+                       owner: staff.StaffId) -> list_destination.ListDestination | investigation.NoListDestination:
     """File a Question report under the same locks as exchange filing."""
     with investigation.recipient_locks(owner), update_registration.wrap_question_locks(owner):
         try:
@@ -2060,54 +2076,54 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
                 return investigation.NoListDestination.ABSENT
             route = the_list.report_route(current.owner, members)
             keeper = route.keeper
-            target: investigation.ListDestination | the_list.NewReportItem = the_list.NewReportItem.ALLOCATE
+            target: list_destination.ListDestination | the_list.NewReportItem = the_list.NewReportItem.ALLOCATE
             if isinstance(resolved, ResolvedQuestionDestination):
-                if isinstance(resolved.origin, the_list.NativeQuestionItem):
+                if isinstance(resolved.origin, list_records.NativeQuestionItem):
                     return investigation.NoListDestination.ABSENT
                 target = resolved.destination
                 keeper = target.keeper
-                previous = the_list.load(keeper, f"L{target.number}")
+                previous = list_records.load(keeper, f"L{target.number}")
                 if any(exchange.source_key == origin.source_key for exchange in previous.filed_exchanges):
                     return investigation.NoListDestination.ABSENT
-                if isinstance(previous.report, the_list.ListReport):
-                    if previous.report.kind is not the_list.ReportKind.QUESTION or previous.report.evidence_key != current.key:
+                if isinstance(previous.report, list_records.ListReport):
+                    if previous.report.kind is not list_records.ReportKind.QUESTION or previous.report.evidence_key != current.key:
                         return investigation.NoListDestination.ABSENT
-                elif current.key not in previous.reviews or previous.state is the_list.ItemState.CLOSED:
+                elif current.key not in previous.reviews or previous.state is list_records.ItemState.CLOSED:
                     return investigation.NoListDestination.ABSENT
-            report = the_list.ListReport(the_list.ReportKind.QUESTION, current.key, record.item["text"])
-            requester = record.asker if origin.kind is the_list.QuestionItemKind.TO_NATE else the_list.RequestedBy.NATE
+            report = list_records.ListReport(list_records.ReportKind.QUESTION, current.key, record.item["text"])
+            requester = record.asker if origin.kind is list_records.QuestionItemKind.TO_NATE else list_records.RequestedBy.NATE
             destination = the_list.file_report(
                 keeper, report,
-                ' '.join(current.title.split()), owner=current.owner or the_list.UnassignedOwner.NOT_RECORDED,
+                ' '.join(current.title.split()), owner=current.owner or list_records.UnassignedOwner.NOT_RECORDED,
                 producer=route.producer, unit=route.unit, source='moved from Review',
-                state=the_list.ItemState.WORKING, reservation=target, requested_by=requester)
+                state=list_records.ItemState.WORKING, reservation=target, requested_by=requester)
             the_list.verify_report_destination(destination, report)
             update_registration.record_review_log(record, f'moved to List item {destination.number}')
             return destination
 
 
-def _resolved_question_origin(destination: investigation.ListDestination, links: ReviewListLinks,
+def _resolved_question_origin(destination: list_destination.ListDestination, links: ReviewListLinks,
                               records: dict[str, update_registration.QuestionRecord],
-                              candidates: Iterable[the_list.NativeQuestionItem]) -> the_list.NativeQuestionItem | the_list.NoQuestionItem:
-    resolved: set[the_list.NativeQuestionItem] = set()
+                              candidates: Iterable[list_records.NativeQuestionItem]) -> list_records.NativeQuestionItem | list_records.NoQuestionItem:
+    resolved: set[list_records.NativeQuestionItem] = set()
     for origin in candidates:
         route = resolve_legacy_question_destination(origin, links,
             record=records.get(origin.source_key, NativeQuestionRecord.ABSENT))
         if (isinstance(route, ResolvedQuestionDestination) and route.origin == origin
                 and the_list.same_destination(route.destination, destination)):
             resolved.add(origin)
-    return next(iter(resolved)) if len(resolved) == 1 else the_list.NoQuestionItem.ORDINARY
+    return next(iter(resolved)) if len(resolved) == 1 else list_records.NoQuestionItem.ORDINARY
 
 
-def _keyless_question_origin(destination: investigation.ListDestination, links: ReviewListLinks,
-                             records: dict[str, update_registration.QuestionRecord], row: the_list.KeylessQuestionItem
-                             ) -> the_list.NativeQuestionItem | the_list.NoQuestionItem:
+def _keyless_question_origin(destination: list_destination.ListDestination, links: ReviewListLinks,
+                             records: dict[str, update_registration.QuestionRecord], row: list_records.KeylessQuestionItem
+                             ) -> list_records.NativeQuestionItem | list_records.NoQuestionItem:
     return _resolved_question_origin(destination, links, records, row.candidate_origins)
 
 
-def _linked_destinations(links: dict[str, list[the_list.ScannedListRow]],
-                         keys: Iterable[str]) -> tuple[investigation.ListDestination, ...]:
-    return the_list.unique_destinations(investigation.ListDestination(entry.keeper, entry.item.number)
+def _linked_destinations(links: dict[str, list[list_records.ScannedListRow]],
+                         keys: Iterable[str]) -> tuple[list_destination.ListDestination, ...]:
+    return the_list.unique_destinations(list_destination.ListDestination(entry.keeper, entry.item.number)
                                         for key in keys for entry in links.get(key, ()))
 
 
@@ -2117,9 +2133,12 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
     def reload() -> Iterable[Exchange]:
         for current in update_registration.selected_question_records(
                 [record.path], ("open", "closed"), None, owner=record.owner):
-            key = _native_question_origin(current).source_key
-            links = _list_review_links(_strict_list_entries())
-            return _native_question_exchanges(current, key, links, zone, members, the_list.exchange_history(key))
+            origin = _native_question_origin(current)
+            entries = (the_list.scan_exchange_destinations(origin.source_key)
+                       if origin.kind is list_records.QuestionItemKind.TO_NATE else _strict_list_entries())
+            links = _list_review_links(entries)
+            return _native_question_exchanges(current, origin.source_key, links, zone, members,
+                                              the_list.exchange_history(origin.source_key))
         return ()
 
     return reload
@@ -2142,9 +2161,9 @@ def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: 
         file_saved_review(review_items.submission_item(saved, members), members)
 
 
-def _confirm_list_submission_question(destination: investigation.ListDestination,
-                                      origin: the_list.NativeQuestionItem) -> None:
-    if the_list.load(destination.keeper, f"L{destination.number}").native_question != origin:
+def _confirm_list_submission_question(destination: list_destination.ListDestination,
+                                      origin: list_records.NativeQuestionItem) -> None:
+    if list_records.load(destination.keeper, f"L{destination.number}").native_question != origin:
         raise OSError(f"Cannot confirm the question source for L{destination.number}.")
 
 
@@ -2163,7 +2182,7 @@ def finish_studio_question_without_keeper(record: update_registration.QuestionRe
 
 
 def file_list_submission_question(record: update_registration.QuestionRecord,
-                                  reservation: Path, file_row: Callable[[], investigation.ListDestination],
+                                  reservation: Path, file_row: Callable[[], list_destination.ListDestination],
                                   members: staff.StaffSnapshot, *,
                                   skip_unavailable_producer: Callable[[the_list.UnavailableListProducer], None]) -> None:
     """File the question under the recipient locks before the first notice."""
@@ -2178,7 +2197,7 @@ def file_list_submission_question(record: update_registration.QuestionRecord,
                 destination = route.destination
                 if isinstance(route, UnfinishedQuestionReservation):
                     reserved = the_list.review_reservation(reservation)
-                    if isinstance(reserved, investigation.ListDestination) and the_list.same_destination(reserved, destination):
+                    if isinstance(reserved, list_destination.ListDestination) and the_list.same_destination(reserved, destination):
                         destination = file_row()
             else:
                 raise OSError(f"Cannot resolve the List destination for {key}.")
@@ -2201,7 +2220,7 @@ def file_list_submission_question(record: update_registration.QuestionRecord,
              for exchange in entry.item.filed_exchanges)
     for plan in _plans(reload(), filed):
         filed_at = file_source(plan, members, reload)
-        if isinstance(filed_at, investigation.ListDestination) and the_list.same_destination(filed_at, destination):
+        if isinstance(filed_at, list_destination.ListDestination) and the_list.same_destination(filed_at, destination):
             break
     else:
         if update_registration.pending_review_reply(record):
@@ -2224,7 +2243,7 @@ def file_saved_review(item: review_items.ReviewItem, members: staff.StaffSnapsho
                members, _review_source_key(item))
 
 
-def file_saved_list(keeper: staff.StaffId, item: the_list.ListItem) -> None:
+def file_saved_list(keeper: staff.StaffId, item: list_records.ListItem) -> None:
     with review_items.after_store_write(f"{keeper}/{item.id}"):
         members = staff.snapshot()
         _file_live(partial(_reload_list, keeper, item.id, members, user_zone()), members, f"list/{keeper}/{item.id}")
@@ -2238,36 +2257,36 @@ def file_saved_picture(root: Path, identity: str) -> None:
 def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.ReviewHandoffRow],
                   handoff: review_items.FiledReviewExchange | review_items.NoFiledReviewExchange,
                   sources: list[Path] | None, *, zone: ZoneInfo,
-                  strict: bool = False) -> investigation.ListDestination | investigation.NoListDestination:
+                  strict: bool = False) -> list_destination.ListDestination | investigation.NoListDestination:
     absent = investigation.NoListDestination.ABSENT
     source = item.source
     if isinstance(source, review_items.InvestigationSource):
         record = source.record
         destination = record.list_destination
-        if not isinstance(destination, investigation.ListDestination):
+        if not isinstance(destination, list_destination.ListDestination):
             return absent
         kind = the_list.investigation_report_kind(record)
-        if not isinstance(kind, the_list.ReportKind):
-            kind = the_list.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG else the_list.ReportKind.INVESTIGATION
+        if not isinstance(kind, list_records.ReportKind):
+            kind = list_records.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG else list_records.ReportKind.INVESTIGATION
         identity = f"L{destination.number}"
         try:
-            folder = the_list.folder(destination.keeper)
+            folder = list_records.folder(destination.keeper)
             if sources is not None:
                 sources.append(folder)
             row = the_list.read_review_handoff(destination.keeper, identity, zone, sources=sources)
         except record_store.ReviewSourceRevisionChanged:
             raise
         except (OSError, ValueError):
-            if strict and record_store.saved_path_exists(the_list.folder(destination.keeper) / f"{identity}.md"):
+            if strict and record_store.saved_path_exists(list_records.folder(destination.keeper) / f"{identity}.md"):
                 raise
             return absent
         report = row.item.report
-        if not (isinstance(report, the_list.ListReport) and report.kind is kind
+        if not (isinstance(report, list_records.ListReport) and report.kind is kind
                 and (report.evidence_key == item.key or record.submission_scope
                      and report.submission_scope == record.submission_scope)):
             return absent
         for entry in candidates:
-            shown = investigation.ListDestination(entry.keeper, entry.item.number)
+            shown = list_destination.ListDestination(entry.keeper, entry.item.number)
             if (entry.revision == row.revision and entry.item.report == report
                     and the_list.same_destination(shown, destination)):
                 return shown
@@ -2277,10 +2296,10 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
     ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
     if not marker and not ledger_proposal:
         return absent
-    expected: tuple[the_list.ReportKind, ...]
+    expected: tuple[list_records.ReportKind, ...]
     match item.type:
         case review_items.ReviewType.QUESTION | review_items.ReviewType.RESPONSE:
-            expected = (the_list.ReportKind.QUESTION,)
+            expected = (list_records.ReportKind.QUESTION,)
             assert isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource))
             verified: frozenset[int] = handoff.answer_events if isinstance(handoff, review_items.FiledReviewExchange) else frozenset()
             followups: frozenset[int] = handoff.filed_followup_indices if isinstance(handoff, review_items.FiledReviewExchange) else frozenset()
@@ -2288,16 +2307,16 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
                     or any(index not in followups for index, _ in enumerate(source.record.item.get("followups", ())))):
                 return absent
         case review_items.ReviewType.CHANGE:
-            expected = (the_list.ReportKind.CHANGE, the_list.ReportKind.VALIDATION)
+            expected = (list_records.ReportKind.CHANGE, list_records.ReportKind.VALIDATION)
         case review_items.ReviewType.PROPOSAL:
-            expected = (the_list.ReportKind.PROPOSAL,)
+            expected = (list_records.ReportKind.PROPOSAL,)
         case review_items.ReviewType.EFFICIENCY:
-            expected = (the_list.ReportKind.EFFICIENCY,)
+            expected = (list_records.ReportKind.EFFICIENCY,)
         case _:
             return absent
     matches = the_list.unique_destinations(
-        investigation.ListDestination(entry.keeper, entry.item.number)
-        for entry in candidates if isinstance(report := entry.item.report, the_list.ListReport)
+        list_destination.ListDestination(entry.keeper, entry.item.number)
+        for entry in candidates if isinstance(report := entry.item.report, list_records.ListReport)
         and report.kind in expected and (ledger_proposal or marker == f"moved to List item {entry.item.number}"))
     return matches[0] if len(matches) == 1 else absent
 
@@ -2347,7 +2366,7 @@ class ReviewHandoffKeys:
         for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)
-            if isinstance(report := row.item.report, the_list.ListReport):
+            if isinstance(report := row.item.report, list_records.ListReport):
                 reports[report.evidence_key].append(row)
                 if report.submission_scope:
                     reports[report.submission_scope].append(row)
@@ -2368,7 +2387,7 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
     if rows.exchanges:
         with (nullcontext() if strict else review_items.after_store_write(item.key)):
             saved_history: list[list_exchange.FiledExchange] = []
-            destinations: list[tuple[investigation.ListDestination, tuple[list_exchange.FiledExchange, ...]]] = []
+            destinations: list[tuple[list_destination.ListDestination, tuple[list_exchange.FiledExchange, ...]]] = []
             for entry in rows.exchanges:
                 destination = entry.destination
                 saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
@@ -2441,7 +2460,7 @@ def unresolved_question_lines(keys: Iterable[str], keyless: Iterable[KeylessQues
 
 
 def _saved_exchanges(inventory: ExchangeInventory) -> set[list_exchange.FiledExchange]:
-    groups: dict[tuple[str, investigation.ListDestination], list[list_exchange.FiledExchange]] = defaultdict(list)
+    groups: dict[tuple[str, list_destination.ListDestination], list[list_exchange.FiledExchange]] = defaultdict(list)
     for destination, exchange in inventory.filed:
         groups[exchange.source_key, destination].append(exchange)
     return {exchange for (key, destination), group in groups.items()
@@ -2452,7 +2471,7 @@ def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, app
     """File open questions with the live route, finish questions the List holds only in part,
     and close a Working question to nate whose prompt is closed."""
     saved = _saved_exchanges(inventory)
-    filed: dict[str, list[tuple[investigation.ListDestination, list_exchange.FiledExchange]]] = defaultdict(list)
+    filed: dict[str, list[tuple[list_destination.ListDestination, list_exchange.FiledExchange]]] = defaultdict(list)
     for destination, exchange in inventory.filed:
         filed[exchange.source_key].append((destination, exchange))
     current: dict[str, list[Exchange]] = defaultdict(list)
@@ -2460,7 +2479,7 @@ def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, app
         current[exchange.source_key].append(exchange)
     rows = {the_list.destination_key(destination): destination for destination, _ in inventory.filed}
     closable = {key for key, destination in rows.items()
-                if the_list.closed_question_left_working(the_list.load(destination.keeper, f"L{destination.number}"))}
+                if the_list.closed_question_left_working(list_records.load(destination.keeper, f"L{destination.number}"))}
     left_working = {exchange.source_key for destination, exchange in inventory.filed
                     if the_list.destination_key(destination) in closable}
     pending = [(key, record) for key, record in sorted(inventory.question_records.items())
@@ -2481,12 +2500,12 @@ def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, app
             failures += 1
             print(f"  {name}: {error}", file=sys.stderr)
             continue
-        moved = [link for link in links if isinstance(link, investigation.ListDestination)]
+        moved = [link for link in links if isinstance(link, list_destination.ListDestination)]
         if moved and len(moved) == len(links):
             print(f"  {name} -> " + ", ".join(f"{link.keeper}/L{link.number}" for link in moved))
         else:
             failures += 1
-            reasons = [str(link) for link in links if not isinstance(link, investigation.ListDestination)]
+            reasons = [str(link) for link in links if not isinstance(link, list_destination.ListDestination)]
             print(f"  {name}: {'; '.join(reasons) or 'nothing to file'}", file=sys.stderr)
     return int(bool(failures))
 
@@ -2495,7 +2514,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
     if apply:
         try:
             _ = _migration_list_records()
-        except the_list.IncompleteListScan as error:
+        except list_records.IncompleteListScan as error:
             print(f"List migration: {error}", file=sys.stderr)
             return 1
     saved = _saved_exchanges(inventory)
@@ -2505,7 +2524,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
     for migration in inventory.keyless:
         destination = migration.destination
         if not apply:
-            if migration.origin is the_list.NoQuestionItem.ORDINARY:
+            if migration.origin is list_records.NoQuestionItem.ORDINARY:
                 unresolved_rows.append(migration)
             continue
         try:
@@ -2543,7 +2562,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                 failures += 1
                 print(f"  {key}: {error}", file=sys.stderr)
             else:
-                if isinstance(link, investigation.ListDestination):
+                if isinstance(link, list_destination.ListDestination):
                     print(f"  {key} -> {link.keeper}/L{link.number}")
                 elif link is NoExchangeFiling.UNRESOLVED_QUESTION:
                     unresolved.add(key)
@@ -2558,16 +2577,16 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if the_list.destination_key(destination) in keyless_paths:
                         continue
                     origin = item.native_question
-                    if origin is the_list.NoQuestionItem.ORDINARY and item.report is the_list.NoListReport.ABSENT:
+                    if origin is list_records.NoQuestionItem.ORDINARY and item.report is list_records.NoListReport.ABSENT:
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
-                                                           the_list.native_question_origins(item.filed_exchanges))
+                                                           list_records.native_question_origins(item.filed_exchanges))
                     if the_list.project_question_migration(item, submission_question=origin) != item:
                         try:
                             the_list.migrate_question_item(entry.keeper, item.id, origin)
                         except (OSError, ValueError) as error:
                             failures += 1
                             print(f"  {entry.keeper}/{item.id}: {error}", file=sys.stderr)
-        except the_list.IncompleteListScan as error:
+        except list_records.IncompleteListScan as error:
             failures += 1
             print(f"List migration: {error}", file=sys.stderr)
     for line in _unresolved_lines(inventory):
@@ -2596,7 +2615,7 @@ def main() -> int:
                                 sources=[], include_filed=True)
     try:
         inventory = _read_exchanges(root, members, zone, reviews)
-    except the_list.IncompleteListScan as error:
+    except list_records.IncompleteListScan as error:
         print(f"List inventory: {error}", file=sys.stderr)
         return 1
     if args.command == "migrate":

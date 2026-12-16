@@ -126,6 +126,8 @@ class DispatchSubmitted:
     reply: str = ""
     compacted_after_prompt: bool = False
     turn: TranscriptTurn | NoTranscriptTurn = field(default=NoTranscriptTurn.UNRECORDED, compare=False)
+    # The error that ended the last turn with no reply; Codex runs no Stop hook for that turn (List 2830).
+    turn_error: str = ""
     # The delivered results whose turn ended with an error; no DONE follows them (List 2840).
     failed_turn_runs: tuple[str, ...] = ()
 
@@ -384,10 +386,13 @@ class _TranscriptReceiptState:
                     else NoTranscriptTurn.UNRECORDED)
             self.reply = DispatchSubmitted(text, turn=turn)
 
-    def turn_ended(self, cursor: TranscriptCursor | NoMatchingDone) -> None:
-        if (not self.turn_has_reply and self.submitted and self.responding
-                and isinstance(self.reply, DispatchSubmitted) and isinstance(cursor, TranscriptCursor)):
-            self.reply = replace(self.reply, turn=TranscriptTurn(cursor, ""))
+    def turn_ended(self, cursor: TranscriptCursor | NoMatchingDone, error: str = "") -> None:
+        if self.submitted and self.responding and isinstance(self.reply, DispatchSubmitted):
+            error = "" if self.turn_has_reply else error
+            if not self.turn_has_reply and isinstance(cursor, TranscriptCursor):
+                self.reply = replace(self.reply, turn=TranscriptTurn(cursor, ""), turn_error=error)
+            elif self.reply.turn_error != error:
+                self.reply = replace(self.reply, turn_error=error)
         self.turn_has_reply = False
         self.result_message = NoTranscriptTurn.UNRECORDED
 
@@ -440,7 +445,7 @@ def _read_transcript(entries: Iterable[str | dict[str, object] | worker_admissio
                         continue
                     if not entry and isinstance(cursor, TranscriptCursor) and worker_panes.transcript_turn_boundary(fields):
                         for state in states:
-                            state.turn_ended(cursor)
+                            state.turn_ended(cursor, worker_panes.transcript_turn_error(fields))
             if not entry.startswith(("user:\n", "assistant:\n")):
                 continue
             if entry.startswith("user:\n"):
@@ -2075,7 +2080,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 extract = worker_admission.handoff_path(session_dir, started.row)
                 if extract.is_file():
                     line = f"Read the transcript extract: {extract}.\n" + line
-            destination = reply if isinstance(reply, Path) else prompt.with_name(prompt.stem + "_reply.txt")
+            destination = reply if isinstance(reply, Path) and reply.name else prompt.with_name(prompt.stem + "_reply.txt")
             saved = pass_recorder.DispatchDelivery(line, dispatch_id, str(destination),
                 str(early_ready) if isinstance(early_ready, Path) else "", completion_actions)
             if is_test_kind(current.kind):
@@ -3213,16 +3218,49 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
 
 
 END_WITHOUT_DONE = "The director ended the pass after the worker pane became unavailable."
+END_AFTER_TURN = "The director ended the pass; the last turn ended with no DONE."
+# The last line of a reply file that end saved; either one marks the saved results (List 2830).
+END_LINES = (END_WITHOUT_DONE, END_AFTER_TURN)
+TURN_ERROR_LINE = "The turn ended with an error: "
+NO_TURN_REPLY = "The turn left no reply."
+
+
+def _live_transcript_turn(row: staff.StaffRow, passed: dict[str, object]) -> str:
+    """Name a Codex turn that the transcript shows started after the pass start and not ended; "" for none.
+
+    A torn last line also refuses; another read error leaves the pane state to decide.
+    """
+    backend = staff.backend(row)
+    started = passed.get("started_at")
+    if not isinstance(backend, staff.CodexBackend) or not isinstance(started, (int, float)) or isinstance(started, bool):
+        return ""
+    source = worker_admission.transcript_source(row, backend)
+    if worker_panes.transcript_tail_torn(source):
+        # A torn tail is short and proves a write in progress. Other read errors leave the pane state to decide.
+        return "the last worker transcript line is torn (a write is in progress)"
+    events = worker_panes.transcript_turn_events(source, file_lock.device_key(source), float(started))
+    if not events or events[-1].error is not None:
+        return ""
+    at = datetime.fromtimestamp(events[-1].at, timezone.utc).isoformat(timespec="seconds")
+    return f"the worker transcript shows a live turn (task_started at {at} with no turn end)"
+
+
+def turn_left(receipt: DispatchWaitingForRuns | DispatchAwaitingReply | DispatchSubmitted) -> list[str]:
+    """Give what the last turn left: its reply text and its error line, or the no-reply line (List 2830)."""
+    turn = receipt.reply if isinstance(receipt, DispatchWaitingForRuns) else receipt
+    text = turn.last_reply if isinstance(turn, DispatchAwaitingReply) else turn.reply
+    error = turn.turn_error if isinstance(turn, DispatchSubmitted) else ""
+    left = ([text.rstrip()] if text.strip() else []) + ([TURN_ERROR_LINE + error] if error else [])
+    return left or [NO_TURN_REPLY]
 
 
 def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
                                      passed: dict[str, object], delivery: pass_recorder.DispatchDelivery,
                                      receipt: DispatchWaitingForRuns | DispatchAwaitingReply | DispatchSubmitted, *,
                                      pane_open: bool) -> None:
-    """Save the finished run results or the ended turn reply in the reply file, then cancel the pass.
+    """Save what the last turn left and the finished run results in the reply file, then cancel the pass.
 
     An open pane must be idle; the caller closes it after the pass ends (List 354).
-    A submitted receipt is a turn that ended with no DONE (List 2830).
     """
     directory = run / detached_runs.DETACHED_RUNS_DIR
     if detached_runs.live_runs(directory, row.name, identity=row.id):
@@ -3253,18 +3291,20 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
         saved = artifacts.read(reply)
     sections = [saved.rstrip()] if saved else []
     saved_lines = saved.splitlines()
-    results_saved = END_WITHOUT_DONE in saved_lines
-    if isinstance(receipt, DispatchSubmitted) and not results_saved and receipt.reply.strip():
-        sections.append(receipt.reply.rstrip())
+    results_saved = any(line in saved_lines for line in END_LINES)
+    # An open idle pane ended its turn; only a stopped or closed pane is unavailable.
+    end_line = END_AFTER_TURN if pane_open else END_WITHOUT_DONE
+    if not results_saved:
+        sections.extend(turn_left(receipt))
     for run_id in runs:
         marker = f"Detached run: {run_id}"
         if not results_saved or marker not in saved_lines:
             result = results[run_id].run
             sections.append(marker + "\n" + detached_runs.result_message(result, detached_runs.command_result(result)).rstrip())
     if not results_saved:
-        sections.append(END_WITHOUT_DONE)
+        sections.append(end_line)
     artifacts.reply(reply, "\n\n".join(sections))
-    stopped = progress_history.stop_dispatch(run, slot, instance, row, director.id, run_id="", reason=END_WITHOUT_DONE)
+    stopped = progress_history.stop_dispatch(run, slot, instance, row, director.id, run_id="", reason=end_line)
     if isinstance(stopped, progress_history.StopDispatchRefused):
         raise ValueError(stopped.value)
 
@@ -3274,7 +3314,7 @@ def _record_results_as_stopped_reply(director: staff.StaffRow, run: Path, passed
                                      completion: progress_history.HookCompletion) -> None:
     reply = Path(delivery.reply_file)
     saved = CompletionArtifacts(director, run).read(reply)
-    if END_WITHOUT_DONE not in saved.splitlines():
+    if not any(line in saved.splitlines() for line in END_LINES):
         raise ValueError("the saved detached run results are unavailable")
     progress_history.save_hook_completion(run, pass_recorder.string(passed.get("instance_id")), replace(
         completion, reply_file=str(reply), stopped_reply=progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE))
@@ -3363,10 +3403,10 @@ def end(parent: StaffId, name: WorkerName, *,
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
                 if isinstance(receipt, DispatchSubmitted) and receipt.failed_turn_runs and isinstance(lock, worker_panes.WorkerLockAtUse):
                     failed_turns.append((run, row, pass_recorder.string(passed.get("instance_id"))))
-                # A turn that ended with no DONE ends like a pass that waits for a DONE (List 2830).
+                # One rule (List 2830): a pass whose last turn ended with no DONE, for any reason, can be stopped.
+                # Only a live turn or a live detached run refuses. A prompt whose turn has not started can be ended.
                 if (isinstance(completion, progress_history.NoHookCompletion)
-                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))
-                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip() or receipt.failed_turn_runs)):
+                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))):
                     observed = worker_panes.observe_worker(parent, row, record)
                     # An open pane with a live run keeps the normal path, which names the live run.
                     open_pane = (isinstance(observed, worker_panes.OpenWorker)
@@ -3375,12 +3415,16 @@ def end(parent: StaffId, name: WorkerName, *,
                         print(f"{row.name}: the worker is in a turn (agent state is {observed.status.value}); "
                               + "run end again after the turn ends", file=sys.stderr)
                         return ExitCode.KEPT
+                    # The pane state can lag, so the transcript also proves the turn ended (List 2830).
+                    if open_pane and (live_turn := _live_transcript_turn(row, passed)):
+                        print(f"{row.name}: {live_turn}; run end again after the turn ends", file=sys.stderr)
+                        return ExitCode.KEPT
                     if open_pane or isinstance(observed, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
                         _stop_pass_with_finished_results(row, director, run, passed, delivery, receipt, pane_open=open_pane)
                     passed = worker_panes.worker_pass(row, run, record=record)
                     completion = progress_history.hook_completion(passed)
                 if (passed.get("status") == "canceled" and isinstance(completion, progress_history.HookCompletion)
-                        and completion.outcome == "stopped" and completion.details == (END_WITHOUT_DONE,)
+                        and completion.outcome == "stopped" and completion.details in tuple((line,) for line in END_LINES)
                         and completion.stopped_reply is not progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE):
                     _record_results_as_stopped_reply(director, run, passed, delivery, completion)
                 unfinished = isinstance(completion, progress_history.HookCompletion) and not completion.finished
@@ -3869,8 +3913,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         for run in held_runs:
             for name in selected_workers if only != "all" else ("",):
                 try:
-                    reaped = (detached_runs.reap_orphans(str(run), name) if name else
-                              detached_runs.reap_orphans(str(run)))
+                    with detached_runs.restore_parked_results(request.workers):
+                        reaped = (detached_runs.reap_orphans(str(run), name) if name else
+                                  detached_runs.reap_orphans(str(run)))
                     if report is None:
                         for run_id in reaped:
                             print(f"{holder.name}: reaped detached run {run_id}")
@@ -4504,8 +4549,33 @@ def _listed_worker(state: worker_panes.WorkerPane, selection: WorkerFilter, *, p
             or selection is WorkerFilter.CLOSED and isinstance(state, worker_panes.ClosedWorker))
 
 
-def _waiting_on(row: staff.StaffRow, detached: session_state.RunningDetachedWork) -> str:
-    return ", ".join(detached.labels.get(row.id, ())) or "-"
+def _waiting_on(row: staff.StaffRow, detached: session_state.RunningDetachedWork,
+                held: dict[StaffId, list[str]]) -> str:
+    return ", ".join((*detached.labels.get(row.id, ()), *held.get(row.id, ()))) or "-"
+
+
+def _listed_detached_work(record: staff.StaffSnapshot, directories: unit_runs.LauncherRunDirectories,
+                          ) -> tuple[session_state.RunningDetachedWork, dict[StaffId, list[str]]]:
+    owners: dict[Path, set[StaffId]] = {}
+    for identity, folders in directories.by_worker.items():
+        for folder in folders:
+            owners.setdefault(folder, set()).add(identity)
+    names = {row.id: row.name for row in record.find(kind="worker")}
+    evidence = detached_runs.live_run_evidence_in_folders(
+        {folder: frozenset(identities) for folder, identities in owners.items()}, staff_names=names, include_held=True)
+    evidence.report_errors()
+    busy = frozenset(StaffId(item["staff_id"]) for item in evidence.runs)
+    labels: dict[StaffId, list[str]] = {}
+    for item in evidence.runs:
+        if isinstance(label := cast(object, item.get("label")), str):
+            labels.setdefault(StaffId(item["staff_id"]), []).append(label)
+    detached = session_state.RunningDetachedWork(
+        busy, labels={identity: tuple(items) for identity, items in labels.items()}, launcher_runs=directories,
+        unreadable_workers=frozenset(identity for error in evidence.read_errors for identity in error.staff_ids))
+    held: dict[StaffId, list[str]] = {}
+    for identity, label in evidence.held_results:
+        held.setdefault(identity, []).append(label)
+    return detached, held
 
 
 def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = WorkerFilter.ALL,
@@ -4514,7 +4584,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
     dispatches = _recorded_worker_dispatches(record, read=read)
     workers = record.find(kind="worker")
     directories = worker_panes.worker_run_directories(record, scanned=dispatches.by_session, read=read)
-    detached = _worker_detached_work(record, directories, (row.id for row in workers))
+    detached, held = _listed_detached_work(record, directories)
     states = {state.row.id: state for parent_id in dict.fromkeys(
         row.parent.id for row in workers if isinstance(row.parent, staff.ReportsTo))
         for state in worker_panes.observe(parent_id, record)} if selection is not WorkerFilter.ALL or not as_json else {}
@@ -4564,10 +4634,12 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
                 item["list_activity"] = activity or item["role"]
                 if pane != "-":
                     item["pane"] = pane
-            if _waiting_on_done(row, detached, record):
+            if row.id in held:
+                item["waiting_on"] = _waiting_on(row, detached, held)
+            elif _waiting_on_done(row, detached, record):
                 item["waiting_on"] = "worker DONE"
             elif parked or not as_json:
-                item["waiting_on"] = _waiting_on(row, detached)
+                item["waiting_on"] = _waiting_on(row, detached, held)
             listing.append(item)
     if not as_json:
         listing.sort(key=lambda fields: not (StaffId(str(fields["id"])) in states
@@ -4605,7 +4677,7 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     listing: list[dict[str, object]] = []
     rows = tuple(row for row in record.rows if base_kind(row.kind) != "worker" or row.reports_to(parent))
     directories = worker_panes.worker_run_directories(replace(record, rows=rows))
-    detached = _worker_detached_work(record, directories, directories.by_worker)
+    detached, held = _listed_detached_work(record, directories)
     observed = _read_workers(next(row for row in record.rows if row.id == parent), record,
                              scanned=detached.launcher_runs.by_session)
     dispatches = (_recorded_worker_dispatches(record, runs=observed.runs)
@@ -4636,10 +4708,12 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
                 dispatch = progress_history.last_dispatch(state.row.id)
                 fields["list_activity"] = (dispatch.role if isinstance(dispatch, progress_history.RecordedDispatch)
                                            and dispatch.status in ("active", "refused") else fields["role"])
-            if _waiting_on_done(state.row, detached, record):
+            if state.row.id in held:
+                fields["waiting_on"] = _waiting_on(state.row, detached, held)
+            elif _waiting_on_done(state.row, detached, record):
                 fields["waiting_on"] = "worker DONE"
             elif parked or not as_json:
-                fields["waiting_on"] = _waiting_on(state.row, detached)
+                fields["waiting_on"] = _waiting_on(state.row, detached, held)
             listing.append(fields)
     return listing
 

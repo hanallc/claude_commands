@@ -266,12 +266,15 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
         self.prepare_bump_gate(blocked=False)
         self.env["BUILDLOG_DIR"] = str(self.root / "buildlog")
-        self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
         queue = self.root / "queue"
         queue.mkdir()
-        registry = "targets=natedev\nlanes.natedev.origin=99\n"
+        # Only a Claude gate gets the configured gate targets; no caller word names them (L2602 part a).
+        registry = "targets=natedev\nlanes.natedev.origin=99\nlanes.natedev.claude=99\nlanes.natedev.claude_commands=99\n"
         for folder in (self.root, queue):
             _ = write_config_fixture(folder / "build_targets.conf", registry)
+            folders = folder / "build_folders.conf"
+            existing = folders.read_text() if folders.exists() else ""
+            _ = write_config_fixture(folders, existing + "repo_word.origin=claude\n")
         _ = caller_admission(self, queue, self.env)
         self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py --tests-only`")
         launched = self.state / "gate-started"
@@ -877,7 +880,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_checkpoint("origin/production^2").process
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"send alpha: phase 2 merged and pushed as {published};", result.stdout)
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [
+            f"send alpha: phase 2 published to production as {published}, not on main; "
+            + "wait for the on-main notice before the next step",
+        ])
         self.assertEqual(self.git("rev-parse", "origin/production^2"), checkpoint)
         self.assertEqual(self.git("rev-parse", "HEAD"), published)
 
@@ -1894,6 +1900,9 @@ raise SystemExit(1)
                 if direct_main:
                     self.assertIn("no promotion configured", result.process.stdout)
                     self.assertEqual(self.git("merge-base", "--is-ancestor", sha, "main", cwd=self.origin), "")
+                    main = self.git("rev-parse", "main", cwd=self.origin)
+                    self.assertIn(f"send alpha: phase 2 merged and pushed as {main}; continue with the next step",
+                                  result.process.stdout.splitlines())
                 self.assertIn("ancestry: ok — checkpoint exists and is on origin/alpha-phase\n",
                               result.process.stdout)
                 if outcome == "equal-patch":

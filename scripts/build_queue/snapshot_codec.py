@@ -120,13 +120,21 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         return {**record, "source_key": source}
     if writing and record.get("verify") == {"kind": "NotVerifyCall"}:
         del record["verify"]
-    if writing and record.get("asked") == {"kind": "NoAskedMachine"}:
-        del record["asked"]
+    if (not writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
+            and "asked" in record):
+        # No caller names a machine; an older record's asked field has no reader (L2602 part a).
+        record = {key: value for key, value in record.items() if key != "asked"}
     # A request with no fact, no parent reservation or no AWS pin keeps the wire shape from before List 2760 phase B.
     if writing and record.get("facts") == []:
         del record["facts"]
     if writing and record.get("reservation") == {"kind": "NoParentReservation"}:
         del record["reservation"]
+    if not writing and schema.__module__ == "scripts.build_queue.placement" and schema.__name__ == "GateTargets":
+        # No caller names a gate target; an older record's mark has no reader (L2602 part a).
+        record = {key: value for key, value in record.items() if key != "caller_supplied"}
+    if not writing and schema.__name__ == "ServiceState":
+        # No run asks a producer for a machine; an older state's asks and refusals have no reader (L2602 part a).
+        record = {key: value for key, value in record.items() if key not in ("machine_asks", "machine_refusals")}
     if not writing and schema.__name__ == "PlacementRequest":
         # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
         record = {key: value for key, value in record.items() if key != "local_from_configuration"}
