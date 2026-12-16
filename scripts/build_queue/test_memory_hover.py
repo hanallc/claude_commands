@@ -2058,7 +2058,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         data = {"read_at": 200, "waiters": [{"name": "cargo-liner check", "since": 100, "need": 5,
             "runs_on": shown.text(), "because": shown.reason}]}
         hover = str(self.page_expression("tipText('wait:fixture-wait-0', data)", data))
-        self.assertIn("Runs on  natedev only", hover)
+        self.assertIn("Can run on  natedev", hover)
         self.assertIn("full gate runs on natedev", hover)
         self.assertNotIn("natedev or mac", hover)
 
@@ -2852,7 +2852,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                         "other_build_tools_bytes": 0, "ci_bytes": 0, "build_target_bytes": 8.1 * GIB,
                         "build_covered_bytes": 8.1 * GIB, "room_bytes": 0},
                 "waiters": [{"name": "port nextest", "unit": "port", "need": 1.9,
-                "since": 100, "place": index+1, "why": cause, "free": 0, "runs_on": "natedev only", "first_in_line": True,
+                "since": 100, "place": index+1, "why": cause, "free": 0, "runs_on": "natedev", "first_in_line": True,
                 **({"head_room": room} if index == 0 else {})}]}
             with self.subTest(cause=cause):
                 hover = cast(list[str], self.page_expression("tipText('wait:fixture-wait-0', data)", data))
@@ -4202,7 +4202,7 @@ renderWalk = reading => { painted = reading; };
         wait = admission_records.RunLimitWait(1, 1, "claude_commands", "natedev")
         key = "lanes.claude-aws.claude_commands"
         data = {"read_at": 200, "waiters": [{"name": "fixture", "need": 1, "since": 100,
-            "why": memory_feed.wait_why(wait), "runs_on": "natedev only",
+            "why": memory_feed.wait_why(wait), "runs_on": "natedev",
             "because": f"mac-linux: busy · aws: The lane is missing. Set {key} in build_targets.conf."}]}
         html = str(self.page_expression("tooltipHtml('wait:fixture-wait-0', data)", data, walk=True))
         tooltip = ElementTree.fromstring(html)

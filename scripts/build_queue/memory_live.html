@@ -1185,9 +1185,9 @@ function machineIcon(name, state = "", tip = "", kind) {
     `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
-// "natedev or mac" and "natedev only" give each machine name its color.
+// "natedev or mac" and "natedev" give each machine name its color.
 function machineParts(text) {
-  return text.split(/( or | only$)/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
+  return text.split(/( or )/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
     .filter(part => part.text);
 }
 function machineField(label, text) {
@@ -2417,7 +2417,7 @@ function hasGateReasons(row) {
   return /^(natedev|mac-linux|aws): /.test(row.because || '');
 }
 function routeFields(row) {
-  return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
+  return [machineField('Can run on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
     ...(row.wait_lines?.length || (row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
@@ -3034,7 +3034,7 @@ function machineWaitsTable(waits, placesPending, machineKinds) {
     const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
     return `<tr><td>${machineIcon(machine, "", "", machineKinds?.[machine])}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
   }).join("");
-  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
+  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Can run on</th>
     <th scope="col">Place</th><th scope="col">Waiting for</th></tr></thead><tbody>${rows}</tbody></table></dd>`;
 }
 function waitingMachineTooltip(key, data) {
