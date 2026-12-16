@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState, RepositoryReaders
     from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
     from scripts.mac_test import claim_state, eligibility, offload
-    from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
+    from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim, StatePaths
     from scripts.production.gate_routes import SuiteMode
 
 
@@ -2864,6 +2864,14 @@ class PlacementAssignmentWait:
 
 
 type PlacementCandidateWait = PlacementPassWait | PlacementAssignmentWait
+
+
+@dataclass(frozen=True)
+class MacCopyStopNeeded:
+    """Keep the assignment hold and ask the grant pass to stop the copies."""
+
+    wait: PlacementAssignmentWait
+    copies: tuple[HeldClaim, ...]
 
 
 @dataclass(frozen=True)
@@ -8052,20 +8060,26 @@ class AdmissionServer:
         scope = destination.scope
         if paths.platform == "linux":
             scope = claim_state.target_claim_scope(paths, request.constraints.repository)
+        mirror_name = scope.name if isinstance(scope, claim_state.RepositoryScope) else ""
         for claim in held:
-            if not mac_test.claim_blocks_scope(paths, claim, scope):
+            if paths.platform == "macos":
+                lane_status = mac_test.claim_lane_status(paths, claim, scope, mirror_name=mirror_name)
+                if lane_status is mac_test.LaneClaimStatus.NO_LIVE_CLAIM:
+                    continue
+                if isinstance(eligibility, placement.AllowedHost) and lane_status is mac_test.LaneClaimStatus.HELD:
+                    eligibility = placement.TemporaryExclusion("busy")
+                if mac_test.run_is_kept(claim.record) or claim.record.get("cleanup_pending"):
+                    if isinstance(diagnostic, placement.NoProviderDiagnostic):
+                        diagnostic = placement.BusyProviderDiagnostic(
+                            destination.target, claim.record["what"] + " (kept for cleanup)", claim.record["since"])
+                    continue
+            elif not (mac_test.claim_blocks_scope(paths, claim, scope) and mac_test.run_holds_work(claim.record)):
                 continue
-            if paths.platform == "macos" and (mac_test.run_is_kept(claim.record) or claim.record.get("cleanup_pending")):
-                if isinstance(diagnostic, placement.NoProviderDiagnostic):
-                    diagnostic = placement.BusyProviderDiagnostic(
-                        destination.target, claim.record["what"] + " (kept for cleanup)", claim.record["since"])
-                continue
-            if mac_test.run_holds_work(claim.record):
-                diagnostic = placement.BusyProviderDiagnostic(destination.target, claim.record["what"], claim.record["since"])
-                session_id = claim.record.get("holder_session", "")
-                if session_id and session_id != claim_state.session_id(key.session):
-                    holder = placement.ResourceHolderSession(session_id)
-                    break
+            diagnostic = placement.BusyProviderDiagnostic(destination.target, claim.record["what"], claim.record["since"])
+            session_id = claim.record.get("holder_session", "")
+            if session_id and session_id != claim_state.session_id(key.session):
+                holder = placement.ResourceHolderSession(session_id)
+                break
         generation = ""
         for claim in held:
             record = claim.record
@@ -9615,6 +9629,8 @@ done
                         slots_used: int
                         ) -> tuple[records.QueueInputs, set[str], int]:
         """Settle remote grants before the final local plan. Keep pending remote starts until their holds end."""
+        from scripts.mac_test import mac_test
+
         policy = configuration.config.policy
         ordered = self._visible_queue_order(full_order)
         visible_ids = {row.get("move_id", "") for _, row in ordered}
@@ -9661,6 +9677,21 @@ done
             if (saved := self.assignments.get(key)) is not None
             and saved.assignment.destination.provider == "mac"
             and isinstance(self._assignment_state(saved, keys), placement.CurrentAssignment)]
+        copies_signalled: set[tuple[int, str]] = set()
+
+        def mac_wait_and_request_copy_stop(destination: placement.PlacementDestination,
+                                           purpose: placement.PlacementPurpose
+                                           ) -> PlacementCandidateWait | placement.AllowedHost:
+            wait = self._mac_lane_wait(destination, purpose, keys, open_mac_assignments)
+            if not isinstance(wait, MacCopyStopNeeded):
+                return wait
+            for claim in wait.copies:
+                owner = claim.record["pid"], claim.record["proc_start"]
+                if owner not in copies_signalled:
+                    copies_signalled.add(owner)
+                    mac_test.stop_copy(claim.record)
+            return wait.wait
+
         gpu_grants: dict[str, PinValue] = {}
         hana_cpu_grants: set[str] = set()
         for episode, attempt_key in self.current_assignments.items():
@@ -9754,6 +9785,11 @@ done
                         break
                     shared_at = shared_free_at.get((request.episode, destination))
                     if shared_at is None and not isinstance(candidate.eligibility, placement.AllowedHost):
+                        if (open_mac_assignments and destination.provider == "mac"
+                                and isinstance(request.purpose, placement.NormalStep)
+                                and candidate.eligibility == placement.TemporaryExclusion("busy")):
+                            # Ask a copy to stop even when its claim made the probe report busy.
+                            _ = mac_wait_and_request_copy_stop(destination, request.purpose)
                         hold = self._placement_hold(request, candidate, answers)
                         if hold is not None:
                             waiting_for.append(hold)
@@ -9816,12 +9852,11 @@ done
                                     placement.PLACEMENT_REASON_TEXT["busy"] if busy else "waiting for an earlier request")
                                 continue
                     mac = destination.provider == "mac"
-                    if mac and (blocker := next((saved for saved in open_mac_assignments
-                            if same_remote_resource(saved.assignment.destination, destination)
-                            and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)),
-                            None)) is not None:
-                        candidate_waits[destination] = PlacementAssignmentWait(blocker.assignment)
-                        continue
+                    if mac:
+                        wait = mac_wait_and_request_copy_stop(destination, request.purpose)
+                        if not isinstance(wait, placement.AllowedHost):
+                            candidate_waits[destination] = wait
+                            continue
                     hana_gpu = is_hana_gpu_destination(destination)
                     hana_cpu = hana_gpu and hana_cpu_request(request)
                     if hana_gpu:
@@ -9962,48 +9997,81 @@ done
             and (step.verb, step.call, step.total) == (verify.verb, verify.call, verify.total)
             and step.position < verify.position)
 
-    def _mac_assignment_allows_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
-                                       purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys) -> bool:
-        """Check the two cases that allow a handoff while the assignment stays current."""
+    def _mac_lane_wait(self, destination: placement.PlacementDestination, purpose: placement.PlacementPurpose,
+                       keys: PlacementEvidenceKeys, assignments: list[records.SavedPlacementAssignment]
+                       ) -> PlacementCandidateWait | placement.AllowedHost | MacCopyStopNeeded:
+        """Check the current claims before the queue uses a Mac lane."""
         from scripts.mac_test import claim_state, mac_test
 
+        try:
+            # The built-in Mac uses a fixed state directory even without an SSH registry entry.
+            target = destination.target
+            paths = claim_state.state_paths("" if target == "mac" else target)
+            # Read without the provider lock. The runner checks the lane again.
+            claims = claim_state.read_claims(paths)
+        except (OSError, ValueError):
+            return PlacementPassWait("state")
+        scope = destination.scope
+        for saved in assignments:
+            if same_remote_resource(saved.assignment.destination, destination):
+                handoff = self._mac_assignment_handoff(saved, scope, purpose, keys, paths, claims)
+                if not isinstance(handoff, placement.AllowedHost):
+                    return handoff
+        mirror_name = scope.name if isinstance(scope, claim_state.RepositoryScope) else ""
+        if any(mac_test.claim_lane_status(paths, claim, scope, mirror_name=mirror_name)
+               is mac_test.LaneClaimStatus.HELD for claim in claims):
+            return PlacementPassWait(placement.PLACEMENT_REASON_TEXT["busy"])
+        return placement.AllowedHost()
+
+    def _mac_assignment_handoff(self, saved: records.SavedPlacementAssignment, scope: ClaimScope,
+                                purpose: placement.PlacementPurpose, keys: PlacementEvidenceKeys,
+                                paths: StatePaths, claims: tuple[HeldClaim, ...]
+                                ) -> placement.AllowedHost | PlacementAssignmentWait | MacCopyStopNeeded:
+        """Check the lane and identify copies that can release it."""
+        from scripts.mac_test import claim_state, mac_test
+
+        wait = PlacementAssignmentWait(saved.assignment)
         if (not isinstance(scope, claim_state.RepositoryScope)
                 or not isinstance(saved.assignment.destination.scope, claim_state.RepositoryScope)
                 or not isinstance(saved.terminal_report, placement.NoTerminalReport)):
-            return False
+            return wait
         # Row 10. The next run can take over cleanup after the coordinator abandons a pending start.
         abandoned_start = (not self._placement_owner_live(saved.assignment.owner)
                            and (self._ended_claim_holder(saved) or self._unconfirmed_holder_owner_ended(saved))
                            and self._start_pending(saved))
-        # Row 26. A live speculative copy can give way to a normal step.
         submitted = self.placement_requests.get(saved.assignment.episode)
         can_give_way = (isinstance(purpose, placement.NormalStep) and submitted is not None
                         and isinstance(submitted.purpose, placement.SpeculativeCopy))
         if not (abandoned_start or can_give_way):
-            return False
+            return wait
         reference = (saved.provider if isinstance(saved.provider, placement.ProviderClaimReference)
                      else placement.assigned_claim_reference(saved.assignment))
         identity = claim_state.ClaimIdentity(reference.claim_id, reference.episode, reference.attempt)
-        try:
-            paths = claim_state.state_paths(reference.target)
-            # Read the claim without taking the provider lock. The launcher checks it again.
-            claims = [claim for claim in claim_state.read_claims(paths)
-                      if claim_state.claim_identity(claim.record) == identity]
-        except (OSError, ValueError):
-            return False
-        if not claims:
-            if not abandoned_start:
-                return False
+        assigned_claims = tuple(claim for claim in claims if claim_state.claim_identity(claim.record) == identity)
+        if can_give_way:
+            # Row 26. The grant pass waits until the copy releases the lane.
+            holders = tuple(claim for claim in claims if mac_test.claim_lane_status(paths, claim, scope)
+                            is not mac_test.LaneClaimStatus.NO_LIVE_CLAIM)
+            if holders:
+                if all(claim in assigned_claims and mac_test.claim_scope_matches(paths, claim, scope)
+                       and not claim.record.get("cleanup_pending") and mac_test.copy_gives_way(claim.record)
+                       for claim in holders):
+                    return MacCopyStopNeeded(wait, holders)
+                return wait
+            if isinstance(saved.permission, placement.PermissionConsumed):
+                return placement.AllowedHost()
+        if not abandoned_start:
+            return wait
+        if not assigned_claims:
             # An empty file scan cannot prove abandonment while fresh evidence lists the claim.
             evidence = self._provider_release_evidence(saved, keys)
-            return not (isinstance(evidence, placement.FreshHostEvidence)
-                        and any(claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims)))
-        return all(
-            abandoned_start and mac_test.cleanup_claim_matches(paths, claim, scope)
-            and mac_test.recoverable_kept_claim(claim.record)
-            or can_give_way and mac_test.claim_scope_matches(paths, claim, scope)
-            and mac_test.copy_gives_way(claim.record)
-            for claim in claims)
+            if (isinstance(evidence, placement.FreshHostEvidence)
+                    and any(claim.reference == reference for claim in (*evidence.claims, *evidence.cleanup_claims))):
+                return wait
+        elif not all(mac_test.cleanup_claim_matches(paths, claim, scope) and mac_test.recoverable_kept_claim(claim.record)
+                     for claim in assigned_claims):
+            return wait
+        return placement.AllowedHost()
 
     def _use_finished_mac_probe(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
                                 mac_busy_refusals: Mapping[str, float], slots_used: int) -> None:

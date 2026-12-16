@@ -1350,6 +1350,64 @@ class PlacementStatusTests(unittest.TestCase):
             assert isinstance(granted, wire.Assignment), granted
             self.assertEqual(granted.assignment.destination, remote.destination)
 
+    def test_a_step_waits_for_a_copy_to_release_its_mac_claim(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            HANA_REPOSITORY, adopt_assignment, assignment_for, consume_permission, placement_request, publish_candidate,
+        )
+        from scripts.mac_test import claim_state, mac_test
+
+        for what in ("nextest hana", "clippy hana"):
+            with self.subTest(what=what), PlacementFixture() as fixture:
+                parent = fixture.request(run=fixture.run_owner())
+                _ = only_admitted(fixture.connect(parent).replies())
+                scope = claim_state.RepositoryScope("hana", HANA_REPOSITORY)
+                now = fixture.clock.now()
+                copy = replace(placement_request(fixture, scope=scope),
+                               purpose=placement.SpeculativeCopy(parent.episode, now))
+                _ = publish_candidate(fixture, copy)
+                assignment = assignment_for(fixture, copy)
+                reference = adopt_assignment(fixture, copy, assignment)
+                authorized, = fixture.server.handle_request(consume_permission("copy-start", assignment, reference))
+                self.assertIsInstance(authorized, wire.FirstAuthorization)
+                paths = claim_state.state_paths(assignment.destination.target)
+                path = mac_test.claim_path(paths, scope)
+                record: claim_state.RemoteJobClaim = {
+                    "claim_id": reference.claim_id, "episode": reference.episode, "attempt": reference.attempt,
+                    "remote_host": assignment.destination.host, "submitting_session": "submitting-session",
+                    "pid": copy.owner.pid, "proc_start": copy.owner.start_time, "what": what,
+                    "worktree": str(fixture.root), "since": datetime.fromtimestamp(now, UTC).isoformat(),
+                    "repo_name": scope.name, "repo_key": scope.key, "copy": True,
+                }
+                path.parent.mkdir(parents=True, exist_ok=True)
+                mac_test.write_json(path, record)
+
+                fixture.clock.advance(1)
+                step = placement_request(fixture, scope=scope, session=OwningSession("waiting-step"))
+                _ = publish_candidate(fixture, step)
+                with mock.patch.object(mac_test, "stop_copy") as stop:
+                    reply, = fixture.server.handle_request(step)
+                    self.assertIsInstance(reply, wire.PlacementWait)
+                    stop.assert_called_once_with(record)
+                    self.assertTrue(path.exists())
+
+                record["cleanup_pending"] = True
+                record["proc_start"] = "ended-start"
+                mac_test.write_json(path, record)
+                fixture.clock.advance(4)
+                _ = publish_candidate(fixture, step)
+                with mock.patch.object(mac_test, "stop_copy") as stop:
+                    _ = fixture.run_pass()
+                    self.assertNotIn(step.episode, fixture.server.current_assignments)
+                    stop.assert_not_called()
+
+                path.unlink()
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, step)
+                _ = fixture.run_pass()
+                reply, = fixture.server.handle_request(step)
+                assert isinstance(reply, wire.Assignment), reply
+                self.assertEqual(reply.assignment.destination, assignment.destination)
+
     def test_a_copied_verify_step_ends_the_previous_wait_without_a_run_identity(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, placement_request, publish_candidate,
@@ -5505,6 +5563,64 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(evidence.eligibility, expected)
                 self.assertEqual(free_now.call_args.args[1], target.settings)
                 self.assertEqual(free_now.call_args.kwargs["mac_scope"], destination.scope)
+
+    def test_mac_evidence_and_copy_handoff_obey_the_live_lane_check(self) -> None:
+        from scripts.build_queue.placement_test_support import HANA_REPOSITORY, placement_request
+        from scripts.build_targets import target_config
+        from scripts.mac_test import claim_state, mac_test
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            scope = claim_state.RepositoryScope("hana", HANA_REPOSITORY)
+            step = placement_request(fixture, scope=scope)
+            step = replace(step, constraints=replace(step.constraints, command_kind="install"))
+            destination = step.constraints.candidates[0].destination
+            key = server.host_evidence_key(step, destination)
+            server.host_requests[key] = step
+            copy = replace(placement_request(fixture, scope=scope),
+                           purpose=placement.SpeculativeCopy(step.episode, fixture.clock.now()))
+            assignment = placement.PlacementAssignment(copy.episode, "copy-attempt", destination,
+                copy.constraints.source_key, copy.owner, copy.constraints.session, copy.since)
+            reference = placement.assigned_claim_reference(assignment)
+            server.placement_requests[copy.episode] = copy
+            saved = records.SavedPlacementAssignment(assignment, provider=reference,
+                permission=placement.PermissionConsumed(fixture.clock.now()))
+            paths = claim_state.state_paths(destination.target)
+            path = mac_test.claim_path(paths, scope)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            record: claim_state.ProcessBoundClaim = {
+                "claim_id": reference.claim_id, "episode": reference.episode, "attempt": reference.attempt,
+                "submitting_session": "", "pid": copy.owner.pid, "proc_start": "ended-start", "what": "copy tests",
+                "worktree": str(fixture.root), "since": datetime.fromtimestamp(fixture.clock.now(), UTC).isoformat(),
+                "repo_name": scope.name, "repo_key": scope.key, "copy": True,
+            }
+            mac_test.write_json(path, record)
+            claims = claim_state.read_claims(paths)
+            target = target_config.SshTarget("mac", "macos", fixture.root / "mac_test.conf")
+
+            def handoff() -> bool:
+                decision = server._mac_assignment_handoff(  # pyright: ignore[reportPrivateUsage]
+                    saved, scope, step.purpose, {}, paths, claims)
+                return isinstance(decision, placement.AllowedHost)
+
+            def lane_is_free() -> bool:
+                decision = server._mac_lane_wait(destination, step.purpose, {}, [])  # pyright: ignore[reportPrivateUsage]
+                return isinstance(decision, placement.AllowedHost)
+
+            # The capacity probe observed the lane before the queue read the claim.
+            with (mock.patch.object(target_config, "read_targets", return_value=(target,)),
+                  mock.patch.object(mac_test, "read_claims", return_value=())):
+                evidence = server.read_provider_evidence(key)
+                assert isinstance(evidence, placement.FreshHostEvidence)
+                self.assertEqual(evidence.eligibility, placement.AllowedHost())
+                self.assertTrue(handoff())
+                self.assertTrue(lane_is_free())
+                with mock.patch.object(mac_test, "claim_lane_status", return_value=mac_test.LaneClaimStatus.HELD):
+                    evidence = server.read_provider_evidence(key)
+                    assert isinstance(evidence, placement.FreshHostEvidence)
+                    self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("busy"))
+                    self.assertFalse(handoff())
+                    self.assertFalse(lane_is_free())
 
     def test_a_mac_run_placed_before_a_mac_block_gets_no_mac_after_it(self) -> None:
         from scripts.build_hold.owning_session import OwningSession
