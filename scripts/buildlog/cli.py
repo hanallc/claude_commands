@@ -249,9 +249,10 @@ def aws_snapshot() -> int:
 
 
 def aws_page() -> int:
+    from scripts.alerts import aws_reads
     from scripts.aws_target import aws_page
 
-    return aws_page.publish_configured()
+    return aws_page.publish_configured(notice_sender=aws_reads.send_notice)
 
 
 def hourly() -> int:

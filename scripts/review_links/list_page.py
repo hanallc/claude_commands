@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_record_alert
+from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
@@ -2520,6 +2520,7 @@ SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link
                    + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
                    + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
+WHOLE_ITEM_ON_MAIN = '<span class="link-main">—</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
 START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
 DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
@@ -2748,10 +2749,21 @@ def change_verdict_cell(state: review_items.ReviewState,
     return '<div class="change-verdicts">' + ''.join(buttons) + text + '</div>'
 
 
+def on_main_cell(merged: str, main: change_review.MainReader) -> str:
+    """Say if the row's merge is on main. A whole-item row has no merge, so it shows a dash (List 2929)."""
+    if merged == old_changes.WHOLE_ITEM:
+        return WHOLE_ITEM_ON_MAIN
+    return '<span class="link-main">on main</span>' if main.on_main(merged) else NOT_ON_MAIN
+
+
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
                         unread: frozenset[str], members: staff.StaffSnapshot) -> str:
     if not changes.items:
-        return ''
+        # List 2963: every item shows the section; one line says why it has no change yet, or none at all.
+        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item))}</p>'
+        revision = hashlib.sha256(line.encode()).hexdigest()[:16]
+        return (f'<section class="list-changes" data-changes-revision="{revision}"><h3>Changes</h3>' + line
+                + '</section>')
     rows: list[str] = []
     closed = 0
     # One reader for the item reads each repo's main tip once (Opus read point 6).
@@ -2772,8 +2784,7 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         is_closed = backfill_closed or works
         closed += is_closed
         # List 2607: read from main; a change added before its push shows not yet until main has the merge.
-        on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
-                   else NOT_ON_MAIN) + NO_ETA
+        on_main = on_main_cell(source.row.get('Merged', ''), main) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
         fields = (html.escape(json.dumps(review_page.linked_change_fields(change, target, browser)), quote=True)
@@ -3310,7 +3321,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     if item.state is the_list.ItemState.CLOSED:
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
-                             change_keys=change_keys)
+                             changes_html=changes_html, change_keys=change_keys)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -3352,7 +3363,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
                   reviews: ReviewRecords, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
-                  change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "", links: ListLinks | None = None) -> str:
+                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "",
+                  links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
@@ -3367,7 +3379,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += '<p role="status" data-send-status hidden></p>'
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
-                        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
+                        changes_html=changes_html, change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
                         report_evidence=report_evidence(item, reviews))
 
@@ -3396,9 +3408,9 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
                    linked_items=sequence_html(entry, links.group(item, today), names.members, secret), links=links,
-                   changes_html=(render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                     frozenset(reply.change.key for reply in replies.linked), names.members)
-                                 if item.state is not the_list.ItemState.CLOSED else ''),
+                   # List 2929: a Closed item shows its changes too; most old finished items are Closed.
+                   changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
+                                                    frozenset(reply.change.key for reply in replies.linked), names.members),
                    change_keys=changes.keys)
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
@@ -3902,17 +3914,18 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             print(f"review-links List links: {error}", file=sys.stderr)
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = linked_reviews(reading.root, members, review_records, item, defer_missing=True)
+    changes_html = (render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
+                                        frozenset(reply.change.key for reply in replies.linked), members)
+                    if read_closed or has_detail else '')
     if read_closed:
         secret = form_secret(reading.root)
         body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
-                             root=reading.root, change_keys=changes.keys)
+                             root=reading.root, changes_html=changes_html, change_keys=changes.keys)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
-        changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
-                                           frozenset(reply.change.key for reply in replies.linked), members)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -5993,7 +6006,10 @@ stroke-linejoin:round}
 .sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
 @container(max-width:640px){.sequence-line{flex-direction:column;flex-wrap:nowrap}
  .sequence-add,.sequence-top [data-unlink-item]{min-height:44px}}
-.list-changes{margin-block:16px}
+.list-changes{margin-block:16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+section.list-changes>h3{margin-top:0}
+section.list-changes>:last-child{margin-bottom:0}
+.list-changes .change-empty{margin:0;color:var(--ink-2)}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
  box-sizing:border-box;cursor:pointer;font-weight:600;list-style:none;overflow-wrap:anywhere}

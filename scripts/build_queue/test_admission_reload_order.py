@@ -50,7 +50,7 @@ class VerifyRun:
             "place-step", "--once", "--wait-events", "--episode", self.unit, "--since", str(self.since),
             "--pid", str(self.owner.pid), "--run", f"{self.owner.pid}:{self.owner.start_time}",
             "--repo-root", str(checkout), "--kind", "check", "--source-key", "fixture-source",
-            "--assignment-file", str(self.assignment_file(checkout)), "--local-only", "--token", "none",
+            "--assignment-file", str(self.assignment_file(checkout)), "--needs", "linux-only", "--token", "none",
             "--", "cargo", "check",
         ]
 

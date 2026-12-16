@@ -41,10 +41,11 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 STARTED_NS = time.time_ns()
 
 from scripts.accounts import accounts, moves, next_moves
-from scripts.disks import disks_page, sessions
+from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
+from scripts.disks import disks_page, sessions
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -54,7 +55,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart, refusal_answer_index, settings_zone
+from scripts.review_links import for_you_page, org_chart, pause_actions, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1878,6 +1879,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.send_error(405)
             return None
+        if route.path == pause_actions.PATH:
+            self.pause_action_status(route.query)
+            return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}":
             self.redirect(f"/{change_page.CONSOLE_FOLDER}/" + (f"?{route.query}" if route.query else ""))
             return None
@@ -2443,6 +2447,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 and route.path not in (CONSOLE_NEWS_PATH, for_you_page.CLEAR_PATH)
                 and not route.path.startswith(send_hold.HOLD_PATH + "/")):
             self.send_error(404)
+            return
+        if route.path == pause_actions.PATH:
+            self.pause_action_start(route.query)
             return
         if route.path == QUEUE_MOVE_PATH:
             self.queue_move_post(route.query)
@@ -3867,6 +3874,50 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.send_detail("org-chart", body.encode(), started)
 
+    def pause_action_start(self, query: str) -> None:
+        server = cast(ReviewLinksServer, self.server)
+        if (server.mode is not ServerMode.LIVE or self.tailscale_refusal()
+                or not self.same_origin(required=True) or not builds_operator(self.client_address)):
+            self.json_response(403, {"reason": "The pause action requires the console operator."})
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if (query or self.headers.get_content_type() != "application/json" or len(lengths) != 1
+                    or not 0 < (length := int(lengths[0])) <= 4096):
+                raise ValueError("Send one pause action as JSON.")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("The pause request is incomplete.")
+            request = pause_actions.Request.read(cast(object, json.loads(raw)))
+            identity = server.pause_actions.start(request)
+        except pause_actions.PauseBusy as error:
+            self.json_response(409, {"reason": str(error)})
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+        except (OSError, RuntimeError) as error:
+            self.log_error("Pause action: %s", error)
+            self.json_response(503, {"reason": "The agents command could not start. Try again."})
+        else:
+            self.json_response(202, {"id": identity})
+
+    def pause_action_status(self, query: str) -> None:
+        if self.tailscale_refusal() or not self.same_origin():
+            self.send_error(403)
+            return
+        server = cast(ReviewLinksServer, self.server)
+        fields = parse_qs(query)
+        if fields.keys() != {"id"} or len(fields["id"]) != 1:
+            self.send_error(400)
+            return
+        result = server.pause_actions.status(fields["id"][0])
+        if result is None:
+            self.json_response(404, {"reason": "The pause action is unavailable."})
+            return
+        if result["state"] != "running":
+            server.accounts_cache = AccountsPageCache()
+            server.clear_staff_snapshot()
+        self.json_response(200, dict(result))
+
     def save_queue_action(self, server: ReviewLinksServer, body: str) -> None:
         """Save a queue action of the org chart view. A fixture saves to its own copy and sends nothing."""
         try:
@@ -4639,7 +4690,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The amounts could not be saved.", error)
             return
         try:
-            _ = aws_page.publish_configured()
+            _ = aws_page.publish_configured(notice_sender=aws_reads.send_notice)
         except (OSError, ValueError) as error:
             print(f"review-links AWS page publish after a save: {error}", file=sys.stderr)
         self.json_response(200, {"amounts": saved})
@@ -4662,7 +4713,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"reason": str(error)})
             return
         try:
-            _ = aws_page.publish_configured(force_image_read=True)
+            _ = aws_page.publish_configured(force_image_read=True, notice_sender=aws_reads.send_notice)
         except (OSError, ValueError) as error:
             self.browser_failure(503, "Image storage could not be read. Try again.", error)
             return
@@ -6142,6 +6193,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links refusal answer index: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.pause_actions: pause_actions.PauseActions = pause_actions.PauseActions()
         self.source_watcher: studio_cache.SourceWatcher | studio_cache.StampPolling = studio_cache.StampPolling.ACTIVE
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,

@@ -10084,6 +10084,20 @@ class PublicPhaseHelperTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="phase-helper")
 
+    def test_a_reply_file_that_names_no_file_reads_as_no_reply_file(self) -> None:
+        # List 2966: a held reviewer pass recorded "." from Path(""). Path(".").with_name raised in each capacity
+        # stop, so the stop repeated every few minutes and the pane stayed open.
+        instance = "stopped-pass"
+        run = self.root / "run"
+        run.mkdir()
+        for recorded, expected in ((".", ""), ("", ""), ("/run/review.md", "/run/review.md")):
+            with self.subTest(recorded=recorded):
+                passed: dict[str, object] = {"instance_id": instance, "delivery": {"reply_file": recorded}}
+                self.assertEqual(pass_recorder.dispatch_delivery(passed).reply_file, expected)
+                for notices in ({}, {instance: {"receipt": {"reply_file": recorded}}}):
+                    _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({"stopped_pass_notices": notices}))
+                    self.assertEqual(progress_history.stopped_pass_receipt(run, passed).reply_file, expected)
+
     def test_plan_phases_classifies_and_cleans_every_heading_form(self) -> None:
         plan = self.root / "plan.md"
         cases = [

@@ -1274,10 +1274,6 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
     return RunsOn((LOCAL_TARGET,))
 
 
-# A run that asks for natedev: the plain words of the local caller route.
-RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
-
-
 def candidate_runs_on(candidates: Sequence[placement.CandidateEligibility]) -> tuple[str, ...]:
     """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
     names = (candidate.destination.target for candidate in candidates
@@ -1292,7 +1288,7 @@ def step_runs_on(route: target_config.StepRoute, routes: target_availability.Mac
     if named := candidate_runs_on(candidates):
         return RunsOn(named, route.reason if isinstance(route, target_config.LocalRequired) else "")
     if isinstance(route, target_config.LocalRequired):
-        return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
+        return RunsOn((LOCAL_TARGET,), route.reason)
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
     if isinstance(route, target_config.MacOnly):
@@ -1700,9 +1696,20 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
+# The land line serves only this repository (nate via dwight, Dec 12, List 2696: the hover names it).
+MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
+
+
 class MergeGroup(TypedDict):
     id: str
     subset: str
+    # The wall time in the group ID, the merge unit that runs the group, and the number of units that sent changes.
+    since: float
+    runner: str
+    units: int
+    repository: str
+    # The Now line of the hover; empty for a group that no row shows.
+    now: str
     changes: int
     active: int
     merged: int
@@ -1798,7 +1805,10 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
             row["item_key"] = f"{target.keeper}/L{target.number}"
             row["item_url"] = console.place_url("studio", target.studio_url())
         members.append(row)
-    return {"id": group.group_id, "subset": group.subset_id, "changes": counts.changes, "active": len(active),
+    since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
+    return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
+            "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
+            "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
             "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": _earlier_rounds(group),
@@ -2059,6 +2069,16 @@ class FeedStaff:
             return None
         return {"unit": unit.name, "showrunner": labels.showrunner}
 
+    def merge_unit(self, merge_branch: str) -> tuple[str, str]:
+        """The merge unit that serves the production of a merge branch, and its showrunner.
+
+        A production with no merge unit shows the production name alone.
+        """
+        production = next((row for row in staff.active(self.members, "showrunner") if row.name == merge_branch), None)
+        unit = staff.serving_merge_unit(production.id, self.members) if production is not None else None
+        parent = self.members.parent_of(unit) if unit is not None else None
+        return (unit.name, parent.name if parent is not None else "") if unit is not None else (merge_branch, "")
+
     def fixed_owner_labels(self, staff_id: staff.StaffId) -> unit_labels.UnitLabels | None:
         return self.labels_by_id.get(staff_id)
 
@@ -2126,13 +2146,83 @@ class _WaitingMergeGroup(WaitRow):
     place: Literal[0]
 
 
-def _merge_group_wait_row(key: str, group: MergeGroup) -> _WaitingMergeGroup:
-    """A claimed merge group waits as one row from the time in its group ID."""
-    reason = "waits to run" if group["waiting"] else "starts"
-    since = datetime.strptime(key[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
-    return {**process_row_labels(ProcessName("Merge group")), "key": f"land-group:{key}",
-            "item": admission_records.MISSING_ITEM, "showrunner": "", "unit": "", "pid": 0, "detail": "",
-            "need": 0.0, "since": since, "reason": reason, "fits": False, "why": reason, "machine_waits": [],
+# nate via dwight, Dec 11 (List 2696): a held group says what releases it.
+_MERGE_RELEASE_WORDS: dict[merge_group_record.Release, str] = {
+    merge_group_record.Release.ITEMS_CLOSED: "its failure items to close",
+    merge_group_record.Release.RESEND: "the merge unit to send the merge group again",
+    merge_group_record.Release.RESUME_GROUP: "the merge unit to resume the merge group",
+}
+
+
+def _merge_group_stops() -> dict[str, land_runs.LandResult]:
+    """The newest land result of each group, kept only when that land failed."""
+    newest: dict[str, land_runs.LandResult] = {}
+    for result in land_runs.last_results().values():
+        group_id = result.get("group_id", "")
+        if group_id and (group_id not in newest or result["time"] > newest[group_id]["time"]):
+            newest[group_id] = result
+    return {group_id: result for group_id, result in newest.items() if result["state"] == "failed"}
+
+
+def _merge_stop_words(stop: land_runs.LandResult) -> str:
+    if stop["step"] == "promote":
+        copy = "the copy to the Mac" if stop["detail"].startswith("mac ") else "the copy to the live folders"
+        return f"stopped, because {copy} failed at the last step"
+    return f"stopped, because the merge run failed in its {stop['step']} step"
+
+
+@dataclass(frozen=True)
+class _MergeLine:
+    """What a merge group can wait for: a failed land, a bump, or the group that runs now."""
+
+    stops: dict[str, land_runs.LandResult]
+    bump: str
+    running_changes: int
+
+
+def _merge_run_words(view: MergeGroup) -> str:
+    """What the running test run tests, with each count named (nate via dwight, Dec 12 08:09, List 2696)."""
+    run, waiting = view["round"], view["pending"]
+    # The user, Dec 15 (List 2696): the Now line reads as one plain sentence.
+    match view["part"]:
+        case "all":
+            return f"Test run {run} runs now. It tests all {view['changes']} changes together."
+        case "main":
+            return f"Test run {run} runs now. It tests main with none of the waiting changes."
+        case "search" if view["active"] == waiting:
+            return f"Test run {run} runs now. It tests the {waiting} waiting changes together."
+        case "search":
+            return (f"Test run {run} runs now. "
+                    f"It tests {view['active']} of the {waiting} waiting changes to find the change that fails.")
+        case "preparing":
+            return f"The merge unit prepares test run {run + 1}."
+
+
+def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
+                       line: _MergeLine) -> str:
+    """The Now line of the hover: the real state of the group and its cause (nate via dwight, Dec 12, List 2696)."""
+    if running:
+        return _merge_run_words(view)
+    if group.hold is not None:
+        return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
+    if (stop := line.stops.get(group.group_id)) is not None:
+        return _merge_stop_words(stop)
+    if line.bump:
+        return f"waits for the bump of {line.bump} to merge first"
+    if line.running_changes:
+        return f"waits for the merge group of {line.running_changes} changes to finish"
+    return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
+
+
+def _merge_group_wait_row(key: str, group: MergeGroup, state: str, members: FeedStaff) -> _WaitingMergeGroup:
+    """A claimed merge group waits as one row: its merge unit and showrunner, timed from the time in its group ID."""
+    # The user, Dec 15 (List 2696): the row names the merge unit and its showrunner; the merge icon marks a merge.
+    name = f"Merge group: {group['changes']} changes"
+    since = group["since"]
+    unit, showrunner = members.merge_unit(group["runner"])
+    return {**process_row_labels(ProcessName(name)), "key": f"land-group:{key}",
+            "item": admission_records.MISSING_ITEM, "showrunner": showrunner, "unit": unit, "pid": 0, "detail": "",
+            "need": 0.0, "since": since, "reason": state, "fits": False, "why": state, "machine_waits": [],
             "merge_group": group, "place": 0}
 
 
@@ -2209,7 +2299,7 @@ def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _L
     return _LandMatch.NO_RECORD
 
 
-def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
+def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
     """Read the land line and give each active group one view."""
     lands = {(land["pid"], land["start"]): land.get("group_id", "") for land in land_runs.running_land_records()}
     running = {group_id for group_id in lands.values() if group_id}
@@ -2233,7 +2323,13 @@ def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[Wa
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key]) for key in visible if key in claimed]
+    bump = land_queue.pending_bump() if claimed - running else None
+    line = _MergeLine(_merge_group_stops() if claimed - running else {}, bump["label"] if bump is not None else "",
+                      sum(views[key]["changes"] for key in running if key in views))
+    for key in views:
+        views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
+    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], views[key]["now"], members)
+                           for key in visible if key in claimed]
     land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
                                 if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
     return land_groups, rows, finished
@@ -3206,8 +3302,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
 
 def route_reason(reason: str) -> str:
     """Use a phrase for the route restriction."""
-    phrases = {"step writes the tree": "edits the tree", RUN_ASKS_TEXT: "requested by the caller",
-               "a direct cargo command runs where it starts": "direct cargo command"}
+    phrases = {"step writes the tree": "edits the tree", "a direct cargo command runs where it starts": "direct cargo command"}
     phrase = phrases.get(reason, reason.strip().removeprefix("it "))
     return phrase.rstrip(".!?")
 
@@ -5118,7 +5213,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         return step_job(step.step, step.pid, PROC, start_time=start)
 
     processes: dict[int, gate.ProcessIdentity] | None = None
-    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive())
+    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive(), members)
     has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
 
     @lru_cache(maxsize=None)

@@ -437,6 +437,10 @@ class WorkerCapacityTests(StaffTestCase):
                         self.assertEqual(self.sent[1][:2], (str(self.parent.id), worker_capacity.SENDER))
                         self.assertIn("pane unknown", self.sent[1][2])
                         self.assertIn("absence is unproved", self.sent[2][2])
+                        # List 2953: an unread pane is named apart from the worker; it is not called the worker's process.
+                        self.assertNotIn("unknown process evidence", self.sent[1][2])
+                        self.assertIn("implementer: not proved stopped: pane unknown is unread (pane evidence is incomplete; "
+                                      + "absence is unproved); it is not proved to hold this worker", self.sent[2][2])
                         continue
                     if change == "new process in killed session":
                         self.assertEqual(worker_capacity.main(["stop"]), 1)

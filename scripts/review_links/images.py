@@ -2368,7 +2368,7 @@ def main(arguments: list[str]) -> int:
     subject = add.add_mutually_exclusive_group(required=True)
     _ = subject.add_argument("--change", help="the change id, such as sdlc/C12")
     _ = subject.add_argument("--phase", help="the phase id")
-    _ = add.add_argument("--list-item", help="the item in morty's List, such as L324")
+    _ = add.add_argument("--list-item", help="the List item, such as L324")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")
     _ = remove.add_argument("--id", required=True, help="the image id")
     clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")

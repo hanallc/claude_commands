@@ -4789,6 +4789,18 @@ window.fetch=()=>new Promise(resolve=>{
  check(document.querySelectorAll('.studio-change-card').length===1,'Only the expanded change renders its card.');
 """)
 
+    def test_a_closed_item_shows_its_changes_with_the_verdict_buttons(self) -> None:
+        # List 2929: nate checks the changes of his old finished items, and most of them are Closed.
+        item, _, status = self.linked_change_records()
+        closed = replace(the_list.load(MORTY.id, item.id), state=the_list.ItemState.CLOSED, closed=NOW,
+                         closing_words="The work is complete.")
+        entry = list_page.ListRecord(MORTY.id, closed)
+        detail = list_page.render_item_detail(status.root, entry, status=status,
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertIn('Changes · 0 of 5 closed', detail)
+        markup = detail.split('data-studio-change="sdlc/C1"', 1)[1].split('</li>', 1)[0]
+        self.assertIn('data-change-verdict', markup)
+
     def test_item_counts_works_and_backfill_closures_and_shows_saved_verdicts(self) -> None:
         item, page, status = self.linked_change_records()
         earlier = merge_records.EARLIER_VERDICT

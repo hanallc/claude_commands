@@ -971,6 +971,16 @@ The next start, worker restore, or explicit `detached_runs.py reap` invokes this
 The result carries `Detached run: <run_id>` as its stable marker.
 Under a per-run delivery lock, `detached_runs.deliver` checks the worker transcript for that marker.
 It skips delivery when a user entry already contains the marker.
+If the Codex input box contains a draft, the run record shows `deferred: a draft is in the input box`.
+The result and log stay available, and the worker's director receives one notice when the hold starts.
+The notice names the worker and the run. It omits the draft text.
+When the input box is empty, `detached_runs.py deliver <record>` sends the held result.
+The machine finisher and deferred helper leave held results for the park end event or an explicit `deliver` command.
+If a park restore fails, the run keeps the result until another park end event or an explicit worker restore.
+The list reads the held state with the detached run record.
+If the worker's staff row is missing or exited, the retry adds a final line to the result.
+It also adds this line if the sender's conversation differs from the current conversation in staff.
+The director receives the result with the original delivery key. The retry settles the notice after delivery.
 The sender submits to a proved worker pane or sends the result and cause to the current holder.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
@@ -1111,7 +1121,9 @@ An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.
 A later event retries the close.
-A finished result restores the parked worker when the worker still needs the result.
+The run record shows `deferred: the worker is parked` until the park end event can deliver the result.
+The park end event restores the worker when it still needs the result.
+An explicit `detached_runs.py deliver <record>` can also restore the worker and send the result.
 Restore uses the saved conversation and launch settings. It sends no new assignment.
 An account move also uses the saved conversation and launch settings for a parked worker.
 An explicit restore account applies when reap opens the pane during restore.
@@ -1152,6 +1164,11 @@ The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
+When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
+It waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
+Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
+For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
 Restore reopens only workers with active dispatches.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.
@@ -1185,8 +1202,10 @@ Open and closed filters use current pane evidence, including with `--all-parents
 
 Text output has aligned headers: `#`, `Name`, `Account`, `Activity`, `Pane`, `State`, and `Waiting on`.
 Activity uses the active dispatch kind, then the worker's role when no dispatch is active.
-Waiting on uses existing live detached run labels and shows `-` without a specific run.
-A parked worker shows `parked` with its live run labels.
+Waiting on shows live detached run labels and held results with their reasons.
+It shows `-` when the worker has nothing specific to wait for.
+JSON includes `waiting_on` when a result is held.
+A parked worker shows `parked` in State.
 Text rows place open panes first and retain the current order inside each group.
 `_worker_pane_state` maps each observed worker to its pane and state words.
 

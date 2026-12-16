@@ -614,6 +614,8 @@ The move path creates no ready mark, conductor, follow command, or cancellation 
 
 `TranscriptRefusal`, `ProofRefusal`, and `NoSessionRefusal` distinguish provider evidence from a test assumption and absence.
 Proof evidence stays with its selected session.
+The watcher counts a transcript refusal only if its timestamp is at or after the known start of the current launch.
+If the start time is unknown, the watcher skips the refusal for that pass.
 The watcher saves the first refusal observation and suppresses repeated actions for that entry.
 Known short five-hour resets can wait instead of moving.
 The default wait boundary is strictly less than 20 minutes.
@@ -776,6 +778,8 @@ New requests require a saved SIGKILL result for the leader. Cleanup keeps the fi
 Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
+Any unread pane on the herdr server keeps the request open, also a pane of another session.
+The notice and the fault alert name such a pane apart from the worker: it is not proved to hold the worker.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
 After the worker check, cleanup queues a report for the saved director. It includes canceled passes and paths for continuing detached runs.
@@ -1447,11 +1451,11 @@ Account and role changes preserve these boundaries:
 8. Clear only alerts that precede the observation of a live session.
 9. Preserve shared settings and concurrent edits during local-key filtering.
 
-## GitHub unlock
+## GitHub access
 
-The GitHub unlock table appears above the Accounts table.
-The GitHub unlock, Moves, and Logins cards have the same width.
-It shows the machine, end time in the user's time zone, days left, and state.
+The **GitHub access** card appears above the Accounts table.
+The GitHub access, Moves, and Logins cards have the same width.
+The card has one line for each machine that needs attention.
 The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
@@ -1465,8 +1469,12 @@ If a peer read fails, the timer keeps the last saved observation and reports one
 The page reads the local workstation first and the peer second.
 
 The page ignores files for other names.
-The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
+Each saved check supplies the age for its machine.
+The reader marks a check late when its age exceeds three peer read intervals. The default limit is 15 minutes.
+The server renders the card on each refresh.
+For a late check, the card shows its age and marks access as unknown.
+The **GitHub unlock** card in Settings uses the same limit.
 The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
 The setting accepts 1 to 90 whole days. The default is 30 days.
 Go saves the setting and updates the dates.
@@ -1479,11 +1487,12 @@ The job exits 1 if it cannot read the setting or the reload fails.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.
-The page shows a warning when the unlock has one day or less.
-A locked machine always appears.
-A missing, unreadable, or stale observation shows no row.
-If no machine has a row to show, the page hides the table.
-For a locked row, run `github-warmup` in a terminal on the named machine.
+The card shows the end in the user's time zone and the days left.
+It uses the warning color with one day or less left.
+For a current locked check, the card shows the warm-up instruction in the error color.
+Run `github-warmup` in a terminal on the named machine.
+The card omits missing or unusable checks and warm machines outside the notice period.
+The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
@@ -1657,27 +1666,26 @@ The relay has used this design since 2026-10-01.
 `StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
 The Accounts page shows only the hand steps.
 The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
-Only natedev runs the fault watch, because the List lives there.
+Only natedev runs the fault watch.
 `account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
-It also holds each fault key with its first time, last time, read count, filed flag and bug number.
-A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
-A fault that stays makes one List bug: owner and producer brain, kept by morty, with no tag.
-Its title is plain words: `Accounts page: <subject> <what is wrong> on <machine>`, without the cause and step clauses.
-The state file keeps the bug number. The watch finds the bug by that number, never by a tag.
-Its evidence line is `<count> reads, first <time>, last <time>: <note>`.
-Each later read rewrites that line through `the_list.refresh_evidence()`, with no log entry and no unread mark.
-When a filed fault is gone from a pass, its bug gets one logged evidence line: `Ended <time>. <evidence>`.
-A filed fault whose note is now a hand step (the same cause, a new step clause) is marked as a hand step and is not ended.
-After that hand step is also gone for `fault_bug.clean_reads_to_close` passes (`config/accounts.conf`, 3), the watch closes the bug with the end time.
-Every other ended bug stays open until its producer closes it with the root cause.
-A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
-A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
-A bug that cannot be read starts a new hold, and the new bug has no relation.
+It also holds each fault key with its first read, last read, read count, last alert time, and clean read count.
+Alert 75, **Accounts fault**, appears under **Accounts and keys** on the Alerts page.
+A fault must stay for `fault_bug.after_minutes` (10 minutes) before the watch alerts the `account-faults` duty holder.
+The alert gives the fault, machine, and start time in the configured time zone.
+It tells the holder to check for an open List item titled `Accounts page: <words> on <machine>`.
+The holder adds the read to an open item or makes and assigns one item if none exists.
+The watch repeats the alert every `fault_bug.repeat_minutes` (1440 minutes) while the fault stays.
+A repeat tells the holder to use the same List item.
+A hand step for the same cause interrupts the count of clean reads.
+After `fault_bug.clean_reads_to_close` clean reads (3), the watch sends one alert with the time the fault went away.
+The alert stays active on the Alerts page until all the faults that sent alerts clear.
+The watch sends alerts only. The duty holder owns List changes.
+If a cleared fault returns, the hold starts again.
 Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
 The status reader sets `StatusNote.login_state_unknown` (`scripts/accounts/status_note.py`, a module with no imports) when a generic probe failure leaves the login state unknown.
 The fault watch skips these notes. It also recognizes the old wording in notes without this field.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
-The page reads only this file and the List titles. It does not read the Mac setting.
+The dialog reads the fault file and shows the last alert time or the time when the hold ends.
