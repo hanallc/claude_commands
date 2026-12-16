@@ -3449,7 +3449,8 @@ Studio restores the previous display when the save fails and shows the save erro
 Clear needs a signed form from the save reply or the next snapshot.
 If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
-The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
+To clear item L1 from Bash, use `the_list.py top-priority --id L1 --clear --user-words "<nate's words>"`.
+The Bash command saves nate's words in the item log.
 The Studio form signs the producer and the priority revision it displays.
 The List writer checks the signed producer while the item is locked.
 The staff writer checks the item number and revision under its record lock.

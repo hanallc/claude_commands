@@ -60,9 +60,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ''')
 
-    def start_helper(self) -> subprocess.Popen[bytes]:
+    def start_helper(self, directory: Path | None = None) -> subprocess.Popen[bytes]:
         process = subprocess.Popen([sys.executable, str(DIRECT / "verify_helper.py")],
-                                   env=verify_test_environment(),
+                                   env=verify_test_environment(), cwd=directory,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.stop_helper, process)
         return process
@@ -208,6 +208,60 @@ def main():
         process = self.start_helper()
         self.assertEqual(self.request(process, "first", "", "update"), (0, dict(value="old"), ""))
         self.assertEqual(self.request(process, "second", "", "read"), (0, dict(value="new"), ""))
+
+    def test_a_call_that_removes_the_start_folder_keeps_the_helper_ready(self) -> None:
+        # Verify can start the helper inside a lint copy, and return-copy removes that copy.
+        start = self.root / "lint-copy"
+        start.mkdir()
+        remover = self.root / "remove_folder.py"
+        _ = remover.write_text("import json, shutil, sys\ndef main():\n    shutil.rmtree(sys.argv[1])\n"
+                               + "    print(json.dumps(dict(removed=sys.argv[1])))\n    return 0\n")
+        process = self.start_helper(start)
+        assert process.stdin is not None
+        _ = process.stdin.write(self.encode("remove", "", str(start), directory=start, program=remover))
+        process.stdin.flush()
+        self.assertEqual(self.reply(process)[:2], (0, dict(removed=str(start))))
+        self.assertFalse(start.exists())
+        status, output, _ = self.request(process, "after", "")
+        self.assertEqual((status, output["value"], output["pid"]), (0, "after", process.pid))
+
+    def test_a_helper_that_stops_during_a_call_names_it_and_does_not_run_it_again(self) -> None:
+        # A second run of a call that changed state fails, and its error hides the first error.
+        _ = self.program.write_text('''import os, signal, sys
+def main():
+    with open(__file__ + ".calls", "a") as calls:
+        calls.write(sys.argv[1] + "\\n")
+    if sys.argv[1] == "die":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if sys.argv[1] == "raise":
+        def first_failure():
+            raise RuntimeError("the first failure")
+        sys.modules["__main__"].keep_for_cleanup = first_failure
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main())
+''')
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+VERIFY_START_DIR=$1; PY=$2
+verify_helper --start
+verify_helper "$3" "$4" && exit 9
+status=$?
+verify_helper "$3" after || exit 8
+exit "$status"
+'''
+        calls = self.program.with_suffix(".py.calls")
+        for mode, first_error in (("die", ""), ("raise", "RuntimeError: the first failure")):
+            with self.subTest(mode=mode):
+                calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", "-c", script, "helper-test", str(DIRECT), sys.executable,
+                                         str(self.program), mode], env=verify_test_environment(),
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"verify.sh: the Python helper stopped during fixture.py {mode}; "
+                              + "the call was not run again\n", result.stderr)
+                self.assertIn(first_error, result.stderr)
+                # The helper is gone, so it never got the next call, and that call runs in its own process.
+                self.assertEqual(calls.read_text(), f"{mode}\nafter\n")
 
     def test_two_requests_in_one_write_each_get_a_reply(self) -> None:
         process = self.start_helper()

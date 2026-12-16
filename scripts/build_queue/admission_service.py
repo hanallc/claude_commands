@@ -7625,7 +7625,8 @@ class AdmissionServer:
                 if name == "mac" and enabled:
                     self._mark_mac_berth_return("backoff")
                 return _MacHostExcluded("backoff")
-            if name == "mac" and enabled and isinstance(eligibility.read_failed_probe(name), eligibility.FailedProbe):
+            if name == "mac" and enabled and isinstance(
+                    eligibility.read_failed_probe(eligibility.state_directory(name), time.time()), eligibility.FailedProbe):
                 self._mark_mac_berth_return("unreachable")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
             probe = offload.probe_mac_host(controller, settings, name, claims)

@@ -123,7 +123,9 @@ Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Ad
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
 
-Set your top priority item with `/top_priority <n>`.
+When nate asks for a change, use `/top_priority <n>` or `/top_priority <n> --clear`.
+Pass nate's exact words to the List command with `--user-words`.
+Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.

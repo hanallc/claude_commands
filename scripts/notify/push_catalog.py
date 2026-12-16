@@ -418,6 +418,12 @@ ENTRIES = (
             "request": "edit send.py"})),
         purpose="A session waits for you to answer its permission prompt.",
         session=SessionTemplate("{unit}"), expand_values=permission_prompt_values),
+    PushText("stall_watch.top_priority_refused", "stall-watch", "note", "{agent}: top priority change refused",
+        NoActionNeeded(),
+        "{agent} tried to change its top priority item while you were away. The change was refused. "
+        + "{agent} is not stuck at the permission prompt. It continues to work.",
+        (PushExample("typical", {"agent": "bob"}),),
+        purpose="An unattended permission prompt refused a top priority change."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
         "",

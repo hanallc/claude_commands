@@ -153,6 +153,11 @@ class Held:
 
 
 @dataclass(frozen=True)
+class SwitchedOff:
+    """The Mac switch stops new work."""
+
+
+@dataclass(frozen=True)
 class Unreachable:
     reason: str
 
@@ -162,7 +167,7 @@ class StateUnreadable:
     reason: str
 
 
-TargetState = Free | Running | Held | Unreachable | StateUnreadable
+TargetState = Free | Running | Held | SwitchedOff | Unreachable | StateUnreadable
 
 
 @dataclass(frozen=True)
@@ -316,10 +321,13 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
         return TargetSnapshot(target, (state,), claims, backoff)
 
     try:
+        if target.platform == "macos" and target_config.live_machine_switched_off(target.name):
+            return snapshot(SwitchedOff())
         paths = mac_test.state_paths(target.name)
         claims = tuple(mac_test.read_claims(paths))
         block = mac_test.read_claim_block(paths)
-        backoff = eligibility.read_backoff(utc_now().timestamp(), target.name, strict=True)
+        now = utc_now().timestamp()
+        backoff = eligibility.read_backoff(now, target.name, strict=True)
         shown = status_claims(target, claims)
         kept = tuple(kept_claim(claim) for claim in shown if mac_test.run_is_kept(claim.record))
         holds = hold_states(target_directory(target.name) / "holders", kept)
@@ -331,7 +339,7 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
                        if isinstance(block.delivery, mac_test.RecordedSession) else NO_HOLDER_SESSION)
             return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept,
                                  words=block.words))
-        if isinstance(eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
+        if isinstance(eligibility.read_failed_probe(paths.directory, now), eligibility.FailedProbe):
             return snapshot(Unreachable("failed probe"))
         jobs = tuple(running_job(claim) for claim in shown if mac_test.run_holds_work(claim.record))
         if jobs:

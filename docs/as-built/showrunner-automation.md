@@ -772,7 +772,9 @@ An empty optional time removes that time.
     The command prints the item number and title, state, ETA, owner, and latest status on five lines.
     It prints one line when the producer has no priority or the item is Closed or unavailable.
     If the item now belongs to another producer, the command prints that producer's name or staff ID.
-    Set the top priority item with `top-priority --id <n>` and get the same five lines.
+    Set the item with `top-priority --id <n> --user-words "<nate's words>"` and get the same five lines.
+    Add `--clear` to clear the named item.
+    Set and clear require nate's words and save them in the item log.
     A producer can name only its own item. Morty can name the item of any producer.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
@@ -1705,6 +1707,27 @@ It can repeat the send under that key if it exits before it saves delivery confi
 The watcher checks for a pending tool call when an idle or done pane no longer shows the prompt.
 The watcher retires the key when the prompt clears or the scan confirms the pane is gone.
 The watcher checks showrunner panes only for permission prompts.
+It checks producer panes only for top priority permission prompts.
+
+The Bash ask rule `"Bash(*the_list.py top-priority*--id*)"` covers top priority changes.
+Nate installs the rule in `permissions.ask` by hand.
+The rule leaves the show command and the List page buttons available.
+The rule applies to Bash calls. It cannot stop calls to the List functions from Python.
+Stall-watch uses the pending Bash call in the transcript to identify a top priority change.
+It checks the executable, the `top-priority` subcommand and the full `--id` option.
+It reads shell substitutions as part of their arguments without running them.
+After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
+It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
+It uses the pane's text style to separate the description from the command.
+It saves a pending attempt before it presses Escape.
+It records the refusal after Herdr acknowledges Escape or the transcript shows a refusal.
+It sends an urgent message to the caller and one note to nate for that call.
+It retries delivery from the saved refusal even if the transcript is unavailable.
+This path replaces the normal permission prompt alerts for that call.
+If the prompt closes first, stall-watch checks the saved call's transcript result for a refusal.
+A result that shows the command ran causes no refusal message.
+Claude Code can deny the prompt before the first watcher tick sees it.
+In that case, no refusal note goes to nate. The priority change still does not happen.
 
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. Units whose showrunner is not running remain unwatched; notices grant no permission to answer another pane. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 
