@@ -88,7 +88,7 @@ def ask_question(
         repeat = saved_question(item, request.request)
         if repeat is not None:
             if repeat.words != request.words:
-                raise the_list.ListError("This request already has a different action or words.")
+                raise the_list.ListError("this request already has a different action or words")
             return claim_saved_question(keeper, item, repeat, status)
         previous = the_list.previous_page_request(item, request)
         if item.state == the_list.ItemState.CLOSED:
@@ -131,9 +131,16 @@ def ask_question(
         if (item.question_kind is not the_list.NoQuestionItem.ORDINARY
                 and item.state is not the_list.ItemState.WORKING and not followup):
             raise the_list.ListError("Ask the question while the item is Working.")
+        for pending in item.questions:
+            if pending.answer is None and pending.words == request.words and pending.recipient_id(keeper) == receiver.identity:
+                prior = list_question_target(keeper, item, receiver.identity).saved(pending)
+                attempt = change_page.question_delivery_view(status, prior).attempt
+                if isinstance(attempt, delivery_state.QuestionAttempt) and not prior.matches(attempt):
+                    return change_page.NoMessageDelivery()
         if prepared is the_list.ListQuestionRoute.CURRENT:
             source = None
             if legacy_source is not None:
+                # TEMPORARY: removed in List 2973 phase 4
                 current_source = update_registration.read_question_record(legacy_source.path, legacy_source.owner)
                 source = conversation_source(current_source, members,
                                              destination=investigation.ListDestination(keeper, item.number))
@@ -179,13 +186,17 @@ def claim_saved_question(
     path = status.path(page, saved.source.row)
     with status.locked():
         view = change_page.question_delivery_view(status, saved)
+        if isinstance(view, change_page.ResendBlocked):
+            if not isinstance(view.attempt, delivery_state.QuestionAttempt):
+                raise question_record.AnswerRefused(view.reason)
+            return change_page.NoMessageDelivery()
         previous = view.attempt
         if isinstance(previous, delivery_state.QuestionAttempt):
+            if not saved.matches(previous):
+                return change_page.NoMessageDelivery()
             if isinstance(view, change_page.QuestionSendPermitted) and not view.state is delivery_state.QuestionSendState.FAILED:
                 return change_page.ready_and_claim_question(status, path, previous, saved)
             return change_page.question_envelope(page, previous)
-        if isinstance(view, change_page.ResendBlocked):
-            return change_page.NoMessageDelivery()
         attempt = delivery_state.QuestionAttempt(
             saved.source, saved.recipient, saved.message, 1, delivery_state.QuestionSendState.PREPARED, intent.key)
         change_page.publish_question_attempt(path, attempt)

@@ -415,13 +415,16 @@ class Conversation:
         return {message.reply_to: message for message in self.messages
                 if message.action in (ConversationAction.ANSWER, ConversationAction.REPLY)}
 
-    def next_turn(self) -> StaffId | ConversationTurn:
+    def next_turn(self, *, end: bool = False, reopen: bool = False) -> StaffId | ConversationTurn:
+        """The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it."""
+        if end:
+            return ConversationTurn.CLOSED
         replies = self.replies()
         for message in reversed(self.messages):
             if (message.action is ConversationAction.ASK and message.recipient is not None
                     and message.id not in replies and message.id not in self.cancelled):
                 return message.recipient
-        if self.origin is ConversationOrigin.TO_NATE and self.first in replies:
+        if not reopen and self.origin is ConversationOrigin.TO_NATE and self.first in replies:
             return ConversationTurn.CLOSED
         return ConversationTurn.NATE
 

@@ -373,3 +373,5 @@ The key is `<item>/<ask>`, such as `L12/A1`.
 The List holds the item lock during the call to keep notice order.
 The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
+
+The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.

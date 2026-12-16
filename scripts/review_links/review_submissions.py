@@ -3219,6 +3219,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
         match located.record:
             case update_registration.QuestionRecord():
                 with update_registration.wrap_question_locks(owner):
+                    # TEMPORARY: removed in List 2973 phase 4
                     question = update_registration.read_review_question(path, owner)
                     origin = native_origin(question)
                     if (question.owner != owner or question.item.get("review_id") != identity
@@ -3229,6 +3230,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
                         return (ScreenshotAttachment.ALREADY_ATTACHED if PAGE_SCREENSHOT in origin.images
                                 else ScreenshotAttachment.UNAVAILABLE)
                     question.item["review_submission"] = new_item_dialog.stored_submission(details)
+                    # TEMPORARY: removed in List 2973 phase 2
                     update_registration.write_question_record(question)
             case investigation.Investigation(submission=origin) if isinstance(origin, ReviewSubmission):
                 details = _with_screenshot(origin, owner, image)

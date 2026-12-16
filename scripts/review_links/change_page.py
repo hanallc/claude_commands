@@ -3509,6 +3509,7 @@ class SavedNativeAsk:
 def saved_native_ask(page: UserQuestionPage, question: OpenQuestion) -> SavedNativeAsk | None:
     """Find the saved Ask while the caller holds the delivery lock."""
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         record = update_registration.read_question_record(page.review_list, page.saved["owner"])
         events = review_events.decode(record.item.get("review_log", ""))
     except (OSError, ValueError, update_registration.InputError) as error:
@@ -3773,6 +3774,7 @@ def delayed_ask_message(original: str, command: str) -> str:
 def read_delivery_question(source: Path, owner: str = "") -> update_registration.QuestionRecord:
     """Report unreadable Questions as delivery errors."""
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         return update_registration.read_question_record(source, owner)
     except (update_registration.RegistrationFailure, update_registration.InputError) as error:
         raise OSError(str(error)) from error
@@ -4695,6 +4697,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         return status.question_for_reply(slots, question_id, text)
 
     def read_current() -> update_registration.QuestionRecord:
+        # TEMPORARY: removed in List 2973 phase 4
         current = update_registration.read_question_record(record.path, record.owner)
         identity = record.item.get("review_id", "")
         if (current.owner != record.owner or current.item.get("review_id", "") != identity
@@ -4764,6 +4767,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             answer = review_events.decode(current.item.get("review_log", ""))[-1]
             current.item["review_log"] = review_events.encode(
                 (*events, replace(answer, feedback_request_id=answer_log_id(question_id))))
+            # TEMPORARY: removed in List 2973 phase 2
             update_registration.write_question_record(current)
             finish_slot = latest
         if finish_slot:

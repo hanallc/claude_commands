@@ -6975,8 +6975,8 @@ window.fetch=()=>new Promise(resolve=>{
  check(!dialog.open,'Answer leaves Questions without opening a window.');
 """)
         saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual(saved.state, the_list.ItemState.WORKING)
-        exchange, = saved.filed_exchanges
+        self.assertEqual(saved.state, the_list.ItemState.CLOSED)
+        exchange, = the_list.displayed_exchanges(saved)
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
 
@@ -13538,19 +13538,19 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         fields = self.fields(item, "question", words="What changed in <List>?")
         asked_at = NOW - timedelta(days=1)
         answered_at = NOW - timedelta(minutes=25)
-        answer_logged_at = answered_at + timedelta(minutes=1)
+        answer_logged_at = answered_at
         asked_time = f'<time datetime="{asked_at.isoformat()}">Nov 15 13:00 EST</time>'
         answer_time = f'<time datetime="{answered_at.isoformat()}">Nov 16 12:35 EST</time>'
         question_clock = Mock(wraps=datetime)
-        question_clock.configure_mock(**{"now.side_effect": (asked_at, answered_at)})
-        with patch.object(page_question, "datetime", question_clock):
+        question_clock.configure_mock(**{"now.side_effect": (answered_at,)})
+        with patch.object(the_list, "now", return_value=asked_at):
             delivery = list_page.submit(root, urlencode(fields), status)
             opened = without_scripts(self.render_card_fixture(root, status=status).decode())
             self.assertIn('data-waiting-for-answer="true"', opened)
             self.assertRegex(opened, r'<p data-waiting-note><span[^>]*data-color-text="role.producer"[^>]*>morty</span> will answer.</p>')
             status_cell = opened.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
             self.assertRegex(status_cell, r'<small data-open-question-note><span[^>]*data-color-text="role.producer"'
-                             + r' style="color:#90fe42">Producer</span> answering</small>')
+                             + r' style="color:#90fe42">morty</span> answering</small>')
             self.assertIn('<h3>Question — waiting for an answer</h3>' + asked_time, opened)
             self.assertIn("What changed in &lt;List&gt;?", opened)
             self.assertIn('name="action" value="question" disabled>Ask question</button>', opened)
@@ -14197,7 +14197,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("Question not delivered.", body)
         self.assertNotIn('value="resend-', body)
         self.assertIn('data-unread-answer="true"', body)
-        self.assertRegex(body, r'data-filter-value="answered"[^>]*data-filter-count="1"')
+        self.assertRegex(body, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 1)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=reopened)["unread"], "true")
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
@@ -14307,6 +14307,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn(' hidden', row[0])
         self.assertIn('data-reply-chip="needs-me"', row[0])
         self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'needs-me')
+
+    def test_legacy_page_allows_mark_read(self) -> None:
+        self.file_answered_studio_question()
+        item, = the_list.records(MORTY.id)
+        self.assertIsNone(item.conversation)
+        _ = list_page.submit(self.root / "reviews", urlencode(self.fields(item, "read")))
+        self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_mark_read_removes_a_delivered_question_from_answered(self) -> None:

@@ -160,6 +160,7 @@ def main() -> None:
                 if path is None:
                     print(f"LEGACY {item.id}: no unique source Question")
                     continue
+                # TEMPORARY: removed in List 2973 phase 4
                 record = update_registration.read_question_record(path)
                 selected = answer_sources.conversation_source(
                     record, members, destination=investigation.ListDestination(keeper, item.number))

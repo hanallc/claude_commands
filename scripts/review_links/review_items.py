@@ -2102,6 +2102,7 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) and name == Path(name).name:
             store = record_store.RecordKind(kind)
             if store is record_store.RecordKind.QUESTION and update_registration.is_refusal_question_file(name):
+                # TEMPORARY: removed in List 2973 phase 4
                 record = update_registration.read_filed_staff_question(owner, name, members,
                                                                       use_default_on_folder_error=True)
                 if isinstance(record, update_registration.QuestionRecord) and question_record_key(record) == key:

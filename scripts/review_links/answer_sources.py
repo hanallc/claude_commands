@@ -2166,12 +2166,14 @@ def linked_conversation_question(item: the_list.ListItem, members: staff.StaffSn
     try:
         if origin.kind is the_list.QuestionItemKind.TO_NATE:
             _, owner, name = origin.source_key.split("/", 2)
+            # TEMPORARY: removed in List 2973 phase 4
             found = update_registration.read_filed_staff_question(staff.StaffId(owner), name, members)
             return found if isinstance(found, update_registration.QuestionRecord) else None
         request = origin.source_key.removeprefix("submission/question/")
         folder = review_submissions._request_folder(request)  # pyright: ignore[reportPrivateUsage]
         hint = review_submissions._read_location_hint(folder)  # pyright: ignore[reportPrivateUsage]
         if isinstance(hint, review_submissions.NativeSubmissionDestination):
+            # TEMPORARY: removed in List 2973 phase 4
             record = update_registration.read_review_question(hint.path, hint.owner)
             if _native_question_origin(record) == origin:
                 return record

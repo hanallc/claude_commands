@@ -37,6 +37,7 @@ def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
 
 
 def question_answers(path: Path, legacy_owner: str) -> Iterator[NateWords]:
+    # TEMPORARY: removed in List 2973 phase 4
     question = update_registration.read_question_record(path, legacy_owner)
     if not question.owner:
         return

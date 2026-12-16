@@ -332,7 +332,7 @@ class ListReply(NamedTuple):
 
 
 def conversation_membership(item: the_list.ListItem) -> list_exchange.ConversationMembership | None:
-    if item.conversation is None:
+    if item.conversation is None or the_list.open_asks(item):
         return None
     membership = item.conversation.membership()
     if (membership is list_exchange.ConversationMembership.CLOSED
@@ -349,7 +349,7 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = the_list.NoQuestionItem.ORDINARY
     if (membership := conversation_membership(item)) is not None:
-        chip = ListChip.PARKED if parked and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
+        chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
         return ListReply(chip, reply_pill(item, ListChip(membership)))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
@@ -4011,6 +4011,16 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
             return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
         if not receipt.request.matches(request):
             raise the_list.ListError("this request already has a different action or words")
+        message = list_question_delivery.saved_question(item, request.request)
+        if message is not None and message.intent is not None:
+            question = next((q for q in item.questions if q.question_id == message.local_question), None)
+            if question is not None and question.answer is None:
+                saved = list_question_delivery.list_question_target(keeper, item, message.intent.recipient).saved(question)
+                with status.locked():
+                    if not isinstance(change_page.question_delivery_view(status, saved).attempt, delivery_state.QuestionAttempt):
+                        if message.words != request.words:
+                            raise the_list.ListError("this request already has a different action or words")
+                        return list_question_delivery.claim_saved_question(keeper, item, message, status)
         return _replay_ask(keeper, item, receipt, status)
 
 

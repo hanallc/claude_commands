@@ -12820,6 +12820,29 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(self.list_filter_markup("?show=question")[0], [str(row.item.number)])
         self.assertEqual(self.list_filter_markup("?show=answered")[0], [])
 
+    def legacy_page_action(self, action: str) -> None:
+        case, key, row = self.filed_studio_team_question()
+        self.assertIsNone(row.item.conversation)
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        body = case.body(key, action, "Check the desktop layout.") + "&" + urlencode({
+            "revision": shown[1].decode(), "later": until.isoformat()})
+        with (patch.object(answer_sources, "conversation_source", return_value=None),
+              patch.object(serve.ReviewLinksHandler, "deliver_review", return_value=change_page.DeliveryConfirmed())):
+            status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+        self.assertEqual(status, 200, reply)
+
+    def test_legacy_page_allows_ask(self) -> None:
+        self.legacy_page_action("question")
+
+    def test_legacy_page_allows_answer(self) -> None:
+        self.legacy_page_action("answer")
+
+    def test_legacy_page_allows_later(self) -> None:
+        self.legacy_page_action("later")
+
     def test_studio_question_refuses_actions_after_the_list_owner_changes(self) -> None:
         case, key, row = self.filed_studio_team_question()
         snapshot = self.server.review_cache.get()

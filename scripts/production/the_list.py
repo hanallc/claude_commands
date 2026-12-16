@@ -1316,7 +1316,7 @@ def message_conversation(
               else list_exchange.ConversationOrigin.FROM_NATE)
     conversation = list_exchange.Conversation(origin, messages[0].id if messages else "",
                                                list_exchange.ConversationTurn.NATE, tuple(messages))
-    turn = list_exchange.ConversationTurn.CLOSED if item.state is ItemState.CLOSED else conversation.next_turn()
+    turn = conversation.next_turn(end=item.state is ItemState.CLOSED)
     return replace(conversation, turn=turn)
 
 
@@ -1333,7 +1333,7 @@ def save_message(
     recipient: staff.StaffId | None = None, notify: bool = False,
     check: Callable[[ListItem], object] | None = None,
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
-    outbound_words: str = "",
+    outbound_words: str = "", log_source: str = "",
     locked_store: _LockedListStore | None = None,
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
@@ -1383,25 +1383,27 @@ def save_message(
         if opened:
             if item.question_kind is not NoQuestionItem.ORDINARY and item.state in (ItemState.NEW, ItemState.ANSWERED):
                 changed = _move_question(changed, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
-            changed = _with_marks(_clear_unread(changed), changed.marks - {ItemMark.NEW_ANSWER})
-            if unread_reply_times(item):
-                changed = replace(changed, log=(*changed.log, ItemChange(moment, MarkedRead(), PAGE_SOURCE)))
+            followup = item.question_kind is not NoQuestionItem.ORDINARY
+            if followup:
+                changed = _with_marks(_clear_unread(changed), changed.marks - {ItemMark.NEW_ANSWER})
+            receipt = QuestionRequestReceipt(PageRequest(request, "question", words), local_id, followup)
+            changed = replace(changed, log=(*changed.log, ItemChange(moment, receipt, PAGE_SOURCE)))
         elif action is list_exchange.ConversationAction.REPLY:
             target = next(message for message in conversation.messages if message.id == reply_to)
             event = QuestionAnswered(target.local_question) if target.local_question else None
             if event is not None:
-                changed = replace(changed, log=(*changed.log, ItemChange(moment, event, str(sender))))
+                changed = replace(changed, log=(*changed.log, ItemChange(moment, event, log_source or str(sender))))
             changed = replace(changed, unread_since=moment)
         if changed.conversation is not None:
             turn = changed.conversation.turn
             if turn is list_exchange.ConversationTurn.CLOSED and item.question_kind is not NoQuestionItem.ORDINARY:
                 changed = _with_marks(changed, changed.marks - {ItemMark.NEEDS_ME, ItemMark.NEW_ANSWER})
                 changed = _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, moment, PAGE_SOURCE)
-            elif not opened and turn is list_exchange.ConversationTurn.NATE:
+            elif not opened and (turn is list_exchange.ConversationTurn.NATE or item.question_kind is NoQuestionItem.ORDINARY):
                 if item.question_kind is not NoQuestionItem.ORDINARY and item.state in (ItemState.WORKING, ItemState.CLOSED):
                     changed = _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, PAGE_SOURCE)
                 elif item.question_kind is NoQuestionItem.ORDINARY and changed.state in MARKABLE_STATES:
-                    changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, str(sender))
+                    changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, log_source or str(sender))
         try:
             _save_ask_changes(store, item, changed)
         except AtomicDurabilityUnconfirmed:
@@ -5340,7 +5342,7 @@ def _close_conversation(item: ListItem) -> ListItem:
     replies = conversation.replies()
     cancelled = frozenset(message.id for message in conversation.messages
                           if message.recipient is not None and message.id not in replies)
-    return replace(item, conversation=replace(conversation, turn=list_exchange.ConversationTurn.CLOSED,
+    return replace(item, conversation=replace(conversation, turn=conversation.next_turn(end=True),
                                                cancelled=conversation.cancelled | cancelled))
 
 
@@ -5429,6 +5431,7 @@ def refusal_still_open_in_studio(record: update_registration.QuestionRecord) -> 
 def _read_list_question_source(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
                                ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         return update_registration.read_filed_staff_question(owner, filename, members)
     except FileNotFoundError:
         return update_registration.MissingStaffQuestion.ABSENT
@@ -6190,6 +6193,7 @@ def _closing_staff_question(key: str, exchanges: tuple[list_exchange.FiledExchan
                     and native_question_kind(exchange) is QuestionItemKind.TO_NATE
                     and exchange.answer is not list_exchange.QuestionWithoutAnswer.OPEN for exchange in exchanges)):
         _, owner, filename = parts
+        # TEMPORARY: removed in List 2973 phase 4
         record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
         if isinstance(record, update_registration.QuestionRecord) and record.status == "closed":
             return record
@@ -6771,7 +6775,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         changed = edit(item, moment)
         conversation = changed.conversation
         if (changed.state is ItemState.CLOSED
-                or (question_move is QuestionMove.READ and conversation is not None
+                or (question_move is QuestionMove.READ and changed != item and conversation is not None
                     and conversation.origin is list_exchange.ConversationOrigin.FROM_NATE
                     and conversation.turn is list_exchange.ConversationTurn.NATE)):
             changed = _close_conversation(changed)
@@ -10344,6 +10348,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             if (isinstance(reserved, ExchangeDestination) and not same_destination(reserved.destination, destination)
                     or any(not same_destination(link, destination) for link in linked)):
                 raise ListError("The source question has a different List destination.")
+            # TEMPORARY: removed in List 2973 phase 4
             record = update_registration.read_filed_staff_question(owner, filename, members)
             if not isinstance(record, update_registration.QuestionRecord):
                 raise ListError(f"Cannot find one source question for {owner}/{filename}.")
@@ -10603,7 +10608,7 @@ def reopen(keeper: staff.StaffId, identity: str, *, source: str,
                    for exchange in item.filed_exchanges))
         state = ItemState.ANSWERED if answered else ItemState.NEW
         if item.conversation is not None:
-            item = replace(item, conversation=replace(item.conversation, turn=list_exchange.ConversationTurn.NATE))
+            item = replace(item, conversation=replace(item.conversation, turn=item.conversation.next_turn(reopen=True)))
         return replace(item, state=state, closed=NoTimestamp.UNSET, closing_words="", closed_by="", parked_until=NoTimestamp.UNSET)
     return _change(keeper, identity, edit, Reopened(), source, assigned_to=assigned_to,
                    question_move=QuestionMove.REOPEN).item
@@ -11400,7 +11405,7 @@ def asked_after_park(item: ListItem) -> bool:
 
 def native_answer_pending(item: ListItem) -> bool:
     """Check if a working native question item waits for a producer answer to nate."""
-    if item.conversation is not None:
+    if item.conversation is not None and item.question_kind is not NoQuestionItem.ORDINARY:
         return item.conversation.membership() is list_exchange.ConversationMembership.WAITING
     return item.state is ItemState.WORKING and any(
         exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
@@ -11423,7 +11428,7 @@ def _waits_for_question_followup(item: ListItem) -> bool:
 
 
 def has_open_followup(item: ListItem) -> bool:
-    if item.conversation is not None:
+    if item.conversation is not None and item.question_kind is not NoQuestionItem.ORDINARY:
         return item.conversation.membership() is list_exchange.ConversationMembership.WAITING
     return (item.state is ItemState.WORKING and item.question_kind is not NoQuestionItem.ORDINARY
             and _waits_for_question_followup(item))
@@ -11440,6 +11445,13 @@ def _followup_refusal(words: str, *recipients: str) -> str:
 
 def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffId,
                                      source: update_registration.QuestionRecord) -> str:
+    if item is not None and (conversation := item.conversation) is not None:
+        replies = conversation.replies()
+        for message in reversed(conversation.messages):
+            if (message.recipient is not None and message.action is list_exchange.ConversationAction.ASK
+                    and message.id not in replies and message.id not in conversation.cancelled):
+                return _followup_refusal(message.words, message.recipient, keeper, "morty")
+        return ""
     pending = source.item.get("followup")
     if item is None:
         return _followup_refusal(pending["text"], pending.get("recipient", source.owner)) if pending is not None else ""
@@ -11941,7 +11953,7 @@ class ListQuestionStore:
                     (message for message in conversation.messages if message.local_question == question_id), None)) is not None:
                 saved = save_message(
                     self.keeper, item, sender=answerer.member.id, action=list_exchange.ConversationAction.REPLY,
-                    words=answer.text, reply_to=target.id, request=f"reply/{question_id}", locked_store=locked)
+                    words=answer.text, reply_to=target.id, request=f"reply/{question_id}", log_source=answerer.member.name, locked_store=locked)
                 if saved is not None:
                     console_text.clear_refusal(key)
                     return
