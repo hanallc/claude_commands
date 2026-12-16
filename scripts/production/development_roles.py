@@ -50,21 +50,30 @@ def document_job_admits(kind: BaseKind | TestKind) -> bool:
     return document_job_caller_kind(kind) and (is_test_kind(kind) or live_document_jobs_enabled())
 
 
-def new_open_setting() -> str:
-    """Use the local host override. A missing setting permits only existing held roles."""
+def _true_or_false(value: str) -> bool:
+    if value not in ("true", "false"):
+        raise ValueError("expected true or false")
+    return value == "true"
+
+
+def new_roles_open() -> bool:
+    """Read new_open with its host override and the committed-value recovery.
+
+    Raises conf.Unusable, which names the key, when no usable value exists.
+    """
     from scripts.lib import conf
 
-    try:
-        config = conf.read("design_roles")
-        if isinstance(config.settings, dict):
-            return config.value("new_open", str, default="", recover_invalid=False)
-    except (OSError, conf.Unusable):
-        pass
-    return ""
+    return conf.read("design_roles").value("new_open", _true_or_false)
 
 
 def live_document_jobs_enabled() -> bool:
-    return new_open_setting() == "false"
+    """Open fresh jobs only for a usable "false". An unusable value keeps the held route."""
+    from scripts.lib import conf
+
+    try:
+        return not new_roles_open()
+    except (OSError, conf.Unusable):
+        return False
 
 
 def is_test_role(name: str) -> bool:

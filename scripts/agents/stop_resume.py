@@ -2222,7 +2222,9 @@ def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
 
     active = staff.resolve_document_job(record, row.current_session)
     if not isinstance(active, staff.ActiveDocumentJob):
-        return StopFailed(row.current_session, f"The document job owner is unproved. Retry `agents stop {row.id}` after owner publication.")
+        return StopFailed(row.current_session, ("The document job owner is unproved. The job start publishes it: "
+                           + "run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command "
+                           + f"with the same request ID, then run `agents stop {row.id}` again."))
     try:
         folder = astra_work.job_folder(active.binding.job_id)
         pointer = folder.parent / "pending" / active.binding.job_id

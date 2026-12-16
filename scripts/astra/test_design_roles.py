@@ -85,16 +85,35 @@ class DesignRoleConfigTests(unittest.TestCase):
             local.assert_called_once_with("register", payload)
             remote.assert_not_called()
 
-    def test_invalid_or_missing_new_open_keeps_only_existing_held_roles(self) -> None:
+    def test_legacy_or_missing_new_open_refuses_without_a_committed_value(self) -> None:
+        for row in ("new_open=yes\n", ""):
+            with self.subTest(row=row):
+                _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
+                with conf.diagnostics(report=False), \
+                        self.assertRaisesRegex(design_roles.RoleRefused, "new_open.*no usable committed value") as caught:
+                    _ = design_roles.open_role("fixture", "design.md", "designer", "design")
+                self.assertIsInstance(caught.exception.__cause__, conf.Unusable)
+                with conf.diagnostics(report=False):
+                    self.assertFalse(development_roles.live_document_jobs_enabled())
+
+    def test_legacy_or_missing_new_open_recovers_a_committed_refusal(self) -> None:
         _ = write_config_fixture(self.config, "new_open=false\n")
         commit_config_fixture(self.config)
         for row in ("new_open=yes\n", ""):
-            with self.subTest(row=row), conf.diagnostics(report=False) as warnings:
+            with self.subTest(row=row):
                 _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
-                self.assertFalse(development_roles.live_document_jobs_enabled())
-                with self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
+                with conf.diagnostics(report=False) as warnings, \
+                        self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
                     _ = design_roles.open_role("fixture", "design.md", "designer", "design")
-                self.assertFalse(warnings)
+                self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
+
+    def test_live_document_jobs_follow_a_recovered_committed_false(self) -> None:
+        _ = write_config_fixture(self.config, "new_open=false\n")
+        commit_config_fixture(self.config)
+        _ = self.config.write_text("host=natedev\nnew_open=yes\n", encoding="utf-8")
+        with conf.diagnostics(report=False) as warnings:
+            self.assertTrue(development_roles.live_document_jobs_enabled())
+        self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
 
 
 @final

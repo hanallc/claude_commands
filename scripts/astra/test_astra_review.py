@@ -33,7 +33,7 @@ from scripts.direct import assign, pass_record, progress_history, remove_run_scr
 from scripts.message import send
 from scripts.lib.signal_test_support import install_signal_pid_guard  # noqa: E402
 from scripts.lib import conf, models_registry, unit_runs
-from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_models_registry import write_registry
 
 STUB = """#!/usr/bin/env python3
@@ -293,10 +293,9 @@ class AstraReviewTests(StaffTestCase):
             result = self.run_script("--retry", str(folder))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Saved review.\n", ""))
 
-    def test_invalid_live_cutover_values_keep_the_held_route_without_warnings(self) -> None:
+    def test_unusable_live_cutover_values_keep_the_held_route(self) -> None:
         configuration = conf.path("design_roles")
         _ = write_config_fixture(configuration, "new_open=false\n")
-        commit_config_fixture(configuration)
         caller = fixture_member("producer", name="document-review-old-route")
         self.environment["CODEX_THREAD_ID"] = caller.current_session
         with patch.dict(os.environ, self.environment):
@@ -312,7 +311,7 @@ class AstraReviewTests(StaffTestCase):
                 with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("fresh job started")),
                       patch.object(astra_review, "held_review", return_value=0) as continuing):
                     result = self.run_script(str(self.document))
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(result.returncode, 0, result.stderr)
                 continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
 
         with patch.object(conf, "read", side_effect=AssertionError("read config for a test role or a worker")):

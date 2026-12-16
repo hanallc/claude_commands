@@ -41,7 +41,7 @@ from scripts.direct import plan_history, recorder_state
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
-from scripts.production.development_roles import base_kind, new_open_setting
+from scripts.production.development_roles import base_kind, new_roles_open
 
 ROOT = Path(__file__).resolve().parents[2]
 Role = Literal['designer', 'reviewer']
@@ -1087,8 +1087,13 @@ def refresh_census(design_id: str) -> None:
 
 
 def _allow_new_roles() -> None:
-    if new_open_setting() != "true":
-        raise RoleRefused(f"new role opens and adoptions are disabled. {staff.HELD_DESIGN_HELP}")
+    try:
+        open_now = new_roles_open()
+    except conf.Unusable as error:
+        raise RoleRefused(str(error)) from error
+    if not open_now:
+        raise RoleRefused("new role opens and adoptions are disabled; keep existing identities and evidence. "
+                          + staff.HELD_DESIGN_HELP)
 
 
 def open_role(repository: str, document: str, role: Role, area: str, *,
