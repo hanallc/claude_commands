@@ -5949,17 +5949,19 @@ def command_drain_results(_args: argparse.Namespace) -> int:
                 paths = _finish_records()
                 _drain_saved_exits(paths)
                 children = {folder: child for folder, child in children.items() if child.poll() is None}
-                for path in paths:
-                    if len(children) >= limit:
-                        break
-                    if path in launched or path.parent in children:
-                        continue
-                    if not (_delivery_job(path).is_symlink() or (queue / f"{path.stem}.signaled").is_file()
-                            or path.with_suffix(".exit").is_file() and (queue / path.name).is_symlink()):
-                        continue
-                    launched.add(path)
-                    if (child := _wake_finisher(record=path)) is not None:
-                        children[path.parent] = child
+                with cancellation.deferred_stops():
+                    for path in paths:
+                        cancellation.check()
+                        if len(children) >= limit:
+                            break
+                        if path in launched or path.parent in children:
+                            continue
+                        if not (_delivery_job(path).is_symlink() or (queue / f"{path.stem}.signaled").is_file()
+                                or path.with_suffix(".exit").is_file() and (queue / path.name).is_symlink()):
+                            continue
+                        launched.add(path)
+                        if (child := _wake_finisher(record=path)) is not None:
+                            children[path.parent] = child
                 if not children:
                     break
                 _wait_for_results(changes, children.values(), delay)

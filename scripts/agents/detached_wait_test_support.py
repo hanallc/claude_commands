@@ -36,8 +36,12 @@ _LEGACY_FIXTURE_START = """if [ -z "${DETACHED_WAIT_REPORT:-}" ]; then
     run || exit 1
     first=--first-attempt
     while :; do
-        "$python" "$script" finish "$record" $first
+        "$python" "$script" finish "$record" --save-only $first
         code=$?
+        if [ "$code" -eq 0 ]; then
+            "$python" "$script" deliver-finished "$record" --automatic
+            code=$?
+        fi
         first=
         case "$code" in
             0|78) exit "$code" ;;

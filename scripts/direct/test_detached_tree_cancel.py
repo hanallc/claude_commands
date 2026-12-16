@@ -120,10 +120,10 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
 
     def finished_record(self, path: Path) -> detached_runs.RunRecord:
         def finished() -> bool:
-            return cast(dict[str, object], json.loads(path.read_text())).get("status") == "finished"
+            record = cast(dict[str, object], json.loads(path.read_text()))
+            return record.get("status") == "finished" and bool(record.get("delivery"))
 
-        # Directory events, not a status-file polling loop: completion replaces
-        # the run record atomically after it has delivered the message.
+        # The finisher saves the exit before the delivery process writes the inbox.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
         return cast(detached_runs.RunRecord, json.loads(path.read_text()))
 

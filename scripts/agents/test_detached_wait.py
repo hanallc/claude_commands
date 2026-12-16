@@ -546,6 +546,8 @@ if path.stem == 'first':
 
     @unittest.skipUnless(Path("/proc/self/status").is_file(), "RSS measurement requires Linux.")
     def test_peak_rss_for_seventy_saved_exits(self) -> None:
+        from scripts.lint.memory_admit import process_memory
+
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
@@ -567,14 +569,16 @@ with (path.parent.parent / 'peak').open('w') as output:
                             children = fixture_descendant_programs(drain)
                         except ProcessLookupError:
                             break
-                        total = 0
-                        for pid in (drain.pid, *children):
-                            try:
-                                lines = Path(f"/proc/{pid}/status").read_text().splitlines()
-                            except (FileNotFoundError, ProcessLookupError):
-                                continue
-                            total += sum(int(line.split()[1]) for line in lines if line.startswith("VmRSS:"))
-                        peak = max(peak, total)
+                        with ExitStack() as handles:
+                            owned = {drain.pid}
+                            for pid in children:
+                                try:
+                                    handle = process_group.open_descendant_pidfd(pid)
+                                except (FileNotFoundError, ProcessLookupError):
+                                    continue
+                                _ = handles.callback(os.close, handle)
+                                owned.add(pid)
+                            peak = max(peak, process_memory(owned).bytes // 1024)
                 finally:
                     os.close(descriptor)
             self.assertEqual(drain.returncode, 0)
@@ -582,6 +586,37 @@ with (path.parent.parent / 'peak').open('w') as output:
             delivery = max(int((path.parent.parent / "peak").read_text()) for path in paths)
             self.assertGreater(peak, delivery)
             print(f"L2965 peak RSS in KiB, one delivery {delivery}, first drain {peak}", file=sys.__stdout__, flush=True)
+
+    def test_drain_skips_an_already_delivered_result_after_a_failed_alert(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            _ = write_config_fixture(root / "conf" / CONFIG.name, "live_run_limit=3\n")
+            entry = private_waiter(root / "tools/scripts", """
+from pathlib import Path
+from scripts.agents import detached_runs
+detached_runs.__file__ = __file__
+def unexpected(*args, **kwargs):
+    Path(__file__).with_name("unexpected").touch()
+    raise AssertionError("The finisher repeated a delivery or alert.")
+detached_runs.deliver_in_fresh_process = unexpected
+detached_runs.deliver = unexpected
+detached_runs._send_failed_push_alert = unexpected
+raise SystemExit(detached_runs.main(sys.argv[1:]))
+""").with_name("detached_runs.py")
+            path = self.queue_exit(root, queue, entry, "5bed")
+            record = cast(dict[str, object], json.loads(path.read_text()))
+            record.update(status="finished", exit_code=23, delivery="already delivered: 5bed",
+                          push_alert_failed_sends=1, completion_pending=False, shell_waiter=True)
+            write_text_atomic(path, json.dumps(record))
+            _ = subprocess.run([sys.executable, str(entry), "drain-results"], check=True, timeout=30,
+                               env={**os.environ, **private_run_roots(root)})
+            self.assertFalse(entry.with_name("unexpected").exists())
+            self.assertFalse(path.with_suffix(".exit").exists(), path.with_suffix(".log").read_text())
+            self.assertFalse((queue / path.name).is_symlink())
+            self.assertFalse((queue / "5bed.delivery-job").is_symlink())
+            self.assertEqual(json.loads(path.read_text()), record)
 
     def test_a_deferred_delivery_retries_in_its_own_process(self) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
