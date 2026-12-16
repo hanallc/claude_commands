@@ -2497,7 +2497,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_redraw_keeps_the_pressed_chip(self) -> None:
-        item = self.add("Check the menu", number=3, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
+        item = self.add("Check the menu", number=3, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
         chip = 'document.getElementById("filter-show-needs-me")'
         row = 'document.querySelector(\'[data-list-item][data-number="3"]\')'
         redraw = "if(seenHeader){"
@@ -2530,7 +2530,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         script = list_page.SCRIPT.replace(redraw, "window.studioRefreshReady=true;\n " + redraw, 1)
         with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "?show=all")
-            delivered = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+            delivered = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
             _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-created'))")
             self.studio_wait(badge)
 
