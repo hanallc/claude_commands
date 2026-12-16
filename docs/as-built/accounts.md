@@ -1447,11 +1447,11 @@ Account and role changes preserve these boundaries:
 8. Clear only alerts that precede the observation of a live session.
 9. Preserve shared settings and concurrent edits during local-key filtering.
 
-## GitHub unlock
+## GitHub access
 
-The GitHub unlock table appears above the Accounts table.
-The GitHub unlock, Moves, and Logins cards have the same width.
-It shows the machine, end time in the user's time zone, days left, and state.
+The **GitHub access** card appears above the Accounts table.
+The GitHub access, Moves, and Logins cards have the same width.
+The card has one line for each machine that needs attention.
 The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
@@ -1465,8 +1465,12 @@ If a peer read fails, the timer keeps the last saved observation and reports one
 The page reads the local workstation first and the peer second.
 
 The page ignores files for other names.
-The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
+Each saved check supplies the age for its machine.
+The reader marks a check late when its age exceeds three peer read intervals. The default limit is 15 minutes.
+The server renders the card on each refresh.
+For a late check, the card shows its age and marks access as unknown.
+The **GitHub unlock** card in Settings uses the same limit.
 The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
 The setting accepts 1 to 90 whole days. The default is 30 days.
 Go saves the setting and updates the dates.
@@ -1479,11 +1483,12 @@ The job exits 1 if it cannot read the setting or the reload fails.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.
-The page shows a warning when the unlock has one day or less.
-A locked machine always appears.
-A missing, unreadable, or stale observation shows no row.
-If no machine has a row to show, the page hides the table.
-For a locked row, run `github-warmup` in a terminal on the named machine.
+The card shows the end in the user's time zone and the days left.
+It uses the warning color with one day or less left.
+For a current locked check, the card shows the warm-up instruction in the error color.
+Run `github-warmup` in a terminal on the named machine.
+The card omits missing or unusable checks and warm machines outside the notice period.
+The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
