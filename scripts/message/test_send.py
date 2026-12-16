@@ -13826,6 +13826,121 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         # The once key left with the message.
         self.assertFalse([key for key in send.read_key_states() if key.startswith("kept:")])
 
+    def test_release_start_recovers_a_group_with_a_stopped_timer(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        timer, = timers.active_callbacks()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            send.release_waiting_batches()
+            self.assertEqual(self.relayed, [])
+            timers.stop(timer)
+            send.release_waiting_batches()
+        message, = self.relayed
+        self.assertIn("Saved report.", self.batch_text(message))
+
+    def test_release_launches_one_process_for_many_wakes(self) -> None:
+        folder = review_hold.release_inbox()
+        owners: list[int] = []
+
+        def launch(_command: list[str], *, stdin: int, **_options: object) -> None:
+            owners.append(os.dup(stdin))
+
+        try:
+            with (mock.patch("scripts.lib.process_stop.own_scope_prefix", return_value=[]),
+                  mock.patch.object(subprocess, "Popen", side_effect=launch)):
+                for identity in ("recipient", "id-1", "recipient"):
+                    review_hold.start_kept_delivery(staff.StaffId(identity))
+            self.assertEqual(len(owners), 1)
+            marker = self.root / "second-process"
+            timer = review_hold.timer_gate(["/bin/sh", "-c", f"touch {marker}"])
+            _ = subprocess.run(timer, check=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertFalse(marker.exists())
+            self.assertEqual(len(list(folder.glob("*.json"))), 3)
+        finally:
+            for descriptor in owners:
+                os.close(descriptor)
+
+    def test_kept_drain_never_waits_for_message_state_under_the_pause_lock(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "Saved report.")
+        acquire = send.locked
+
+        @contextmanager
+        def checked() -> Generator[None]:
+            with review_hold.try_pause_lock(member.id) as available:
+                self.assertTrue(available)
+            with acquire():
+                yield
+
+        with (mock.patch.object(send, "locked", side_effect=checked),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+
+    def test_kept_group_releases_the_pause_lock_and_excludes_a_second_drain(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "First report.", "--key", "first-report")
+        _ = self.keep_while_busy(member, "Second report.", "--urgent")
+
+        def relay(message: send.Message, timeout: float) -> send.Result:
+            with file_lock.exclusive(send.STATE / ".lock", wait=False) as acquired:
+                self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+            with review_hold.try_pause_lock(member.id) as available:
+                self.assertTrue(available)
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            self.assertEqual(send.pending(member.name), "")
+            return self.relay(message, timeout)
+
+        rewrite = send._rewrite_queue  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(send, "relay", side_effect=relay), mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "_rewrite_queue", wraps=rewrite) as writes):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            self.assertEqual(writes.call_count, 1)
+        message, = self.relayed
+        self.assertTrue(message.urgent)
+        self.assertLess(message.text.index("First report."), message.text.index("Second report."))
+        self.assertEqual(self.kept_entries(member), [])
+
+    def test_failed_kept_group_remains_in_pending_without_a_second_copy(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        _ = self.keep_while_busy(member, "First report.")
+        _ = self.keep_while_busy(member, "Second report.")
+        self.outcome = send.Result("queued", "busy")
+        with mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(len(self.kept_entries(member)), 2)
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
+                pending = send.pending(None)
+                self.assertEqual(pending.count("First report."), 1)
+                self.assertEqual(pending.count("Second report."), 1)
+                self.assertEqual(send.pending(None), "")
+
+    def test_late_kept_rows_each_notify_the_sender_once(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        self.session("id-1", "id-1")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        at = send.now()
+        owner = send.StableRecipient(send.staff_queue_key(member.id))
+        for text in ("First report.", "Second report."):
+            message = send.Message(member.name, "id-1", "", text, None, stamp=send.ClaudeSender("id-1"))
+            send.enqueue(message, "busy", at, recipient=owner, kept_after_busy=True)
+        with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "busy")),
+              mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            self.assertEqual(self.relayed, [])
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                for _attempt in range(2):
+                    self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+        self.assertEqual(len(self.relayed), 2)
+        self.assertIn("First report.", self.relayed[0].text)
+        self.assertIn("Second report.", self.relayed[1].text)
+        self.assertEqual(len(self.kept_entries(member)), 2)
+
     def test_an_urgent_kept_message_arrives_as_urgent(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")

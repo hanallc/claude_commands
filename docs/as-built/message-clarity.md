@@ -103,12 +103,23 @@ If no sender takes the lock, the unlock callback starts a release for each waiti
 The release removes the mark when it takes the lock.
 If the sender cannot verify the director’s process lifetime, the release returns `retry`.
 The parent continues its state change. Each group keeps its saved messages and receipt.
-Only the timer retries these groups after `director_batch_retry_seconds`. Unlocking the conversation starts no retry.
+The timer retries these groups after `director_batch_retry_seconds`.
+An ordinary send that joins a group for the same director also retries the group immediately.
+The unlock alone starts no retry after the release takes the lock.
 The callback and sender check the same saved group and receipt to prevent duplicate delivery.
 Each message retains the “release by” time that the sender saw.
 After one more `session_batch_minutes` interval, a retry sends the sender one failure notice per late message.
 Producer batches use `producer_batch_minutes` for this interval.
-Each producer timer retry checks for late messages and returns immediately if the conversation lock is busy.
+Each producer timer retry checks for late messages.
+One release worker serves the timers and kept messages on each machine.
+A timer saves a request and checks the worker lock before it starts Python.
+If the worker already runs, the timer wakes it through a pipe.
+The worker scans the saved batches at startup and tries each group without an active timer.
+It waits for each conversation in turn for up to `director_batch_retry_seconds`.
+It exits after two retry intervals without a request.
+The director release waits for the shared message lock before it takes the conversation locks.
+It tries the shared lock without a wait while it holds those locks.
+Send checks staff records and relay transcripts outside the shared lock.
 The group saves the sender’s staff ID so the notice follows the sender to a new session.
 The notice names the receiver and includes the first words of the message.
 The message ID prevents duplicate notices. The group stays available for delivery when the lock becomes free.
@@ -217,20 +228,30 @@ If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
-Each holder of the conversation lock reads the mark after it frees the lock, and starts `deliver-kept` when the mark is there.
-The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
-`deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
-It checks the original key before it sends a keyed message. An unkeyed message uses the receipt as its once key.
-It removes the queue entry after delivery. It retains the original key and clears the receipt used for an unkeyed message.
-The send keeps the urgent mark and has one sender header.
-After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
-When the director's session is not live, `deliver-kept` sends nothing and writes the mark again after it frees the lock. The next holder's unlock starts the next run.
-A send that only queues the message again keeps the queued copy as a kept message.
-A busy lock ends the run; the holder starts the next run when it frees the lock.
-An idle or busy Claude session gets the message as a normal message at once.
-A paused director gets it with the pause continuation, which takes the queue.
-After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
-After a crash after the send, the saved delivery stops a second send, and `send.py pending` drops the message.
+Each holder checks the mark after it releases the conversation lock.
+If the mark exists, the holder starts `deliver-kept`.
+Only one `deliver-kept` process can claim a staff mailbox at a time.
+It tries the conversation lock without a wait.
+If the lock is busy, the holder starts the next run.
+A paused director receives the queue with the pause continuation.
+
+The process clears the mark and claims the staff member’s rows across all queues.
+It releases the conversation lock before it waits for the shared message lock.
+It checks the original keys and saves one receipt for the group.
+The claim in `message/kept-claims` lists each new row ID and the group receipt.
+The relay runs outside both locks.
+Send rewrites each affected queue once when it removes the group.
+A single message keeps its sender, key and urgency.
+A group lists each sender and message in time order.
+If any message is urgent, the group is urgent.
+
+After delivery, the process settles the original keys and removes the rows.
+After a failure, the rows stay in the queue for the next attempt or `send.py pending`.
+The process sets the mark again for the next unlock.
+After `session_batch_minutes`, a failed attempt sends one failure notice per late row to its sender.
+Each notice has its own key to prevent duplicate notices.
+The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
+After a crash before delivery, the next attempt or `send.py pending` can deliver the rows.
 A pause message has its own store, so its send fails with the reason.
 A director group that goes to the staff mailbox is a kept message. The next unlock for that director sends it as one plain message.
 An early timer schedules the current release time when necessary.
