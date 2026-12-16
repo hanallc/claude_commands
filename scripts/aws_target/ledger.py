@@ -3348,7 +3348,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                      reserve: bool, memory: _GatePricing | None = None,
                      estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
                      complete_days: Sequence[CompleteDayAmount] = (),
-                     gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None) -> tuple[DailySpend, ...]:
+                     gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None,
+                     only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -3430,6 +3431,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for kind, region in {(r.instance_type, r.region) for r in state.hana_compute if r.instance_type}}
     if hana:
         last = max(last, datetime.fromtimestamp(max(r.end for r in hana) - 1, zone).date())
+    if isinstance(only_day, date):
+        first, last = max(first, only_day), min(last, only_day)
     days: list[DailySpend] = []
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
@@ -3963,15 +3966,12 @@ class _GateBookingHistory:
             with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings '
                                     + 'WHERE epoch = ? AND booking_number <= ? ORDER BY booking_number',
                                     (record.epoch, record.last_booking_number))) as cursor:
-                values = cast(list[tuple[int, str, str]], cursor.fetchall())
-        ended: list[_GateStartBooking] = []
-        for number, attempt, body in values:
-            if number in open_numbers:
-                continue
-            ended.append(self._booking(number, attempt, body, allowances.get(number)))
+                ended = tuple(self._booking(number, attempt, body, allowances.get(number))
+                              for number, attempt, body in cast(Iterator[tuple[int, str, str]], cursor)
+                              if number not in open_numbers)
         if len(ended) + len(open_numbers) != record.last_booking_number:
             raise LedgerUnavailable('the gate start record has missing ended bookings')
-        return tuple(ended)
+        return ended
 
     def closed_booking(self, epoch: str, booking: _GateStartBooking) -> _GateStartBooking | None:
         """Read the first confirmed outcome for the given booking."""
@@ -4064,9 +4064,9 @@ class _GateBookingHistory:
         with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings '
                                 + 'WHERE epoch = ? AND booking_number BETWEEN 1 AND ? AND ' + condition,
                                 (record.epoch, record.last_booking_number, *values))) as cursor:
-            rows = cast(list[tuple[int, str, str]], cursor.fetchall())
-        return {number: self._booking(number, attempt, body) for number, attempt, body in rows
-                if number not in open_numbers}
+            return {number: self._booking(number, attempt, body)
+                    for number, attempt, body in cast(Iterator[tuple[int, str, str]], cursor)
+                    if number not in open_numbers}
 
     def ended_attempt(self, record: _GateStartRecord, attempt: str) -> GateReservation | None:
         """Find one ended attempt in the epoch and range of the start record."""
@@ -5678,7 +5678,8 @@ class CostLedger:
         return state
 
     def spend_days(self, settings: SpendingSettings, now: int, *,
-                   journal: GateLaunchHistory | None = None) -> tuple[DailySpend, ...]:
+                   journal: GateLaunchHistory | None = None,
+                   only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
         readings = self.read_bills()
         if journal is None:
             journal = GateSpendingReader(self.directory).read_report_launch_history()
@@ -5699,7 +5700,7 @@ class CostLedger:
                          settled_spend_days=_settled_utc_days(bills, estimate_days), known_launches=launches)
         gate_charges: dict[str, tuple[ChargedInterval, ...]] = {}
         raw_days = _gate_spend_days(state, settings, readings, now, reserve=False, estimate_days=estimate_days,
-                                   gate_charges=gate_charges)
+                                   gate_charges=gate_charges, only_day=only_day)
         days = _spend_parts(state, settings, readings, now, raw_days, estimate_days, gate_charges)
         runs = Counter(launch_index.counts)
         runs.update(datetime.fromtimestamp(at, utc).date().isoformat() for at in journal.anonymous_relaunch_times(since))
