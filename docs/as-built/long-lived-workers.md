@@ -1164,6 +1164,11 @@ The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
+When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
+It waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
+Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
+For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
 Restore reopens only workers with active dispatches.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.

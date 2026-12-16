@@ -2129,6 +2129,13 @@ class AgentLaunchCommand(list[str]):
     """A shell command that prepares or starts an agent."""
 
 
+def _pane_end_command(session: str, pane: str, terminal: str) -> list[str]:
+    """The command that closes a worker pane after its agent process ends (List 2966)."""
+    python = Path(agent_scope.__file__).resolve().with_name("py")
+    return [str(python), str(Path(__file__).resolve().with_name("pane_end.py")),
+            "--session", session, "--pane", pane, "--terminal", terminal]
+
+
 def _agent_scope_helper(*arguments: str) -> list[str]:
     helper = Path(agent_scope.__file__).resolve()
     return [str(helper.with_name("py")), str(helper), *arguments]
@@ -2164,7 +2171,11 @@ class Herdr:
 
     @_target_check_retries()
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
-        """Run a command only when the selected pane contains its empty shell."""
+        """Run a command only when the selected pane contains its empty shell.
+
+        An agent start (one with an exit marker) also starts the pane close check when the agent ends.
+        The check runs in the background, so the pane shell stays in the foreground.
+        """
         deadline = time.monotonic() + operation_deadline.remaining(PROGRAM_TIMEOUT_SECONDS)
         while True:
             try:
@@ -2185,6 +2196,8 @@ class Herdr:
             # Split the marker so the echo of the command cannot match it.
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
+            ended = shlex.join(_pane_end_command(self.session, pane, terminal))
+            line += f"; ({ended} >/dev/null 2>&1 </dev/null &)"
         if isinstance(command, AgentLaunchCommand) and _platform() == "linux":
             apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
