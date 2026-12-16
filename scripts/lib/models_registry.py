@@ -1365,9 +1365,8 @@ def producer_launch_settings(*, name: str = "", staff_id: str = "", kind: staff.
     return resolve_profile("producer", name, "", staff_id, "", configuration, kind=kind).settings
 
 
-def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration, *, kind: staff.Kind | None = None) -> bool:
+def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration) -> bool:
     """Check whether the producer has a named model row."""
-    del kind  # Callers supply the kind for both production and test producers.
     if not name:
         return False
     keys = _profile_keys("producer", name, "", "", "", False)

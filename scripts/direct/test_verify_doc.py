@@ -9,7 +9,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_protocol as wire, admission_service, placement
+from scripts.build_queue import admission_protocol as wire, admission_service, named_machines, placement
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import write_config_fixture
@@ -46,7 +46,9 @@ class VerifyDocTests(VerifyDocFixture):
         self.assertEqual(result.returncode, 2, output)
         self.assertIn(reason, output)
         request, = requests
-        self.assertEqual(request.route, target_config.PinnedTarget("hana-gpu"))
+        # The request names no machine; the queue pins hana-gpu from the producer's permission (L2602 part a).
+        self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+        self.assertEqual(named_machines.field_route(request), target_config.ANY_ELIGIBLE_TARGET)
         self.assertEqual(request.run, run)
 
     def test_installed_verify_reads_the_staged_tree_with_the_working_checkout(self) -> None:

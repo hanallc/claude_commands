@@ -342,8 +342,8 @@ def run(reference: str, name: str) -> int:
             owner = record.by_id(source.producer_clone.source)
             source_kind = owner.kind if owner is not None else None
             bound = source_kind == "test_producer" and (
-                models_registry.producer_profile_is_bound(source.name, configuration, kind=source_kind)
-                or models_registry.producer_profile_is_bound(name, configuration, kind=source_kind))
+                models_registry.producer_profile_is_bound(source.name, configuration)
+                or models_registry.producer_profile_is_bound(name, configuration))
             settings = models_registry.producer_launch_settings(
                 name=source.name if bound else "", kind=source_kind if bound else None, configuration=configuration)
             if bound and (owner is None or owner.current_session != source.identity):

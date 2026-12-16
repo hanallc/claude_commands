@@ -16,6 +16,7 @@ import subprocess
 import time
 from typing import cast
 
+from scripts.build_queue.admission_alerts import source_observed_program
 from scripts.build_queue.scope_activity import ScopeProcesses, LiveBuildRun, NotServiceSlice
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile, rustc_cpu
 from scripts.build_queue.admission_wire import ReservedCloudSlot, WaitingForCloudSlot, cloud_queue_time
@@ -801,7 +802,6 @@ print("rc=0")
 
 def refresh_mac_builds() -> None:
     """Refresh the shared reading from the feed loop at its configured interval."""
-    from scripts.build_queue.admission_service import source_observed_program
 
     now = time.time()
     previous = read_mac_builds()

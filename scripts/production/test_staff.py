@@ -1,6 +1,7 @@
 """Exercise the staff contract with isolated state and an actual fake SSH process."""
 from __future__ import annotations
 
+from scripts.copies import remote_copy_records
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker, fixture_runtime_id, legacy_producer_fixture
 
 import fcntl
@@ -2569,15 +2570,15 @@ class StaffTests(StaffCommandTestCase):
                                        "staff@example.invalid", {"work.txt": "merged\n"})
         origin = staff.RetiredUnitOrigin("natedev", seed.checkout, staff.OriginBranchAbsent())
         with self.subTest(publication="live owner on the other workstation"):
-            mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/peer", "fixture")
+            mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/peer", "fixture")
             with mock.patch.object(remote, "local_machine", return_value="mac"):
                 copies.precheck_copy_owner(unit.id)
                 copies.register_remote(mirror)
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
             copies.unregister_remote(mirror.host, mirror.path)
 
         with self.subTest(publication="authority does not respond"):
-            mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/offline", "fixture")
+            mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/offline", "fixture")
             failure = staff.StaffUnreadable("natedev not reached\nfixture detail")
             with (mock.patch.object(staff, "authority_snapshot", side_effect=failure) as read,
                   redirect_stderr(io.StringIO()) as errors):
@@ -2586,12 +2587,12 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(read.call_count, 2)
             self.assertEqual(len(errors.getvalue().splitlines()), 1)
             self.assertIn("natedev not reached fixture detail", errors.getvalue())
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
             copies.unregister_remote(mirror.host, mirror.path)
 
         for releases in (False, True):
             with self.subTest(publication="busy slot", releases=releases):
-                mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
+                mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
                                              f"models/busy-{releases}", "fixture")
                 lock_path = self.staff_file.parent / "rows" / f"{unit.id}.lock"
                 lock_path.parent.mkdir(exist_ok=True)
@@ -2626,11 +2627,11 @@ class StaffTests(StaffCommandTestCase):
                           mock.patch.object(copies, "write_text_atomic", side_effect=write_mirror)):
                         copies.register_remote(mirror)
                     read.assert_called_once()
-                self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+                self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
                 copies.unregister_remote(mirror.host, mirror.path)
 
         with self.subTest(publication="retirement unregisters another mirror during the slot wait"):
-            publishing = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
+            publishing = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
                                              "models/publishing", "fixture")
             retiring = replace(publishing, path="models/retiring")
             with copies.remote_lease(retiring):
@@ -2652,7 +2653,7 @@ class StaffTests(StaffCommandTestCase):
                         retirement.submit(unregister).result(timeout=5)
                     except TimeoutError:
                         self.fail("retirement could not unregister its mirror before releasing the staff slot")
-                    self.assertFalse(copies.remote_record_path(retiring).exists())
+                    self.assertFalse(remote_copy_records.remote_record_path(retiring).exists())
                     fcntl.flock(slot, fcntl.LOCK_UN)
                     acquire(handle, deadline=deadline)
 
@@ -2660,7 +2661,7 @@ class StaffTests(StaffCommandTestCase):
                       mock.patch.object(worker_lifecycle, "acquire_flock", side_effect=wait_for_slot) as wait):
                     copies.register_remote(publishing)
                 wait.assert_called_once()
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(publishing)), publishing)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(publishing)), publishing)
             copies.unregister_remote(publishing.host, publishing.path)
 
         before = self.staff_file.read_bytes()
@@ -2696,7 +2697,7 @@ class StaffTests(StaffCommandTestCase):
             staff.finish_unit_retirement(unit.id, "0" * 32)
             self.assertEqual(staff.authority_snapshot().retirement_cleanup[unit.id], receipt)
 
-        mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/mirror", "fixture")
+        mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/mirror", "fixture")
         with self.assertRaisesRegex(copies.CopyError, "copy cleanup pending"):
             copies.register_remote(mirror)
         self.assertEqual(copies.owned_remote_mirrors(unit.id), [])
@@ -2911,7 +2912,7 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), value)
                 changed = staff.rename(row.id, "changed-" + state)
                 expected = {**value, "name": changed.name}
-                if row.kind == "unit":
+                if row.kind in staff.FORMER_NAME_KINDS:
                     expected["former_names"] = [row.name]
                 stored = cast(list[dict[str, object]], json.loads(self.staff_file.read_text())["rows"])
                 self.assertEqual(next(item for item in stored if item["id"] == row.id), expected)
@@ -3807,6 +3808,19 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(unit.id), changed_again)
         self.assertEqual(staff.rename(unit.id, "catalog"), changed_again)
 
+    def test_producer_and_showrunner_renames_record_former_names(self) -> None:
+        showrunner, _, worker = self.tree()
+        producer = fixture_member("producer", name="natedev-producer")
+        for row in (producer, showrunner):
+            with self.subTest(kind=row.kind):
+                changed = staff.rename(row.id, f"{row.name}-new")
+                self.assertEqual(changed.former_names, (row.name,))
+        self.assertEqual(staff.rename(worker.id, "impl9").former_names, ())
+        _ = self.assert_rerun("add-former-name", producer.id, "--name=bobby")
+        self.assertEqual(cast(staff.StaffRow, staff.by_id(producer.id)).former_names, ("bobby", producer.name))
+        refused = self.cli("add-former-name", worker.id, "--name=older", code=2)
+        self.assertIn("unit, producer or showrunner", refused.stderr)
+
     def test_new_unit_and_rename_refuse_reserved_unit_names(self) -> None:
         _, unit, _ = self.tree()
         _ = staff.rename(unit.id, "registry")
@@ -4026,7 +4040,7 @@ class StaffTests(StaffCommandTestCase):
         renamed = staff.rename(unit.id, "registry")
         self.assertEqual(renamed, replace(unit, name="registry", former_names=(unit.name,)))
         showrunner_renamed = staff.rename(showrunner.id, "tools")
-        self.assertEqual(showrunner_renamed, replace(showrunner, name="tools"))
+        self.assertEqual(showrunner_renamed, replace(showrunner, former_names=(*showrunner.former_names, showrunner.name), name="tools"))
         self.assertIsNone(staff.by_path("sdlc/models/impl1"))
         self.assertEqual(staff.by_path("tools/registry/impl1"), worker)
         other = fixture_member("showrunner", name="natedev")

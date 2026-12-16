@@ -110,7 +110,7 @@ The New item dialog uses the console dialog frame.
 Select **Close**, press Esc, or select the backdrop to close the dialog.
 
 Staff names and explicit role labels use the current role colors from the Accounts reader.
-The reader gets the colors from `statusline.conf` through `accounts.role_colors()` and `accounts.role_color()`.
+The reader gets the colors from `statusline.conf` through `account_colors.role_colors()` and `account_colors.role_color()`.
 `staff_names.StaffNames` shares one staff snapshot and one color reading across each server render.
 It resolves fixed IDs, session IDs, and unambiguous staff names.
 The shared renderer escapes unknown names and free text without a role color.
@@ -1713,17 +1713,24 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The **GitHub access** card shows one line per machine that needs attention.
+Each refresh uses the saved check time for each machine.
+The reader marks a check late when its age exceeds three intervals from `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
+A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
-Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
+The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
 The **Moves** card precedes the Accounts table while a move, by hand or automatic, is in progress (List 1061).
 It keeps each move for `accounts_moves_shown_after_end_minutes` after its last result, 10 at the start; 0 shows only running moves.
 An ended move shows **ended** and the end time in place of the time left. The key is in `config/review_links.conf`.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
-Its dialog lists each fault of the last fault watch pass, oldest first: fault, machine, first, last, count and bug.
-A filed fault links to its List bug with the bug title and unit. A held fault shows the time of its bug if it stays.
+Its dialog lists the faults from the last read, oldest first.
+Each row shows the fault, machine, first read, last read, count, and alert status.
+The alert status shows the last send time, the end of the hold, or a pending alert.
+The note shows the current duty holder's staff name. It reports when the duty has no holder.
 With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
 A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
@@ -1803,7 +1810,8 @@ A cached Accounts response carries its render failure to the status line.
 
 The Logins card appears before Accounts. When Moves is present, it appears after Moves.
 On natedev, it lists reported login ends in date order, with one row per account.
-A row clears when its stored end changes. Each row gives the `/login` action.
+Each row shows the account, machine, login end, and `/login` action.
+A row clears when its stored end changes.
 The card uses account colors and formats dates in the user's zone.
 `login_card.error_days` and `login_card.warning_days` set the color limits.
 The card uses the timer's selector for the next sitting or safety request.
@@ -2152,7 +2160,7 @@ A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
-Each process keeps the List items it decodes (`the_list.load`), by path.
+Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
 One render reads the state root and finds each List folder and its link target once (`record_store.shared_record_folders`).
@@ -3032,7 +3040,10 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
-A question send that stays unconfirmed retries later.
+A question with a pending send retries later.
+When the relay reports that it used all tries without a receipt, the review server records a failure.
+It alerts once and removes the delivery from recovery.
+A restart cannot start another round for that delivery.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
@@ -3506,6 +3517,11 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
+Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
+The column shows a count and a progress bar while the command runs.
+Each switch changes when the command reports that member's state.
+A paused member appears grey. A member paused with its parent has a disabled switch.
+
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.
@@ -3864,7 +3880,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
-  `console.place_query` builds the query from the console's place key.
+  `console_paths.console_place_query` builds the query from the console's place key.
 - The server serves the copy, so the user never needs the source path.
 
 A card with an image shows these parts in order.

@@ -88,6 +88,7 @@ class Duty(StrEnum):
     GO_COPIES = "go-copies"
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
+    ACCOUNT_FAULTS = "account-faults"
 
 
 @dataclass(frozen=True)
@@ -3088,9 +3089,9 @@ def find(*, kind: Kind | None = None, parent: StaffId | None = None) -> list[Sta
     return snapshot().find(kind=kind, parent=parent)
 
 
-def serving_merge_unit(production_staff_id: str) -> StaffRow | None:
-    """Find the merge unit of the production or its nearest ancestor."""
-    record = snapshot()
+def serving_merge_unit(production_staff_id: str, record: StaffSnapshot | None = None) -> StaffRow | None:
+    """Find the merge unit of the production or its nearest ancestor, in the given record or the current one."""
+    record = record or snapshot()
     production = record.by_id(StaffId(production_staff_id))
     while production is not None and base_kind(production.kind) == "showrunner":
         unit = next((row for row in record.children(production.id, "unit")
@@ -6161,6 +6162,10 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
     return _record_transaction(edit)
 
 
+# A rename keeps the old name of these kinds, so a send to the old name can name the new one.
+FORMER_NAME_KINDS = frozenset(("unit", "producer", "showrunner"))
+
+
 def rename(staff_id: StaffId, new_name: str, *,
            showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED) -> StaffRow:
     if not is_owner():
@@ -6177,10 +6182,10 @@ def rename(staff_id: StaffId, new_name: str, *,
             former_names = row.former_names
             if new_name != row.name and base_kind(row.kind) != "producer":
                 require_available_name(new_name, others)
+            if base_kind(row.kind) in FORMER_NAME_KINDS and new_name != row.name and row.name not in former_names:
+                former_names = (*former_names, row.name)
             if base_kind(row.kind) == "unit":
                 validate_unit_name_for_write(new_name)
-                if new_name != row.name and row.name not in former_names:
-                    former_names = (*former_names, row.name)
             elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
                 if row.name.casefold() == "morty" or row.awaits_legacy_removal:
@@ -6209,14 +6214,14 @@ def rename(staff_id: StaffId, new_name: str, *,
 
 
 def _add_former_name(staff_id: StaffId, name: str) -> StaffRow:
-    validate_name("unit", name)
     if not is_owner():
         return _remote_row(["add-former-name", staff_id, f"--name={name}"])
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, staff_id)
-        if base_kind(row.kind) != "unit":
-            raise StaffRefused(f"{row.name}: adding a former name requires a unit")
+        if base_kind(row.kind) not in FORMER_NAME_KINDS:
+            raise StaffRefused(f"{row.name}: adding a former name requires a unit, producer or showrunner")
+        validate_name(row.kind, name)
         others = tuple(other for other in rows if other.id != row.id)
         _require_available_current_name(name, others)
         require_available_name(name, others)
@@ -7774,9 +7779,9 @@ def _parser() -> argparse.ArgumentParser:
     _ = rename_parser.add_argument("target")
     _ = rename_parser.add_argument("--name", required=True)
     _ = rename_parser.add_argument("--showrunner-log", default="")
-    former_name = verbs.add_parser("add-former-name", help="record a unit name from before a rename")
-    _ = former_name.add_argument("target", help="unit staff id")
-    _ = former_name.add_argument("--name", required=True, help="former unit name")
+    former_name = verbs.add_parser("add-former-name", help="record a name from before a rename")
+    _ = former_name.add_argument("target", help="unit, producer or showrunner staff id")
+    _ = former_name.add_argument("--name", required=True, help="former name")
     _ = former_name.add_argument("--json", action="store_true")
     move_parser = verbs.add_parser("move", help="move a unit and its live tab to another showrunner")
     _ = move_parser.add_argument("target", help="<showrunner production_name>/<unit>")

@@ -9,6 +9,7 @@ from enum import StrEnum
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import tomllib
@@ -30,6 +31,10 @@ _QUALIFIERS = frozenset(("async", "auto", "default", "safe", "unsafe"))
 _RESTRICTED = frozenset(("crate", "super", "self"))
 _POSSIBLE_PUBLIC = re.compile(rb"pub\b(?!\s*\(\s*(?:(?:crate|super|self)\s*\)|in\b))")
 _LITERAL_START = re.compile(r'''(?<![\w#])(?:br|cr|r)#*"|"|'\\''')
+_RUST_LIBRARY_TYPES = frozenset(("lib", "rlib", "dylib", "proc-macro"))
+_MODULE_OR_USE = re.compile(rb"\bmod\b|\bpub\b[^;{]*\buse\b")
+# A path of hidden module names. The empty path is reachable from outside the crate.
+Hidden = tuple[str, ...]
 
 
 class NoParent(StrEnum):
@@ -84,6 +89,20 @@ class WaitingPromotion:
 
 class PublicCheckError(ValueError):
     """The check cannot confirm approval for the promotion."""
+
+
+def _enter(hidden: Hidden, name: str, *, public: bool) -> Hidden:
+    """Return the hidden path inside module `name`; a public module in a reachable scope stays reachable."""
+    return () if not hidden and public else (*hidden, name)
+
+
+@dataclass(frozen=True)
+class ModuleFile:
+    """One `mod name;` declaration, with the inline modules around it."""
+    inline: tuple[tuple[str, bool], ...]
+    name: str
+    public: bool
+    path: str
 
 
 class RustDeclarations:
@@ -160,6 +179,57 @@ class RustDeclarations:
                 yield path if path.endswith("*") else path.removesuffix("::self").rsplit("::", 1)[-1]
             start = stop + 1
 
+    def _use_sources(self, start: int, end: int, owner: str = "") -> Iterator[tuple[str, bool]]:
+        """Yield each name a `pub use` exposes: the source name, the alias, or a glob module (True)."""
+        while start < end:
+            stop = self._boundary(start, end, (",",))
+            group = self._boundary(start, stop, ("{", "as"))
+            segments = [part for part in "".join(self.words[start:group]).replace("r#", "").split("::") if part]
+            last = segments[-1] if segments else owner
+            if group < stop and self.words[group] == "{" and group in self.pairs:
+                yield from self._use_sources(group + 1, self.pairs[group], last)
+            else:
+                before = segments[-2] if len(segments) > 1 else owner
+                if last == "*":
+                    yield before, True
+                elif last:
+                    yield (before if last == "self" else last), False
+                if group + 1 < stop and self.words[group] == "as" and self.words[group + 1] != "_":
+                    yield self.words[group + 1].removeprefix("r#"), False
+            start = stop + 1
+
+    def _path_attribute(self, start: int, end: int) -> str:
+        for index in range(start, end - 4):
+            if (self.words[index:index + 3] == ["#", "[", "path"] and self.words[index + 3] == "="
+                    and (literal := self.words[index + 4]).startswith('"') and literal.endswith('"')):
+                return literal[1:-1]
+        return ""
+
+    def modules(self, start: int, end: int, inline: tuple[tuple[str, bool], ...] = ()
+                ) -> Iterator[ModuleFile | tuple[str, bool]]:
+        """Yield each `mod name;` declaration and each name that a `pub use` exposes."""
+        while start < end:
+            attributes = start
+            public, item = self._visibility(self._attributes(start))
+            item = self._kind(item, end)
+            if item >= end:
+                break
+            kind = self.words[item]
+            if kind in ("use", "type", "const", "static"):
+                stop = self._boundary(item + 1, end, (";",))
+                if public and kind == "use":
+                    yield from self._use_sources(item + 1, stop)
+            else:
+                stop = self._boundary(item, end, ("{", ";"), angles=True)
+                name = self.words[item + 1].removeprefix("r#") if kind == "mod" and item + 1 < end else ""
+                if name and stop < end and self.words[stop] == ";":
+                    yield ModuleFile(inline, name, public, self._path_attribute(attributes, item))
+                if stop in self.pairs and self.words[stop] == "{":
+                    if name:
+                        yield from self.modules(stop + 1, self.pairs[stop], (*inline, (name, public)))
+                    stop = self.pairs[stop]
+            start = stop + 1
+
     def _impl_parent(self, start: int, end: int) -> str | NoParent:
         if start < end and self.words[start] == "<":
             start = self._after_angles(start, end)
@@ -198,6 +268,11 @@ class RustDeclarations:
         return start
 
     def scan(self, start: int, end: int, parent: str | NoParent = NoParent.TOP_LEVEL) -> Iterator[Declaration]:
+        return (declaration for declaration, _, _ in self.scoped(start, end, parent))
+
+    def scoped(self, start: int, end: int, parent: str | NoParent = NoParent.TOP_LEVEL,
+               hidden: Hidden = ()) -> Iterator[tuple[Declaration, Hidden, str | NoParent]]:
+        """Read each declaration with the hidden module path that holds it and the type of its impl."""
         while start < end:
             public, item = self._visibility(self._attributes(start))
             item = self._kind(item, end)
@@ -209,27 +284,30 @@ class RustDeclarations:
             if kind in ("use", "type", "const", "static"):
                 stop = self._boundary(item + 1, end, (";",))
                 if public and kind == "use":
-                    yield from (Declaration("use", alias) for alias in self._use_names(item + 1, stop))
+                    yield from ((Declaration("use", alias), hidden, parent) for alias in self._use_names(item + 1, stop))
                 elif public and name.isidentifier():
-                    yield Declaration(kind, name)
+                    yield Declaration(kind, name), hidden, parent
             else:
                 stop = self._boundary(item, end, ("{", ";"), angles=True)
                 if public and kind in _DECLARATIONS and name.isidentifier():
-                    yield Declaration("method", name, parent) if kind == "fn" and parent else Declaration(kind, name)
+                    yield (Declaration("method", name, parent) if kind == "fn" and parent else Declaration(kind, name)), hidden, parent
                 if kind == "struct":
                     after_name = name_at + 1
                     if self.words[after_name:after_name + 1] == ["<"]:
                         after_name = self._after_angles(after_name, stop)
                     if after_name in self.pairs and self.words[after_name] == "(":
-                        yield from self._fields(after_name + 1, self.pairs[after_name], name, named=False)
+                        yield from ((field, hidden, parent) for field in
+                                    self._fields(after_name + 1, self.pairs[after_name], name, named=False))
                 if stop in self.pairs and self.words[stop] == "{":
                     close = self.pairs[stop]
                     if kind in ("struct", "union"):
-                        yield from self._fields(stop + 1, close, name, named=True)
-                    elif kind in ("mod", "extern"):
-                        yield from self.scan(stop + 1, close)
+                        yield from ((field, hidden, parent) for field in self._fields(stop + 1, close, name, named=True))
+                    elif kind == "mod":
+                        yield from self.scoped(stop + 1, close, hidden=_enter(hidden, name, public=public))
+                    elif kind == "extern":
+                        yield from self.scoped(stop + 1, close, hidden=hidden)
                     elif kind == "impl" and (owner := self._impl_parent(item + 1, stop)):
-                        yield from self.scan(stop + 1, close, owner)
+                        yield from self.scoped(stop + 1, close, owner, hidden)
                     stop = close
             start = stop + 1
 
@@ -270,6 +348,7 @@ class Library:
     crate: str
     source: PurePosixPath
     other_targets: frozenset[PurePosixPath]
+    root: PurePosixPath
 
     def contains(self, path: PurePosixPath) -> bool:
         return path.is_relative_to(self.source) and path not in self.other_targets
@@ -290,6 +369,11 @@ def _libraries(blob: Callable[[str], str], tree: dict[PurePosixPath, str],
         lib = cast(dict[str, object], manifest.get("lib", {}))
         if "lib" not in manifest and package.get("autolib") is False:
             continue
+        # A cdylib or staticlib alone gives no Rust crate, so no other crate can name its items.
+        crate_types = lib.get("crate-type", lib.get("crate_type"))
+        if (isinstance(crate_types, list) and crate_types
+                and _RUST_LIBRARY_TYPES.isdisjoint(str(kind) for kind in cast(list[object], crate_types))):
+            continue
         source = root / str(lib.get("path", "src/lib.rs"))
         if source not in tree:
             continue
@@ -299,7 +383,7 @@ def _libraries(blob: Callable[[str], str], tree: dict[PurePosixPath, str],
             for target in cast(list[dict[str, object]], manifest.get(kind, []))
             if isinstance(path := target.get("path"), str)
         )
-        libraries[root] = Library(crate, source.parent, other_targets)
+        libraries[root] = Library(crate, source.parent, other_targets, source)
     return libraries
 
 
@@ -382,6 +466,103 @@ def read_blobs(checkout: Path, identities: set[str], *, timeout: float | None,
     return blobs
 
 
+@dataclass
+class Reach:
+    """Tell which declarations of one library other crates can name."""
+    hidden: dict[PurePosixPath, Hidden]
+    exposed: frozenset[str]
+    globbed: frozenset[str]
+    sources: dict[PurePosixPath, bytes]
+    _public_types: frozenset[str] | None = None
+
+    def public_types(self) -> frozenset[str]:
+        """Name each public type in a reachable scope; an impl in a hidden module can add to it."""
+        if self._public_types is None:
+            self._public_types = frozenset(
+                declaration.name for path, data in self.sources.items() if _POSSIBLE_PUBLIC.search(data)
+                for declaration, hidden, owner in _scoped(data, self.hidden.get(path, ()))
+                if not hidden and not declaration.parent and not owner and declaration.kind in _TYPE_KINDS | {"trait"})
+        return self._public_types
+
+    def counts(self, declaration: Declaration, scopes: Collection[tuple[Hidden, str | NoParent]]) -> bool:
+        """Count a declaration that a path from outside the crate can reach; a member goes with its type."""
+        if not scopes:
+            return True
+        for hidden, owner in scopes:
+            if not hidden or not self.exposed.isdisjoint(hidden) or not self.globbed.isdisjoint(hidden):
+                return True
+            parent = declaration.parent or owner
+            if (parent or declaration.name) in self.exposed or (parent and parent in self.public_types()):
+                return True
+        return False
+
+
+def _scoped(data: bytes, hidden: Hidden) -> Iterator[tuple[Declaration, Hidden, str | NoParent]]:
+    source = RustDeclarations(rust_tokens(data.decode().removeprefix("\ufeff")))
+    return source.scoped(0, len(source.words), hidden=hidden)
+
+
+def _reach(library: Library, tree: dict[PurePosixPath, str], blobs: Callable[[set[str]], dict[str, bytes]]) -> Reach:
+    """Follow the module declarations from the library root; a file that no declaration reaches stays reachable."""
+    files = [path for path in tree if path.suffix == ".rs" and library.contains(path)]
+    data = blobs({tree[path] for path in files})
+    sources = {path: data[tree[path]] for path in files}
+    readers = {path: RustDeclarations(rust_tokens(text.decode().removeprefix("\ufeff")))
+               for path, text in sources.items() if _MODULE_OR_USE.search(text)}
+    hidden: dict[PurePosixPath, Hidden] = {library.root: ()}
+    exposed: set[str] = set()
+    globbed: set[str] = set()
+    queue = [(library.root, library.root.parent)]
+    while queue:
+        path, folder = queue.pop()
+        reader = readers.get(path)
+        for found in reader.modules(0, len(reader.words)) if reader else ():
+            if isinstance(found, tuple):
+                (globbed if found[1] else exposed).add(found[0])
+                continue
+            scope, inner = hidden[path], folder
+            for name, public in found.inline:
+                scope, inner = _enter(scope, name, public=public), inner / name
+            scope = _enter(scope, found.name, public=found.public)
+            if found.path:
+                base = inner if found.inline else path.parent
+                candidates = [PurePosixPath(posixpath.normpath(base / found.path))]
+            else:
+                candidates = [inner / f"{found.name}.rs", inner / found.name / "mod.rs"]
+            child = next((candidate for candidate in candidates if candidate in sources), None)
+            if child is not None and (child not in hidden or (hidden[child] and not scope)):
+                hidden[child] = scope
+                own_folder = found.path or child.name == "mod.rs"
+                queue.append((child, child.parent if own_folder else child.with_suffix("")))
+    for path, reader in readers.items():
+        if path not in hidden:
+            for found in reader.modules(0, len(reader.words)):
+                if isinstance(found, tuple):
+                    (globbed if found[1] else exposed).add(found[0])
+    return Reach(hidden, frozenset(exposed), frozenset(globbed), sources)
+
+
+def _reachable(items: list[PublicItem], tree: dict[PurePosixPath, str], libraries: dict[PurePosixPath, Library],
+               blobs: Callable[[set[str]], dict[str, bytes]]) -> list[PublicItem]:
+    """Keep the new items that other crates can name."""
+    reaches: dict[PurePosixPath, Reach] = {}
+    scopes: dict[PurePosixPath, dict[Declaration, list[tuple[Hidden, str | NoParent]]]] = {}
+    kept: list[PublicItem] = []
+    for item in items:
+        root = _crate_root(item.file)
+        if root not in reaches:
+            reaches[root] = _reach(libraries[root], tree, blobs)
+        reach = reaches[root]
+        if item.file not in scopes:
+            found: dict[Declaration, list[tuple[Hidden, str | NoParent]]] = {}
+            for declaration, hidden, owner in _scoped(reach.sources[item.file], reach.hidden.get(item.file, ())):
+                found.setdefault(declaration, []).append((hidden, owner))
+            scopes[item.file] = found
+        if reach.counts(item.name.declaration, scopes[item.file].get(item.name.declaration, ())):
+            kept.append(item)
+    return kept
+
+
 def _new_items(git: Callable[..., str], blobs: Callable[[set[str]], dict[str, bytes]],
                base: str, tip: str) -> tuple[PublicItem, ...]:
     paths = _changed_paths(git, base, tip)
@@ -422,7 +603,7 @@ def _new_items(git: Callable[..., str], blobs: Callable[[set[str]], dict[str, by
             removed_types[crate] -= 1
         else:
             waiting.append(item)
-    return tuple(dict.fromkeys(waiting))
+    return tuple(dict.fromkeys(_reachable(waiting, after, new_libraries, blobs) if waiting else ()))
 
 
 class StartApprovalName(TypedDict):

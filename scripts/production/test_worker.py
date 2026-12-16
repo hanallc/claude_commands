@@ -9195,7 +9195,26 @@ class WorkerCommandTests(unittest.TestCase):
         self.fixture.dispatch(opened.row, "review", completed=True)
         self.assertEqual(self.text_command("list")[1][0][3], "impl")
 
-    def test_list_waiting_on_uses_live_detached_run_labels_only(self) -> None:
+    def test_list_waiting_on_shows_held_results_in_text_and_json(self) -> None:
+        row = self.opened().row
+        path, record = self.detached_record(row, "draft-run")
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        _ = detached_runs._save_delivery(path, detached_runs.DRAFT_WORKER_RESULT)  # pyright: ignore[reportPrivateUsage]
+        expected = "private verification (result held: a draft is in the input box)"
+        for scope in ((), ("--all-parents",)):
+            with (self.subTest(scope=scope),
+                  patch.object(detached_run_process, "supervisor_records", return_value={path: frozenset({1})}),
+                  patch.object(worker_lifecycle, "read_json_object", wraps=worker_lifecycle.read_json_object) as reads):
+                code, rows, errors = self.text_command("list", *scope)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(rows[0][-1], expected)
+                self.assertEqual(sum(call.args == (path,) for call in reads.call_args_list), 1)
+                code, output, errors = self.command("list", "--json", *scope)
+                self.assertEqual(code, 0, errors)
+                listing = cast(list[dict[str, object]], json.loads(output))
+                self.assertEqual(listing[0]["waiting_on"], expected)
+
+    def test_list_waiting_on_omits_finished_results_without_a_hold(self) -> None:
         opened = self.opened("impl")
         other = self.opened("test", "test")
         self.fixture.world.locations[opened.pane]["agent_status"] = "idle"

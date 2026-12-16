@@ -7,8 +7,8 @@ Use the `agents` program.
 
 - `agents help`: show the usage. `agents` without arguments prints the same text.
 - `agents status [ACCOUNT] [--json] [--here]`: show live sessions. `--here` selects this machine.
-- Use `agents pause NAME [--keep-workers] --why TEXT` to pause a director.
-  The director finishes its turn and holds at the prompt. The workers stop by default.
+- Use `agents pause NAME [--keep-workers] --why TEXT` to pause a unit or a producer or showrunner tree.
+  Each director finishes its turn and holds at the prompt. The workers stop by default.
 - `agents exit NAME --why TEXT`: stop the director and its workers. Keep their staff rows, tabs, and shells.
 - Add `--finish-step` to pause or exit after the workers finish their current tasks.
 - Use `agents pause --production SHOWRUNNER [--except UNIT ...] [--keep-workers] --why TEXT` to select a production.
@@ -19,6 +19,7 @@ Use the `agents` program.
 - A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
 - `agents resume NAME [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
+  Resume the parent of a paused tree to resume its members.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
@@ -121,7 +122,11 @@ agents set-model units sol high --account codex2 --request-id R --dry-run
 ## Rename or retire a producer
 
 Use `agents rename OLD NEW` to rename a producer.
-The command keeps the staff id and document folder.
+The command keeps the staff id and the conversation.
+It stops the session, moves the document folder to the new name, and starts the same conversation there.
+It sends the renamed session a list of the tracked files that still hold the old name or link to the old folder.
+A producer that renames itself gets the rest from a detached process; the command prints its log path.
+Each live session gets one "OLD is now NEW" message.
 It reports the path of the document folder.
 
 Use `agents retire NAME [--to PRODUCER]` to retire a producer.

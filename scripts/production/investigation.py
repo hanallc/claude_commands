@@ -20,6 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast, override
 
+from scripts.production.list_destination import InvestigationError, ListDestination
 from scripts.console_text import check as console_text
 from scripts.notify import review
 
@@ -32,10 +33,6 @@ from scripts.review_links.review_events import ReviewLog
 from scripts.production.record_store import state_root as state_root
 
 ANSWER_SECTION = record_store.section("Answer")
-
-
-class InvestigationError(ValueError):
-    """An investigation cannot accept the requested operation."""
 
 
 class InvestigationState(StrEnum):
@@ -75,27 +72,6 @@ def file_for_list(purpose: InvestigationPurpose) -> Generator[None]:
         yield
     finally:
         _filing_purpose.reset(token)
-
-
-@dataclass(frozen=True)
-class ListDestination:
-    """The List row that owns the report workflow."""
-
-    keeper: staff.StaffId
-    number: int
-
-    def encode(self) -> str:
-        return json.dumps((self.keeper, self.number))
-
-    @staticmethod
-    def decode(raw: str) -> ListDestination:
-        match cast(object, json.loads(raw)):
-            case [str(keeper), int(number)] if (keeper and Path(keeper).name == keeper
-                                                and keeper not in (".", "..")
-                                                and type(number) is int and number > 0):
-                return ListDestination(staff.StaffId(keeper), number)
-            case _:
-                raise InvestigationError("invalid List destination")
 
 
 class NoListDestination(Enum):

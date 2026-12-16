@@ -34,7 +34,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
-from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
+from scripts.agents import member_launch, pane_record, remote, restart, shutdown_record, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
     FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
@@ -51,7 +51,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import foreground_test_support, herdr, pane_launch, worker_panes
+from scripts.herdr import foreground_test_support, herdr, pane_end, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -2874,6 +2874,74 @@ worker.{row.id}=320000
                     self.assertEqual(allowed, worker_panes.Kept(hold.reason))
                     self.assertEqual(closed, worker_panes.Kept(hold.reason))
                     self.assertIn(pane, self.world.locations)
+
+    def test_an_ended_process_closes_its_pane_with_open_work_but_not_with_a_live_detached_run(self) -> None:
+        ended = worker_panes.CloseEndedPane.PROCESS_ENDED
+        open_work = worker_panes.DispatchHoldsWorker("submitted pass awaits completion")
+        cases: tuple[tuple[bool, worker_panes.DispatchHoldsWorker, bool], ...] = (
+            (False, open_work, True),
+            (True, open_work, False),
+            (False, worker_panes.DispatchHoldsWorker("a detached run is live"), False),
+        )
+        for index, (live, hold, closes) in enumerate(cases):
+            with self.subTest(live=live, hold=hold.blocker):
+                row = self.worker(f"ended{index}")
+                name = staff.WorkerName.parse(row.name)
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=live)
+                observed = self.observation(row)
+                assert isinstance(observed, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
+                with patch.object(worker_panes, "worker_dispatch_state", return_value=hold):
+                    self.assertEqual(worker_panes.can_close(observed, park=ended),
+                                     worker_panes.Kept(hold.reason) if live else
+                                     worker_panes.Kept("the worker lock is unavailable for an ended process"))
+                with (worker_panes.worker_lock(self.parent.id, name, blocking=True) as lock,
+                      patch.object(worker_panes, "worker_dispatch_state", return_value=hold)):
+                    assert isinstance(lock, worker_panes.WorkerLockHold)
+                    closed = worker_panes.close(self.parent.id, name, lock=lock, park=ended)
+                if closes:
+                    self.assertEqual(closed, worker_panes.Closed())
+                    self.assertNotIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(closed, worker_panes.Kept(hold.blocker))
+                    self.assertIn(pane, self.world.locations)
+
+    def test_the_ended_process_check_keeps_the_pane_of_an_account_move_and_closes_any_other(self) -> None:
+        claim = cast(moves.MemberMoveClaim, object())
+        for moving in (True, False):
+            with self.subTest(moving=moving):
+                row = self.worker("moving" if moving else "killed")
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=False)
+                claims = moves.MemberMoveClaims(admitted=claim) if moving else moves.MemberMoveClaims()
+                with (patch.object(pane_launch, "read", return_value={pane: {"staff_id": str(row.id)}}),
+                      patch.object(moves, "read_member_move_claims", return_value=claims),
+                      patch.object(shutdown_record, "read", return_value=[]),
+                      patch.object(worker_panes, "worker_dispatch_state",
+                                   return_value=worker_panes.DispatchHoldsWorker("submitted pass awaits completion"))):
+                    outcome = pane_end.close_ended("agents", pane, "")
+                if moving:
+                    self.assertEqual(outcome, "kept: an account move owns the worker")
+                    self.assertIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(outcome, "closed")
+                    self.assertNotIn(pane, self.world.locations)
+
+    def test_the_ended_process_check_closes_a_consultation_pane_only_at_its_shell(self) -> None:
+        entry = {"session_id": "thread", "name": "astra-review"}
+        row = {"pane_id": "w1:p9", "label": "astra-review", "terminal_id": "terminal-9"}
+        for activity, outcome in ((herdr.PaneAtShell(), "closed"),
+                                  (herdr.PaneRunning(("codex",)), "kept: the consultation pane has foreground work")):
+            with self.subTest(outcome=outcome):
+                with (patch.object(pane_launch, "read", return_value={"w1:p9": entry}),
+                      patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=activity, create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9"), outcome)
+                if outcome == "closed":
+                    close.assert_called_once_with("w1:p9", terminal="terminal-9")
+                else:
+                    close.assert_not_called()
 
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")

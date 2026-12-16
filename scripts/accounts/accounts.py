@@ -47,6 +47,8 @@ SCRIPTS = REPOSITORY_ROOT / "scripts"
 # Direct CLI and imported callers share the picker's domain variants.
 _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 
+from scripts.accounts import account_colors
+from scripts.accounts.account_colors import AccountColor, ROLE_COLOR_KEYS, account_color
 from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
@@ -7994,77 +7996,6 @@ def _span(text: str, tone: BoardTone = "default", kind: Literal["fact", "bold"] 
     return BoardSpan(text=text, tone=tone, kind=kind)
 
 
-@dataclass(frozen=True)
-class AccountColor:
-    """The terminal escape and CSS color for one valid account color."""
-    escape: str
-    css: str
-
-
-@dataclass(frozen=True)
-class NoAccountColor:
-    """The account label uses the default text color."""
-
-
-# ANSI names use the standard sixteen colors. Extended names use the xterm color cube.
-ACCOUNT_COLOR_NAMES: dict[str, tuple[str, str]] = {
-    "black": ("30", "#000000"), "red": ("31", "#800000"),
-    "green": ("32", "#008000"), "yellow": ("33", "#808000"),
-    "blue": ("34", "#000080"), "magenta": ("35", "#800080"),
-    "cyan": ("36", "#008080"), "white": ("37", "#c0c0c0"),
-    "bright-black": ("90", "#808080"), "bright-red": ("91", "#ff0000"),
-    "bright-green": ("92", "#00ff00"), "bright-yellow": ("93", "#ffff00"),
-    "bright-blue": ("94", "#0000ff"), "bright-magenta": ("95", "#ff00ff"),
-    "bright-cyan": ("96", "#00ffff"), "bright-white": ("97", "#ffffff"),
-    "orange": ("38;5;208", "#ff8700"), "purple": ("38;5;141", "#af87ff"),
-    "pink": ("38;5;211", "#ff87af"), "teal": ("38;5;30", "#008787"),
-    "brown": ("38;5;137", "#af875f"), "mauve": ("38;5;139", "#af87af"),
-}
-
-
-def account_color(value: str) -> AccountColor | NoAccountColor:
-    """Resolve a configured name or hex value for both board readers."""
-    if re.fullmatch(r"#[0-9a-fA-F]{6}", value):
-        channels = (str(int(value[index:index + 2], 16)) for index in (1, 3, 5))
-        return AccountColor("\x1b[38;2;" + ";".join(channels) + "m", value)
-    if value in ACCOUNT_COLOR_NAMES:
-        code, css = ACCOUNT_COLOR_NAMES[value]
-        return AccountColor(f"\x1b[{code}m", css)
-    return NoAccountColor()
-
-
-# The statusline.conf key that colors each account role group's labels.
-ROLE_COLOR_KEYS = {"units": "role.unit-director", "showrunners": "role.showrunner", "workers": "role.worker",
-                   "producers": "role.producer"}
-
-
-@dataclass(frozen=True)
-class StaffRoleColor:
-    """The configured key and valid CSS color for a staff role."""
-
-    key: str
-    css: str
-
-
-def role_colors() -> dict[str, str]:
-    """Read the same current color settings as the Accounts board."""
-    return conf.read_or_repository("statusline").values(host_only_prefix="model.")
-
-
-def role_color(group: str, colors: Mapping[str, str]) -> StaffRoleColor | NoAccountColor:
-    """Resolve one role group ("units", "showrunners", ...) through the Accounts role keys and color parser."""
-    key = ROLE_COLOR_KEYS[group]
-    color = account_color(colors.get(key, ""))
-    return StaffRoleColor(key, color.css) if isinstance(color, AccountColor) else NoAccountColor()
-
-
-def staff_role_color(member: staff.StaffRow, colors: Mapping[str, str]) -> StaffRoleColor | NoAccountColor:
-    """Resolve the staff kind through the Accounts role keys and color parser."""
-    if member.kind == "session":
-        return NoAccountColor()
-    return role_color("units" if member.kind == "unit" else member.kind + "s", colors)
-
-
 def _colored_span(text: str, key: str, colors: dict[str, str], kind: Literal["fact", "bold"] = "fact") -> BoardSpan:
     span = _span(text, kind=kind)
     if key in colors:
@@ -8315,7 +8246,7 @@ def status_board(reading: StatusReading, *, account_config: conf.ConfigRead | Re
                  thresholds: QuotaThresholds | conf.UnavailableValue | None = None) -> Board:
     """The accounts board: one line per role of each account, then the total line."""
     account_config = read_account_settings(account_config)
-    return _status_board(reading, account_config=account_config, colors=role_colors() if colors is None else colors,
+    return _status_board(reading, account_config=account_config, colors=account_colors.role_colors() if colors is None else colors,
                          include_empty_total=include_empty_total, thresholds=thresholds)
 
 
@@ -8465,7 +8396,7 @@ def _status_board(reading: StatusReading, *, account_config: conf.ConfigRead, co
 
 def render_status_json(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
     account_config = read_account_settings(account_config)
-    colors = role_colors()
+    colors = account_colors.role_colors()
     accounts: list[StatusAccountDocument] = []
     for row in reading.rows:
         item = StatusAccountDocument(label=row.label, tool=row.tool, roles=list(row.roles), selected_roles=list(row.selected_roles),
@@ -10336,7 +10267,7 @@ class WorkerModelRecorder:
 
     def observe(self, key: WorkerModelKey) -> None:
         operation_deadline.check()
-        started = _session_started_at(key.pid, key.started)
+        started = session_started_at(key.pid, key.started)
         if isinstance(started, datetime):
             home = Path(key.home)
             model = (self.codex_transcript_model(home, key.identity, started, live=key.strict_codex) if key.family == "codex"
@@ -10499,7 +10430,7 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
         return launch
 
     launch = owner()
-    started = _session_started_at(launch.pid, launch.process.started)
+    started = session_started_at(launch.pid, launch.process.started)
     if not isinstance(started, datetime):
         return set()
     deadline = time.monotonic() + operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
@@ -10614,7 +10545,7 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
     return observed
 
 
-def _session_started_at(pid: int, identity: str) -> datetime | NoRunningSessionStart:
+def session_started_at(pid: int, identity: str) -> datetime | NoRunningSessionStart:
     """Convert the live process start to the clock used by quota readings."""
     if not identity:
         process = process_start.process_start(pid)
@@ -10912,7 +10843,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if directory is not None:
             running_claude_folders.add(directory)
             if include_session_starts:
-                record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
+                record_start(directory, session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
         if owner is not None and development_roles.is_test_kind(owner.kind):
             if include_activity and directory is not None:
@@ -11034,7 +10965,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 directory = codex_directory(process)
                 if (isinstance(directory, Path) and (isinstance(identity, str)
                         or process_start.process_start(process.pid) == process_start.Started(process.started))):
-                    record_start(directory, _session_started_at(process.pid, process.started))
+                    record_start(directory, session_started_at(process.pid, process.started))
         for member in unobserved_workers:
             if process := codex_processes.get(member.current_session):
                 if member.kind == "test_worker" and not codex_process_verified(member.current_session, process):

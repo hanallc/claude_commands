@@ -21,12 +21,15 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from scripts.accounts import accounts
+from scripts.accounts import account_colors
+from scripts.production import list_destination
+from scripts.production import list_records
+from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_record_alert
+from scripts.production import list_exchange, new_item_answer, record_store
+from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
@@ -157,7 +160,7 @@ def studio_review_href(match: ItemUrlMatch) -> str:
         if route.netloc and (route.scheme, route.netloc) != (saved.scheme, saved.netloc):
             return match.text
         if route.path == STUDIO_CARD_PATH:
-            card = urlsplit(console.place_url("studio", route.path + "?" + route.query))
+            card = urlsplit(console_paths.console_place_url("studio", route.path + "?" + route.query))
             return saved._replace(path=card.path, query=card.query, fragment="").geturl()
     if route.path.removesuffix(".html") != "/console/review":
         return match.text
@@ -172,7 +175,7 @@ def studio_review_href(match: ItemUrlMatch) -> str:
             place = review_actions.studio_card_url(key[0], shown_id=shown_id)
             if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
                 place += "&" + urlencode({"list-copy": copy[0]})
-            card = urlsplit(console.place_url("studio", place))
+            card = urlsplit(console_paths.console_place_url("studio", place))
             return saved._replace(path=card.path, query=card.query, fragment="").geturl()
     return match.text
 
@@ -212,22 +215,22 @@ ListChip = the_list.ListChip
 
 # A Scheduled task waits for its start.
 CHIP_BY_STATE = {
-    the_list.ItemState.NEW: ListChip.NEW,
+    list_records.ItemState.NEW: ListChip.NEW,
     # List 1103: a Queued item waits in its owner's queue; no one works on it yet.
-    the_list.ItemState.QUEUED: ListChip.NEW,
-    the_list.ItemState.WORKING: ListChip.WORKING,
-    the_list.ItemState.ANSWERED: ListChip.DELIVERED,
-    the_list.ItemState.SCHEDULED: ListChip.SCHEDULED,
-    the_list.ItemState.DELIVERED: ListChip.DELIVERED,
-    the_list.ItemState.CLOSED: ListChip.CLOSED,
+    list_records.ItemState.QUEUED: ListChip.NEW,
+    list_records.ItemState.WORKING: ListChip.WORKING,
+    list_records.ItemState.ANSWERED: ListChip.DELIVERED,
+    list_records.ItemState.SCHEDULED: ListChip.SCHEDULED,
+    list_records.ItemState.DELIVERED: ListChip.DELIVERED,
+    list_records.ItemState.CLOSED: ListChip.CLOSED,
 }
 CHIP_BY_MARK = {
-    the_list.ItemMark.NEEDS_ME: ListChip.NEEDS_ME,
-    the_list.ItemMark.BLOCKED: ListChip.BLOCKED,
-    the_list.ItemMark.PAUSED: ListChip.PAUSED,
+    list_records.ItemMark.NEEDS_ME: ListChip.NEEDS_ME,
+    list_records.ItemMark.BLOCKED: ListChip.BLOCKED,
+    list_records.ItemMark.PAUSED: ListChip.PAUSED,
 }
-PRIMARY_MARK_BY_STATE = {the_list.ItemState.WORKING: the_list.ItemMark.PAUSED}
-STATE_PILL_HIDING_MARKS = (the_list.ItemMark.BLOCKED, the_list.ItemMark.PAUSED)
+PRIMARY_MARK_BY_STATE = {list_records.ItemState.WORKING: list_records.ItemMark.PAUSED}
+STATE_PILL_HIDING_MARKS = (list_records.ItemMark.BLOCKED, list_records.ItemMark.PAUSED)
 # The Show row shows these chips for a question item only when they hold an item.
 QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
 # With Type Question, the Show row has only the chips that a question item can have.
@@ -251,9 +254,9 @@ SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "sta
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
 STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
-                                     for state in (*the_list.ItemState, *STATE_PILL_HIDING_MARKS)}
+                                     for state in (*list_records.ItemState, *STATE_PILL_HIDING_MARKS)}
 STATE_SEARCH_TEXT.update({chip.label: search_fold.fold(chip.label) for chip in QUESTION_PILLS})
-MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in the_list.ItemMark}
+MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in list_records.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
 LINK_REVEAL_FIELDS = (("openQuestion", "true"),)
@@ -294,36 +297,36 @@ def show_aliases() -> dict[str, dict[str, ListChip]]:
 SHOW_ALIASES = show_aliases()
 
 
-def primary_mark(state: the_list.ItemState, marks: frozenset[the_list.ItemMark]) -> the_list.ItemMark | None:
+def primary_mark(state: list_records.ItemState, marks: frozenset[list_records.ItemMark]) -> list_records.ItemMark | None:
     """Find the mark that replaces the saved state in the view."""
     mark = PRIMARY_MARK_BY_STATE.get(state)
     return mark if mark in marks else None
 
 
-def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
+def list_chip(state: list_records.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
               question: bool = False,
-              marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS) -> ListChip:
+              marks: frozenset[list_records.ItemMark] = list_records.NO_ITEM_MARKS) -> ListChip:
     """Find the Show chip for the unread reply, question, or saved state."""
     if unread_answer:
         return ListChip.ANSWERED
-    if state is the_list.ItemState.CLOSED:
+    if state is list_records.ItemState.CLOSED:
         return ListChip.CLOSED
     reply = the_list.reply_chip(
-        parked=parked, question_state=state if question else the_list.NoQuestionItem.ORDINARY,
+        parked=parked, question_state=state if question else list_records.NoQuestionItem.ORDINARY,
         open_ask=open_ask,
     )
     if isinstance(reply, ListChip):
         return reply
     if parked:
         return ListChip.PARKED
-    return next((CHIP_BY_MARK[mark] for mark in the_list.ordered_marks(marks) if mark in CHIP_BY_MARK),
+    return next((CHIP_BY_MARK[mark] for mark in list_records.ordered_marks(marks) if mark in CHIP_BY_MARK),
                 CHIP_BY_STATE[state])
 
 
-def is_question(item: the_list.ListItem) -> bool:
+def is_question(item: list_records.ListItem) -> bool:
     """Read a question item: its type is Question, or it is a native question."""
-    return (the_list.item_type(item) is the_list.ItemType.QUESTION
-            or the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY)
+    return (list_records.item_type(item) is list_records.ItemType.QUESTION
+            or the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY)
 
 
 class ListReply(NamedTuple):
@@ -331,16 +334,16 @@ class ListReply(NamedTuple):
     state_pill: ListChip | None
 
 
-def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
+def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
                open_question: bool, open_ask: bool, agent_question: bool,
                open_followup: bool | None = None, answered_to_nate: bool | None = None) -> ListReply:
     """Find the Show chip and the State pill for the row."""
-    question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
+    question_state = item.state if is_question(item) else list_records.NoQuestionItem.ORDINARY
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
-        question_state = the_list.NoQuestionItem.ORDINARY
+        question_state = list_records.NoQuestionItem.ORDINARY
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
-    state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
+    state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
         open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
@@ -348,16 +351,16 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
     return ListReply(ListChip.ANSWERED if answered else state_reply, reply_pill(item, state_reply))
 
 
-def reply_pill(item: the_list.ListItem, chip: the_list.ReplyChip) -> ListChip | None:
+def reply_pill(item: list_records.ListItem, chip: the_list.ReplyChip) -> ListChip | None:
     """Use one pill for a question item or an open ask."""
-    state_marks = item.marks - {the_list.ItemMark.NEW_ANSWER}
+    state_marks = item.marks - {list_records.ItemMark.NEW_ANSWER}
     if isinstance(chip, ListChip) and chip in QUESTION_PILLS and (chip in (ListChip.QUESTION, ListChip.NEEDS_ME)
             or is_question(item) or not state_marks and chip is ListChip.ANSWERING):
         return chip
     return None
 
 
-def shown_state(item: the_list.ListItem, pill: ListChip | None) -> str:
+def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
     mark = primary_mark(item.state, item.marks) or next(
         (mark for mark in STATE_PILL_HIDING_MARKS if mark in item.marks), None)
     if mark is not None:
@@ -369,7 +372,7 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool) -> bool:
     chips = (chip,)
-    if agent_question and entry.item.state is not the_list.ItemState.CLOSED:
+    if agent_question and entry.item.state is not list_records.ItemState.CLOSED:
         if open_ask and chip is ListChip.NEEDS_ME:
             chips = (chip, ListChip.QUESTION)
         elif chip is ListChip.ANSWERED and (open_ask or not parked):
@@ -381,7 +384,7 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
     before = show_counts["all"]
     item = entry.item
     matches = record_table.count_filter_row(
-        FILTER_FACETS, {"itemType": type_value(the_list.item_type(item)), "chip": effective,
+        FILTER_FACETS, {"itemType": type_value(list_records.item_type(item)), "chip": effective,
                         "owner": item.owner, "producer": item.producer},
         selected, counts, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
     if show_counts["all"] > before:
@@ -396,7 +399,7 @@ def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: 
 
     The selected chip always shows. Closed is left out when the Studio setting hides closed items.
     """
-    question_type = item_type == type_value(the_list.ItemType.QUESTION)
+    question_type = item_type == type_value(list_records.ItemType.QUESTION)
     question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED) if counts[chip]))
     return [record_table.Chip(chip.value, chip.label, counts[chip],
                               hidden=chip != show and ((chip not in question_chips) if question_type
@@ -408,11 +411,11 @@ class ListRecord(NamedTuple):
     """An item and the fixed producer ID that owns its record."""
 
     keeper: staff.StaffId
-    item: the_list.ListItem
+    item: list_records.ListItem
 
     @property
-    def destination(self) -> investigation.ListDestination:
-        return investigation.ListDestination(self.keeper, self.item.number)
+    def destination(self) -> list_destination.ListDestination:
+        return list_destination.ListDestination(self.keeper, self.item.number)
 
     @property
     def key(self) -> str:
@@ -424,9 +427,9 @@ class ListRecord(NamedTuple):
         return delivered_key(self.key, self.item.state, entered.isoformat() if isinstance(entered, datetime) else "")
 
 
-def delivered_key(key: str, state: the_list.ItemState, entered: str) -> str:
+def delivered_key(key: str, state: list_records.ItemState, entered: str) -> str:
     """Identify one delivery by its item and the time it became Delivered."""
-    return f"{key}/{entered}" if state is the_list.ItemState.DELIVERED and entered else ""
+    return f"{key}/{entered}" if state is list_records.ItemState.DELIVERED and entered else ""
 
 
 class TopPriority(Enum):
@@ -445,26 +448,26 @@ class TopPriorityMark(Enum):
 
 
 # Item 941: each state has its own pill color.
-STATE_TONES = {the_list.ItemState.NEW: "state-new", the_list.ItemState.QUEUED: "state-new",
-               the_list.ItemState.WORKING: "state-working",
-               the_list.ItemState.DELIVERED: "state-delivered",
-               the_list.ItemState.CLOSED: "state-closed", the_list.ItemState.ANSWERED: "room",
-               the_list.ItemState.SCHEDULED: "scheduled"}
-MARK_TONES = {the_list.ItemMark.NEEDS_ME: "state-needs-me", the_list.ItemMark.BLOCKED: "state-blocked",
-              the_list.ItemMark.PAUSED: "state-paused", the_list.ItemMark.NEW_ANSWER: "state-answered"}
+STATE_TONES = {list_records.ItemState.NEW: "state-new", list_records.ItemState.QUEUED: "state-new",
+               list_records.ItemState.WORKING: "state-working",
+               list_records.ItemState.DELIVERED: "state-delivered",
+               list_records.ItemState.CLOSED: "state-closed", list_records.ItemState.ANSWERED: "room",
+               list_records.ItemState.SCHEDULED: "scheduled"}
+MARK_TONES = {list_records.ItemMark.NEEDS_ME: "state-needs-me", list_records.ItemMark.BLOCKED: "state-blocked",
+              list_records.ItemMark.PAUSED: "state-paused", list_records.ItemMark.NEW_ANSWER: "state-answered"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
 TOP_ITEM_MARK_LABEL = 'role="img" aria-label="Top priority" title="Top priority"'
 TOP_ITEM_MARK = f'<span class="list-top-mark" {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span>'
 
 
-def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: the_list.ListItem) -> TopPriorityMark:
+def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: list_records.ListItem) -> TopPriorityMark:
     """Read the top item at render time: a closed item, or one of another producer, is not a top item."""
     if shown is TopPriority.HIDDEN:
         return TopPriorityMark.HIDDEN
     producer = members.by_id(item.producer)
     # Only an active producer has a top item, so the item of any other row shows neither the flag nor the button.
-    if (item.state == the_list.ItemState.CLOSED or producer is None or producer.kind != "producer"
+    if (item.state == list_records.ItemState.CLOSED or producer is None or producer.kind != "producer"
             or producer.awaits_legacy_removal):
         return TopPriorityMark.HIDDEN
     top = producer.top_item
@@ -479,9 +482,9 @@ def records(*, include_closed: bool = False, sources: list[Path] | None = None,
     return sorted(found, key=lambda entry: the_list.order(entry.item))
 
 
-def awaits_check(item: the_list.ListItem) -> bool:
+def awaits_check(item: list_records.ListItem) -> bool:
     """A Delivered report waits for Works or Not fixed."""
-    return item.state is the_list.ItemState.DELIVERED and isinstance(item.report, the_list.ListReport)
+    return item.state is list_records.ItemState.DELIVERED and isinstance(item.report, list_records.ListReport)
 
 
 def _delivered_item_keys(entries: Iterable[ListRecord]) -> frozenset[str]:
@@ -510,7 +513,7 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
 def delivered_seen(root: Path) -> frozenset[str]:
     """Save the first delivery baseline after a complete List scan."""
     def current() -> frozenset[str]:
-        scanned = the_list.scan_list_records()
+        scanned = list_records.scan_list_records()
         return _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
 
     return console.seen_items(root, DELIVERED_NEWS_SCOPE, current, recover_invalid=True)
@@ -525,9 +528,9 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
     scan = the_list.list_projections()
     if scan.unindexed:
-        raise the_list.IncompleteListScan("The List index is still refreshing.")
+        raise list_records.IncompleteListScan("The List index is still refreshing.")
     rows = tuple(row.summary for row in scan.rows)
-    keys = {key for row in rows if row.state is not the_list.ItemState.CLOSED
+    keys = {key for row in rows if row.state is not list_records.ItemState.CLOSED
             for key in row.reviews if change_review.split_row_key(key) is not None}
     changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
                               if keys else {})
@@ -535,26 +538,26 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     for row in rows:
         if isinstance(row.news_time, datetime):
             updates.add(f"{row.key}/{row.news_time.isoformat()}")
-        if changes and row.state is not the_list.ItemState.CLOSED:
+        if changes and row.state is not list_records.ItemState.CLOSED:
             for change, _ in _linked_changes(row.keeper, row, changes).items:
                 for answer in review_page.unread_linked_change_answers(change):
                     updates.add(f"{row.key}/{change.key}/{answer.time.isoformat()}")
     return frozenset(updates)
 
 
-def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    if isinstance(owner, the_list.UnassignedOwner):
+def owner_name(members: staff.StaffSnapshot, owner: list_records.ItemOwner) -> str:
+    if isinstance(owner, list_records.UnassignedOwner):
         return str(owner)
     row = page_frame.owner_row(members, owner)
     return row.name if row is not None else members.page_name(owner)
 
 
-def eta_text(eta: the_list.Eta | the_list.LegacyEtaWord, today: datetime) -> str:
+def eta_text(eta: list_records.Eta | list_records.LegacyEtaWord, today: datetime) -> str:
     if isinstance(eta, datetime):
         return list_time(eta, today)
-    if isinstance(eta, the_list.EtaRange):
+    if isinstance(eta, list_records.EtaRange):
         return list_time(eta.earliest, today) + " – " + list_time(eta.latest, today)
-    return the_list.eta_text(eta)
+    return list_records.eta_text(eta)
 
 
 def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
@@ -562,7 +565,7 @@ def short_list_time(moment: datetime, zone: tzinfo | None) -> str:
     return f"{local:%b} {local.day} {local:%H:%M %Z}"
 
 
-def item_created_text(opened: the_list.Timestamp, zone: tzinfo | None) -> str:
+def item_created_text(opened: list_records.Timestamp, zone: tzinfo | None) -> str:
     if not isinstance(opened, datetime):
         return ""
     local = opened.astimezone(zone)
@@ -571,33 +574,33 @@ def item_created_text(opened: the_list.Timestamp, zone: tzinfo | None) -> str:
 
 @dataclass(frozen=True)
 class UpcomingSeriesRun:
-    selected: the_list.SeriesRun
-    series: the_list.ScheduledSeries
+    selected: list_records.SeriesRun
+    series: list_records.ScheduledSeries
 
 
 @dataclass(frozen=True)
 class ExhaustedSeries:
-    series: the_list.ScheduledSeries
+    series: list_records.ScheduledSeries
 
 
-type DisplayedSchedule = the_list.NoSchedule | the_list.ScheduledRun | UpcomingSeriesRun | ExhaustedSeries
+type DisplayedSchedule = list_records.NoSchedule | list_records.ScheduledRun | UpcomingSeriesRun | ExhaustedSeries
 
 
-def schedule_display(item: the_list.ListItem) -> DisplayedSchedule:
+def schedule_display(item: list_records.ListItem) -> DisplayedSchedule:
     schedule = item.schedule
-    if item.state is the_list.ItemState.SCHEDULED:
-        if isinstance(schedule, the_list.ScheduledRun):
+    if item.state is list_records.ItemState.SCHEDULED:
+        if isinstance(schedule, list_records.ScheduledRun):
             return schedule
-        if isinstance(schedule, the_list.ScheduledSeries):
+        if isinstance(schedule, list_records.ScheduledSeries):
             run = schedule.next_run()
-            if isinstance(run, the_list.SeriesRun):
+            if isinstance(run, list_records.SeriesRun):
                 return UpcomingSeriesRun(run, schedule)
             return ExhaustedSeries(schedule)
-    return the_list.NoSchedule.UNSET
+    return list_records.NoSchedule.UNSET
 
 
 def schedule_label(schedule: DisplayedSchedule, today: datetime) -> str:
-    if isinstance(schedule, the_list.ScheduledRun):
+    if isinstance(schedule, list_records.ScheduledRun):
         return "Starts " + short_list_time(schedule.start, today.tzinfo)
     if isinstance(schedule, (UpcomingSeriesRun, ExhaustedSeries)):
         series = schedule.series
@@ -608,20 +611,20 @@ def schedule_label(schedule: DisplayedSchedule, today: datetime) -> str:
     return ""
 
 
-def displayed_work(item: the_list.ListItem, schedule: DisplayedSchedule) -> tuple[the_list.Eta, str]:
-    if isinstance(schedule, the_list.ScheduledRun):
+def displayed_work(item: list_records.ListItem, schedule: DisplayedSchedule) -> tuple[list_records.Eta, str]:
+    if isinstance(schedule, list_records.ScheduledRun):
         return schedule.start, schedule.words
     if isinstance(schedule, UpcomingSeriesRun):
         return schedule.selected.run.start, schedule.selected.run.words
     if isinstance(schedule, ExhaustedSeries):
-        return the_list.EtaStatus.NO_ETA_YET, schedule.series.first.words
-    eta = the_list.working_eta(item.eta) if item.state is the_list.ItemState.WORKING else item.eta
+        return list_records.EtaStatus.NO_ETA_YET, schedule.series.first.words
+    eta = the_list.working_eta(item.eta) if item.state is list_records.ItemState.WORKING else item.eta
     return eta, item.next_step
 
 
-def check_row_html(item: the_list.ListItem | the_list.ListSummary, today: datetime, *, parked: bool) -> str:
+def check_row_html(item: list_records.ListItem | list_records.ListSummary, today: datetime, *, parked: bool) -> str:
     # A closed item has no next check to show.
-    if parked or item.state == the_list.ItemState.CLOSED:
+    if parked or item.state == list_records.ItemState.CLOSED:
         return ""
     check = item.next_check
     if isinstance(check, datetime):
@@ -629,7 +632,7 @@ def check_row_html(item: the_list.ListItem | the_list.ListSummary, today: dateti
         if check < today:
             return f'<small data-list-check><span class="warning">Check overdue {value}</span></small>'
         return f'<small data-list-check>Check {value}</small>'
-    if isinstance(check, the_list.CheckCondition):
+    if isinstance(check, list_records.CheckCondition):
         return f'<small data-list-check>Check: {html.escape(check.text)}</small>'
     return ""
 
@@ -644,22 +647,22 @@ def eta_lines_html(text: str) -> str:
     return html.escape(text)
 
 
-def eta_cell_text(eta: the_list.Eta, today: datetime) -> str:
+def eta_cell_text(eta: list_records.Eta, today: datetime) -> str:
     if isinstance(eta, datetime):
         return short_list_time(eta, today.tzinfo)
     if isinstance(eta, date):
         return f"{eta:%b} {eta.day}"
-    if isinstance(eta, the_list.EtaRange):
+    if isinstance(eta, list_records.EtaRange):
         return eta_cell_text(eta.earliest, today) + " – " + eta_cell_text(eta.latest, today)
-    return the_list.eta_text(eta)
+    return list_records.eta_text(eta)
 
 
-def parked_label(moment: datetime | the_list.ParkUntilDelivered, zone: tzinfo) -> str:
+def parked_label(moment: datetime | list_records.ParkUntilDelivered, zone: tzinfo) -> str:
     # Keep the delivery value in the save response for existing List tabs.
     return short_list_time(moment, zone) if isinstance(moment, datetime) else question_path.write_later(moment)
 
 
-def parking_notice_label(moment: datetime | the_list.ParkUntilDelivered, zone: tzinfo) -> str:
+def parking_notice_label(moment: datetime | list_records.ParkUntilDelivered, zone: tzinfo) -> str:
     def time_label(time: datetime) -> str:
         local = time.astimezone(zone)
         if local.hour or local.minute:
@@ -672,15 +675,15 @@ def parking_notice_label(moment: datetime | the_list.ParkUntilDelivered, zone: t
 
 def field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames) -> str:
     if field == "marks":
-        return ", ".join(the_list.ordered_marks(cast(frozenset[the_list.ItemMark], value))) or "None"
+        return ", ".join(list_records.ordered_marks(cast(frozenset[list_records.ItemMark], value))) or "None"
     if field in ("owner", "producer"):
-        owner = cast(the_list.ItemOwner, value)
+        owner = cast(list_records.ItemOwner, value)
         return names.html(owner, owner_name(names.members, owner))
     if field == "eta":
-        eta = cast(the_list.Eta | the_list.LegacyEtaWord, value)
-        return item_text_html(eta.text) if isinstance(eta, the_list.EtaDescription) else html.escape(eta_text(eta, today))
+        eta = cast(list_records.Eta | list_records.LegacyEtaWord, value)
+        return item_text_html(eta.text) if isinstance(eta, list_records.EtaDescription) else html.escape(eta_text(eta, today))
     if field == "parked_until":
-        if not isinstance(value, (datetime, the_list.ParkUntilDelivered)):
+        if not isinstance(value, (datetime, list_records.ParkUntilDelivered)):
             return "Not parked"
         zone = today.tzinfo
         assert zone is not None
@@ -689,7 +692,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         if field == "next_check":
             return html.escape(short_list_time(value, today.tzinfo))
         return html.escape(list_time(value, today))
-    if isinstance(value, the_list.CheckCondition):
+    if isinstance(value, list_records.CheckCondition):
         return item_text_html(value.text)
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
         return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
@@ -698,13 +701,13 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         member = names.members.by_id(staff.StaffId(reference))
         return names.html(reference, member.name if member is not None else "") or "Not recorded"
     if field == "blocked_by":
-        dependencies = cast(tuple[the_list.ItemDependency, ...], value)
+        dependencies = cast(tuple[list_records.ItemDependency, ...], value)
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
     if field == "related_to":
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
     if field == "requested_by":
-        requester = cast(the_list.ListRequester, value)
-        if isinstance(requester, the_list.RequestedBy) or requester.endswith(new_item_dialog.NO_STAFF_ROW):
+        requester = cast(list_records.ListRequester, value)
+        if isinstance(requester, list_records.RequestedBy) or requester.endswith(new_item_dialog.NO_STAFF_ROW):
             return html.escape(requester)
         return html.escape(owner_name(names.members, staff.StaffId(requester)))
     if field == "state":
@@ -774,42 +777,42 @@ def repeats_answer(value: str, answers: tuple[str, ...]) -> bool:
     return bool(answers) and bool(value.strip()) and added <= status_words(" ".join(answers))
 
 
-def asked_words(item: the_list.ListItem) -> frozenset[str]:
+def asked_words(item: list_records.ListItem) -> frozenset[str]:
     """Item 1029: the words of a question item's question, which its body and log show one time."""
-    if the_list.question_item(item) is the_list.NoQuestionItem.ORDINARY:
+    if the_list.question_item(item) is list_records.NoQuestionItem.ORDINARY:
         return frozenset()
     texts = (the_list.item_description(item), *(exchange.question for exchange in item.filed_exchanges))
     return frozenset(text.strip() for text in texts if text.strip())
 
 
-def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
+def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, keeper: staff.StaffId,
                    asked: frozenset[str] = NO_ASKED_WORDS) -> str:
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
     answerer = ""
-    if isinstance(content, the_list.FieldChange):
+    if isinstance(content, list_records.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
         visible_fields = [(field, value) for field, value in fields.items()
                           if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
-        if isinstance(schedule := fields.get("schedule"), (the_list.ScheduledRun, the_list.ScheduledSeries)):
-            run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
+        if isinstance(schedule := fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries)):
+            run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
-            if isinstance(schedule, the_list.ScheduledSeries):
+            if isinstance(schedule, list_records.ScheduledSeries):
                 body += '<p>' + html.escape(schedule.rule.describe(run.start)) + '</p>'
             body += item_text_html(run.words, paragraphs=True)
-            if isinstance(schedule, the_list.ScheduledSeries):
+            if isinstance(schedule, list_records.ScheduledSeries):
                 for exception in schedule.exceptions:
-                    if isinstance(exception.run, the_list.ScheduledRun):
+                    if isinstance(exception.run, list_records.ScheduledRun):
                         body += f'<p>Run {exception.number} · {html.escape(short_list_time(exception.run.start, today.tzinfo))}</p>'
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
             body += '<dl>' + ''.join(
                 f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id, keeper)}</dd>'
                 for field, value in visible_fields) + '</dl>'
-    elif isinstance(content, the_list.PageFeedback):
+    elif isinstance(content, list_records.PageFeedback):
         if not content.can_deliver():
             return ""
         label = ("Words for" if content.studio_save_notice else
@@ -820,51 +823,51 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
                                   for identity in content.recipient_ids(keeper))
         body = label + " " + recipients + by
         body += item_text_html(content.words, paragraphs=True)
-    elif isinstance(content, the_list.QuestionAnswered):
+    elif isinstance(content, list_records.QuestionAnswered):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
         body = ""
-    elif isinstance(content, the_list.ReturnedAnswer):
+    elif isinstance(content, list_records.ReturnedAnswer):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
         body = item_text_html(content.words, paragraphs=True)
-    elif isinstance(content, the_list.QuestionClosed):
+    elif isinstance(content, list_records.QuestionClosed):
         question = "Question"
         body = (" closed with the item" + by
                 + item_text_html(content.question.words, paragraphs=True))
-    elif isinstance(content, the_list.MarkedRead):
+    elif isinstance(content, list_records.MarkedRead):
         body = "Marked read" + by
-    elif isinstance(content, the_list.Reopened):
+    elif isinstance(content, list_records.Reopened):
         body = "Reopened" + by
-    elif isinstance(content, the_list.UnparkedForDelivery):
+    elif isinstance(content, list_records.UnparkedForDelivery):
         reason = content.reason
         body = ("Unparked because a linked change is ready."
-                if isinstance(reason, the_list.LinkedChangeDelivered)
+                if isinstance(reason, list_records.LinkedChangeDelivered)
                 else "Unparked because the item was delivered.")
         body += by
-    elif isinstance(content, the_list.Unparked):
+    elif isinstance(content, list_records.Unparked):
         body = "Unparked" + by
-    elif isinstance(content, the_list.ReviewLinksChanged):
+    elif isinstance(content, list_records.ReviewLinksChanged):
         body = content.action + ": " + html.escape(", ".join(content.keys)) + by
-    elif isinstance(content, the_list.EvidenceCopyRemoved):
+    elif isinstance(content, list_records.EvidenceCopyRemoved):
         body = f"Removed the migration copy of {content.copy} from {FIELD_LABELS['evidence']}" + by
-    elif isinstance(content, the_list.AskWithdrawn):
+    elif isinstance(content, list_records.AskWithdrawn):
         body = f"Ask {html.escape(content.ask.ask_id)} withdrawn" + by + " " + html.escape(content.reason)
-    elif isinstance(content, (the_list.AskOpened, the_list.GoGiven)):
+    elif isinstance(content, (list_records.AskOpened, list_records.GoGiven)):
         ask = content.ask
         target = names.html(ask.target, owner_name(names.members, ask.target))
-        if isinstance(content, the_list.AskOpened):
-            body = "Asked nate for " + ("a go" if ask.kind is the_list.AskKind.GO else "approval") + by + ": "
+        if isinstance(content, list_records.AskOpened):
+            body = "Asked nate for " + ("a go" if ask.kind is list_records.AskKind.GO else "approval") + by + ": "
         else:
             body = f"<strong>{ASK_BUTTONS[ask.kind]}</strong>" + by + ": "
         body += item_text_html(ask.what) + " → " + target
-    elif isinstance(content, the_list.GoNotDelivered):
+    elif isinstance(content, list_records.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
         body = "Go not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
-    elif isinstance(content, the_list.GoStateChanged):
+    elif isinstance(content, list_records.GoStateChanged):
         ask = content.ask
         body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
-        if isinstance(ask.status, the_list.GoResult):
+        if isinstance(ask.status, list_records.GoResult):
             body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
         body = item_text_html(content) + by
@@ -875,35 +878,35 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
 
 class ItemLog(NamedTuple):
     markup: str
-    url_candidates: list[the_list.ItemChange]
+    url_candidates: list[list_records.ItemChange]
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
-             unread_answers: frozenset[the_list.UnreadAnswerId], *,
+             unread_answers: frozenset[list_records.UnreadAnswerId], *,
              extra_rows: Sequence[tuple[datetime, str]] = (),
-             shown_filed_answers: Collection[the_list.ReturnedAnswerId] = (),
+             shown_filed_answers: Collection[list_records.ReturnedAnswerId] = (),
              show_list_questions: bool = False) -> ItemLog:
     item = record.item
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
     answers = {question.question_id for question in item.questions if question.answer is not None}
-    answer_entries: dict[str, the_list.ItemChange] = {}
+    answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
-    url_candidates: list[the_list.ItemChange] = []
+    url_candidates: list[list_records.ItemChange] = []
     asked = asked_words(item)
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
         content = change.what
-        if isinstance(content, the_list.ReturnedAnswer) and content.identity in shown_filed_answers:
+        if isinstance(content, list_records.ReturnedAnswer) and content.identity in shown_filed_answers:
             if has_item_link_text(content.words):
                 url_candidates.append(change)
-        elif isinstance(content, the_list.QuestionAnswered) and content.question_id in answers:
+        elif isinstance(content, list_records.QuestionAnswered) and content.question_id in answers:
             answer_entries[content.question_id] = change
-        elif isinstance(content, the_list.ReviewLinksChanged) and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+        elif isinstance(content, list_records.ReviewLinksChanged) and item.question_kind is not list_records.NoQuestionItem.ORDINARY:
             continue
-        elif not the_list.is_page_request_receipt(change):
+        elif not list_records.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
-            if (has_item_link_text(markup) or isinstance(content, the_list.FieldChange) and "evidence" in content.fields
-                    or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
+            if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
+                    or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
                     and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
     for question in item.questions:
@@ -911,7 +914,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
             continue
         answer = question.answer
         identity = question.question_id
-        if item.question_kind is the_list.NoQuestionItem.ORDINARY and (answer is None or identity in unread_answers):
+        if item.question_kind is list_records.NoQuestionItem.ORDINARY and (answer is None or identity in unread_answers):
             continue
         asked = datetime.fromisoformat(question.asked_at).astimezone(UTC)
         question_body = log_source_html("nate", names)
@@ -929,7 +932,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     rows.reverse()
     rows.extend(extra_rows)
     if (extra_rows or answers.difference(unread_answers)
-            or (item.questions and item.question_kind is not the_list.NoQuestionItem.ORDINARY)):
+            or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
     return ItemLog(''.join(markup for _, markup in rows), url_candidates)
 
@@ -948,10 +951,10 @@ type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSigne
 NO_TYPE = "no-type"
 
 
-def type_icon(kind: the_list.ItemType | the_list.NoItemType, *, linked_icon_id: str = "",
+def type_icon(kind: list_records.ItemType | list_records.NoItemType, *, linked_icon_id: str = "",
               draw_icon: Callable[[str], str] = page_frame.item_type_icon) -> str:
     """Draw the icon before the title if the item has a type."""
-    if isinstance(kind, the_list.NoItemType):
+    if isinstance(kind, list_records.NoItemType):
         return ""
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     tooltip = (f'id="{html.escape(linked_icon_id, quote=True)}" aria-description="{kind.value}" tabindex="0"'
@@ -960,18 +963,18 @@ def type_icon(kind: the_list.ItemType | the_list.NoItemType, *, linked_icon_id: 
             + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + draw_icon(icon) + '</span>')
 
 
-def type_value(kind: the_list.ItemType | the_list.NoItemType) -> str:
+def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
     """Name a type in the row data and the type query."""
-    return NO_TYPE if isinstance(kind, the_list.NoItemType) else kind.value.lower()
+    return NO_TYPE if isinstance(kind, list_records.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset(type_value(kind) for kind in the_list.ItemType)
+TYPE_VALUES = frozenset(type_value(kind) for kind in list_records.ItemType)
 
 
 def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip]:
     """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
-    for kind in the_list.ItemType:
+    for kind in list_records.ItemType:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
         label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.item_type_icon(icon) + '</span>' + kind.value
@@ -981,11 +984,11 @@ def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip
     return chips
 
 
-def state_badge(state: the_list.ItemState) -> str:
+def state_badge(state: list_records.ItemState) -> str:
     return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
 
 
-def state_pill_hidden(item: the_list.ListItem | the_list.ListSummary) -> bool:
+def state_pill_hidden(item: list_records.ListItem | list_records.ListSummary) -> bool:
     return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
 
 
@@ -994,7 +997,7 @@ class ItemBadgeLocation(Enum):
     SEQUENCE = "Sequence"
 
 
-def item_state_badges(item: the_list.ListItem | the_list.ListSummary, pill: ListChip | None = None, *, show_saved_answer: bool = True,
+def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None = None, *, show_saved_answer: bool = True,
                       location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
@@ -1009,26 +1012,26 @@ def item_state_badges(item: the_list.ListItem | the_list.ListSummary, pill: List
         pills.append(f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>')
     elif not hides_state:
         pills.append(state_badge(item.state))
-    for mark in the_list.ordered_marks(item.marks):
-        if mark is primary or (mark is the_list.ItemMark.NEW_ANSWER and not show_saved_answer):
+    for mark in list_records.ordered_marks(item.marks):
+        if mark is primary or (mark is list_records.ItemMark.NEW_ANSWER and not show_saved_answer):
             continue
-        answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is the_list.ItemMark.NEW_ANSWER else ''
+        answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is list_records.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
     return "".join(pills) + late
 
 
-def state_note_html(item: the_list.ListItem) -> str:
+def state_note_html(item: list_records.ListItem) -> str:
     """Say under the state pill what nate does for a Needs me item, or the other items a Blocked item waits for.
 
     An After link names its wait in the waits line, so this note names only the other dependencies.
     """
     others = [str(dependency.number) for dependency in item.blocked_by
               if dependency.condition != the_list.AFTER_CONDITION]
-    if the_list.ItemMark.NEEDS_ME in item.marks and item.needs_me_sentence:
-        mark = the_list.ItemMark.NEEDS_ME
+    if list_records.ItemMark.NEEDS_ME in item.marks and item.needs_me_sentence:
+        mark = list_records.ItemMark.NEEDS_ME
         words = "You: " + html.escape(item.needs_me_sentence)
-    elif the_list.ItemMark.BLOCKED in item.marks and others:
-        mark = the_list.ItemMark.BLOCKED
+    elif list_records.ItemMark.BLOCKED in item.marks and others:
+        mark = list_records.ItemMark.BLOCKED
         words = "Waits for " + ("item " + others[0] if len(others) == 1
                                 else "items " + ", ".join(others[:-1]) + " and " + others[-1])
     else:
@@ -1037,31 +1040,31 @@ def state_note_html(item: the_list.ListItem) -> str:
             f'{words}</small>')
 
 
-def needs_me_html(item: the_list.ListItem) -> str:
+def needs_me_html(item: list_records.ListItem) -> str:
     """Show first in an open Needs me item the same sentence as the row note."""
-    if the_list.ItemMark.NEEDS_ME not in item.marks or not item.needs_me_sentence:
+    if list_records.ItemMark.NEEDS_ME not in item.marks or not item.needs_me_sentence:
         return ""
     return ('<section class="list-needs-me" data-needs-me><p><strong>You:</strong> '
             + html.escape(item.needs_me_sentence) + '</p></section>')
 
 
-def item_eta_text(item: the_list.ListItem | the_list.ListSummary, today: datetime) -> str:
+def item_eta_text(item: list_records.ListItem | list_records.ListSummary, today: datetime) -> str:
     """Show the item's ETA in the top-priority band or Org chart."""
-    eta = the_list.working_eta(item.eta) if item.state is the_list.ItemState.WORKING else item.eta
-    return "—" if the_list.ItemMark.PAUSED in item.marks else eta_cell_text(eta, today)
+    eta = the_list.working_eta(item.eta) if item.state is list_records.ItemState.WORKING else item.eta
+    return "—" if list_records.ItemMark.PAUSED in item.marks else eta_cell_text(eta, today)
 
 
-def shows_eta(item: the_list.ListItem, eta: the_list.Eta, *, scheduled: bool) -> bool:
+def shows_eta(item: list_records.ListItem, eta: list_records.Eta, *, scheduled: bool) -> bool:
     """Show the ETA for active or scheduled work."""
-    if the_list.ItemMark.PAUSED in item.marks:
+    if list_records.ItemMark.PAUSED in item.marks:
         return False
-    working = item.state is the_list.ItemState.WORKING
-    if isinstance(eta, the_list.EtaStatus):
+    working = item.state is list_records.ItemState.WORKING
+    if isinstance(eta, list_records.EtaStatus):
         return working
     return working or scheduled
 
 
-def eta_sort_value(eta: the_list.Eta, today: datetime, *, timed: bool) -> tuple[int, float | str]:
+def eta_sort_value(eta: list_records.Eta, today: datetime, *, timed: bool) -> tuple[int, float | str]:
     """Sort times first, then other ETA words, then the dashes."""
     if not timed:
         return (2, "")
@@ -1073,11 +1076,11 @@ def item_card_href(entry: ListRecord) -> str:
     return html.escape(item_link_target(entry.keeper, entry.item).fragment())
 
 
-def item_link_target(keeper: staff.StaffId, item: the_list.ListItem | the_list.ListSummary) -> item_links.ItemLinkTarget:
-    return item_links.ItemLinkTarget(keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
+def item_link_target(keeper: staff.StaffId, item: list_records.ListItem | list_records.ListSummary) -> item_links.ItemLinkTarget:
+    return item_links.ItemLinkTarget(keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
 
 
-def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | the_list.ListSummary | None,
+def list_item_link(keeper: staff.StaffId, number: int, found: list_records.ListItem | list_records.ListSummary | None,
                    words: str = "") -> str:
     """Link an item number and its words to the item card; a missing item says so."""
     if found is None:
@@ -1097,12 +1100,12 @@ class ListFormRequestPrefix:
     """Identify the form and the item state and recipients it signs."""
 
     nonce: str
-    seen_update: the_list.UnreadUpdate | the_list.NoUnreadUpdate
-    recipient: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER
-    repair: the_list.RepairRevision | the_list.NoRepairRevision = the_list.NoRepairRevision.ABSENT
+    seen_update: list_records.UnreadUpdate | list_records.NoUnreadUpdate
+    recipient: list_records.FeedbackRecipient = list_records.LegacyFeedbackRecipient.KEEPER
+    repair: list_records.RepairRevision | list_records.NoRepairRevision = list_records.NoRepairRevision.ABSENT
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     priority: SignedPriority = NoSignedPriority.ABSENT
-    priority_producer: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER
+    priority_producer: list_records.FeedbackRecipient = list_records.LegacyFeedbackRecipient.KEEPER
     shown_replies: str = ""
 
     @classmethod
@@ -1117,14 +1120,14 @@ class ListFormRequestPrefix:
         if match is None:
             raise question_record.AnswerRefused("the List request does not match this page")
         fingerprint = match["update"]
-        recipient: the_list.FeedbackRecipient = the_list.LegacyFeedbackRecipient.KEEPER
+        recipient: list_records.FeedbackRecipient = list_records.LegacyFeedbackRecipient.KEEPER
         if value := match["recipient"]:
             try:
-                recipient = the_list.staff_id(unquote(value) if match["escaped"] else value, "producer")
-            except the_list.ListError as error:
+                recipient = list_records.staff_id(unquote(value) if match["escaped"] else value, "producer")
+            except list_records.ListError as error:
                 raise question_record.AnswerRefused("the List request does not match this page") from error
-        update = the_list.UnreadUpdate(fingerprint) if fingerprint else the_list.NoUnreadUpdate.ABSENT
-        repair = the_list.RepairRevision(match["repair"]) if match["repair"] else the_list.NoRepairRevision.ABSENT
+        update = list_records.UnreadUpdate(fingerprint) if fingerprint else list_records.NoUnreadUpdate.ABSENT
+        repair = list_records.RepairRevision(match["repair"]) if match["repair"] else list_records.NoRepairRevision.ABSENT
         ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
         if value := match["ask"]:
             ask_signature = the_list.ListQuestionSignature(value)
@@ -1132,26 +1135,26 @@ class ListFormRequestPrefix:
         priority_producer = recipient
         if value := match["priority_producer"]:
             try:
-                priority_producer = the_list.staff_id(unquote(value), "producer")
-            except the_list.ListError as error:
+                priority_producer = list_records.staff_id(unquote(value), "producer")
+            except list_records.ListError as error:
                 raise question_record.AnswerRefused("the List request does not match this page") from error
         return cls(match["nonce"], update, recipient, repair, ask_signature, priority, priority_producer,
                    match["shown_replies"] or ""), match["retry"] or ""
 
     def format(self) -> str:
         update = self.seen_update
-        unread = update.fingerprint if isinstance(update, the_list.UnreadUpdate) else ""
-        repair = "!" + self.repair.digest if isinstance(self.repair, the_list.RepairRevision) else ""
+        unread = update.fingerprint if isinstance(update, list_records.UnreadUpdate) else ""
+        repair = "!" + self.repair.digest if isinstance(self.repair, list_records.RepairRevision) else ""
         linked = ":" + self.shown_replies if self.shown_replies else ""
         prefix = self.nonce + unread + linked + repair
         if isinstance(self.ask_signature, str):
             prefix += "@" + self.ask_signature
         if self.priority is not NoSignedPriority.ABSENT:
             prefix += f"^{self.priority}"
-            if self.priority_producer is not the_list.LegacyFeedbackRecipient.KEEPER and self.priority_producer != self.recipient:
+            if self.priority_producer is not list_records.LegacyFeedbackRecipient.KEEPER and self.priority_producer != self.recipient:
                 producer = quote(self.priority_producer, safe="").replace(".", "%2E").replace("~", "%7E")
                 prefix += ":" + producer
-        if self.recipient is the_list.LegacyFeedbackRecipient.KEEPER:
+        if self.recipient is list_records.LegacyFeedbackRecipient.KEEPER:
             return prefix
         recipient = self.recipient
         # Keep the retry suffix separate from the recipient.
@@ -1198,8 +1201,8 @@ class SignedTagRequest(TypedDict):
 
 
 def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> SignedTagRequest:
-    item = the_list.load(keeper, identity)
-    if item.state == the_list.ItemState.CLOSED:
+    item = list_records.load(keeper, identity)
+    if item.state == list_records.ItemState.CLOSED:
         raise ValueError("the List item is closed")
     request, token = signed_item_request(ListRecord(keeper, item), form_secret(root))
     return {"request": request, "token": token}
@@ -1218,16 +1221,16 @@ def signed_form_fields(entry: ListRecord, secret: str, *,
                    for name, value in fields.items())
 
 
-def feedback_recipient(item: the_list.ListItem) -> staff.StaffId:
-    if (the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
-            and not isinstance(item.owner, the_list.UnassignedOwner)):
+def feedback_recipient(item: list_records.ListItem) -> staff.StaffId:
+    if (the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY
+            and not isinstance(item.owner, list_records.UnassignedOwner)):
         return item.owner
     return item.producer
 
-def unconfirmed_list_words(item: the_list.ListItem) -> Iterable[tuple[str, the_list.PageFeedback]]:
+def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
     """Find each action request and its words that still need confirmation."""
     for notice in the_list.feedback_requests(item).values():
-        if isinstance(notice.priority, the_list.PriorityWordsRequest) and notice.priority.save is the_list.PriorityWordsSave.NOT_SAVED:
+        if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
         if notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
@@ -1237,12 +1240,12 @@ def unconfirmed_list_words(item: the_list.ListItem) -> Iterable[tuple[str, the_l
             yield notice.request, notice
 
 
-def unconfirmed_works_words(item: the_list.ListItem) -> Iterable[tuple[str, the_list.PageFeedback]]:
+def unconfirmed_works_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
     """Find undelivered words from Works on a bug."""
-    if the_list.item_type(item) is not the_list.ItemType.BUG:
+    if list_records.item_type(item) is not list_records.ItemType.BUG:
         return
-    works = {receipt.request for entry in item.log if isinstance(receipt := entry.what, the_list.PageRequest)
-             and receipt.action is the_list.ReportVerdict.WORKS and the_list.is_page_source(entry.source)}
+    works = {receipt.request for entry in item.log if isinstance(receipt := entry.what, list_records.PageRequest)
+             and receipt.action is list_records.ReportVerdict.WORKS and list_records.is_page_source(entry.source)}
     if works:
         yield from ((request, notice) for request, notice in unconfirmed_list_words(item) if request in works)
 
@@ -1251,7 +1254,7 @@ def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
     """Let the card find saved words without reading Go records for every row."""
     item = entry.item
     restriction = ""
-    if item.state is the_list.ItemState.CLOSED:
+    if item.state is list_records.ItemState.CLOSED:
         requests = " ".join(request for request, _ in unconfirmed_works_words(item))
         if not requests:
             return ''
@@ -1273,7 +1276,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
     owner = html.escape(owner_name(members, entry.item.owner))
     producer = html.escape(owner_name(members, entry.item.producer))
     options = ''.join(f'<option value="{value}">{label}</option>' for value, label in REPEAT_CHOICES)
-    attributes = f' data-revision="{the_list.schedule_revision(entry.item.schedule)}"'
+    attributes = f' data-revision="{list_records.schedule_revision(entry.item.schedule)}"'
     words = ""
     if isinstance(schedule, (UpcomingSeriesRun, ExhaustedSeries)):
         series = schedule.series
@@ -1293,7 +1296,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         if schedule.series.finished_runs:
             attributes += ' data-following'
         schedule = schedule.selected.run
-    if isinstance(schedule, the_list.ScheduledRun):
+    if isinstance(schedule, list_records.ScheduledRun):
         start = schedule.start.astimezone(zone).strftime("%Y-%m-%dT%H:%M")
         attributes += f' data-start="{start}"'
         words = schedule.words
@@ -1321,11 +1324,11 @@ class SuggestedAction(StrEnum):
     NONE = ""
 
 
-def suggested_action(state: the_list.ItemState, *, works_shown: bool, unread: bool) -> SuggestedAction:
+def suggested_action(state: list_records.ItemState, *, works_shown: bool, unread: bool) -> SuggestedAction:
     """Choose the action to highlight on an open item."""
-    if state is the_list.ItemState.DELIVERED and works_shown:
+    if state is list_records.ItemState.DELIVERED and works_shown:
         return SuggestedAction.WORKS
-    if unread and state is not the_list.ItemState.CLOSED:
+    if unread and state is not list_records.ItemState.CLOSED:
         return SuggestedAction.MARK_READ
     return SuggestedAction.NONE
 
@@ -1342,7 +1345,7 @@ def verdict_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, works_sh
              if works_shown else '')
     item = entry.item
     producer = owner_name(members, item.producer)
-    if isinstance(item.owner, the_list.UnassignedOwner) and the_list.item_type(item) is the_list.ItemType.BUG:
+    if isinstance(item.owner, list_records.UnassignedOwner) and list_records.item_type(item) is list_records.ItemType.BUG:
         receivers = producer
     else:
         receivers = " and ".join(dict.fromkeys((owner_name(members, item.owner), producer)))
@@ -1376,9 +1379,9 @@ def work_item_kind(action: str) -> the_list.WorkItemKind | None:
     return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
 
 
-def work_item_menu(item: the_list.ListItem) -> str:
+def work_item_menu(item: list_records.ListItem) -> str:
     """Offer conversion when the question has an answer."""
-    if the_list.question_item(item) is the_list.NoQuestionItem.ORDINARY or not (
+    if the_list.question_item(item) is list_records.NoQuestionItem.ORDINARY or not (
         any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
         or any(isinstance(question.answer, question_record.Answer) for question in item.questions)
     ):
@@ -1394,26 +1397,26 @@ FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
 
 
-def unpause_button(item: the_list.ListItem) -> str:
+def unpause_button(item: list_records.ListItem) -> str:
     return ('<button name="action" value="unpause">Unpause</button>'
-            if the_list.ItemMark.PAUSED in item.marks else "")
+            if list_records.ItemMark.PAUSED in item.marks else "")
 
 
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
-                  unread_answers: frozenset[the_list.UnreadAnswerId],
+                  unread_answers: frozenset[list_records.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
-    question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
+    question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
     menu = work_item_menu(entry.item)
-    unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
+    unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
     route = routing.ask_receiver(entry.keeper, entry.item, unread_answers, shown_linked_answer=bool(change_read))
     words_recipient = route.identity if route.followup else feedback_recipient(entry.item)
     recipient_name = route.name if route.followup else owner_name(members, words_recipient)
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
                 if question else unread)
-    if (route.followup and can_read and entry.item.state is the_list.ItemState.ANSWERED
-            and the_list.ItemMark.NEEDS_ME not in entry.item.marks):
+    if (route.followup and can_read and entry.item.state is list_records.ItemState.ANSWERED
+            and list_records.ItemMark.NEEDS_ME not in entry.item.marks):
         suggestion = suggested_action(entry.item.state, works_shown=False, unread=unread)
         receiver = html.escape(recipient_name, quote=True)
         field = "words-" + entry.key.replace("/", "-")
@@ -1422,8 +1425,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                       'name="action" value="tell" disabled', show_receiver=True)
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
-                   if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE
-                   and entry.item.state is the_list.ItemState.ANSWERED else "")
+                   if entry.item.question_kind is list_records.QuestionItemKind.FROM_NATE
+                   and entry.item.state is list_records.ItemState.ANSWERED else "")
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=route.signature, change_read=change_read,
                                      words_recipient=words_recipient)
@@ -1433,21 +1436,21 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
                 + menu + '</div></div></div></form>')
-    bug = the_list.item_type(entry.item) is the_list.ItemType.BUG
-    has_report = isinstance(entry.item.report, the_list.ListReport)
-    repaired = has_report and entry.item.state is the_list.ItemState.DELIVERED
+    bug = list_records.item_type(entry.item) is list_records.ItemType.BUG
+    has_report = isinstance(entry.item.report, list_records.ListReport)
+    repaired = has_report and entry.item.state is list_records.ItemState.DELIVERED
     works_shown = bug or repaired
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
     read = mark_read_button(suggestion) if can_read else ''
     top = top_button(mark)
     key = html.escape(entry.key.replace('/', '-'), quote=True)
-    scheduled = not isinstance(schedule, the_list.NoSchedule)
+    scheduled = not isinstance(schedule, list_records.NoSchedule)
     label = html.escape(schedule_label(schedule, today))
     parked = '' if parking_label or scheduled else ' hidden'
     note = label if scheduled else ('Parked until ' + parking_label if parking_label else '')
     picker_label = "Edit schedule" if scheduled else "Park"
     start_now = ('<button name="action" value="start-now">Start now</button>'
-                 if isinstance(schedule, (the_list.ScheduledRun, UpcomingSeriesRun)) else '')
+                 if isinstance(schedule, (list_records.ScheduledRun, UpcomingSeriesRun)) else '')
     zone = user_zone()
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
@@ -1455,7 +1458,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     close = ''
     if bug:
         close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
-    elif entry.item.question_kind is the_list.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
+    elif entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
         close = CLOSE_ITEM_BUTTON
     repair = ''
     if has_report and not bug:
@@ -1466,7 +1469,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     if not scheduled:
         ask_signature = route.signature
-        split = entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY and route.name != recipient_name
+        split = entry.item.question_kind is not list_records.NoQuestionItem.ORDINARY and route.name != recipient_name
         if split:
             words_label = "Your words"
         label = review_page.ASK_FOLLOW_UP_LABEL if route.followup else "Ask" if split else "Ask question"
@@ -1481,7 +1484,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                                 change_read=change_read, words_recipient=words_recipient)
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
-    studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
+    studio_question = ' data-studio-question' if entry.item.question_kind is not list_records.NoQuestionItem.ORDINARY else ''
     read_receiver = f' data-read-receiver="{html.escape(recipient_name, quote=True)}"' if question else ''
     bug_verdicts = ' data-bug-verdicts' if bug else ''
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
@@ -1509,7 +1512,7 @@ def review_card_link(review: review_items.ReviewItem, label: str) -> str:
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
-def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
+def review_summary(item: list_records.ListItem, reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
                    change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     """Describe the current turn for the linked reviews without storing their states."""
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
@@ -1565,14 +1568,14 @@ def waiting_note(entry: ListRecord, names: staff_names.StaffNames, *, hidden: bo
     return f'<p data-waiting-note{" hidden" if hidden else ""}>{text}</p>'
 
 
-def closed_note(item: the_list.ListItem, names: staff_names.StaffNames, zone: tzinfo | None) -> str:
+def closed_note(item: list_records.ListItem, names: staff_names.StaffNames, zone: tzinfo | None) -> str:
     """List 1149: an open Closed item says who closed it and when, in the place of the buttons of an open item."""
     close = next((change for change in reversed(item.log)
-                  if isinstance(change.what, the_list.FieldChange) and change.what.action == "Closed"), None)
+                  if isinstance(change.what, list_records.FieldChange) and change.what.action == "Closed"), None)
     moment = item.closed if isinstance(item.closed, datetime) else close.time if close else None
     text = "This item is closed."
     if close and moment:
-        name = ("nate" if close.source in the_list.PAGE_SOURCES
+        name = ("nate" if close.source in list_records.PAGE_SOURCES
                 else names.html(close.source, owner_name(names.members, staff.StaffId(close.source))))
         local = moment.astimezone(zone)
         text += f" {name} closed it on {local:%b} {local.day} at {local:%H:%M %Z}."
@@ -1588,7 +1591,7 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
     item = entry.item
     if followup is None:
         followup = the_list.has_open_followup(item)
-    if item.question_kind is not the_list.QuestionItemKind.TO_NATE and not followup:
+    if item.question_kind is not list_records.QuestionItemKind.TO_NATE and not followup:
         return producer_answering_note(names)
     recipients = {names.html(recipient, owner_name(names.members, recipient)): None
                   for question in item.questions if question.answer is None
@@ -1614,7 +1617,7 @@ def nate_question_heading(stamp: str, today: datetime) -> str:
 
 def question_answerer(record: ListRecord, question: question_record.Question) -> staff.StaffId:
     """List 2495: the source of the newest answer entry, or the question recipient."""
-    entries = [change for change in record.item.log if isinstance(change.what, the_list.QuestionAnswered)
+    entries = [change for change in record.item.log if isinstance(change.what, list_records.QuestionAnswered)
                and change.what.question_id == question.question_id]
     return (staff.StaffId(the_list.source_without_clock(entries[-1].source)) if entries
             else question.recipient_id(record.keeper))
@@ -1627,7 +1630,7 @@ def question_panel_card(record: ListRecord, question: question_record.Question, 
     body = f'<section class="page-question" data-question="{identity}">'
     if show_question:
         words = question_text_html(question.words, answer_links)
-        if record.item.question_kind is the_list.QuestionItemKind.TO_NATE:
+        if record.item.question_kind is list_records.QuestionItemKind.TO_NATE:
             body += nate_question_heading(question.asked_at, today)
             if pending:
                 body += '<p>waiting for an answer</p>'
@@ -1643,7 +1646,7 @@ def question_panel_card(record: ListRecord, question: question_record.Question, 
 
 
 def panel_questions(record: ListRecord, questions: Iterable[question_record.Question], today: datetime,
-                    unread_answers: frozenset[the_list.UnreadAnswerId],
+                    unread_answers: frozenset[list_records.UnreadAnswerId],
                     names: staff_names.StaffNames,
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
@@ -1655,14 +1658,14 @@ def panel_questions(record: ListRecord, questions: Iterable[question_record.Ques
         unread = question.question_id in unread_answers
         if (unread_only and not unread) or (unread and not show_unread):
             continue
-        if answer is not None and not unread and record.item.question_kind is the_list.NoQuestionItem.ORDINARY:
+        if answer is not None and not unread and record.item.question_kind is list_records.NoQuestionItem.ORDINARY:
             continue
         pending = answer is None and question.question_id not in failed
         sections.append(question_panel_card(record, question, today, names, answer_links, pending=pending, unread=unread))
     return ''.join(sections)
 
 
-def pending_followup_cards(item: the_list.ListItem, today: datetime, failed: frozenset[str],
+def pending_followup_cards(item: list_records.ListItem, today: datetime, failed: frozenset[str],
                            answer_links: AnswerLinks) -> str:
     return ''.join(
         f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
@@ -1729,7 +1732,7 @@ def resolve_prose_targets(keeper: staff.StaffId, links: ListLinks, numbers: Iter
 
 
 def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
-    if entry.item.state is the_list.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
+    if entry.item.state is list_records.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
         return ()
     keys = {exchange.source_key for exchange in entry.item.filed_exchanges
             if exchange.source is not list_exchange.Source.LIST
@@ -1791,23 +1794,23 @@ class QuestionCard:
     keep_visible: bool
     log_rows: tuple[tuple[datetime, str], ...]
     unread: bool = False
-    filed_answer: the_list.ReturnedAnswerId | None = None
+    filed_answer: list_records.ReturnedAnswerId | None = None
     has_answer: bool = False
     answer_text: str = ""
 
 
-def filed_answer_key(identity: the_list.ReturnedAnswerId) -> str:
+def filed_answer_key(identity: list_records.ReturnedAnswerId) -> str:
     return html.escape(json.dumps((identity.source_key, identity.exchange_id)), quote=True)
 
 
-def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_names.StaffNames,
-                         unread_answers: frozenset[the_list.UnreadAnswerId], *,
+def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: staff_names.StaffNames,
+                         unread_answers: frozenset[list_records.UnreadAnswerId], *,
                          change_keys: frozenset[str] = NO_CHANGE_KEYS,
                          answer_links: AnswerLinks | None = None) -> list[QuestionCard]:
     returned = {entry.what.identity: (entry.time, entry.source, entry.what.words)
-                for entry in item.log if isinstance(entry.what, the_list.ReturnedAnswer)}
+                for entry in item.log if isinstance(entry.what, list_records.ReturnedAnswer)}
     unshown_replies = set(unread_answers)
-    native = item.question_kind is not the_list.NoQuestionItem.ORDINARY
+    native = item.question_kind is not list_records.NoQuestionItem.ORDINARY
     filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
@@ -1829,7 +1832,7 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                            + exchange_question_html(exchange.question, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
-        if (item.state is not the_list.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
+        if (item.state is not list_records.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
                 and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE):
             if exchange.source_key in open_cards:
                 continue
@@ -1839,13 +1842,13 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
                                       + body + '<p role="status" data-send-status hidden></p></section>',
                                       asked_at, True, tuple(rows)))
             continue
-        identity = the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
+        identity = list_records.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
         unread = identity in unread_answers
         answer_key = ''
         newest = asked_at
         filed_answer = None
-        pending = (item.question_kind is the_list.QuestionItemKind.TO_NATE
-                   and item.state is not the_list.ItemState.CLOSED
+        pending = (item.question_kind is list_records.QuestionItemKind.TO_NATE
+                   and item.state is not list_records.ItemState.CLOSED
                    and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
                    and answer is list_exchange.QuestionWithoutAnswer.OPEN)
         if pending:
@@ -1894,10 +1897,10 @@ def shown_question_cards(cards: list[QuestionCard]) -> tuple[list[QuestionCard],
     return shown, logged
 
 
-ASK_HEADINGS = {the_list.AskKind.GO: "Needs your go", the_list.AskKind.APPROVAL: "Needs your approval"}
-ASK_BUTTONS = {the_list.AskKind.GO: "Go", the_list.AskKind.APPROVAL: "Approved"}
-ASK_NOTES = {the_list.AskKind.GO: "Pressing Go sends your go to {agent}.",
-             the_list.AskKind.APPROVAL: "Pressing Approved sends your approval to {agent}."}
+ASK_HEADINGS = {list_records.AskKind.GO: "Needs your go", list_records.AskKind.APPROVAL: "Needs your approval"}
+ASK_BUTTONS = {list_records.AskKind.GO: "Go", list_records.AskKind.APPROVAL: "Approved"}
+ASK_NOTES = {list_records.AskKind.GO: "Pressing Go sends your go to {agent}.",
+             list_records.AskKind.APPROVAL: "Pressing Approved sends your approval to {agent}."}
 UNIT_ROLES = {"direct": ("a", "unit director"), "merge": ("the", "merge director"), "style": ("the", "style director")}
 KIND_ROLES = {"unit": "unit director", "session": "standalone session"}
 
@@ -1913,7 +1916,7 @@ def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> st
     return article + " " + names.role_label(role, role) + (" of " + names.html(parent.id, parent.name) if parent is not None else "")
 
 
-def go_sent_html(ask: the_list.Ask, names: staff_names.StaffNames) -> str:
+def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
     """Say where a given Go went until its target starts; the log then shows the start and the result."""
     agent = names.html(ask.target, owner_name(names.members, ask.target))
     return (f'<p class="list-go-sent" data-go-sent="{html.escape(ask.ask_id, quote=True)}" role="status">'
@@ -1923,7 +1926,7 @@ def go_sent_html(ask: the_list.Ask, names: staff_names.StaffNames) -> str:
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
     """Show one box with a Go or Approved button for each open ask, and where each given Go went."""
     boxes = [go_sent_html(ask, names) for ask in entry.item.asks
-             if ask.kind is the_list.AskKind.GO and ask.state is the_list.GoState.GIVEN]
+             if ask.kind is list_records.AskKind.GO and ask.state is list_records.GoState.GIVEN]
     row_id = entry.key.replace("/", "-")
     for ask in the_list.answerable_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
@@ -1943,13 +1946,13 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
             + '</form>'
-            + (f'<template data-go-sent>{go_sent_html(ask, names)}</template>' if ask.kind is the_list.AskKind.GO else '')
+            + (f'<template data-go-sent>{go_sent_html(ask, names)}</template>' if ask.kind is list_records.AskKind.GO else '')
             + '</section>')
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
-def report_state_time(item: the_list.ListItem, today: datetime) -> str:
-    if isinstance(item.report, the_list.ListReport) and isinstance(moment := item.state_entered, datetime):
+def report_state_time(item: list_records.ListItem, today: datetime) -> str:
+    if isinstance(item.report, list_records.ListReport) and isinstance(moment := item.state_entered, datetime):
         return 'Since ' + time_html(moment, today)
     return ""
 
@@ -1963,7 +1966,7 @@ NEXT_STEP_FENCE = re.compile(
 
 class ListProgress(NamedTuple):
     latest_status: str
-    status_time: the_list.Timestamp
+    status_time: list_records.Timestamp
     next_step: str
     repair_producer_html: str
     show_next_step: bool
@@ -2002,17 +2005,17 @@ class ListProgress(NamedTuple):
         return item_text_html(original, paragraphs=True, link_urls=link_urls)
 
 
-def item_progress(item: the_list.ListItem, names: staff_names.StaffNames, schedule: DisplayedSchedule) -> ListProgress:
+def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, schedule: DisplayedSchedule) -> ListProgress:
     latest_status, status_time = item.latest_status, item.latest_status_time
     _, next_step = displayed_work(item, schedule)
     repair_producer_html = ""
     show_next_step = True
-    if isinstance(item.report, the_list.ListReport):
+    if isinstance(item.report, list_records.ListReport):
         use_repair_status = True
-        use_repair_step = item.state is the_list.ItemState.WORKING and not next_step
+        use_repair_step = item.state is list_records.ItemState.WORKING and not next_step
         for entry in reversed(item.log):
             event = entry.what
-            if isinstance(event, the_list.PageFeedback) and event.action is the_list.ReportVerdict.NOT_FIXED:
+            if isinstance(event, list_records.PageFeedback) and event.action is list_records.ReportVerdict.NOT_FIXED:
                 if use_repair_status:
                     latest_status = "Not fixed: " + event.words if event.words else "Not fixed"
                     status_time = entry.time
@@ -2021,12 +2024,12 @@ def item_progress(item: the_list.ListItem, names: staff_names.StaffNames, schedu
                     next_step = producer + " repairs it again"
                     repair_producer_html = names.html(item.producer, producer)
                 break
-            if isinstance(event, the_list.FieldChange):
+            if isinstance(event, list_records.FieldChange):
                 use_repair_status = use_repair_status and "latest_status" not in event.fields
                 use_repair_step = use_repair_step and "state" not in event.fields and "next_step" not in event.fields
             if not (use_repair_status or use_repair_step):
                 break
-        if item.state is the_list.ItemState.DELIVERED and not awaits_check(item) and item.next_step != the_list.NOTHING_OPEN:
+        if item.state is list_records.ItemState.DELIVERED and not awaits_check(item) and item.next_step != the_list.NOTHING_OPEN:
             next_step = ""
             show_next_step = False
     return ListProgress(latest_status, status_time, next_step, repair_producer_html, show_next_step)
@@ -2043,46 +2046,46 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
         if isinstance(value, str):
             if has_item_link_text(value):
                 yield FIELD_LABELS[field], value
-        elif isinstance(value, (the_list.CheckCondition, the_list.EtaDescription)):
+        elif isinstance(value, (list_records.CheckCondition, list_records.EtaDescription)):
             if has_item_link_text(value.text):
                 yield FIELD_LABELS[field], value.text
-        elif isinstance(value, the_list.ScheduledRun):
+        elif isinstance(value, list_records.ScheduledRun):
             yield FIELD_LABELS["next_step"], value.words
-        elif isinstance(value, the_list.ScheduledSeries):
+        elif isinstance(value, list_records.ScheduledSeries):
             yield FIELD_LABELS["next_step"], value.first.words
             for exception in value.exceptions:
-                if isinstance(exception.run, the_list.ScheduledRun):
+                if isinstance(exception.run, list_records.ScheduledRun):
                     yield FIELD_LABELS["next_step"], exception.run.words
         elif field == "blocked_by":
-            for dependency in cast(tuple[the_list.ItemDependency, ...], value):
+            for dependency in cast(tuple[list_records.ItemDependency, ...], value):
                 if has_item_link_text(dependency.condition):
                     yield FIELD_LABELS[field], dependency.condition
 
 
-def log_link_text(content: the_list.LogContent) -> Iterable[tuple[str, str]]:
-    if isinstance(content, the_list.FieldChange):
+def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
+    if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, the_list.PageFeedback) and content.can_deliver():
+    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
         yield "Feedback", content.words
-    elif isinstance(content, the_list.QuestionClosed):
+    elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
-    elif isinstance(content, the_list.ReturnedAnswer):
+    elif isinstance(content, list_records.ReturnedAnswer):
         yield "Answer", content.words
-    elif isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered)):
+    elif isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered)):
         yield "What", content.ask.what
         yield "Why", content.ask.why
     elif isinstance(content, str):
         yield "Note", content
 
 
-def item_link_sources(item: the_list.ListItem, log_candidates: Iterable[the_list.ItemChange],
+def item_link_sources(item: list_records.ListItem, log_candidates: Iterable[list_records.ItemChange],
                       displayed_next_step: str) -> Iterable[ItemLinkSource]:
     for change in log_candidates:
         content = change.what
         for field, text in log_link_text(content):
             if has_item_link_text(text):
                 source_time = (datetime.fromisoformat(content.question.asked_at).astimezone(UTC)
-                               if isinstance(content, the_list.QuestionClosed) else change.time)
+                               if isinstance(content, list_records.QuestionClosed) else change.time)
                 yield ItemLinkSource(source_time, field, text)
     for question in item.questions:
         if has_item_link_text(question.words):
@@ -2126,7 +2129,7 @@ def item_url_label(address: SplitResult) -> str:
     if address.path.rstrip("/").endswith(("/console", "/console/console.html", "/console/index.html")):
         query = parse_qs(address.query)
         page = query.get("page", [""])[0]
-        place = query.get(console.PLACE_PREFIX + page, [""])[0]
+        place = query.get(console_paths.CONSOLE_PLACE_PREFIX + page, [""])[0]
         try:
             destination = urlsplit(place)
         except ValueError:
@@ -2164,7 +2167,7 @@ class ItemLinkRow:
     picture: image_store.ImageRecord | PlainItemLink
 
 
-def item_link_rows(item: the_list.ListItem, log: ItemLog, displayed_next_step: str,
+def item_link_rows(item: list_records.ListItem, log: ItemLog, displayed_next_step: str,
                    pictures: PictureLinkStore | ListPictureLinks) -> Iterable[ItemLinkRow]:
     """Select the Links box rows in source order."""
     seen_urls: set[str] = set()
@@ -2254,7 +2257,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
             + '</ul>' + failure + '</section>')
 
 
-def linked_numbers(item: the_list.ListItem) -> tuple[int, ...]:
+def linked_numbers(item: list_records.ListItem) -> tuple[int, ...]:
     """Give the items that one item links to, Related or After."""
     return tuple(sorted({*item.related_to, *the_list.after_numbers(item)}))
 
@@ -2264,7 +2267,7 @@ class ListLinks:
     """The links and new-item sources of one folder, and a reader for its items."""
 
     sequence: the_list.SequenceLinkIndex
-    read: Callable[[int], the_list.ListItem | the_list.ListSummary | None]
+    read: Callable[[int], list_records.ListItem | list_records.ListSummary | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
@@ -2283,7 +2286,7 @@ class ListLinks:
         # Keep the removed links in the view until the server finishes the write.
         return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
-    def group(self, item: the_list.ListItem | the_list.ListSummary, today: datetime) -> SequenceGroup:
+    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime) -> SequenceGroup:
         index = self._sequence_with_holds
         edges = index.group(item.number)
         key = edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number
@@ -2306,10 +2309,10 @@ class ListLinks:
     def of_records(entries: Iterable[ListRecord],
                    held_unlinks: Mapping[Path, tuple[HeldSequenceUnlink, ...]] | None = None) -> dict[Path, ListLinks]:
         """Index the shown rows by folder; a full page has every row in memory."""
-        folders: dict[Path, dict[int, the_list.ListItem]] = {}
+        folders: dict[Path, dict[int, list_records.ListItem]] = {}
         sources: dict[Path, dict[int, the_list.NewItemSource]] = {}
         for entry in sorted(entries, key=lambda entry: entry.item.number, reverse=True):
-            folder = the_list.list_folder_identity(entry.keeper)
+            folder = list_records.list_folder_identity(entry.keeper)
             folders.setdefault(folder, {})[entry.item.number] = entry.item
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
@@ -2329,9 +2332,9 @@ NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
 SEQUENCE_NOTE = "Items can run in parallel. The next item starts when all items before it are Delivered."
 
 
-def waiting_befores(item: the_list.ListItem | the_list.ListSummary, links: ListLinks) -> tuple[int, ...]:
+def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks) -> tuple[int, ...]:
     """Give the items before this item that are not done yet."""
-    if item.state is the_list.ItemState.CLOSED:
+    if item.state is list_records.ItemState.CLOSED:
         return ()
     return tuple(number for number in the_list.after_numbers(item)
                  if (before := links.read(number)) is None or not the_list.before_done(before))
@@ -2354,13 +2357,13 @@ def waits_line_html(numbers: Sequence[int], delay_hours: int = 0) -> str:
     return f'<small data-list-waits>Waits for {item_names(numbers)}</small>'
 
 
-def waits_html(item: the_list.ListItem, links: ListLinks) -> str:
-    if the_list.ItemMark.BLOCKED not in item.marks:
+def waits_html(item: list_records.ListItem, links: ListLinks) -> str:
+    if list_records.ItemMark.BLOCKED not in item.marks:
         return ''
     return waits_line_html(waiting_befores(item, links), item.start_delay_hours)
 
 
-def delay_note_html(item: the_list.ListItem) -> str:
+def delay_note_html(item: list_records.ListItem) -> str:
     """Name where the start time of an item comes from when the After clock set it (List 1126)."""
     if the_list.follow_scheduled(item) is None or not item.start_delay_hours:
         return ''
@@ -2402,7 +2405,7 @@ class SequenceUnlinkTarget:
         fields = list_action_fields(body)
         keeper, identity, _, _ = _list_request(fields)
         number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(the_list.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
+        return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
                                     number, links)
 
 
@@ -2414,7 +2417,7 @@ class SequenceGroup:
     """The layout, records and version of the Sequence shown for an item."""
 
     steps: tuple[tuple[int, ...], ...]
-    items: Mapping[int, the_list.ListItem | the_list.ListSummary]
+    items: Mapping[int, list_records.ListItem | list_records.ListSummary]
     waits: Mapping[int, tuple[int, ...]]
     links: tuple[the_list.SequenceLink, ...]
     held_unlinks: tuple[HeldSequenceUnlink, ...]
@@ -2428,7 +2431,7 @@ class SequenceGroup:
     @cached_property
     def version(self) -> str:
         fields = (self.steps, self.links, tuple(unlink.hold for unlink in self.held_unlinks), tuple(
-            (number, item.title, the_list.item_type(item), item.state, item.marks, item.eta, item.owner, item.next_check,
+            (number, item.title, list_records.item_type(item), item.state, item.marks, item.eta, item.owner, item.next_check,
              item.parked_until, item.start_delay_hours, self.waits[number], self.checks.get(number, ''))
             for number, item in sorted(self.items.items())))
         return hashlib.sha256(repr(fields).encode()).hexdigest()
@@ -2460,7 +2463,7 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         dialog = '' if here else ' data-list-linked-card aria-haspopup="dialog"'
         link = f'<a class="list-number-reference"{dialog} href="{href}">#{number}</a>'
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
-        icon = type_icon(the_list.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
+        icon = type_icon(list_records.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
         title = html.escape(found.title, quote=True)
         eta = "—" if the_list.before_done(found) else html.escape(item_eta_text(found, sequence.today))
         owner = html.escape(owner_name(members, found.owner))
@@ -2520,6 +2523,7 @@ SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link
                    + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
                    + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
+WHOLE_ITEM_ON_MAIN = '<span class="link-main">—</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
 START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
 DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
@@ -2544,9 +2548,9 @@ def start_delay_choice(hours: int) -> str:
     return "At once" if not hours else delay_words(hours) + " later"
 
 
-def start_delay_html(item: the_list.ListItem | the_list.ListSummary, waiting: Sequence[int]) -> str:
+def start_delay_html(item: list_records.ListItem | list_records.ListSummary, waiting: Sequence[int]) -> str:
     """Set this item's start delay and name the items that it still waits for."""
-    if item.state is the_list.ItemState.CLOSED or not the_list.after_numbers(item):
+    if item.state is list_records.ItemState.CLOSED or not the_list.after_numbers(item):
         return ''
     hours = item.start_delay_hours
     preset = hours in dict(START_DELAYS)
@@ -2585,15 +2589,15 @@ class LinkedChangeReply:
 
 @dataclass(frozen=True)
 class UnreadItemReplies:
-    list_times: Mapping[the_list.UnreadAnswerId, datetime] = field(
-        default_factory=dict[the_list.UnreadAnswerId, datetime])
+    list_times: Mapping[list_records.UnreadAnswerId, datetime] = field(
+        default_factory=dict[list_records.UnreadAnswerId, datetime])
     linked: tuple[LinkedChangeReply, ...] = ()
 
     def __bool__(self) -> bool:
         return bool(self.list_times or self.linked)
 
     @property
-    def list_ids(self) -> frozenset[the_list.UnreadAnswerId]:
+    def list_ids(self) -> frozenset[list_records.UnreadAnswerId]:
         return frozenset(self.list_times)
 
     @property
@@ -2628,17 +2632,17 @@ def reply_fingerprint(kind: str, identity: tuple[str, ...], time: datetime) -> s
     return hashlib.sha256(json.dumps((kind, identity, time.astimezone(UTC).isoformat())).encode()).hexdigest()
 
 
-def unread_item_replies(item: the_list.ListItem, changes: ItemChangesSection) -> UnreadItemReplies:
+def unread_item_replies(item: list_records.ListItem, changes: ItemChangesSection) -> UnreadItemReplies:
     """Find the replies that the List shows and can mark read."""
     linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
                    for answer in review_page.unread_linked_change_answers(change))
-    times = the_list.unread_reply_times(item)
+    times = list_records.unread_reply_times(item)
     if not linked or not times:
         return UnreadItemReplies(times, linked)
     visible = {(reply.change.key, reply.answer.time, reply.answer.words.removeprefix('Answer: ')) for reply in linked}
     # Keep a List copy if the linked Change no longer shows the reply.
     for entry in item.log:
-        if (isinstance(answer := entry.what, the_list.ReturnedAnswer)
+        if (isinstance(answer := entry.what, list_records.ReturnedAnswer)
                 and (answer.identity.source_key, entry.time, answer.words) in visible):
             _ = times.pop(answer.identity, None)
     return UnreadItemReplies(times, linked)
@@ -2650,7 +2654,7 @@ def shown_replies_digest(observed: str) -> str:
 
 @dataclass(frozen=True)
 class ShownReplyRead:
-    cutoff: the_list.Timestamp
+    cutoff: list_records.Timestamp
     fingerprints: frozenset[str] = frozenset()
 
 
@@ -2658,7 +2662,7 @@ def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReply
     if not secrets.compare_digest(prefix.shown_replies, shown_replies_digest(observed)):
         raise question_record.AnswerRefused('Use Mark read on the List item.')
     if not observed:
-        return ShownReplyRead(the_list.NoTimestamp.UNSET)
+        return ShownReplyRead(list_records.NoTimestamp.UNSET)
     cutoff, *fingerprints = observed.split(',')
     try:
         return ShownReplyRead(datetime.fromisoformat(cutoff), frozenset(fingerprints))
@@ -2666,12 +2670,12 @@ def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReply
         raise question_record.AnswerRefused('Open the item again to mark its replies read.') from error
 
 
-class LinkedAnswerChanged(the_list.ListError):
+class LinkedAnswerChanged(list_records.ListError):
     """A reply arrived after the List detail opened."""
 
 
 def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: ShownReplyRead,
-                            item: the_list.ListItem) -> the_list.PreparedReplyRead:
+                            item: list_records.ListItem) -> the_list.PreparedReplyRead:
     """Prepare the read from the same replies that the detail shows."""
     changes = item_changes(ListRecord(keeper, item),
                            review_page.read_linked_changes(root, set(item.reviews), staff.snapshot(), zone=user_zone()))
@@ -2684,7 +2688,7 @@ def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: Shown
         return isinstance(cutoff, datetime) and time <= cutoff
 
     later_change = any(not within_cutoff(reply.answer.time) for reply in replies.linked)
-    if the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY and later_change:
+    if the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY and later_change:
         raise LinkedAnswerChanged(the_list.NEW_ANSWER_REFUSAL)
     writes: dict[str, tuple[review_items.ChangeSource, Path, datetime]] = {}
     for reply in replies.linked:
@@ -2748,10 +2752,21 @@ def change_verdict_cell(state: review_items.ReviewState,
     return '<div class="change-verdicts">' + ''.join(buttons) + text + '</div>'
 
 
-def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
+def on_main_cell(merged: str, main: change_review.MainReader) -> str:
+    """Say if the row's merge is on main. A whole-item row has no merge, so it shows a dash (List 2929)."""
+    if merged == old_changes.WHOLE_ITEM:
+        return WHOLE_ITEM_ON_MAIN
+    return '<span class="link-main">on main</span>' if main.on_main(merged) else NOT_ON_MAIN
+
+
+def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
                         unread: frozenset[str], members: staff.StaffSnapshot) -> str:
     if not changes.items:
-        return ''
+        # List 2963: every item shows the section; one line says why it has no change yet, or none at all.
+        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item))}</p>'
+        revision = hashlib.sha256(line.encode()).hexdigest()[:16]
+        return (f'<section class="list-changes" data-changes-revision="{revision}"><h3>Changes</h3>' + line
+                + '</section>')
     rows: list[str] = []
     closed = 0
     # One reader for the item reads each repo's main tip once (Opus read point 6).
@@ -2772,8 +2787,7 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         is_closed = backfill_closed or works
         closed += is_closed
         # List 2607: read from main; a change added before its push shows not yet until main has the merge.
-        on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
-                   else NOT_ON_MAIN) + NO_ETA
+        on_main = on_main_cell(source.row.get('Merged', ''), main) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
         fields = (html.escape(json.dumps(review_page.linked_change_fields(change, target, browser)), quote=True)
@@ -2799,7 +2813,7 @@ def item_changes(entry: ListRecord, changes: ReviewRecords) -> ItemChangesSectio
     return _linked_changes(entry.keeper, entry.item, changes)
 
 
-def _linked_changes(keeper: staff.StaffId, item: the_list.ListItem | the_list.ListSummary,
+def _linked_changes(keeper: staff.StaffId, item: list_records.ListItem | list_records.ListSummary,
                     changes: ReviewRecords) -> ItemChangesSection:
     return ItemChangesSection(tuple(
         (change, target) for key in item.reviews if (change := changes.get(key)) is not None
@@ -2828,7 +2842,7 @@ def linked_change_card(root: Path, address: str, key: str) -> str:
         staff_names.StaffNames(members), linked_change=target), list_copy=review_page.list_review_copy(change))
 
 
-def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, keeper: staff.StaffId) -> str:
+def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames, keeper: staff.StaffId) -> str:
     """Item 1029: the status of a question item says the state of its answer, never the question again.
 
     List 2495: the newest answer gives the name, from a filed exchange or a List question.
@@ -2842,7 +2856,7 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, ke
             stamp = exchange.answer.time if isinstance(exchange.answer.time, datetime) else None
             answers.append((stamp, who))
     sources = {change.what.question_id: the_list.source_without_clock(change.source)
-               for change in item.log if isinstance(change.what, the_list.QuestionAnswered)}
+               for change in item.log if isinstance(change.what, list_records.QuestionAnswered)}
     for question in item.questions:
         if question.answer is not None:
             source = sources.get(question.question_id, question.recipient_id(keeper))
@@ -2857,7 +2871,7 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, ke
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
-                 *, latest_answer: str = "", schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
+                 *, latest_answer: str = "", schedule: DisplayedSchedule = list_records.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None,
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
@@ -2868,15 +2882,15 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     """
     links = ListLinks.loaded(entry.keeper) if links is None else links
     item = entry.item
-    question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
+    question = the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY
     answer_links = AnswerLinks(entry.keeper, links)
     cards = filed_exchange_cards(item, today, names, replies.list_ids, change_keys=change_keys,
                                  answer_links=answer_links)
     shown_cards, logged_rows = shown_question_cards(cards)
-    to_nate = item.question_kind is the_list.QuestionItemKind.TO_NATE
+    to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
-    show_list_questions = (question and isinstance(schedule, the_list.NoSchedule)
-                           and (item.state is not the_list.ItemState.CLOSED or bool(replies)))
+    show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
+                           and (item.state is not list_records.ItemState.CLOSED or bool(replies)))
     log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
                    shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions)
     log_id = 'log-' + entry.key.replace('/', '-')
@@ -2890,7 +2904,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         latest_status = answer_state_text(item, names, entry.keeper)
         status_time = None
     delivered = the_list.delivered_status_lines(item)
-    duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
+    duplicate_status = bool(delivered) or (isinstance(item.report, list_records.ListReport)
                                            and latest_status.strip() == item.report.words.strip())
     newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
     # Item 1087: a question that is newer than the status takes the first place alone.
@@ -2922,7 +2936,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             for exchange in item.filed_exchanges):
         description = ''
     report = ''
-    if (isinstance(item.report, the_list.ListReport)
+    if (isinstance(item.report, list_records.ListReport)
             and the_list.item_description(item).strip() != item.report.words.strip()):
         heading = change_page.filing_words_heading(item.report.kind.value, the_list.item_filing(item), names)
         report = review_page.section(heading, item.report.words)
@@ -2930,7 +2944,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
-    if to_nate and isinstance(schedule, the_list.NoSchedule) and item.state is not the_list.ItemState.CLOSED:
+    if to_nate and isinstance(schedule, list_records.NoSchedule) and item.state is not list_records.ItemState.CLOSED:
         exchanges += pending_followup_cards(item, today, failed_questions, answer_links)
     unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
     lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
@@ -2942,7 +2956,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     count = log.markup.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=False,
-                       open_question=item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item),
+                       open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
                        open_ask=bool(the_list.answerable_asks(item, names.members)),
                        agent_question=the_list.has_open_question_to_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
@@ -2967,7 +2981,7 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
+def _has_all_review_details(item: list_records.ListItem, reviews: ReviewRecords) -> bool:
     return all(key in reviews for key in review_detail_keys(item))
 
 
@@ -3082,7 +3096,7 @@ class LinkedReviewCache:
 
 
 def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
-                       items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
+                       items: Iterable[list_records.ListItem], *, defer_missing: bool = False,
                        disk_cache: LinkedReviewCache | None = None,
                        sources: review_items.LinkedReviewSourceStamps | None = None,
                        original_questions: Iterable[str] | None = None) -> list[ReviewRecords]:
@@ -3111,22 +3125,22 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
-                   item: the_list.ListItem, *, defer_missing: bool = False,
+                   item: list_records.ListItem, *, defer_missing: bool = False,
                    disk_cache: LinkedReviewCache | None = None) -> ReviewRecords:
     return linked_review_rows(root, members, records, (item,), defer_missing=defer_missing, disk_cache=disk_cache)[0]
 
 
-def validation_result(report: the_list.ListReport, number: int, review: review_items.ReviewItem) -> str:
-    if report.kind is the_list.ReportKind.VALIDATION and (
+def validation_result(report: list_records.ListReport, number: int, review: review_items.ReviewItem) -> str:
+    if report.kind is list_records.ReportKind.VALIDATION and (
             problem := review_items.validation_problem(review, number, report.validation_log)):
         return review_page.section('Validation result', problem)
     return ''
 
 
-def _report_review_details(item: the_list.ListItem, reviews: ReviewRecords, *,
+def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, *,
                            change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     report = item.report
-    if (not isinstance(report, the_list.ListReport) or report.evidence_key in change_keys
+    if (not isinstance(report, list_records.ListReport) or report.evidence_key in change_keys
             or (review := reviews.get(report.evidence_key)) is None):
         return ''
     words = review_items.list_reply(review)
@@ -3137,13 +3151,13 @@ def _report_review_details(item: the_list.ListItem, reviews: ReviewRecords, *,
     return details + validation_result(report, item.number, review)
 
 
-def report_evidence(item: the_list.ListItem, reviews: ReviewDisplay) -> str:
-    if isinstance(item.report, the_list.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
+def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
+    if isinstance(item.report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
         return review_page.list_report_evidence(item.report, reviews)
     return ''
 
 
-def linked_validation_result(item: the_list.ListItem, change: review_items.ReviewItem) -> str:
+def linked_validation_result(item: list_records.ListItem, change: review_items.ReviewItem) -> str:
     """Show the result of the latest check for this change."""
     source = change.source
     assert isinstance(source, review_items.ChangeSource)
@@ -3153,12 +3167,12 @@ def linked_validation_result(item: the_list.ListItem, change: review_items.Revie
         if event.who == 'nate' and event.words.partition(':')[0] == 'validate':
             problem = review_items.validation_problem(change, item.number, review_items.ValidationLogStart(index + 1))
             return review_page.section('Validation result', problem) if problem else ''
-    if isinstance(item.report, the_list.ListReport) and item.report.evidence_key == change.key:
+    if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == change.key:
         return validation_result(item.report, item.number, change)
     return ''
 
 
-def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime, *,
+def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: datetime, *,
                  change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     links = ''
     if reviews is not LinkedReviewRead.AFTER_RENDER:
@@ -3207,8 +3221,8 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     return ''.join(updates)
 
 
-def review_version(item: the_list.ListItem) -> str:
-    key = item.report.evidence_key if isinstance(item.report, the_list.ListReport) else ''
+def review_version(item: list_records.ListItem) -> str:
+    key = item.report.evidence_key if isinstance(item.report, list_records.ListReport) else ''
     return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
 
 
@@ -3216,17 +3230,17 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
                           mark: TopPriorityMark, menu: str, change_read: str = '') -> str:
     top = top_button(mark)
     unpause = unpause_button(entry.item)
-    repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, the_list.ListReport) else ''
-    close = (CLOSE_ITEM_BUTTON if entry.item.state is not the_list.ItemState.CLOSED
+    repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, list_records.ListReport) else ''
+    close = (CLOSE_ITEM_BUTTON if entry.item.state is not list_records.ItemState.CLOSED
              and the_list.is_refusal_question(entry.item) else '')
     if not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
         return ""
     parked = '' if parking_label else ' hidden'
-    unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
+    unpark = parked if entry.item.state != list_records.ItemState.CLOSED else ' hidden'
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     note = 'Parked until ' + parking_label if parking_label else ''
     read = mark_read_button(suggested_action(entry.item.state, works_shown=False, unread=unread)) if unread else ''
-    closed = ' data-closed-actions' if entry.item.state is the_list.ItemState.CLOSED else ''
+    closed = ' data-closed-actions' if entry.item.state is list_records.ItemState.CLOSED else ''
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
@@ -3307,15 +3321,15 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
-    if item.state is the_list.ItemState.CLOSED:
+    if item.state is list_records.ItemState.CLOSED:
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
-                             change_keys=change_keys)
+                             changes_html=changes_html, change_keys=change_keys)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = latest_answer = ''
-    if isinstance(schedule, the_list.NoSchedule):
+    if isinstance(schedule, list_records.NoSchedule):
         answer_links = AnswerLinks(entry.keeper, links)
         newest = max(((datetime.fromisoformat(question.answer.answered_at).astimezone(UTC), question)
                       for question in reversed(item.questions) if question.answer is not None),
@@ -3323,14 +3337,14 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         lead_question = newest[1] if newest is not None and newest[1].question_id not in replies.list_ids else None
         if lead_question is not None:
             latest_answer = question_panel_card(entry, lead_question, today, names, answer_links,
-                                                show_question=item.question_kind is not the_list.NoQuestionItem.ORDINARY)
+                                                show_question=item.question_kind is not list_records.NoQuestionItem.ORDINARY)
         questions = panel_questions(entry, (question for question in item.questions if question is not lead_question),
                                     today, replies.list_ids, names, failed, answer_links=answer_links,
-                                    show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
+                                    show_unread=False, show_pending=item.question_kind is not list_records.QuestionItemKind.TO_NATE)
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
-    waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
-                        and the_list.ItemMark.NEEDS_ME in item.marks)
+    waits_for_answer = (the_list.question_item(item) is list_records.QuestionItemKind.TO_NATE
+                        and list_records.ItemMark.NEEDS_ME in item.marks)
     change_read = replies.read_data()
     if waits_for_answer and not the_list.question_can_ask_followup(
             item, replies.list_ids, shown_linked_answer=bool(replies.linked)):
@@ -3352,7 +3366,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
                   reviews: ReviewRecords, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
-                  change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "", links: ListLinks | None = None) -> str:
+                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "",
+                  links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
@@ -3363,11 +3378,11 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     if replies or menu:
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=bool(replies),
                                           mark=TopPriorityMark.HIDDEN, menu=menu, change_read=replies.read_data())
-    elif the_list.item_type(item) is the_list.ItemType.BUG:
+    elif list_records.item_type(item) is list_records.ItemType.BUG:
         sections += '<p role="status" data-send-status hidden></p>'
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
-                        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
+                        changes_html=changes_html, change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
                         report_evidence=report_evidence(item, reviews))
 
@@ -3383,22 +3398,22 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, item)
                               if review_detail_keys(item, change_keys=changes.keys) else {})
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
-                  if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
+                  if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
                   else list_question_delivery.QuestionAttention())
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
     routing = list_routing(names.members, conf.read("review_links"))
     secret = form_secret(root)
-    held = () if held_unlinks is None else held_unlinks.get(the_list.list_folder_identity(entry.keeper), ())
+    held = () if held_unlinks is None else held_unlinks.get(list_records.list_folder_identity(entry.keeper), ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     body = details(entry, today, secret, reviews, names, visibility, replies,
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
                    linked_items=sequence_html(entry, links.group(item, today), names.members, secret), links=links,
-                   changes_html=(render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                     frozenset(reply.change.key for reply in replies.linked), names.members)
-                                 if item.state is not the_list.ItemState.CLOSED else ''),
+                   # List 2929: a Closed item shows its changes too; most old finished items are Closed.
+                   changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
+                                                    frozenset(reply.change.key for reply in replies.linked), names.members),
                    change_keys=changes.keys)
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
@@ -3412,12 +3427,12 @@ _PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^
                                      r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
 
 
-def request_search_words(item: the_list.ListItem) -> str:
+def request_search_words(item: list_records.ListItem) -> str:
     """Read the request words that the text search matches, without pasted file paths."""
     return _PASTED_PATH.sub(" ", the_list.added_words(item))
 
 
-def description_body_html(item: the_list.ListItem, links: AnswerLinks) -> str:
+def description_body_html(item: list_records.ListItem, links: AnswerLinks) -> str:
     text = the_list.item_description(item)
     return (question_text_html(text, links, paragraphs=True) if text
             else '<span class="description-empty">No description yet.</span>')
@@ -3431,7 +3446,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks, names:
     if not item.description:
         heading = change_page.filing_words_heading(heading, the_list.item_filing(item), names)
     editor = button = ''
-    if secret and item.state is not the_list.ItemState.CLOSED:
+    if secret and item.state is not list_records.ItemState.CLOSED:
         request = secrets.token_hex(16)
         token = signed_token(secret, entry.keeper, item.id, request)
         button = ('<button type="button" data-edit-description aria-label="Edit description"'
@@ -3474,16 +3489,16 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
-    unread_at = the_list.time_value(facts["unread_at"])
+    unread_at = list_records.time_value(facts["unread_at"])
     unread = isinstance(unread_at, datetime)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
-    progress = ListProgress("", the_list.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "", True)
+    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "", True)
     if facts["repair_step"]:
         producer_html = names.html(item.producer, producer)
         progress = progress._replace(next_step=producer + " repairs it again", repair_producer_html=producer_html)
-    if isinstance(item.report, the_list.ListReport) and item.state is the_list.ItemState.DELIVERED and not awaits_check(item):
+    if isinstance(item.report, list_records.ListReport) and item.state is list_records.ItemState.DELIVERED and not awaits_check(item):
         progress = progress._replace(next_step="", show_next_step=False)
-    scheduled = not isinstance(schedule, the_list.NoSchedule)
+    scheduled = not isinstance(schedule, list_records.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
     timed = shows_eta(item, eta, scheduled=scheduled)
@@ -3492,13 +3507,13 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
               shown_state(item, pill).casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
-    parking = (the_list.ParkUntilDelivered.DELIVERED.value
-               if item.parked_until is the_list.ParkUntilDelivered.DELIVERED else str(parked).lower())
+    parking = (list_records.ParkUntilDelivered.DELIVERED.value
+               if item.parked_until is list_records.ParkUntilDelivered.DELIVERED else str(parked).lower())
     key = entry.key
     attributes = {
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
-        "item-type": type_value(the_list.item_type(item)),
-        "state": item.state.value, "marks": json.dumps(the_list.ordered_marks(item.marks)),
+        "item-type": type_value(list_records.item_type(item)),
+        "state": item.state.value, "marks": json.dumps(list_records.ordered_marks(item.marks)),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "reply-chip": reply.chip.value, "reply-pill": pill or "",
         "unpark-reply-chip": unparked_reply.chip.value, "unpark-reply-pill": unparked_reply.state_pill or "",
@@ -3517,16 +3532,16 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             attributes[name] = "true"
     if search_text.request:
         attributes["request-words"] = search_text.request
-    if item.state is not the_list.ItemState.CLOSED:
+    if item.state is not list_records.ItemState.CLOSED:
         title_request = secrets.token_hex(16)
         attributes["title-request"] = title_request
         attributes["title-token"] = signed_token(secret, entry.keeper, item.id, title_request)
     if change_unread is not None:
         attributes["unread-change"] = "true"
         attributes["change-answer-time"] = str(change_unread.timestamp())
-    if isinstance(item.report, the_list.ListReport):
+    if isinstance(item.report, list_records.ListReport):
         attributes["report"] = item.report.kind.value
-    if isinstance(question_kind := the_list.question_item(item), the_list.QuestionItemKind):
+    if isinstance(question_kind := the_list.question_item(item), list_records.QuestionItemKind):
         attributes["question-item"] = question_kind.value
         attributes["question-update"] = the_list.question_row_revision(facts["question_updates"], change_keys)
         attributes["question-read-updates"] = json.dumps(facts["question_read_updates"])
@@ -3545,7 +3560,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                                         aria_controls=panel, id=f"list-toggle-{row_id}",
                                         **({"aria_description": created} if created else {}))
     row_id = html.escape(row_id)
-    title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
+    title = type_icon(list_records.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
@@ -3554,7 +3569,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
-    if isinstance(item.report, the_list.ListReport) and facts["state_entered"]:
+    if isinstance(item.report, list_records.ListReport) and facts["state_entered"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(facts["state_entered"]), today) + '</small>'
     if open_question:
         state += question_answering_note(entry, names, followup=open_followup)
@@ -3587,7 +3602,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
-             title + row_tags(tag.text for tag in item.tags), state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html())
+             title + row_tags(tag.text for tag in item.tags), state, "—" if item.state == list_records.ItemState.CLOSED else progress.next_step_html())
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
@@ -3620,7 +3635,7 @@ def list_row_markup(attributes: Mapping[str, str], panel: str, cells: tuple[str,
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
 
 
-def detail_revision(item: the_list.ListItem, body: str, secret: str) -> str:
+def detail_revision(item: list_records.ListItem, body: str, secret: str) -> str:
     version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
     # Keep the unread fingerprint in the detail revision.
     version = re.sub(r'(name="request" value="|data-unlink-request="|data-request=")[a-f0-9]{32}', r'\1', version)
@@ -3639,8 +3654,8 @@ class UnparkOutcome(Enum):
 
     CLEARED = "cleared"
     CLEARED_NEWER_PARKING_ACTIVE = "cleared_newer_parking_active"
-    EXPIRED = the_list.UnparkNoChangeReason.EXPIRED.value
-    NO_ACTIVE_PARKING = the_list.UnparkNoChangeReason.NO_ACTIVE_PARKING.value
+    EXPIRED = list_records.UnparkNoChangeReason.EXPIRED.value
+    NO_ACTIVE_PARKING = list_records.UnparkNoChangeReason.NO_ACTIVE_PARKING.value
 
 
 @dataclass(frozen=True)
@@ -3697,18 +3712,18 @@ class ListTagAction(StrEnum):
 @dataclass(frozen=True)
 class TagRemoval:
     request: str
-    tag: the_list.Tag
+    tag: list_records.Tag
 
-    def source_prefix(self, source: str = the_list.PAGE_SOURCE) -> str:
+    def source_prefix(self, source: str = list_records.PAGE_SOURCE) -> str:
         fingerprint = hashlib.sha256(json.dumps((self.request, self.tag.text)).encode()).hexdigest()
         return f"{source} tag removal {fingerprint}."
 
-    def recover_removed_tags(self, item: the_list.ListItem) -> list[str]:
+    def recover_removed_tags(self, item: list_records.ListItem) -> list[str]:
         if self.tag in item.tags:
             return []
-        prefixes = tuple(self.source_prefix(source) for source in the_list.PAGE_SOURCES)
+        prefixes = tuple(self.source_prefix(source) for source in list_records.PAGE_SOURCES)
         for entry in reversed(item.log):
-            if isinstance(entry.what, the_list.TagsChanged):
+            if isinstance(entry.what, list_records.TagsChanged):
                 if self.tag in entry.what.tags:
                     break
                 if entry.source.startswith(prefixes):
@@ -3780,7 +3795,7 @@ def saved_action_state(keeper: str, identity: str, *, status: change_page.Delive
                        include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
                        tag_removal: TagRemoval | NoTagRemoval = NoTagRemoval.CHECK_CURRENT_TAGS) -> SavedActionState:
     owner = staff.StaffId(keeper)
-    item = the_list.load(owner, identity)
+    item = list_records.load(owner, identity)
     saved = action_state(owner, item, status=status, park_request=park_request,
                          not_fixed_request=not_fixed_request, review_records=review_records, include_detail=include_detail, top_priority=top_priority,
                          read_closed_detail=not (park_request or not_fixed_request))
@@ -3792,7 +3807,7 @@ def saved_action_state(keeper: str, identity: str, *, status: change_page.Delive
     return saved
 
 
-def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
+def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                  status: change_page.DeliveryStatus | None = None, park_request: str = "",
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
@@ -3804,13 +3819,13 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     local_today = today.astimezone(zone)
     parking = item.parked_until
     parked_until = (parked_label(parking, zone)
-                    if parking is not the_list.NoTimestamp.UNSET and the_list.parking_active(parking, today) else "")
+                    if parking is not list_records.NoTimestamp.UNSET and the_list.parking_active(parking, today) else "")
     parked = bool(parked_until)
     schedule = schedule_display(item)
-    scheduled = not isinstance(schedule, the_list.NoSchedule)
+    scheduled = not isinstance(schedule, list_records.NoSchedule)
     unread = item.unread_at
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
-    open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
+    open_question = item.state != list_records.ItemState.CLOSED and the_list.has_open_question(item)
     visibility = (list_question_delivery.question_visibility(owner, item, reading) if open_question
                   else list_question_delivery.QuestionAttention())
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
@@ -3830,7 +3845,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
-                               "item_marks": json.dumps(the_list.ordered_marks(item.marks)),
+                               "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "parked": str(parked).lower(), "parked_until": parked_until,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
@@ -3845,9 +3860,9 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
-    if open_question and (item.question_kind is the_list.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
+    if open_question and (item.question_kind is list_records.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
         saved["question_note_html"] = question_answering_note(entry, staff_names.StaffNames(members))
-    if include_detail and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+    if include_detail and item.question_kind is not list_records.NoQuestionItem.ORDINARY:
         saved["sequence_state_html"] = item_state_badges(item, location=ItemBadgeLocation.SEQUENCE)
     if include_top_band:
         saved["top_band_html"] = (
@@ -3877,12 +3892,12 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         request = prefix.format() + retry
         feedback = the_list.feedback_requests(item).get(request)
         state = NotFixedReceiptState.ABSENT
-        if feedback is not None and feedback.action is the_list.ReportVerdict.NOT_FIXED:
+        if feedback is not None and feedback.action is list_records.ReportVerdict.NOT_FIXED:
             state = (NotFixedReceiptState.DELIVERED if feedback.state == "sent" else NotFixedReceiptState.ACCEPTED)
         saved["not_fixed_receipt"] = NotFixedReceipt(request=request, state=state)
-    has_detail = waiting or include_detail and item.state != the_list.ItemState.CLOSED
-    report = isinstance(item.report, the_list.ListReport)
-    if include_detail and item.state == the_list.ItemState.CLOSED:
+    has_detail = waiting or include_detail and item.state != list_records.ItemState.CLOSED
+    report = isinstance(item.report, list_records.ListReport)
+    if include_detail and item.state == list_records.ItemState.CLOSED:
         saved["detail_closed"] = True
     if not (report or has_detail or include_detail):
         return saved
@@ -3902,17 +3917,18 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             print(f"review-links List links: {error}", file=sys.stderr)
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = linked_reviews(reading.root, members, review_records, item, defer_missing=True)
+    changes_html = (render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
+                                        frozenset(reply.change.key for reply in replies.linked), members)
+                    if read_closed or has_detail else '')
     if read_closed:
         secret = form_secret(reading.root)
         body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
-                             root=reading.root, change_keys=changes.keys)
+                             root=reading.root, changes_html=changes_html, change_keys=changes.keys)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
-        changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
-                                           frozenset(reply.change.key for reply in replies.linked), members)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -3927,28 +3943,28 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
 
 
 def _shown_item(keeper: staff.StaffId, identity: str,
-                update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> the_list.ListItem | None:
+                update: list_records.UnreadUpdate | list_records.NoUnreadUpdate) -> list_records.ListItem | None:
     """Load the item when the page showed its current unread update."""
     try:
-        item = the_list.load(keeper, identity)
-    except (OSError, ValueError, the_list.ListError):
+        item = list_records.load(keeper, identity)
+    except (OSError, ValueError, list_records.ListError):
         return None
-    return item if isinstance(update, the_list.UnreadUpdate) and the_list.unread_update(item) == update else None
+    return item if isinstance(update, list_records.UnreadUpdate) and the_list.unread_update(item) == update else None
 
 
 def _mark_read_after_action(keeper: staff.StaffId, identity: str,
-                            shown: the_list.ListItem | None) -> the_list.ListItem | None:
+                            shown: list_records.ListItem | None) -> list_records.ListItem | None:
     if shown is None:
         return None
     try:
         return the_list.mark_read_after_action(keeper, identity, shown)
-    except (OSError, ValueError, the_list.ListError):
+    except (OSError, ValueError, list_records.ListError):
         return None
 
 
-def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_list.QuestionRequestReceipt,
+def _replay_ask(keeper: staff.StaffId, item: list_records.ListItem, receipt: list_records.QuestionRequestReceipt,
                 status: change_page.DeliveryStatus) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
-    if item.state == the_list.ItemState.CLOSED:
+    if item.state == list_records.ItemState.CLOSED:
         return change_page.NoMessageDelivery()
     question = next((question for question in item.questions
                      if question.question_id == receipt.question_id and question.answer is None), None)
@@ -3970,20 +3986,20 @@ def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_lis
         return change_page.question_envelope(page, attempt)
 
 
-def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequest,
+def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.PageRequest,
                 status: change_page.DeliveryStatus, shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute,
-                seen: the_list.UnreadUpdate | the_list.NoUnreadUpdate
+                seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate
                 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Serialize the receipt check and submission of List Ask requests."""
-    with exclusive(the_list.folder(keeper) / f".{identity}.ask.lock"):
-        item = the_list.load(keeper, identity)
+    with exclusive(list_records.folder(keeper) / f".{identity}.ask.lock"):
+        item = list_records.load(keeper, identity)
         receipt = next((entry.what for entry in item.log
-                        if the_list.is_page_source(entry.source) and isinstance(entry.what, the_list.QuestionRequestReceipt)
+                        if list_records.is_page_source(entry.source) and isinstance(entry.what, list_records.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
             return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
         if not receipt.request.matches(request):
-            raise the_list.ListError("this request already has a different action or words")
+            raise list_records.ListError("this request already has a different action or words")
         return _replay_ask(keeper, item, receipt, status)
 
 
@@ -4034,7 +4050,7 @@ def save_schedule(keeper: staff.StaffId, identity: str, request: str, operation:
     zone = user_zone()
     edits: the_list.ScheduleChanges = {}
     if until:
-        if the_list.ISO_TIME.fullmatch(until) is None or "T" not in until:
+        if list_records.ISO_TIME.fullmatch(until) is None or "T" not in until:
             raise question_record.AnswerRefused("Choose a start time with a UTC offset.")
         moment = datetime.fromisoformat(until)
         if moment.utcoffset() is None:
@@ -4045,7 +4061,7 @@ def save_schedule(keeper: staff.StaffId, identity: str, request: str, operation:
     if isinstance(submitted.repeat, str):
         edits["repeat"] = repeat_rule.parse(submitted.repeat) if submitted.repeat else the_list.RemoveRepeat.KEEP_ONE_RUN
     receipt_words = submitted.receipt_words(operation, until, feedback)
-    receipt = the_list.PageRequest(request, "park", receipt_words)
+    receipt = list_records.PageRequest(request, "park", receipt_words)
     if feedback and operation is the_list.ScheduleOperation.START_NOW:
         edits["start_feedback"] = feedback
     return the_list.save_page_schedule(keeper, identity, operation, edits, scope=submitted.scope, expected=expected,
@@ -4090,7 +4106,7 @@ class ListActionRequest:
 
     def words_notice(self, *,
                      unprepared: the_list.UnpreparedPriorityWords | the_list.RefuseUnpreparedPriorityWords =
-                     the_list.UnpreparedPriorityWords.KEEP_UNKNOWN) -> the_list.PageFeedback | the_list.NoPageRequest:
+                     the_list.UnpreparedPriorityWords.KEEP_UNKNOWN) -> list_records.PageFeedback | the_list.NoPageRequest:
         return the_list.recover_priority_words(self.keeper, self.identity, self.request, unprepared=unprepared)
 
 
@@ -4098,7 +4114,7 @@ def action_words_request(root: Path, fields: dict[str, list[str]]) -> ListFeedba
     """Read the delivery saved for a signed List action."""
     address = ListActionRequest.read(root, fields)
     notice = address.words_notice()
-    if isinstance(notice, the_list.PageFeedback) and notice.can_deliver():
+    if isinstance(notice, list_records.PageFeedback) and notice.can_deliver():
         return ListFeedbackDelivery(address.keeper, address.identity, notice.request)
     return change_page.NoMessageDelivery()
 
@@ -4126,7 +4142,7 @@ def words_preview_members() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def list_words_preview(keeper: staff.StaffId, notice: the_list.PageFeedback,
+def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
                        members: staff.StaffSnapshot) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
     recipients = tuple(owner_name(members, recipient) for recipient in notice.recipient_ids(keeper))
@@ -4145,11 +4161,11 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the form on this page")
     keeper, identity, _, _ = _signed_list_request(root, fields)
-    item = the_list.load(keeper, identity)
+    item = list_records.load(keeper, identity)
     secret = form_secret(root)
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
-    closed = item.state is the_list.ItemState.CLOSED
+    closed = item.state is list_records.ItemState.CLOSED
     pending = unconfirmed_works_words(item) if closed else unconfirmed_list_words(item)
     for request, notice in dict(pending).items():
         try:
@@ -4157,7 +4173,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         except question_record.AnswerRefused:
             continue
         token = signed_token(secret, keeper, identity, prefix.format())
-        kind = "priority" if isinstance(notice.priority, the_list.PriorityWordsRequest) else "list"
+        kind = "priority" if isinstance(notice.priority, list_records.PriorityWordsRequest) else "list"
         retries.append(SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
                                       preview=list_words_preview(keeper, notice, members)))
     if closed:
@@ -4190,12 +4206,12 @@ class RepairFeedbackDelivery(ListFeedbackDelivery):
 
 
 def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.DeliveryOutcome:
-    item = the_list.load(delivery.keeper, delivery.identity)
+    item = list_records.load(delivery.keeper, delivery.identity)
     notice = the_list.feedback_requests(item).get(delivery.request)
     if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed:
         return change_page.DeliveryConfirmed()
     if notice is not None and notice.state == "alerted":
-        return change_page.FailedDelivery(delivery.request, the_list.folder(delivery.keeper) / f"{item.id}.md",
+        return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
                                           item.id, "The showrunner was alerted.")
     return change_page.DeliveryUnconfirmed()
 
@@ -4265,8 +4281,8 @@ def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]
         keeper_id, identity = key.split("/", 1)
         keeper = staff.StaffId(keeper_id)
         try:
-            item = the_list.load(keeper, identity)
-        except (OSError, the_list.ListError) as error:
+            item = list_records.load(keeper, identity)
+        except (OSError, list_records.ListError) as error:
             refusal = error
             continue
         try:
@@ -4290,11 +4306,11 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         words = words if words.strip() else ""
     elif action in ("read", "park", "unpark", "unpause", "unschedule", "start-now", "top"):
         words = new_item_dialog.optional_feedback(words)
-    elif action != the_list.ReportVerdict.NOT_FIXED:
+    elif action != list_records.ReportVerdict.NOT_FIXED:
         words = words.strip()
     if action in ("top", "clear-top") and top_priority is TopPriority.HIDDEN:
         raise question_record.AnswerRefused("this page has no top priority items")
-    changed_item: the_list.ListItem | None = None
+    changed_item: list_records.ListItem | None = None
     removed_tags: list[str] = []
     edits_tags = action in (ListTagAction.ADD, ListTagAction.REMOVE)
     edits_links = action in ("sequence-unlink", "sequence-add", "unlink-item", "undo-unlink-item",
@@ -4315,9 +4331,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
     elif edits_tags:
-        tag = the_list.Tag(fields["words"][0])
+        tag = list_records.Tag(fields["words"][0])
         if action == ListTagAction.ADD:
-            changed_item = the_list.add_tag(keeper, identity, tag, source=the_list.PAGE_SOURCE)
+            changed_item = the_list.add_tag(keeper, identity, tag, source=list_records.PAGE_SOURCE)
         else:
             # The log identifies this write even if the browser loses the reply.
             source = TagRemoval(request, tag).source_prefix() + secrets.token_hex(16)
@@ -4346,33 +4362,33 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         changed_item = the_list.save_description(keeper, identity, request, before, description.strip())
         delivery = change_page.NoMessageDelivery()
     elif action in ("unlink-item", "undo-unlink-item"):
-        changed_item = the_list.save_related_item_action(keeper, identity, the_list.PageRequest(request, action, words))
+        changed_item = the_list.save_related_item_action(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action == "link-order":
-        changed_item = the_list.save_link_order(keeper, identity, the_list.PageRequest(request, action, words))
+        changed_item = the_list.save_link_order(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action == "link-item":
-        changed_item = the_list.save_link_item(keeper, identity, the_list.PageRequest(request, action, words))
+        changed_item = the_list.save_link_item(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action in ("sequence-add", "sequence-unlink"):
         save = the_list.save_sequence_add if action == "sequence-add" else the_list.save_sequence_unlink
-        changed_item = save(keeper, identity, the_list.PageRequest(request, action, words))
+        changed_item = save(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action == "start-delay":
-        changed_item = the_list.save_start_delay(keeper, identity, the_list.PageRequest(request, action, words))
+        changed_item = the_list.save_start_delay(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif action == "unpause":
         changed_item = the_list.unpause_item(keeper, identity, request, words)
         notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
         delivery = _with_action_words(keeper, changed_item, request, notice, words)
     elif (kind := work_item_kind(action)) is not None:
-        changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
+        changed_item = the_list.make_work_item(keeper, identity, kind, source=list_records.PAGE_SOURCE)
         delivery = change_page.NoMessageDelivery()
     elif action == "read":
         shown_read = shown_reply_read(prefix, fields.get("change_read", [""])[0])
         with change_review.linked_answer_read_lock(root):
-            read_edit = the_list.mark_read_edit(keeper, identity, source=the_list.PAGE_SOURCE, update=prefix.seen_update,
-                page_request=the_list.PageRequest(request, "read", words),
+            read_edit = the_list.mark_read_edit(keeper, identity, source=list_records.PAGE_SOURCE, update=prefix.seen_update,
+                page_request=list_records.PageRequest(request, "read", words),
                 signed_recipient=prefix.recipient,
                 prepare_reply_read=partial(prepare_item_reply_read, root, keeper, shown_read))
         delivery = _with_action_words(keeper, read_edit.item, request,
@@ -4383,9 +4399,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if not include_detail or action == "delete-picture":
         return delivery, None
     try:
-        item = changed_item if changed_item is not None else the_list.load(keeper, identity)
+        item = changed_item if changed_item is not None else list_records.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
-                             not_fixed_request=request if action == the_list.ReportVerdict.NOT_FIXED else "",
+                             not_fixed_request=request if action == list_records.ReportVerdict.NOT_FIXED else "",
                              include_detail=not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
@@ -4397,7 +4413,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["title"] = item.title
             state["title_sort"] = item.title.casefold()
         if kind is not None:
-            current_type = the_list.item_type(item)
+            current_type = list_records.item_type(item)
             state["item_type"] = type_value(current_type)
             state["type_icon_html"] = type_icon(current_type)
             state["tags"] = [tag.text for tag in item.tags]
@@ -4432,24 +4448,24 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         return _with_action_words(keeper, edit.item, request, change_page.NoMessageDelivery(),
                                   words if operation is the_list.ScheduleOperation.REMOVE else "")
     if action == "clear-top":
-        if prefix.priority is NoSignedPriority.ABSENT or prefix.priority_producer is the_list.LegacyFeedbackRecipient.KEEPER:
+        if prefix.priority is NoSignedPriority.ABSENT or prefix.priority_producer is list_records.LegacyFeedbackRecipient.KEEPER:
             raise question_record.AnswerRefused("Open the item again to clear its top priority.")
         _ = the_list.clear_top_priority(keeper, identity, observed=the_list.ObservedTopPriority(prefix.priority_producer, prefix.priority))
         return change_page.NoMessageDelivery()
-    item = the_list.load(keeper, identity)
-    if action in (the_list.ReportVerdict.WORKS, the_list.ReportVerdict.NOT_FIXED):
-        verdict = the_list.ReportVerdict(action)
-        if verdict is the_list.ReportVerdict.WORKS:
-            words = new_item_dialog.optional_feedback(words) if the_list.item_type(item) is the_list.ItemType.BUG else ""
+    item = list_records.load(keeper, identity)
+    if action in (list_records.ReportVerdict.WORKS, list_records.ReportVerdict.NOT_FIXED):
+        verdict = list_records.ReportVerdict(action)
+        if verdict is list_records.ReportVerdict.WORKS:
+            words = new_item_dialog.optional_feedback(words) if list_records.item_type(item) is list_records.ItemType.BUG else ""
         changed = the_list.check_report(keeper, identity, verdict, words, request=request, revision=prefix.repair)
-        if verdict is the_list.ReportVerdict.NOT_FIXED:
+        if verdict is list_records.ReportVerdict.NOT_FIXED:
             return RepairFeedbackDelivery(keeper, identity, request)
         return _with_action_words(keeper, changed, request, change_page.NoMessageDelivery(), words)
     if action == "question":
-        if item.state is the_list.ItemState.SCHEDULED:
+        if item.state is list_records.ItemState.SCHEDULED:
             raise question_record.AnswerRefused("Ask the question after the item starts.")
         status = change_page.DeliveryStatus(root) if status is None else status
-        question = _submit_ask(keeper, identity, the_list.PageRequest(request, "question", words), status,
+        question = _submit_ask(keeper, identity, list_records.PageRequest(request, "question", words), status,
                                prefix.ask_signature, prefix.seen_update)
         if isinstance(question, change_page.MessageDelivery):
             return ListQuestionDelivery(question, status)
@@ -4458,7 +4474,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         one_run = submitted.scope is the_list.ScheduleScope.THIS
         target = f"run {submitted.run_number} of item {item.number}" if one_run else f"item {item.number}"
         saved_words = submitted.receipt_words(action, words) if submitted.scope else words
-        recipient = prefix.recipient if item.state is the_list.ItemState.SCHEDULED else the_list.LegacyFeedbackRecipient.KEEPER
+        recipient = prefix.recipient if item.state is list_records.ItemState.SCHEDULED else list_records.LegacyFeedbackRecipient.KEEPER
         message = f"Studio: nate closed {target}." + (f"\n\n{words}" if words else "")
         receipt = the_list.remove_receipt(item, request)
         if receipt is not the_list.NoPageRequest.ABSENT:
@@ -4468,47 +4484,47 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             if picture_links.same_request_words((receipt.form_words, legacy_words)):
                 saved_words = legacy_words
         notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
-        changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=the_list.PAGE_SOURCE,
+        changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=list_records.PAGE_SOURCE,
                                  notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
     elif action == "park":
-        if until != the_list.ParkUntilDelivered.DELIVERED and the_list.ISO_TIME.fullmatch(until) is None:
+        if until != list_records.ParkUntilDelivered.DELIVERED and list_records.ISO_TIME.fullmatch(until) is None:
             raise question_record.AnswerRefused("choose Until delivered, a parking date, or a time with a UTC offset")
         zone = user_zone()
 
-        def save_park(parked_until: datetime | the_list.ParkUntilDelivered,
-                      check_deadline: Callable[[datetime], None] | None = None) -> the_list.ListItem:
+        def save_park(parked_until: datetime | list_records.ParkUntilDelivered,
+                      check_deadline: Callable[[datetime], None] | None = None) -> list_records.ListItem:
             label = parking_notice_label(parked_until, zone)
             saved_words = submitted.receipt_words(action, words) if submitted.scope else words
-            previous_recipient = (prefix.recipient if item.state is the_list.ItemState.SCHEDULED
-                                  else the_list.LegacyFeedbackRecipient.KEEPER)
+            previous_recipient = (prefix.recipient if item.state is list_records.ItemState.SCHEDULED
+                                  else list_records.LegacyFeedbackRecipient.KEEPER)
             message = f"Studio: nate parked item {item.number} {label}."
             notice = the_list.PageItemNotice(request, message, "park", saved_words, recipient=previous_recipient)
-            return the_list.park(keeper, identity, parked_until, source=the_list.PAGE_SOURCE,
+            return the_list.park(keeper, identity, parked_until, source=list_records.PAGE_SOURCE,
                                  notice=notice, check_deadline=check_deadline, action_words=words,
                                  schedule_scope=submitted.scope, expected_schedule=expected)
 
-        changed = (save_park(the_list.ParkUntilDelivered.DELIVERED) if until == the_list.ParkUntilDelivered.DELIVERED
+        changed = (save_park(list_records.ParkUntilDelivered.DELIVERED) if until == list_records.ParkUntilDelivered.DELIVERED
                    else review_actions.save_timed_park(until, zone, save_park, require_offset=len(until) != 10))
     elif action == "unpark":
         notice = the_list.PageItemNotice(request, f"Studio: nate unparked item {item.number}.", "unpark", words)
-        changed = the_list.unpark(keeper, identity, source=the_list.PAGE_SOURCE, notice=notice, action_words=words).item
+        changed = the_list.unpark(keeper, identity, source=list_records.PAGE_SOURCE, notice=notice, action_words=words).item
     elif action == "top":
         if not words:
             _ = the_list.make_top_priority(keeper, identity, page_request=request)
             return change_page.NoMessageDelivery()
         saved = the_list.save_priority_words(keeper, identity, request, words)
         if saved.notice.can_deliver():
-            outcome = "saved" if isinstance(saved.notice.priority, the_list.PriorityWordsRequest) else "unknown"
+            outcome = "saved" if isinstance(saved.notice.priority, list_records.PriorityWordsRequest) else "unknown"
             return PriorityWordsDelivery(ListFeedbackDelivery(keeper, identity, saved.notice.request),
                                          saved.new_request, outcome)
         return RefusedPriorityWords.NOT_SAVED
     elif action == "tell" and words and len(words) <= 10000:
-        saved = the_list.save_feedback(keeper, identity, the_list.PageFeedback(
+        saved = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
-            origin=the_list.PageNoticeOrigin.STUDIO))
+            origin=list_records.PageNoticeOrigin.STUDIO))
         return ListFeedbackDelivery(keeper, identity, request) if saved.state == "pending" else change_page.NoMessageDelivery()
     else:
-        recipient = keeper if prefix.recipient is the_list.LegacyFeedbackRecipient.KEEPER else prefix.recipient
+        recipient = keeper if prefix.recipient is list_records.LegacyFeedbackRecipient.KEEPER else prefix.recipient
         raise question_record.AnswerRefused(f"Enter words for {owner_name(staff.snapshot(), recipient)}.")
     delivery = _notice_delivery(keeper, changed, request, status or change_page.DeliveryStatus(root))
     if action == "unpark":
@@ -4518,31 +4534,31 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
     return _with_action_words(keeper, changed, request, delivery, words if action == "park" else "")
 
 
-def _with_action_words(keeper: staff.StaffId, item: the_list.ListItem, request: str,
+def _with_action_words(keeper: staff.StaffId, item: list_records.ListItem, request: str,
                        action: ListActionNotice, words: str) -> ListActionSubmission:
-    if words and isinstance(notice := the_list.action_words_notice(item, request), the_list.PageFeedback) and notice.can_deliver():
+    if words and isinstance(notice := the_list.action_words_notice(item, request), list_records.PageFeedback) and notice.can_deliver():
         delivery = (action if isinstance(action, ListFeedbackDelivery) and action.request == notice.request
                     else ListFeedbackDelivery(keeper, item.id, notice.request))
         return ListActionWithWords(action, delivery)
     return action
 
 
-def _notice_delivery(keeper: staff.StaffId, item: the_list.ListItem, request: str,
+def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request: str,
                      status: change_page.DeliveryStatus) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Send the notice that an item action saved, if it is still pending."""
     notice = the_list.feedback_requests(item).get(request)
     if notice is None or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
-    if notice.action is the_list.ReportVerdict.NOT_FIXED:
+    if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
     if notice.studio_save_notice:
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
     return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
 
 
-def alert_showrunners(item: the_list.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+def alert_showrunners(item: list_records.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
     """Find the first showrunner above the item owner without session or document reads."""
-    return () if isinstance(item.owner, the_list.UnassignedOwner) else change_page.staff_showrunner(item.owner, members)
+    return () if isinstance(item.owner, list_records.UnassignedOwner) else change_page.staff_showrunner(item.owner, members)
 
 
 def deliver(submission: ListActionSubmission) -> None:
@@ -4557,7 +4573,7 @@ def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) ->
 def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
                                     draft: new_item_dialog.ScheduledDraftId) -> change_page.DeliveryOutcome:
     """Send the copy saved with the Scheduled item."""
-    notice = the_list.feedback_requests(the_list.load(keeper, identity)).get(draft.value)
+    notice = the_list.feedback_requests(list_records.load(keeper, identity)).get(draft.value)
     if notice is None or notice.action != "scheduled-assignee" or notice.state == "sent":
         return change_page.DeliveryConfirmed()
     return deliver_with_outcome(ListFeedbackDelivery(keeper, identity, draft.value))
@@ -4590,20 +4606,20 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     outcome: change_page.DeliveryOutcome = unconfirmed
     attempted = False
 
-    def send(item: the_list.ListItem, feedback: the_list.PageFeedback) -> the_list.PageFeedback:
+    def send(item: list_records.ListItem, feedback: list_records.PageFeedback) -> list_records.PageFeedback:
         nonlocal outcome, attempted
         settings = conf.read("review_links")
         tries = settings.whole("delivery_tries")
-        heading = {the_list.ReportVerdict.NOT_FIXED: "Not fixed",
+        heading = {list_records.ReportVerdict.NOT_FIXED: "Not fixed",
                    "tell": "nate's words"}.get(feedback.action)
         message = feedback.words
         if heading is not None:
             message = f"{feedback.origin}: {heading} for item {item.number}" + (f"\n{message}" if message else "")
-        source = the_list.folder(delivery.keeper) / f"{item.id}.md"
-        key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, the_list.PriorityWordsRequest)
+        source = list_records.folder(delivery.keeper) / f"{item.id}.md"
+        key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, list_records.PriorityWordsRequest)
                else change_page.review_delivery_key(source, item.id, feedback.request))
         recipients = feedback.recipient_ids(delivery.keeper)
-        repair = feedback.action is the_list.ReportVerdict.NOT_FIXED
+        repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
         attempted = True
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
@@ -4626,7 +4642,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
                 if feedback.state == "alerted":
                     return feedback
-                owner = None if isinstance(item.owner, the_list.UnassignedOwner) else item.owner
+                owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
                 alerted = status.alert_studio_failure(saved, failures, tries, item_owner=owner,
                                                       title="List feedback needs attention")
                 if alerted:
@@ -4652,16 +4668,16 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         return feedback
     the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send, retry_words=retry_words)
     if not attempted:
-        item = the_list.load(delivery.keeper, delivery.identity)
+        item = list_records.load(delivery.keeper, delivery.identity)
         feedback = the_list.feedback_requests(item).get(delivery.request)
         if feedback is not None and (
-                feedback.action in ("action-words", "scheduled-assignee", the_list.ReportVerdict.NOT_FIXED)
+                feedback.action in ("action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
                 or feedback.carries_action_words):
             if feedback.state == "sent" and not feedback.action_words_unconfirmed:
                 return change_page.DeliveryConfirmed()
-            if feedback.state == "alerted" and (feedback.action is the_list.ReportVerdict.NOT_FIXED or feedback.studio_save_notice):
-                source = the_list.folder(delivery.keeper) / f"{item.id}.md"
+            if feedback.state == "alerted" and (feedback.action is list_records.ReportVerdict.NOT_FIXED or feedback.studio_save_notice):
+                source = list_records.folder(delivery.keeper) / f"{item.id}.md"
                 return change_page.FailedDelivery(feedback.request, source, item.id,
                                                   "The owner or producer did not receive Not fixed.")
     return outcome
@@ -4674,7 +4690,7 @@ def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str
         raise question_record.AnswerRefused("use the Go button on this page")
     keeper = staff.StaffId(fields["keeper"][0])
     identity, ask_id = fields["id"][0], fields["ask"][0]
-    if re.fullmatch(r"L[1-9]\d*", identity) is None or the_list.ASK_ID.fullmatch(ask_id) is None:
+    if re.fullmatch(r"L[1-9]\d*", identity) is None or list_records.ASK_ID.fullmatch(ask_id) is None:
         raise question_record.AnswerRefused("the Go does not match this page")
     prefix = go_ledger.token_prefix(ask_id)
     token = fields["token"][0].encode()
@@ -4696,7 +4712,7 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
     The caller holds the ledger lock, so no Go click is between its record and its List save.
     """
     try:
-        item = the_list.load(keeper, identity)
+        item = list_records.load(keeper, identity)
     except (OSError, ValueError) as error:
         print(f"review-links List Go {identity}: the ledger record stays; the read failed: {error}", file=sys.stderr)
         return None
@@ -4712,7 +4728,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
     """Write the ledger record, then close the ask with its go id."""
     keeper, identity, ask_id, page, words = _signed_go(root, body)
     with go_ledger.locked(ledger):
-        item = the_list.load(keeper, identity)
+        item = list_records.load(keeper, identity)
         previous = next((ask.go_id for ask in item.asks if ask.ask_id == ask_id and ask.go_id), "")
         if words and previous:
             entry = go_ledger.read(ledger, previous)
@@ -4756,7 +4772,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
     """Resolve a signed delivery request for a Go that already saved."""
     keeper, identity, ask_id, _, words = _signed_go(root, body)
-    item = the_list.load(keeper, identity)
+    item = list_records.load(keeper, identity)
     go_id = next((ask.go_id for ask in item.asks if ask.ask_id == ask_id and ask.go_id), "")
     if not go_id or not words or go_ledger.read(ledger, go_id).get("feedback") != words:
         raise question_record.AnswerRefused("No saved Go with these words was found.")
@@ -4803,7 +4819,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     tries = settings.whole("delivery_tries")
     pause = settings.number("delivery_pause_seconds")
     message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
-    source = the_list.folder(keeper) / f"{item.id}.md"
+    source = list_records.folder(keeper) / f"{item.id}.md"
     key = change_page.review_delivery_key(source, item.id, go_id)
     next_step = the_list.go_next_step_request(go_id)
     notice = the_list.feedback_requests(item).get(next_step)
@@ -4829,7 +4845,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     failed = {failure.recipient for failure in failures}
     sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
     if with_next_step is not None and with_next_step in recipients:
-        def send(_: the_list.ListItem, saved: the_list.PageFeedback) -> the_list.PageFeedback:
+        def send(_: list_records.ListItem, saved: list_records.PageFeedback) -> list_records.PageFeedback:
             text = message + "\n" + saved.words
             if with_next_step == copy_fallback:
                 text = duty_alert.Recipient(with_next_step, staff.Duty.GO_COPIES).message(text)
@@ -4885,12 +4901,12 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False) 
             print(f"List Go recovery {go_id}: {error}", file=sys.stderr)
 
 
-def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: the_list.PageFeedback) -> bool:
+def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records.PageFeedback) -> bool:
     """Find a Go's next-step notice that only the Go path sends: the Go record has its recipient unsent.
 
     The Go path sends that recipient the Go and the next step in one message.
     """
-    go_id = the_list.next_step_go_id(feedback.request)
+    go_id = list_records.next_step_go_id(feedback.request)
     if go_id is None:
         return False
     try:
@@ -4912,10 +4928,10 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
-                if isinstance(feedback.priority, the_list.PriorityWordsRequest) and feedback.priority.save is the_list.PriorityWordsSave.PREPARED:
+                if isinstance(feedback.priority, list_records.PriorityWordsRequest) and feedback.priority.save is list_records.PriorityWordsSave.PREPARED:
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
                                                              feedback.request.removesuffix("-words"), wait=True)
-                    if not isinstance(notice, the_list.PageFeedback):
+                    if not isinstance(notice, list_records.PageFeedback):
                         continue
                     feedback = notice
                 if (feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
@@ -4933,7 +4949,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
 
 def count_link(page: str, place: str, text: str) -> str:
     """Open the count's page through the console navigation."""
-    path = console.place_url(page, place)
+    path = console_paths.console_place_url(page, place)
     return f'<a href="{html.escape(path, quote=True)}" target="_top">{text}</a>'
 
 
@@ -4959,16 +4975,16 @@ def counts_strip() -> str:
             + '</span></aside>')
 
 
-def staff_label(members: staff.StaffSnapshot, identity: the_list.ItemOwner) -> str:
+def staff_label(members: staff.StaffSnapshot, identity: list_records.ItemOwner) -> str:
     return re.sub(r"(?:-unit)+\Z", "", owner_name(members, identity)) or str(identity)
 
 
-def staff_order(members: staff.StaffSnapshot, identity: the_list.ItemOwner) -> tuple[str, str]:
+def staff_order(members: staff.StaffSnapshot, identity: list_records.ItemOwner) -> tuple[str, str]:
     """Order the producer tabs and the org chart columns by the shown name (List 1103)."""
     return staff_label(members, identity).casefold(), str(identity)
 
 
-def staff_chips(members: staff.StaffSnapshot, identities: Iterable[the_list.ItemOwner],
+def staff_chips(members: staff.StaffSnapshot, identities: Iterable[list_records.ItemOwner],
                 counts: Counter[str]) -> list[record_table.Chip]:
     """Build a counted chip for each staff ID, in name order."""
     ordered = sorted(identities, key=lambda identity: staff_order(members, identity))
@@ -4991,7 +5007,7 @@ def read_tag_query(value: str) -> tuple[str, ...]:
         return ()
     # An old link can name '#gpuhana'; a tag name has no '#' now (List 2517).
     return tuple(dict.fromkeys(tag.lstrip("#") for tag in cast(list[object], tags)
-                               if isinstance(tag, str) and tag.lstrip("#") and not the_list.tag_character_error(tag)))
+                               if isinstance(tag, str) and tag.lstrip("#") and not list_records.tag_character_error(tag)))
 
 
 @dataclass(frozen=True)
@@ -5004,7 +5020,7 @@ class ListQuery:
     reveal: bool
 
     @classmethod
-    def read(cls, query: str, items: list[ListRecord], producers: set[the_list.ItemOwner],
+    def read(cls, query: str, items: list[ListRecord], producers: set[list_records.ItemOwner],
              aliases: Mapping[str, str], *, untyped: bool) -> ListQuery:
         """Read the place query. A No type query counts only while an item has no type."""
         fields = {name: values for name, values in parse_qs(query, keep_blank_values=True).items()
@@ -5041,7 +5057,7 @@ class ListQuery:
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            marks = the_list.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
+            marks = list_records.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": STATE_SEARCH_TEXT[shown_state(item, pill)],
                              "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in marks),
@@ -5088,7 +5104,7 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + '<small>ETA ' + html.escape(eta) + '</small></div>')
 
 
-def top_band_rules(producers: Iterable[the_list.ItemOwner]) -> str:
+def top_band_rules(producers: Iterable[list_records.ItemOwner]) -> str:
     """Keep the Producer tab rules in place when a priority changes."""
     empty = '[data-top-band="none"]'
     rules = ['.list-top-band{display:none}',
@@ -5102,17 +5118,17 @@ def top_band_rules(producers: Iterable[the_list.ItemOwner]) -> str:
 
 
 def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames,
-              producers: Iterable[the_list.ItemOwner]) -> str:
+              producers: Iterable[list_records.ItemOwner]) -> str:
     """Show the band of the selected Producer tab."""
     bands = (top_item_band(entry, today, names) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
     return ('<div class="list-top-bands"><style>' + top_band_rules(producers) + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
-def owner_displays(names: staff_names.StaffNames) -> Callable[[the_list.ItemOwner], tuple[str, str, str]]:
+def owner_displays(names: staff_names.StaffNames) -> Callable[[list_records.ItemOwner], tuple[str, str, str]]:
     """Give the owner cell, sort text and search text, read once for each owner."""
     @cache
-    def owner_display(identity: the_list.ItemOwner) -> tuple[str, str, str]:
+    def owner_display(identity: list_records.ItemOwner) -> tuple[str, str, str]:
         owner = owner_name(names.members, identity)
         cell = ('<span class="list-owner-name">' + '<wbr>'.join(
             f'<span>{names.html(identity, part[0])}</span>' for part in re.finditer(r"[^-]*-|[^-]+", owner)) + '</span>')
@@ -5132,24 +5148,24 @@ def read_search_words() -> dict[str, tuple[str, str]]:
 
 def row_search_words(entries: Iterable[ListRecord]) -> dict[str, tuple[str, str]]:
     return {entry.key: (normalize_search_text(request_search_words(entry.item)),
-                        entry.item.next_step.casefold() if entry.item.state is the_list.ItemState.CLOSED else "")
+                        entry.item.next_step.casefold() if entry.item.state is list_records.ItemState.CLOSED else "")
             for entry in entries}
 
 
-def closed_search_text(entry: ListRecord, owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]],
+def closed_search_text(entry: ListRecord, owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]],
                        search_words: Mapping[str, tuple[str, str]]) -> SearchText:
     return SearchText(owner_display(entry.item.owner)[2], normalize_search_text(entry.item.title),
                       search_words.get(entry.key, ("", ""))[0])
 
 
-def closed_filter_rows(closed: list[ListRecord], owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]],
+def closed_filter_rows(closed: list[ListRecord], owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]],
                        search_words: Mapping[str, tuple[str, str]]) -> str:
     """Give the filter values of the Closed rows before the rows load."""
     rows: list[dict[str, str]] = []
     for entry in closed:
         item, text = entry.item, closed_search_text(entry, owner_display, search_words)
         row = {"key": entry.key, "number": str(item.number), "owner": record_table.identity_value(str(item.owner)),
-               "producer": record_table.identity_value(item.producer), "itemType": type_value(the_list.item_type(item)),
+               "producer": record_table.identity_value(item.producer), "itemType": type_value(list_records.item_type(item)),
                "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner}
         if text.request:
             row["requestWords"] = text.request
@@ -5167,7 +5183,7 @@ def closed_version(filter_rows: str, today: datetime, *, pictures: PictureLinkSt
     return hashlib.sha256(f"{today.date()}\n{filter_rows}\n{revisions!r}".encode()).hexdigest()[:24]
 
 
-def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision: str
+def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revision: str
                        ) -> tuple[the_list.StudioRowFacts, the_list.ClosedRowDisplay | None]:
     """Derive the Studio row from the full List record during publication."""
     entry = ListRecord(keeper, item)
@@ -5188,14 +5204,14 @@ def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
             feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
-                        if isinstance(question_kind, the_list.QuestionItemKind) else ())
-    question_read_updates = [seen.fingerprint if isinstance(seen, the_list.UnreadUpdate) else seen.value
+                        if isinstance(question_kind, list_records.QuestionItemKind) else ())
+    question_read_updates = [seen.fingerprint if isinstance(seen, list_records.UnreadUpdate) else seen.value
                              for seen in the_list.question_read_updates(item)]
-    times = the_list.unread_reply_times(item)
+    times = list_records.unread_reply_times(item)
     words = {entry.what.identity: hashlib.sha256(entry.what.words.encode()).hexdigest() for entry in item.log
-             if isinstance(entry.what, the_list.ReturnedAnswer) and entry.what.identity in times}
+             if isinstance(entry.what, list_records.ReturnedAnswer) and entry.what.identity in times}
     replies = [(identity.source_key, identity.exchange_id, moment.isoformat(), words.get(identity, ""))
-               if isinstance(identity, the_list.ReturnedAnswerId) else ("", identity, moment.isoformat(), "")
+               if isinstance(identity, list_records.ReturnedAnswerId) else ("", identity, moment.isoformat(), "")
                for identity, moment in times.items()]
     progress = item_progress(item, staff_names.StaffNames(staff.StaffSnapshot(())), schedule_display(item))
     facts: the_list.StudioRowFacts = {
@@ -5218,15 +5234,15 @@ def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
         "question_read_updates": question_read_updates,
         "replies": replies,
     }
-    if item.state is not the_list.ItemState.CLOSED:
+    if item.state is not list_records.ItemState.CLOSED:
         return facts, None
     return facts, {
         "revision": revision,
         "opened": item.opened.isoformat() if isinstance(item.opened, datetime) else "",
         "unread_at": facts["unread_at"],
-        "report": item.report.kind.value if isinstance(item.report, the_list.ListReport) else "",
+        "report": item.report.kind.value if isinstance(item.report, list_records.ListReport) else "",
         "report_since": facts["state_entered"],
-        "question_kind": question_kind.value if isinstance(question_kind, the_list.QuestionItemKind) else "",
+        "question_kind": question_kind.value if isinstance(question_kind, list_records.QuestionItemKind) else "",
         "question_update": the_list.question_row_revision(question_updates, NO_CHANGE_KEYS),
         "question_read_updates": question_read_updates,
         "review_keys": linked_review_keys(item),
@@ -5242,11 +5258,11 @@ def projected_replies(facts: the_list.StudioRowFacts, changes: ItemChangesSectio
                    for answer in review_page.unread_linked_change_answers(change))
     visible = {(reply.change.key, reply.answer.time,
                 hashlib.sha256(reply.answer.words.removeprefix("Answer: ").encode()).hexdigest()) for reply in linked}
-    times: dict[the_list.UnreadAnswerId, datetime] = {}
+    times: dict[list_records.UnreadAnswerId, datetime] = {}
     for key, identity, saved_time, digest in facts["replies"]:
         moment = datetime.fromisoformat(saved_time)
         if (key, moment, digest) not in visible:
-            times[the_list.ReturnedAnswerId(key, identity) if key else identity] = moment
+            times[list_records.ReturnedAnswerId(key, identity) if key else identity] = moment
     return UnreadItemReplies(times, linked)
 
 
@@ -5266,19 +5282,19 @@ def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> 
 
 def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *,
                names: staff_names.StaffNames, today: datetime, secret: str,
-               owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks,
+               owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]], links: ListLinks,
                pictures: PictureLinkStore) -> str:
     item = row.summary
     owner_cell, owner_sort, owner_search = owner_display(item.owner)
     producer = owner_name(names.members, item.producer)
     unread = display["unread_at"]
-    pill = ListChip.CLOSED if display["question_kind"] or item.kind is the_list.ItemType.QUESTION else None
+    pill = ListChip.CLOSED if display["question_kind"] or item.kind is list_records.ItemType.QUESTION else None
     values = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
               item.state.value.casefold(), "", datetime.fromisoformat(unread).timestamp() if unread else 0)
     attributes = {
         "key": item.key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(item.kind), "state": item.state.value, "marks": "[]", "unread": str(bool(unread)).lower(),
-        "parked": "delivered" if item.parked_until is the_list.ParkUntilDelivered.DELIVERED else "false",
+        "parked": "delivered" if item.parked_until is list_records.ParkUntilDelivered.DELIVERED else "false",
         "waiting-for-answer": "false", "open-question": "false", "reply-chip": ListChip.CLOSED.value,
         "reply-pill": pill or "", "unpark-reply-chip": ListChip.CLOSED.value, "unpark-reply-pill": pill or "",
         "unread-delivery": "false",
@@ -5298,7 +5314,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
         attributes["tags"] = json.dumps(row.tags, ensure_ascii=False)
     row_id = item.key.replace("/", "-")
     panel = f"list-detail-{row_id}"
-    created = item_created_text(the_list.time_value(display["opened"]), today.tzinfo)
+    created = item_created_text(list_records.time_value(display["opened"]), today.tzinfo)
     number = page_frame.list_row_toggle(str(item.number), f"Show item {item.number}",
                                         aria_controls=panel, id=f"list-toggle-{row_id}",
                                         **({"aria_description": created} if created else {}))
@@ -5327,7 +5343,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
 
 
 def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
-               owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]], links: ListLinks,
+               owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]], links: ListLinks,
                pictures: PictureLinkStore, facts: the_list.StudioRowFacts) -> str:
     owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
     reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
@@ -5335,7 +5351,7 @@ def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.Staff
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
         open_question=False, open_followup=False, open_ask=False,
-        visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
+        visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         links=links, reply=reply, unparked_reply=reply, facts=facts)
 
@@ -5366,7 +5382,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
                 and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
                             for _ in review_page.unread_linked_change_answers(change)))
     body = ''.join(closed_row(row, display, index, names=names, today=today, secret=secret,
-                              pictures=pictures, owner_display=owner_display, links=folder_links[the_list.list_folder_identity(row.summary.keeper)])
+                              pictures=pictures, owner_display=owner_display, links=folder_links[list_records.list_folder_identity(row.summary.keeper)])
                    for index, (row, display) in enumerate(selected)).encode()
     if scan.unindexed:
         body += b"<template data-closed-rows-pending></template>"
@@ -5377,7 +5393,7 @@ def projected_folder_links(rows: Iterable[the_list.ListProjection],
                            held_unlinks: HeldSequenceUnlinks | None) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
     for row in rows:
-        by_folder.setdefault(the_list.list_folder_identity(row.summary.keeper), []).append(row)
+        by_folder.setdefault(list_records.list_folder_identity(row.summary.keeper), []).append(row)
     links: dict[Path, ListLinks] = {}
     for folder, grouped in by_folder.items():
         index = the_list.projection_links(tuple(grouped))
@@ -5438,11 +5454,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
     zone = user_zone()
     changes = list_changes(root, snapshot, members, zone)
-    closed = [entry for entry in snapshot if entry.item.state is the_list.ItemState.CLOSED
+    closed = [entry for entry in snapshot if entry.item.state is list_records.ItemState.CLOSED
               and not projected_replies(facts[entry.key], item_changes(entry, changes))]
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
-    targets = {(the_list.list_folder_identity(entry.keeper), number)
+    targets = {(list_records.list_folder_identity(entry.keeper), number)
                for entry in snapshot for number in linked_numbers(entry.item)}
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
@@ -5465,7 +5481,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                       schedule_display(entry.item)) for entry in items]
     def row_order(row: tuple[ListRecord, bool, DisplayedSchedule]) -> tuple[int, float]:
         entry, parked, schedule = row
-        if isinstance(schedule, the_list.NoSchedule):
+        if isinstance(schedule, list_records.NoSchedule):
             return int(parked), 0
         eta, _ = displayed_work(entry.item, schedule)
         return (2, eta.timestamp()) if isinstance(eta, datetime) else (3, 0)
@@ -5476,12 +5492,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deadline_attr = f' data-park-deadline="{park_deadline}"' if park_deadline is not None else ''
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
-    untyped = any(isinstance(the_list.item_type(entry.item), the_list.NoItemType) for entry in (*items, *closed))
+    untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
     selection = ListQuery.read(query, items, producers, aliases, untyped=untyped)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     search = normalize_search_text(selection.words.strip(QUERY_WHITESPACE))
-    owners: set[the_list.ItemOwner] = set()
+    owners: set[list_records.ItemOwner] = set()
     rows: list[str] = []
     linked_row = ''
     deferred_links = False
@@ -5499,7 +5515,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
-        open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
+        open_question = entry.item.state != list_records.ItemState.CLOSED and the_list.has_open_question(entry.item)
         visibility = (list_question_delivery.question_visibility(entry.keeper, entry.item, status, answer_seen=row_facts["answer_seen"]) if open_question
                       else list_question_delivery.QuestionAttention())
         linked_changes = item_changes(entry, changes)
@@ -5551,7 +5567,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked),
-                        links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
+                        links=folder_links.get(list_records.list_folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply, facts=row_facts)
@@ -5566,14 +5582,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         matches_tags = selected_tags <= tags
         if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text), search, parked=False):
             _ = record_table.count_filter_row(
-                FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
+                FILTER_FACETS, {"itemType": type_value(list_records.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
                 selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         # A link can open its Closed item before the Closed rows load.
         if the_list.destination_key(entry.destination) in targets or selection.reveals(entry, False):
             rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
-                                   links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS),
+                                   links=folder_links.get(list_records.list_folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
@@ -5609,7 +5625,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     card_motion = page_frame.CardMotion.read(settings)
     parking = html.escape(json.dumps(record_table.park_settings(settings)), quote=True)
     log_max_height = record_table.log_max_height_rem(settings)
-    producer_property = f';--producer-label-color:{producer_color.css}' if isinstance(producer_color, accounts.StaffRoleColor) else ''
+    producer_property = f';--producer-label-color:{producer_color.css}' if isinstance(producer_color, account_colors.StaffRoleColor) else ''
     counts = ''
     if defer_counts and (include_counts or deferred_links):
         counts_query = COUNTS_AND_LINKS_QUERY if deferred_links else COUNTS_QUERY
@@ -5993,7 +6009,10 @@ stroke-linejoin:round}
 .sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
 @container(max-width:640px){.sequence-line{flex-direction:column;flex-wrap:nowrap}
  .sequence-add,.sequence-top [data-unlink-item]{min-height:44px}}
-.list-changes{margin-block:16px}
+.list-changes{margin-block:16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+section.list-changes>h3{margin-top:0}
+section.list-changes>:last-child{margin-bottom:0}
+.list-changes .change-empty{margin:0;color:var(--ink-2)}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
  box-sizing:border-box;cursor:pointer;font-weight:600;list-style:none;overflow-wrap:anywhere}
@@ -6818,7 +6837,7 @@ const chipByState=''' + json.dumps({state.value: chip.value for state, chip in C
 const suggestedActions=''' + json.dumps({
     state.value: [[suggested_action(state, works_shown=works_shown, unread=unread)
                    for unread in (False, True)] for works_shown in (False, True)]
-    for state in the_list.ItemState
+    for state in list_records.ItemState
 }) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
 const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
@@ -6842,8 +6861,8 @@ function normalizeRepairWords(words){
 }
 const searchFields=Object.entries(''' + json.dumps(SEARCH_FIELDS) + r''').map(([field,pattern])=>
  [field,pattern && new RegExp(pattern)]);
-const deliveryParking=''' + json.dumps(the_list.ParkUntilDelivered.DELIVERED) + r''';
-const questionFromNate=''' + json.dumps(the_list.QuestionItemKind.FROM_NATE) + r''';
+const deliveryParking=''' + json.dumps(list_records.ParkUntilDelivered.DELIVERED) + r''';
+const questionFromNate=''' + json.dumps(list_records.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
@@ -6876,7 +6895,7 @@ function listFilterChips(data){
  if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  return chips;
 }
-const questionType=''' + json.dumps(type_value(the_list.ItemType.QUESTION)) + r''';
+const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
 const replyPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
 const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');

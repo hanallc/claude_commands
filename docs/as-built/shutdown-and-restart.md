@@ -59,8 +59,11 @@ The staff owner checks the name and ID together before it creates the row.
 The row stores the launch folder and account for ordinary restart and resume.
 Messages to each name resolve to that session's native ID.
 
-`agents pause NAME [--keep-workers] --why TEXT` pauses a director.
-The director finishes its current turn and holds at the prompt.
+`agents pause NAME [--keep-workers] --why TEXT` pauses a unit or a producer or showrunner tree.
+Each director finishes its current turn and holds at the prompt.
+The staff hierarchy defines the showrunner tree. The producer map defines the producer tree.
+A split showrunner continues when a producer pauses. Its units mapped to that producer pause.
+Use `agents resume NAME` with the parent of a paused tree to resume its members.
 By default, pause stops the workers.
 With `--keep-workers`, the workers continue their current work.
 The command refuses `--keep-workers` for Codex directors and offers the default pause.

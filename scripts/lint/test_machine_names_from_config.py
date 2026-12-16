@@ -453,8 +453,7 @@ class GateRegistryContractTests(unittest.TestCase):
                 + "lanes.fixture-guest.claude_commands=1\n")
             _ = write_config_fixture(fixture.root / "fixture-guest.conf",
                 "ssh.hops=fixture-mac fixture-linux\nguest.user=fixture\n", template="mac_linux")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude")):
+            with (mock.patch.object(build_folders, "repo_word", return_value="claude")):
                 selected = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
             self.assertEqual(selected.names, ("fixture-guest", "natedev"))
 
@@ -466,8 +465,7 @@ class GateRegistryContractTests(unittest.TestCase):
                 + "lanes.fixture-guest.claude_commands=1\n")
             _ = write_config_fixture(fixture.root / "fixture-guest.conf",
                 "ssh.hops=fixture-mac fixture-linux\nguest.user=fixture\ntest.jobs=0\n", template="mac_linux")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude"),
+            with (mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   self.assertRaises(first_step.FirstStepRefused)):
                 _ = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
 
@@ -502,8 +500,7 @@ class GateRegistryContractTests(unittest.TestCase):
                 + "settings.fixture-scaler=cloud_gate.conf\nlanes.fixture-scaler.claude_commands=1\n"
                 + "needs.fixture-scaler.claude_commands=cpu\ncap.fixture-scaler.claude_commands=0.25\n")
             _ = write_config_fixture(fixture.root / "cloud_gate.conf")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude")):
+            with (mock.patch.object(build_folders, "repo_word", return_value="claude")):
                 selected = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
             self.assertEqual(selected.names, ("fixture-scaler", "natedev"))
 
@@ -534,8 +531,7 @@ class GateRegistryContractTests(unittest.TestCase):
             args = gate.GateArguments(repo=str(fixture.root), tests_only=True, prepared_copy=True,
                                       command=("gate.py", "--tests-only"))
             result = gate.GateRun((), 0, 0, tests_reused=True)
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="hana"),
+            with (mock.patch.object(build_folders, "repo_word", return_value="hana"),
                   mock.patch.object(gate, "current_gate_placement", return_value=gate.NO_GATE_ASSIGNMENT),
                   mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                   mock.patch.object(first_step, "admitted_run") as admit,

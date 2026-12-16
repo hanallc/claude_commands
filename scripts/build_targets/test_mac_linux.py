@@ -30,6 +30,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
+from scripts.build_targets import execution_transport
 from scripts.aws_target import cloud_gate, cloud_gate_run
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
@@ -1571,7 +1572,7 @@ fi
             'FIXTURE_BUNDLE_FORMS': str(self.root / 'bundle.forms'),
             'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass',
             'FIXTURE_RUN_SECONDS': '7', 'FIXTURE_RUN_GROUP': str(self.root / 'run.group'),
-            'FIXTURE_TRANSFER_SECONDS': str(mac_linux.TRANSFER_ALLOWANCE_SECONDS),
+            'FIXTURE_TRANSFER_SECONDS': str(execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS),
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
             'GH_TOKEN': 'fixture-token', 'SSH_AUTH_SOCK': str(self.root / 'agent.sock'),
             'XDG_CONFIG_HOME': str(self.root / 'outside-config'),
@@ -5344,7 +5345,7 @@ with (patch.object(conf, 'read', read_config),
         configuration = self.registry.with_name('mac_linux.conf')
         _ = configuration.write_text(configuration.read_text().replace('seconds=7', 'seconds=3'))
         with (patch.dict(os.environ, {'FIXTURE_RUN_SECONDS': '3', 'FIXTURE_TRANSFER_SECONDS': '4'}),
-              patch.object(mac_linux, 'TRANSFER_ALLOWANCE_SECONDS', 4)):
+              patch.object(execution_transport, 'MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS', 4)):
             with self.assertRaisesRegex(GateResultUnknown, r'SSH or source stream exited (9|137):') as result:
                 _ = self.route('hang')
         self.assertIn('Guest cleanup: ended', str(result.exception))

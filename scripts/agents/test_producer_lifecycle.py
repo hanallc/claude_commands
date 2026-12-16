@@ -6,9 +6,10 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
@@ -25,13 +27,16 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import roster, sessions
-from scripts.production import staff, the_list, update_registration
+from scripts.production import broadcast, staff, the_list, update_registration
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, legacy_producer_fixture, write_staff_launch_accounts,
 )
 from scripts.review_links import list_draft
+from scripts.maintenance import vault_save
+from scripts.worktree import worktree_links
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
+OLD_NAME_FILES = producer_lifecycle.old_name_files
 OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
 ZERO_PANE_PROCESS_IDS: dict[str, object] = {
     "process_info": {"shell_pid": 0, "foreground_process_group_id": 0, "foreground_processes": []},
@@ -422,6 +427,9 @@ class ProducerLifecycleTests(unittest.TestCase):
     root: Path = Path()
     config: Path = Path()
     registry: Path = Path()
+    old_name_calls: list[str] = []
+    real_old_name_files: bool = False
+    notice_texts: list[dict[broadcast.BroadcastGroup, str]] = []
 
     @override
     def setUp(self) -> None:
@@ -440,6 +448,20 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.object(restart_support, "send_message",
             side_effect=AssertionError("fixture did not declare a message"))))
         _ = cast(object, self.enterContext(patch.object(remote, "local_machine", return_value="natedev")))
+        self.old_name_calls, self.notice_texts = [], []
+        self.real_old_name_files = False
+
+        def files(name: str) -> tuple[str, ...]:
+            self.old_name_calls.append(name)
+            return OLD_NAME_FILES(name) if self.real_old_name_files else ()
+
+        def notices(_sender: str, texts: Mapping[broadcast.BroadcastGroup, str], *, delivery_id: str) -> list[broadcast.Delivery]:
+            self.assertTrue(delivery_id.startswith("producer-rename:"))
+            self.notice_texts.append(dict(texts))
+            return []
+
+        _ = cast(object, self.enterContext(patch.object(producer_lifecycle, "old_name_files", side_effect=files)))
+        _ = cast(object, self.enterContext(patch.object(broadcast, "broadcast", side_effect=notices)))
 
     def producer(self, name: str) -> staff.StaffRow:
         folder = self.root / "documents" / name
@@ -481,7 +503,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "cannot check live session names")):
             producer_lifecycle.require_free_name("free", staff.snapshot())
 
-    def test_rename_keeps_identity_and_doc(self) -> None:
+    def test_rename_keeps_identity_and_moves_the_doc(self) -> None:
         old = self.producer("dwight")
         _ = self.producer("morty")
         taken = fixture_member("showrunner", name="taken")
@@ -503,10 +525,15 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         row = staff.snapshot().by_id(old.id)
         assert row is not None
-        self.assertEqual((row.name, row.current_session, row.doc, row.worktree), ("new", old.current_session, old.doc, old.worktree))
-        self.assertIn(str(self.root / "documents/dwight"), output)
-        self.assertFalse((self.root / "documents/new").exists())
+        moved = self.root / "documents/new"
+        self.assertEqual((row.name, row.current_session, row.doc, row.worktree, row.former_names),
+                         ("new", old.current_session, staff.LiveDoc("natedev", moved),
+                          staff.PresentWorktree("natedev", moved), ("dwight",)))
+        self.assertIn(str(moved), output)
+        self.assertFalse((self.root / "documents/dwight").exists())
+        self.assertEqual((moved / "README.md").read_text(), "# dwight\n")
         displays.assert_called_once_with(row)
+        self.assertEqual(self.notice_texts, [{broadcast.AllRoles(): "dwight is now new"}])
 
         with (patch.object(sessions, "running_sessions", return_value=[]),
               patch.object(herdr, "shared_session", return_value="fixture"),
@@ -540,12 +567,188 @@ class ProducerLifecycleTests(unittest.TestCase):
                 self.assertIn("cannot read producer panes: producer-pane: expected positive pane process ids", errors)
                 self.assertTrue(producer_lifecycle.pending_rename(source.name))
         with patch.object(shutdown, "rename_repair_displays", return_value=True):
-            self.assertEqual(command("rename", replacement.name, source.name)[0], 0)
+            self.assertIn("another staff row", command("rename", replacement.name, source.name)[2])
             code, _, errors = command("rename", source.name, "beta")
         self.assertEqual(code, 0, errors)
-        self.assertEqual(staff.snapshot().by_path("alpha"), replace(replacement, name="alpha"))
-        self.assertEqual(staff.snapshot().by_path("beta"), replace(source, name="beta"))
+        self.assertEqual(staff.snapshot().by_path("gamma"), replacement)
+        beta = self.root / "documents/beta"
+        self.assertEqual(staff.snapshot().by_path("beta"), replace(
+            source, name="beta", doc=staff.LiveDoc("natedev", beta), worktree=staff.PresentWorktree("natedev", beta),
+            former_names=("alpha",)))
         self.assertFalse(producer_lifecycle.pending_rename(source.name))
+
+    def test_rename_resumes_the_same_conversation_in_the_new_folder(self) -> None:
+        old = self.producer("dwight")
+        folder, moved = self.root / "documents/dwight", self.root / "documents/new"
+        projects = self.root / ".claude/projects"
+        conversation = projects / worktree_links.project_folder(folder) / f"{old.current_session}.jsonl"
+        conversation.parent.mkdir(parents=True)
+        content = b'{"type":"user","message":{"content":"before the rename"}}\n'
+        _ = conversation.write_bytes(content)
+        live = [True]
+        stops: list[bool] = []
+        starts: list[staff.StaffRow] = []
+
+        def members(rows: list[staff.StaffRow], _record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            return rows if live[0] else []
+
+        def stop(_row: staff.StaffRow, _client: herdr.Herdr) -> bool:
+            stops.append(folder.exists() and conversation.exists())
+            live[0] = False
+            return True
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr) -> str:
+            starts.append(row)
+            if len(starts) == 1:
+                raise OSError("fixture start failed")
+            live[0] = True
+            return "pane"
+
+        with (patch.object(restart, "live_members", side_effect=members),
+              patch.object(restart, "stop_row", side_effect=stop),
+              patch.object(restart, "start_row", side_effect=start),
+              patch.object(worktree_links.TranscriptMoves, "require_idle"),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(shutdown, "rename_repair_displays", return_value=True)):
+            code, _, errors = command("rename", old.name, "new")
+            self.assertEqual(code, 2)
+            self.assertIn("fixture start failed", errors)
+            self.assertTrue(producer_lifecycle.pending_rename(old.name))
+            self.assertEqual(self.old_name_calls, [])
+            code, output, errors = command("rename", old.name, "new")
+        self.assertEqual(code, 0, errors)
+        self.assertIn(str(moved), output)
+        self.assertEqual(stops, [True])
+        self.assertEqual(len(starts), 2)
+        self.assertEqual({(row.id, row.current_session, row.worktree) for row in starts},
+                         {(old.id, old.current_session, staff.PresentWorktree("natedev", moved))})
+        resumed = projects / worktree_links.project_folder(moved) / f"{old.current_session}.jsonl"
+        self.assertEqual(resumed.read_bytes(), content)
+        self.assertFalse(conversation.parent.exists())
+        self.assertFalse(producer_lifecycle.pending_rename(old.name))
+        self.assertEqual(self.old_name_calls, ["dwight"])
+        self.assertEqual(self.notice_texts, [{broadcast.AllRoles(): "dwight is now new"}])
+
+    def test_vault_save_finds_the_moved_folder_from_staff(self) -> None:
+        old = self.producer("dwight")
+        with patch.object(shutdown, "rename_repair_displays", return_value=True):
+            self.assertEqual(command("rename", old.name, "new")[0], 0)
+        documents = self.root / "documents"
+        folders = vault_save.producer_folders(documents, staff.snapshot())
+        self.assertEqual(folders, (documents / "new",))
+        vault_save.install_producer_media_rules(folders[0])
+        self.assertIn("*.[pP][nN][gG]", (documents / "new/.gitignore").read_text())
+
+    def test_rename_sends_the_old_name_files_and_changes_none(self) -> None:
+        repository = self.root / "repository"
+        repository.mkdir()
+        files = {"named.md": "Ask dwight.\n", "joined.md": "dwightly and dwight_old\n", "other.md": "Ask morty.\n"}
+        for name, text in files.items():
+            _ = (repository / name).write_text(text)
+        environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "init", "-q"], cwd=repository, check=True, env=environment)
+        _ = subprocess.run(["git", "add", "."], cwd=repository, check=True, env=environment)
+        old = self.producer("dwight")
+        sent: list[tuple[str, str, str]] = []
+
+        def send(recipient: str, _summary: str, text: str, *, key: str, repeat_minutes: int) -> dict[str, str]:
+            self.assertEqual(repeat_minutes, 1440)
+            sent.append((recipient, text, key))
+            return {"kind": "sent"}
+
+        self.real_old_name_files = True
+        with (patch.object(producer_lifecycle, "REPOSITORY", repository),
+              patch.object(restart_support, "send_message", side_effect=send),
+              patch.object(shutdown, "rename_repair_displays", return_value=True)):
+            self.assertEqual(command("rename", old.name, "new")[0], 0)
+        self.assertEqual(len(sent), 1)
+        recipient, text, key = sent[0]
+        self.assertEqual(recipient, f"session:{old.current_session}")
+        self.assertIn("dwight is now new", text)
+        self.assertEqual(text.splitlines()[1:-1], ["named.md"])
+        self.assertTrue(key.startswith("producer-rename-files:"))
+        for name, text in files.items():
+            self.assertEqual((repository / name).read_text(), text)
+
+    def test_a_self_rename_continues_in_a_detached_process(self) -> None:
+        old = self.producer("dwight")
+        folder, moved = self.root / "documents/dwight", self.root / "documents/new"
+        live = [True]
+        stops: list[str] = []
+
+        def members(rows: list[staff.StaffRow], _record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            return rows if live[0] else []
+
+        def stop(_row: staff.StaffRow, _client: herdr.Herdr) -> bool:
+            stops.append(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+            live[0] = False
+            return True
+
+        def start(_row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr) -> str:
+            live[0] = True
+            return "pane"
+
+        log = self.root / "rename.log"
+        with (patch.object(restart, "live_members", side_effect=members),
+              patch.object(restart, "stop_row", side_effect=stop),
+              patch.object(restart, "start_row", side_effect=start),
+              patch.object(stop_resume, "detach", return_value=log) as detach,
+              patch.object(worktree_links.TranscriptMoves, "require_idle"),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(shutdown, "rename_repair_displays", return_value=True)):
+            with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(old.current_session)}):
+                code, output, errors = command("rename", old.name, "new")
+            self.assertEqual(code, 0, errors)
+            detach.assert_called_once_with(["rename", "dwight", "new"], "rename",
+                                           program=producer_lifecycle.AGENTS_PROGRAM)
+            self.assertIn(f"Log: {log}", output)
+            self.assertEqual(stops, [])
+            self.assertTrue(folder.exists())
+            self.assertTrue(producer_lifecycle.pending_rename(old.name))
+            # The detached process has no session id and writes its output to the log.
+            with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
+                saved = os.dup(1), os.dup(2)
+                try:
+                    code = shutdown.main(["rename", "--log", str(log), "--requester", "dwight", old.name, "new"])
+                finally:
+                    _ = sys.stdout.flush(), sys.stderr.flush()
+                    _ = os.dup2(saved[0], 1), os.dup2(saved[1], 2)
+                    os.close(saved[0])
+                    os.close(saved[1])
+        self.assertEqual(code, 0)
+        self.assertTrue(log.exists())
+        self.assertEqual(stops, [""])
+        self.assertTrue(live[0])
+        self.assertFalse(folder.exists())
+        self.assertTrue(moved.exists())
+        self.assertFalse(producer_lifecycle.pending_rename(old.name))
+        detach.assert_called_once()
+
+    def test_rename_lists_the_vault_files_that_link_to_the_old_folder(self) -> None:
+        old = self.producer("dwight")
+        documents = self.root / "documents"
+        files = {"index.md": "See dwight/README.md.\n", "full.md": f"Open {documents}/dwight/notes.md\n",
+                 "other.md": "See subdwight/x and dwight.md\n"}
+        for name, text in files.items():
+            _ = (documents / name).write_text(text)
+        environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "init", "-q"], cwd=documents, check=True, env=environment)
+        _ = subprocess.run(["git", "add", "."], cwd=documents, check=True, env=environment)
+        sent: list[str] = []
+
+        def send(_recipient: str, _summary: str, text: str, *, key: str, repeat_minutes: int) -> dict[str, str]:
+            self.assertEqual((key.startswith("producer-rename-files:"), repeat_minutes), (True, 1440))
+            sent.append(text)
+            return {"kind": "sent"}
+
+        with (patch.object(restart_support, "send_message", side_effect=send),
+              patch.object(shutdown, "rename_repair_displays", return_value=True)):
+            self.assertEqual(command("rename", old.name, "new")[0], 0)
+        self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
+                                           str(documents / "full.md"), str(documents / "index.md"),
+                                           "Correct them in your own commit."))])
+        for name, text in files.items():
+            self.assertEqual((documents / name).read_text(), text)
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")
@@ -580,7 +783,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn(f"unit show/{cleaner.name} ({cleaner.id})", errors)
             self.assertIn(f"agents retire {row.id} --to {list_recipient.name} --duty-to", errors)
             self.assertEqual(staff.snapshot(), before)
-            self.assertEqual(the_list.load(keeper.id, item.id), item)
+            self.assertEqual(list_records.load(keeper.id, item.id), item)
             stop.assert_not_called()
             code, output, errors = command(*arguments, "--duty-to", cleaner.name)
             self.assertEqual((code, output, errors), (0, "dwight: retired\n", ""))
@@ -588,7 +791,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         record = staff.snapshot()
         self.assertIsNone(record.by_id(row.id))
         self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
-        self.assertEqual(the_list.load(keeper.id, item.id).producer, list_recipient.id)
+        self.assertEqual(list_records.load(keeper.id, item.id).producer, list_recipient.id)
 
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")
@@ -604,7 +807,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         admission.parent.mkdir(exist_ok=True)
         _ = admission.write_text("{}")
         self.assertIn(f"Run agents resume {row.name} first", command("retire", row.name)[2])
-        self.assertEqual(the_list.load(morty.id, opened.id), opened)
+        self.assertEqual(list_records.load(morty.id, opened.id), opened)
         self.assertEqual(staff.snapshot().by_path(row.name), row)
         admission.unlink()
         with patch.object(update_registration, "question_records_for_document", return_value=[object()]):
@@ -624,8 +827,8 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(roster, "peer_roster", return_value=roster.Roster([peer], []))):
             self.assertIn("live destination producer", command("retire", row.name, "--to", destination.name)[2])
 
-        during_stop: list[the_list.ListItem] = []
-        after_move: list[the_list.ListItem] = []
+        during_stop: list[list_records.ListItem] = []
+        after_move: list[list_records.ListItem] = []
 
         def stop_with_assignment(_row: staff.StaffRow, _client: herdr.Herdr) -> bool:
             if stop.call_count == 1:
@@ -663,12 +866,12 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             self.assertEqual(send.call_args_list[0], send.call_args_list[1])
             self.assertEqual(staff.snapshot().by_path(row.name), row)
-            self.assertEqual(the_list.load(morty.id, opened.id), opened)
+            self.assertEqual(list_records.load(morty.id, opened.id), opened)
             stop.assert_not_called()
             handoff = self.root / "documents/dwight/handoff.md"
             _ = handoff.write_text("Open work. Review the scope.\n")
             self.assertIn("conversation did not stop", command("retire", row.name, "--to", destination.name)[2])
-            self.assertEqual(the_list.load(morty.id, opened.id), opened)
+            self.assertEqual(list_records.load(morty.id, opened.id), opened)
             self.assertEqual(send.call_count, 2)
             self.assertEqual(staff.snapshot().by_path(row.name), row)
             retain_producer_pane(row)
@@ -688,15 +891,15 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn(f"retirement belongs to session {row.current_session}", errors)
             self.assertIn(f"Current session is {replacement}", errors)
             stop.assert_called_once()
-            self.assertEqual(the_list.load(morty.id, opened.id), opened)
+            self.assertEqual(list_records.load(morty.id, opened.id), opened)
             _ = staff.update_current_session(replacement, row.current_session)
 
             scan.return_value = herdr.RowPaneScan({row.id: [pane]}, [])
             send.side_effect = RuntimeError("fixture refused the List notice")
             self.assertIn("refused the List notice", command("retire", row.name, "--to", destination.name)[2])
-            before_retry = the_list.load(morty.id, opened.id)
+            before_retry = list_records.load(morty.id, opened.id)
             self.assertEqual(len(before_retry.log), len(opened.log) + 1)
-            self.assertEqual(the_list.load(morty.id, during_stop[0].id), during_stop[0])
+            self.assertEqual(list_records.load(morty.id, during_stop[0].id), during_stop[0])
             close_tab.assert_called_once_with("producer-pane", target=row.current_session, terminal="terminal")
             forget.assert_called_once_with([row.id])
 
@@ -706,11 +909,11 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn("new open items belong to the producer", command("retire", row.name, "--to", destination.name)[2])
             self.assertEqual(send.call_args_list[2], send.call_args_list[3])
             self.assertEqual(staff.snapshot().by_path(row.name), row)
-            self.assertEqual(the_list.load(morty.id, during_stop[0].id).producer, destination.id)
+            self.assertEqual(list_records.load(morty.id, during_stop[0].id).producer, destination.id)
             send.side_effect = None
             result = command("retire", row.name, "--to", destination.name)
             self.assertEqual(result[0], 0, result)
-            self.assertEqual(the_list.load(morty.id, opened.id), before_retry)
+            self.assertEqual(list_records.load(morty.id, opened.id), before_retry)
             self.assertEqual(stop.call_count, 4)
             self.assertEqual(close_tab.call_count, 1)
             self.assertEqual(send.call_count, 6)
@@ -722,12 +925,12 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsInstance(sessions.staff_recipient(row.name, retired), sessions.StaffNameMissing)
         self.assertNotIn(row.name, {member.name for member in retired.find(kind="producer")})
         self.assertTrue(handoff.is_file())
-        moved = the_list.load(morty.id, opened.id)
+        moved = list_records.load(morty.id, opened.id)
         self.assertEqual((moved.producer, moved.log[-1].source), (destination.id, "agents retire"))
         for late in (*during_stop, *after_move):
-            moved_late = the_list.load(morty.id, late.id)
+            moved_late = list_records.load(morty.id, late.id)
             self.assertEqual((moved_late.producer, moved_late.log[-1].source), (destination.id, "agents retire"))
-        self.assertEqual(the_list.load(morty.id, closed.id), closed)
+        self.assertEqual(list_records.load(morty.id, closed.id), closed)
         self.assertIn("Closed work", the_list.table(morty.id, include_closed=True))
 
 
@@ -839,7 +1042,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
             self.assertEqual(command("retire", row.name, "--to", destination.name), (0, "dwight: retired\n", ""))
 
-        moved = the_list.load(source.id, item.id)
+        moved = list_records.load(source.id, item.id)
         self.assertEqual((moved.producer, moved.log[-1].source), (destination.id, "agents retire"))
         self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assertFalse((self.root / "documents/dwight/handoff.md").exists())
@@ -854,7 +1057,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
         item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
         damaged = the_list.add(source.id, "Unreadable work", owner=owner.id, source="fixture", changes={})
-        store = list_draft.list_records(source.id, the_list.ListError)
+        store = list_draft.list_records(source.id, list_records.ListError)
         fields, body = store.read(damaged.id)
         depth = 20_000
         fields["schedule"] = "[" * depth + "0" + "]" * depth
@@ -885,7 +1088,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
         item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
         damaged = the_list.add(source.id, "Work damaged during stop", owner=owner.id, source="fixture", changes={})
-        store = list_draft.list_records(source.id, the_list.ListError)
+        store = list_draft.list_records(source.id, list_records.ListError)
         path = store.path(item.id)
         before = path.read_bytes()
 

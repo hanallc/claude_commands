@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, queue_place
 from scripts.build_queue.admission_jobs import StepJob
-from scripts.build_targets.gate_targets import caller_gate_targets
+from scripts.build_queue.placement_test_support import gate_names
 
 from scripts.agents import remote
 from scripts.build_hold import build_hold
@@ -1115,7 +1115,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                           redirect_stderr(io.StringIO()) as errors):
                         if flag == "--affected":
                             with (mock.patch.object(first_step, "gate_targets",
-                                                    return_value=caller_gate_targets(("mac-linux",))),
+                                                    return_value=gate_names(("mac-linux",))),
                                   mock.patch.object(first_step, "admitted_run", side_effect=admit)):
                                 status = self.run_affected_gate(source, arguments, status=GATE_UNSETTLED_LAUNCH_STATUS,
                                     detail="fixture guest did not confirm its end",
@@ -1253,7 +1253,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             environment = {"PATH": os.environ["PATH"], "BUILDLOG_PREPARED_COPY": str(source)}
             with (mock.patch.dict(os.environ, environment, clear=True),
                   mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
-                  mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("claude-aws", "natedev"))),
+                  mock.patch.object(first_step, "gate_targets", return_value=gate_names(("claude-aws", "natedev"))),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit,
                   mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(backup)) as place,
                   mock.patch.object(admission_client, "placement_status", side_effect=status),
@@ -1306,7 +1306,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             test = gate.GateJobResult("fixture", "test_fixture.py", 0, 1, "")
             check = gate.GateJobResult("types", "basedpyright", 0, 1, "", kind=gate.GateJobKind.TYPE_CHECK)
             tree = gate.checked_git(source, "rev-parse", "HEAD^{tree}")
-            candidates = caller_gate_targets(("claude-aws",))
+            candidates = gate_names(("claude-aws",))
 
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(gate, "checked_gate_target", return_value=gate.AwsGateAssignment(first)) as first_target,
@@ -1366,7 +1366,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             previous = admission_wire.read_assignment(old.assignment_file).assignment
             owned = new.grant
             assert isinstance(owned, first_step.OwnedGatePlacement)
-            targets = caller_gate_targets(("mac-linux",))
+            targets = gate_names(("mac-linux",))
 
             def standing(_unit: str, repo: Path, policy: copies.SourcePolicy, **_options: object) -> nullcontext[Path]:
                 self.assertEqual(repo, source)
@@ -1472,7 +1472,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                               else "fixture guest end remains unproven")
                     with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
                           mock.patch.object(first_step, "gate_targets",
-                              return_value=caller_gate_targets(("mac-linux",))),
+                              return_value=gate_names(("mac-linux",))),
                           mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(source / ".git")),
                           mock.patch.object(first_step, "_gate_request", return_value=owned.request),
                           mock.patch.object(first_step, "_placement_grant", return_value=owned.grant),
@@ -1519,7 +1519,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                           mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                           redirect_stderr(io.StringIO()) as errors):
                         if flag == "--affected":
-                            with (mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
+                            with (mock.patch.object(first_step, "gate_targets", return_value=gate_names(("natedev",))),
                                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(inherited))):
                                 result = self.run_affected_gate(source, arguments)
                         else:
@@ -1692,7 +1692,7 @@ Path({str(marker)!r}).write_text(merge)
         assignment = placed('natedev')
         with (mock.patch.object(gate, "run_suites", side_effect=suites),
               mock.patch.object(first_step, "gate_targets",
-                  return_value=caller_gate_targets(("natedev",))),
+                  return_value=gate_names(("natedev",))),
               mock.patch.object(first_step, 'admitted_run', side_effect=admit) as admitted,
               mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
             result = self.run_gate()
@@ -1718,7 +1718,7 @@ Path({str(marker)!r}).write_text(merge)
             return gate.GateRun((), 0, 0, tests_reused=True)
 
         with (mock.patch.object(gate, "run_suites", side_effect=suites) as run,
-              mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
+              mock.patch.object(first_step, "gate_targets", return_value=gate_names(("natedev",))),
               mock.patch.object(first_step, "admitted_run", side_effect=admit) as admitted,
               mock.patch.object(gate, "current_gate_placement", side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
             result = self.run_gate("--phase", "2", checkpoint=checkpoint)
@@ -2137,7 +2137,7 @@ gate.run_gate_suites = fail_suites
 
         with (mock.patch.object(gate, "current_gate_placement", side_effect=[gate.NO_GATE_ASSIGNMENT, grant]),
               mock.patch.object(first_step, "gate_targets",
-                  return_value=caller_gate_targets(("mac-linux",))),
+                  return_value=gate_names(("mac-linux",))),
               mock.patch.object(first_step, "admitted_run", return_value=admit()),
               mock.patch.object(admission_client, "request_settlement"),
               mock.patch.object(gate, "run_gate_suites", side_effect=pending) as run):

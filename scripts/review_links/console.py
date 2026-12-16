@@ -37,8 +37,6 @@ PHONE_QUERY = "(max-width:680px)"
 PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
-# The console script's placeKey uses the same prefix for the place it keeps for each page.
-PLACE_PREFIX = new_item_dialog.CONSOLE_PLACE_PREFIX
 REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
@@ -558,16 +556,6 @@ def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[Conso
     if not pages:
         raise ValueError("console.conf has no page entries")
     return tuple(pages)
-
-
-def place_query(identity: str, place: str) -> str:
-    """Return the console query that opens a page at a place in it, such as one image."""
-    return new_item_dialog.console_place_query(identity, place)
-
-
-def place_url(identity: str, place: str) -> str:
-    """Open a place inside the console."""
-    return new_item_dialog.console_place_url(identity, place)
 
 
 def read_rebuilds() -> AvailablePage | UnavailablePage:

@@ -23,6 +23,7 @@ from unittest import mock
 import unittest
 
 
+from scripts.build_queue import admission_state
 from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -430,7 +431,7 @@ class StatusTests(IsolatedBuildTargetTest):
         return code, output.getvalue(), errors.getvalue()
 
     def test_status_names_a_guest_slot_held_without_a_claim_file(self) -> None:
-        from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service
+        from scripts.build_queue import admission_protocol as wire, admission_records as records
         from scripts.build_queue.execution_identity import SourceKeyKnown, attempt_key
 
         _ = (self.root / "guest.conf").write_text("ssh.hops=test-mac linux-guest\nguest.user=fixture-user\n")
@@ -452,7 +453,7 @@ class StatusTests(IsolatedBuildTargetTest):
         key = attempt_key(assignment.episode, assignment.attempt)
         row_id = hashlib.sha256(key.encode()).hexdigest()[:8]
         saved = records.SavedPlacementAssignment(assignment, permission=placement.PermissionConsumed(timestamp))
-        state = admission_service.ServiceState({}, {}, {}, records.ReadyToStart(),
+        state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart(),
             placement_requests={assignment.episode: request}, assignments={key: saved})
         path = store.root() / "admission" / "state.json"
         path.parent.mkdir(parents=True)
@@ -1355,13 +1356,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                          placement.AllowedHost())
         self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
                                                                  target_config.ANY_ELIGIBLE_TARGET), {})
-        # The queue builds the route from the fields (List 2760): a local route is an ask, a step fact or a tree write,
-        # so the Mac stays excluded, even when the reasons read the same as a configuration reason.
+        # The queue builds the route from the fields (List 2760): a local route is a step fact or a tree write,
+        # so the Mac stays excluded, even when the reason reads the same as a configuration reason.
         configured_local = target_config.LocalRequired("offload_exclude")
-        for route in (target_config.LOCAL_CALLER, configured_local):
-            with self.subTest(route=route):
-                self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],
-                                 placement.FixedExclusion(route.reason))
+        self.assertEqual(build_targets.current_fixed_eligibility(constraints, configured_local)["mac"],
+                         placement.FixedExclusion(configured_local.reason))
 
     def test_copy_folder_names_keep_the_repository_linux_only_policy(self) -> None:
         # A prepared or merged copy is a shared clone in a folder that is not named for the repository.
