@@ -1710,6 +1710,7 @@ class MoveMemberProgress:
     source_account: str | None = None
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
     resume_message: MoveResumeMessage | None = field(default=None, kw_only=True)
+    resume_command: str = field(default="", kw_only=True)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):
@@ -1967,15 +1968,6 @@ def group_signal_fence(group: role_map.ClaudeGroup, *, exclusive: bool = False) 
         yield
     finally:
         os.close(descriptor)
-
-
-@contextmanager
-def remote_member_check_lock(group: role_map.ClaudeGroup) -> Generator[None]:
-    """Serialize remote checks and first signals on the member's machine."""
-    path = _group_stop_path(group).with_suffix(".signals.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(path):
-        yield
 
 
 def request_group_stop(group: role_map.ClaudeGroup, batches: set[str], selections: set[str], *,
@@ -2662,24 +2654,27 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
+    message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
+    command = fields.get("resume_command", "")
+    if not isinstance(command, str):
+        raise ValueError("invalid resume command")
+    result: MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
-        message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
-        return MoveMemberProgress(member, MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                                                       destination, later=fields.get("later") is True), kind, source_account,
-                                  step_times=step_times, resume_message=message)
-    if state == "already on target" and isinstance(destination, str):
-        return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account,
-                                  step_times=step_times)
-    if state == "failed" and isinstance(reason := fields.get("reason"), str):
+        result = MemberMoved(ended, duration, "task" if holder == "operation" else holder,
+                             destination, later=fields.get("later") is True)
+    elif state == "already on target" and isinstance(destination, str):
+        result = MemberAlreadyOnTarget(ended, duration, destination)
+    elif state == "failed" and isinstance(reason := fields.get("reason"), str):
         failure = move_failure_reason(reason)
         if isinstance(account := fields.get("retained_account"), str) and account:
-            return MoveMemberProgress(member, MemberRetainedOnAccount(ended, duration, failure, destination,
-                                                                      account=account), kind, source_account, step_times=step_times)
-        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, failure, destination,
-                                                           stopped=fields.get("stopped") is True,
-                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account,
-                                  step_times=step_times)
-    raise ValueError("invalid move member state")
+            result = MemberRetainedOnAccount(ended, duration, failure, destination, account=account)
+        else:
+            result = MemberMoveFailed(ended, duration, failure, destination, stopped=fields.get("stopped") is True,
+                                      failure_kind=_read_failure_kind(fields, reason))
+    else:
+        raise ValueError("invalid move member state")
+    return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
+                              resume_message=message, resume_command=command)
 
 
 def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
@@ -2690,6 +2685,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         fields["step_times"] = _encode_step_times(row.step_times)
     if row.resume_message is not None:
         fields["resume_message"] = row.resume_message.value
+    if row.resume_command:
+        fields["resume_command"] = row.resume_command
     state = row.state
     if isinstance(state, MoveQueued):
         return fields | {"state": "queued"}

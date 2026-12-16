@@ -354,14 +354,30 @@ The move checks the operation deadline before it parses the send options and aga
 
 The batch reads its setting before it saves the message. A failed read proves nondelivery. The relay counts recipient bytes for the move's unkeyed send. A zero-byte failure permits one queue copy. A partial write prevents that copy. An ordinary relay uses `sendall` and keeps its claim once the final write starts. If the sender lookup refuses the sender ID, the move saves the message with an unavailable sender.
 
-A unit counts as moved when the watcher proves its new process generation and destination account.
-A detached stay check watches that generation after the move counts.
-The opening prompt has a separate status in the member record.
-If Herdr cannot confirm the pane submission and the same process still runs, the move resends the message once through `send.py`.
-The move checks the transcript again until the original prompt deadline.
-It records `sent` if the transcript confirms the message. Otherwise, it records `unconfirmed`.
-A pending or unconfirmed message can accompany a moved result.
-The stay observer records a proved early exit for watchdog recovery.
+For an active Claude unit, the batch proves the destination process generation and account before it counts the move.
+The member thread releases the row and sends the resume message after launch, even if the account check fails.
+A separate stay check watches the process and records an early exit for watchdog recovery.
+A failed account check does not prove that the process stopped.
+
+The member row records the resume message separately from the move count.
+If the transcript does not confirm a pane submission, Herdr checks the same transcript again before it resends.
+Herdr requires a readable transcript, the correct recipient and an idle pane with empty input.
+The `resume_message_tries` setting permits two submissions by default.
+Each attempt has an `opening_prompt_seconds` limit within the operation deadline.
+If Herdr cannot send the first message, the relay can queue it for the recovered session.
+The row keeps the manual `send.py` command in `resume_command` while delivery is pending or unconfirmed.
+After an interruption, check the transcript before you use that command.
+A confirmed or queued delivery clears the command.
+
+Other moves use `_confirm_move_start`. They include workers, showrunners, plain sessions, test units, paused units and Codex sessions.
+The batch checks that the session stays live before it records the result.
+Confirmation starts a fresh registry window within the caller's deadline.
+If a read remains incomplete, the batch reads the registry again at the deadline.
+The process check has until that deadline plus `registry_delay_seconds`.
+If the batch already proved the target process live, an unknown confirmation preserves the move and logs an anomaly.
+An unknown stay check or an expired stay deadline also preserves the move.
+If the start time is unavailable, the stay check can use the PID to prove absence before the deadline.
+A proved early exit still records a failure.
 
 A resume in the same pane skips the source close check.
 A resume in a different pane checks that the source contains no other work before it closes the source.

@@ -510,12 +510,13 @@ class GroupMoveLockTests(unittest.TestCase):
         request = moves.LatestMoveRequest(batch, "group:units")
         moves.write_latest_request(identity, request, name=name, test_role=True)
         fence = moves.read_group_admission_fence(batch, identity, identity, "")
-        with moves.remote_member_check_lock("units"):
-            pass
+        with moves.group_signal_fence("units"):
+            path = moves.store_file().parent / "move-progress" / "stops" / "units.signal-fence.lock"
+            self.assertIs(file_lock.take_exclusive(path), file_lock.LockResult.BUSY)
 
         def check_host(arguments: tuple[str, ...]) -> str:
             self.assertEqual(arguments, ("group-move-check", "units", batch, batch))
-            lock = file_lock.take_exclusive(moves.store_file().parent / "move-progress" / "stops" / "units.signals.lock")
+            lock = file_lock.take_exclusive(moves.store_file().parent / "move-progress" / "stops" / "units.signal-fence.lock")
             assert isinstance(lock, file_lock.ExclusiveLock)
             try:
                 moves.write_latest_request(identity, moves.LatestMoveRequest("b" * 32, "group:units"),

@@ -425,16 +425,19 @@ Each batch file has one writer. The parent can record a launch failure only afte
 The child adopts the same file and keeps the roster and earlier results.
 The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
 Trigger to admission starts when the command starts or when the watcher checks the trigger.
+It ends when the group selection succeeds or the session move accepts its members.
 Each member checks its own process and saves the recovery receipt before SIGTERM.
 A shared signal fence permits concurrent member signals.
 Stop Move closes the fence while it saves the stop request.
 A member that has received SIGTERM resumes on the admitted destination.
-Each unit counts as moved when its destination process is confirmed.
+For an active Claude unit, the member thread counts the move when it proves the destination process and account.
+The thread releases the row and sends the message even if another member still waits for admission.
 The row records the opening message status separately from the move count.
 Member step times include the wait for the signal and claim locks.
-They also time source exit, prompt retirement, shell proof, command submission, and native start when each step is observed.
+They also time source exit, prompt retirement, shell proof, command submission and native start.
+The `native_proof` time measures the interval from command submission until the registry confirms the live process.
 The count time starts when the batch begins its member work.
-It ends when the group selection succeeds or the session move accepts its members.
+It ends when the member thread records the successful move.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
 The member keeps the first result for each step when the batch checks the row again.
@@ -467,7 +470,7 @@ A refresh token needs a future `refreshTokenExpiresAt`.
 If only an access token is present, it needs a future `expiresAt`.
 The watcher checks the sign-in when it selects a target and again before it changes the group account.
 The [shutdown design](shutdown-and-restart.md) owns process identity, pane reuse, prompt delivery, and recovery details.
-The batch stops the available members before it resumes them.
+Each member resumes after its own source process exits.
 Each session resumes its own conversation on the target account.
 A selected caller delegates the batch to a detached process before any signal.
 The notes timer delegates its moves through the same boundary before its part deadline can kill them.
