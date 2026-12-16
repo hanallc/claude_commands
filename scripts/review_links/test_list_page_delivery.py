@@ -2517,6 +2517,65 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertIs(self.studio_evaluate(f'{chip}.getAttribute("aria-pressed")==="true" && !{row}.hidden'), True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_holds_ask_question_under_the_pointer(self) -> None:
+        item = self.add("Check the menu", number=3)
+        row = """document.querySelector('[data-list-item][data-number="3"]')"""
+        form = f'recordDetails({row}).querySelector("[data-feedback-form]")'
+        question = f"""{form}.querySelector('[value="question"]')"""
+        ready = "const facts=pageRefreshFacts(page);"
+        apply = "keepRowBelowHeader(()=>applyListSnapshot(fresh));"
+        self.assertIn(ready, list_page.SCRIPT)
+        self.assertIn(apply, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(ready, "window.redrawReady=true;\n " + ready, 1)
+        script = script.replace(apply, apply + "window.redrawApplied=true;", 1)
+
+        with (patch.object(list_page, "SCRIPT", script),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_click(f'{row}.querySelector(".list-toggle")')
+            self.studio_wait(form)
+            _ = self.studio_evaluate(f"""
+ {form}.elements.words.value='Does the check pass?';
+ {form}.elements.words.dispatchEvent(new Event('input'));
+""")
+            browser = self.chrome()
+
+            def pointer(event: str, point: dict[str, float]) -> None:
+                _ = browser.command("Input.dispatchMouseEvent", {
+                    **point, "type": event, "button": "none" if event == "mouseMoved" else "left",
+                    "buttons": int(event == "mousePressed"), "clickCount": int(event != "mouseMoved"),
+                }, browser.session)
+
+            for click in (False, True):
+                with self.subTest(click=click):
+                    point = cast(dict[str, float], self.studio_evaluate(f"""(()=>{{
+ const button={question};
+ button.scrollIntoView({{block:'center',behavior:'instant'}});
+ const rect=button.getBoundingClientRect();
+ return {{x:rect.x+rect.width/2,y:rect.y+rect.height/2}};
+}})()"""))
+                    pointer("mouseMoved", point)
+                    self.assertIs(self.studio_evaluate(f"{question}.matches(':hover')"), True)
+                    note = "Read the current result. " * (24 if click else 12)
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": note.strip()}, source="morty")
+                    _ = self.studio_evaluate("""
+ window.redrawReady=window.redrawApplied=false;
+ document.dispatchEvent(new Event('review-item-created'));
+""")
+                    self.studio_wait("window.redrawReady===true")
+                    self.assertIs(self.studio_evaluate(f"!window.redrawApplied && {question}.matches(':hover')"), True)
+                    if click:
+                        pointer("mousePressed", point)
+                        self.assertIs(self.studio_evaluate("window.redrawApplied"), False)
+                        pointer("mouseReleased", point)
+                        self.studio_wait(f'{row}.dataset.waitingForAnswer==="true"')
+                        self.assertEqual(len(the_list.load(MORTY.id, item.id).questions), 1)
+                    else:
+                        pointer("mouseMoved", {"x": 0, "y": 0})
+                        self.studio_wait("window.redrawApplied===true")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
         root = self.root / "reviews"
         words = "The menu shows the choice again."
