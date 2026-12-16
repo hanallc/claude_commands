@@ -43,7 +43,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.test_stop_move import stage_group_move
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map
-from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, write_claude_move_credentials
+from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, make_claude_account, write_claude_move_credentials
 from scripts.agents import stop_resume
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -282,10 +282,7 @@ class RefusalWatchTests(unittest.TestCase):
         (self.home / "sessions").mkdir()
         _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "main@example.invalid"}}))
         for label, login in (("claude1", SOURCE_LOGIN), ("claude2", "main@example.invalid"), ("claude3", TARGET_LOGIN)):
-            self.assertEqual(accounts.setup(label), [])
-            _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
-            self.write_refresh_expiry(label)
-            _ = (self.home / "notes" / note_name(label)).write_text(f"---\nlogin: {login}\n---\n")
+            make_claude_account(self.home / "notes", label, login)
         _ = (self.home / "notes/claude2.md").write_text("---\nlogin: main@example.invalid\n---\n")
         _ = self.enterContext(isolated_parents())
         self.owners = []

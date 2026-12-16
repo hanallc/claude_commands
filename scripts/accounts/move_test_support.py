@@ -77,6 +77,17 @@ WORLD_START = datetime(2026, 12, 16, 6, 0, tzinfo=timezone.utc)
 WEEKLY_LIMIT_TEXT = "You've hit your weekly limit · resets Dec 21, 12am (America/New_York)"
 
 
+def make_claude_account(notes: Path, label: str, login: str) -> None:
+    """Make a numbered Claude account folder with its login, sign-in evidence and note."""
+    from scripts.accounts import accounts
+    from scripts.whoami.note_file import note_name
+    if errors := accounts.setup(label):
+        raise AssertionError(errors)
+    _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+    write_claude_move_credentials(accounts.account_dir(label))
+    _ = (notes / note_name(label)).write_text(f"---\nlogin: {login}\n---\n")
+
+
 class WorldTime(datetime):
     """One clock for the watch, the move batch and the account readings."""
 
@@ -188,13 +199,7 @@ class MoveWorld(ExitStack):
 
     # Builders.
     def account(self, label: str, login: str, *, weekly_left: float = 80, weekly_reset_days: float = 3) -> None:
-        from scripts.accounts import accounts
-        from scripts.whoami.note_file import note_name
-        assert accounts.setup(label) == []
-        _ = (accounts.account_dir(label) / ".claude.json").write_text(
-            json.dumps({"oauthAccount": {"emailAddress": login}}))
-        write_claude_move_credentials(accounts.account_dir(label))
-        _ = (self.home / "notes" / note_name(label)).write_text(f"---\nlogin: {login}\n---\n")
+        make_claude_account(self.home / "notes", label, login)
         self.logins[label] = login
         self.reading(label, weekly_left, reset=WorldTime.at + timedelta(days=weekly_reset_days))
 
