@@ -500,7 +500,7 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
     if approved_by is not None:
         _store_approval(row, approved_by)
     with _reconciled() as (items, _groups):
-        pending = _pending_bump()
+        pending = pending_bump()
         _check_bump_owner(pending, destination, branch, request)
         if pending is not None and pending["label"] == label:
             raise Refusal(f"The bump claim already owns {label}.")
@@ -598,7 +598,7 @@ def approve(label: str, commit: str, by: str) -> None:
     with _reconciled() as (items, _groups):
         row = items[position(items, label)]
         _free(row)
-        pending = _pending_bump()
+        pending = pending_bump()
         destination, branch, _ = _target(row)
         _check_bump_owner(pending, destination, branch, _request_row(row))
         if pending is not None and not row.get("invocation"):
@@ -636,7 +636,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
         index = position(items, label)
         row = items[index]
         if row.get("invocation"):
-            _check_bump_owner(_pending_bump(), *_target(row)[:2], _request_row(row))
+            _check_bump_owner(pending_bump(), *_target(row)[:2], _request_row(row))
             return
         _free(row)
         check_label(label)
@@ -671,7 +671,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
             if not HASH.fullmatch(commit) or sum(full.startswith(commit) for full in commits) != 1:
                 raise Refusal(f"The old row needs an invocation for {commit}.")
 
-        pending = _pending_bump()
+        pending = pending_bump()
         labels = {item["label"] for item in items}
         if pending is not None:
             labels.add(pending["label"])
@@ -936,7 +936,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         # A group stopped by a remote with no connection runs again at the next line pass, with no hand step (List 2831).
         if destination is None and not requested and (rerun := _rerun_group(groups)) is not None:
             return _saved_claim(rerun)
-        pending = _pending_bump()
+        pending = pending_bump()
         eligible: list[tuple[LineItem, _ClaimEntry]] = []
         refusals: dict[BatchCommit, str] = {}
         returned: set[BatchCommit] = set()
@@ -1012,7 +1012,7 @@ def _read_bump() -> BumpClaim | None:
         return None
 
 
-def _pending_bump() -> LineItem | None:
+def pending_bump() -> LineItem | None:
     claim = _active_bump()
     return claim["row"] if claim is not None else None
 

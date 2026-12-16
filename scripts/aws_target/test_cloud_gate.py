@@ -8892,7 +8892,7 @@ print('200', end='')
         refused = mock.Mock(side_effect=OSError('fixture service refusal'))
         with redirect_stderr(StringIO()) as error:
             outcomes = [self.off_route_with_gate('dead-worker-start', refused)]
-            with mock.patch.object(ledger.CostLedger, 'read_snapshot',
+            with mock.patch.object(ledger.CostLedger, 'read_open_gate_evidence',
                                    side_effect=ledger.LedgerUnavailable('fixture ledger fault')):
                 outcomes.append(self.off_route(mock.Mock(return_value=0)))
         refused.assert_called_once()

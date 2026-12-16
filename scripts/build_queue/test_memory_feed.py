@@ -2528,11 +2528,11 @@ document.getElementById("result").textContent =
         with book.transaction() as evidence:
             evidence.gate_reservations.append(reservation)
         stamp = conf.file_stamp(book.path)
-        saved = book.read_snapshot()
+        saved = book.read_open_gate_evidence()
         expected = tuple(saved.gate_reservations)
         self.assertEqual(len(expected), 1)
         admission = self.root / "admission"
-        with mock.patch.object(ledger.CostLedger, "read_snapshot",
+        with mock.patch.object(ledger.CostLedger, "read_open_gate_evidence",
                                side_effect=(ledger.LedgerUnavailable("temporary read error"), saved)) as read:
             first = memory_feed.RunningAwsPrices(admission, now, now)
             self.assertEqual(first.bookings, ())
@@ -2941,8 +2941,9 @@ document.getElementById("result").textContent =
         price = {"usd_per_hour": "0.40", "zone": zone}
         priced = {"launched_at": now - 1800, "spot_price": price}
         launch_path = box / "launch.json"
-        read_snapshot = ledger.CostLedger.read_snapshot
-        with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
+        read_open = ledger.CostLedger.read_open_gate_evidence
+        with mock.patch.object(ledger.CostLedger, "read_open_gate_evidence", autospec=True,
+                               side_effect=read_open) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
                 ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
                  1800, "$0.200", 0, 0),
@@ -8188,7 +8189,7 @@ const refresh = createPageRefresh(tick);
         proc = self.root / "proc"
         read_start = functools.partial(process_start.proc_table_start, proc_root=proc)
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
-            lands, _, _ = memory_feed._land_queue_views(self.merge_archive)  # pyright: ignore[reportPrivateUsage]
+            lands, _, _ = memory_feed._land_queue_views(self.merge_archive, memory_feed.FeedStaff(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
         lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
         match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
@@ -8223,6 +8224,65 @@ const refresh = createPageRefresh(tick);
         self.assertGreater(len(active), 0)
         self.assertLess(len(active), 3)
         return group, active
+
+    def test_a_merge_row_names_its_real_state_and_cause(self) -> None:
+        group = self.merge_group_fixture()
+        state = memory_feed._merge_group_state  # pyright: ignore[reportPrivateUsage]
+        line = memory_feed._MergeLine  # pyright: ignore[reportPrivateUsage]
+        result: land_runs.LandResult = {"commit": "1" * 40, "production": "linus", "unit": "queue", "phase": "p",
+                                        "landed": False, "step": "promote", "state": "failed",
+                                        "detail": "mac ~/.claude: rc=128 ssh failed", "time": "2026-12-11T09:00:08+00:00",
+                                        "group_id": group.group_id}
+        later: land_runs.LandResult = {**result, "commit": "2" * 40, "group_id": "g-other", "state": "",
+                                       "time": "2026-12-11T09:01:00+00:00"}
+        with mock.patch.object(land_runs, "last_results", return_value={"a": result, "b": later}):
+            stops = memory_feed._merge_group_stops()  # pyright: ignore[reportPrivateUsage]
+        held = group.update(hold=merge_group_record.Hold(merge_group_record.HoldReason.NO_VERDICT, (),
+                                                          merge_group_record.Release.RESEND))
+        self.assertEqual(list(stops), [group.group_id])
+        view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([
+            state(group, view, running=True, line=line({}, "", 0)),
+            state(held, view, running=False, line=line(stops, "", 0)),
+            state(group, view, running=False, line=line(stops, "linus x", 63)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
+            state(group, view, running=False, line=line({}, "linus x", 63)),
+            state(group, view, running=False, line=line({}, "", 63)),
+            state(group, view, running=False, line=line({}, "", 0))], [
+            f"The merge unit prepares test run {group.run_count + 1}.",
+            "held, because a test run gave no result. Waits for the merge unit to send the merge group again",
+            "stopped, because the copy to the Mac failed at the last step",
+            "stopped, because the copy to the live folders failed at the last step",
+            "stopped, because the merge run failed in its run step",
+            "waits for the bump of linus x to merge first",
+            "waits for the merge group of 63 changes to finish",
+            "waits for its first test run"])
+        words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([words({**view, "part": "all", "changes": 63, "round": 1}),
+                          words({**view, "part": "main", "pending": 38, "round": 2}),
+                          words({**view, "part": "search", "pending": 38, "active": 38, "round": 3}),
+                          words({**view, "part": "search", "pending": 38, "active": 16, "round": 4}),
+                          words({**view, "part": "preparing", "round": 52})],
+                         ["Test run 1 runs now. It tests all 63 changes together.",
+                          "Test run 2 runs now. It tests main with none of the waiting changes.",
+                          "Test run 3 runs now. It tests the 38 waiting changes together.",
+                          "Test run 4 runs now. It tests 16 of the 38 waiting changes to find the change that fails.",
+                          "The merge unit prepares test run 53."])
+        # The user, Dec 15 (List 2696): the row names the merge unit that serves the merge branch, and its showrunner.
+        showrunner = staff.StaffRow(staff.StaffId("production"), "showrunner", view["runner"], staff.StaffRoot(),
+                                    current_session=staff.StaffId("production-session"))
+        merge_unit = staff.StaffRow(staff.StaffId("merge-unit"), "unit", "fixture-merge", staff.ReportsTo(showrunner.id),
+                                    current_session=staff.StaffId("merge-session"), unit_type=staff.UnitDetails("merge"))
+        wait_row = memory_feed._merge_group_wait_row  # pyright: ignore[reportPrivateUsage]
+        row = wait_row(group.group_id, view, "waits for its first test run",
+                       memory_feed.FeedStaff(staff.StaffSnapshot((showrunner, merge_unit))))
+        self.assertEqual((row["name"], row["unit"], row["showrunner"], row["reason"], row["since"]),
+                         (f"Merge group: {view['changes']} changes", "fixture-merge", view["runner"],
+                          "waits for its first test run", view["since"]))
+        # A production with no merge unit shows the production name alone.
+        row = wait_row(group.group_id, view, "waits for its first test run", memory_feed.FeedStaff(staff.StaffSnapshot(())))
+        self.assertEqual((row["unit"], row["showrunner"]), (view["runner"], ""))
 
     def test_the_merge_group_view_names_the_part_each_run_tests(self) -> None:
         def part(group: merge_group_record.GroupRecord) -> str:
@@ -9733,7 +9793,8 @@ const refresh = createPageRefresh(tick);
         _ = write_aws_cost_fixture(self.root)
         numeric_settings(account_fixture_path(self.root), {"cost_explorer_interval_seconds": "82800"})
         with (mock.patch.object(subprocess, "run", side_effect=AssertionError("AWS costs only read saved records")),
-              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records"))):
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records")),
+              mock.patch.object(ledger.CostLedger, "launches", side_effect=AssertionError("the page read the whole journal"))):
             costs = aws_costs.read_saved_costs(AWS_COST_TIME)
             report = memory_feed.report_file(charts.IndexUnavailable("no index"), costs)
         self.assertEqual(cast(dict[str, object], json.loads(report.text))["aws_costs"], costs)
@@ -10175,7 +10236,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
           studioCalls
         ]"""), [False, True, [["prepare"], ["release"]]])
 
-    def test_the_merge_icon_shows_its_count_in_the_page_tooltip(self) -> None:
+    def test_the_merge_icon_shows_the_merge_group_hover(self) -> None:
         browser = self.merge_group_browser()
         center = cast(list[float], self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
@@ -10187,51 +10248,51 @@ class BuildsMergeGroupTests(unittest.TestCase):
                             browser.session)
         self.assertEqual(self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
-          return [icon.dataset.tip.startsWith('merge:row:'), document.getElementById('tip').classList.contains('on'),
-            document.getElementById('tip').textContent.trim()];
-        })()"""), [True, True,
-                             "Merge group of 3 changes: 0 merged, 0 sent back. "
-                             + "This run tests 2 of the other 3 to find the change that fails."])
+          const tip = document.getElementById('tip');
+          return [icon.dataset.tip.startsWith('merge:row:'), tip.classList.contains('on'),
+            tip.textContent.trim().startsWith('Merge group for the tools in ~/.claude'),
+            tip.textContent.includes('Test run 3 runs now. It tests 2 of the 3 waiting changes to find the change that fails.')];
+        })()"""), [True, True, True, True])
 
-    def test_the_merge_line_names_what_each_run_tests(self) -> None:
+    def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()
         self.assertEqual(self.evaluate(browser, """(() => {
-          const group = {id: "g", changes: 63, merged: 25, sent_back: 0, active: 16, waiting: false, hold: ""};
-          return [mergeGroupTip({...group, merged: 0, active: 63, part: "all"}),
-            mergeGroupTip({...group, part: "search"}), mergeGroupTip({...group, active: 38, part: "search"}),
-            mergeGroupTip({...group, active: 0, part: "main"}), mergeGroupTip({...group, active: 0, part: "preparing"}),
-            mergeGroupTip({...group, changes: 14, merged: 0, active: 0, waiting: true, part: "preparing"})];
+          const group = {id: "g", repository: "the tools in ~/.claude", runner: "linus", changes: 63, units: 9,
+            merged: 25, sent_back: 1, pending: 37, since: 1000, waiting: false, round: 52,
+            now: "Test run 52 runs now. It tests main with none of the waiting changes."};
+          const rows = value => mergeGroupFields(value, 1000 + 7260).map(line => [line.label, line.value]);
+          return [rows(group), rows({...group, units: 1, waiting: true, now: "waits for the merge unit to start test run 53"}),
+            mergeGroupLabel(group)];
         })()"""), [
-            "Merge group of 63 changes. This run tests all 63 together.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. "
-            + "This run tests 16 of the other 38 to find the change that fails.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. This run tests the other 38 together.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. This run tests main without them.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. The next part is in preparation.",
-            "14 changes wait to merge as one group"])
+            [["Merge group for the tools in ~/.claude", ""],
+             ["Changes", "63 from 9 units"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
+             ["Started", "2h 1m ago"], ["", "Test run 52 runs now. It tests main with none of the waiting changes."]],
+            [["Merge group for the tools in ~/.claude", ""],
+             ["Changes", "63 from 1 unit"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
+             ["Started", "2h 1m ago"], ["Last test run", "52"], ["", "Waits for the merge unit to start test run 53"]],
+            "Merge group: 63 changes"])
 
-    def test_a_waiting_merge_group_tooltip_names_what_it_waits_for(self) -> None:
+    def test_a_waiting_merge_group_row_shows_one_short_line(self) -> None:
         browser = self.merge_group_browser()
-        self.assertEqual(self.evaluate(browser, """(() => {
-          const running = {...fixtureReading.walk.find(row => row.merge_group), unit: "natemerge"};
-          const group = {...running.merge_group, id: "g-waiting", changes: 14, active: 0, waiting: true,
-            part: "preparing", hold: ""};
-          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", name: "Merge group", unit: "",
-            pid: 0, need: 0, since: fixtureReading.read_at - 3600, reason: "waits to run", why: "waits to run",
-            merge_group: group};
-          const lines = (held, waiting = true) => {
-            const data = {...fixtureReading, walk: [running],
-              waiters: [{...row, merge_group: {...group, hold: held, waiting}}]};
-            return tooltipRows("wait:land-group:g-waiting", data).slice(1).map(line => [line.label, line.value]);
-          };
-          return [ownerText(running.unit), lines(""), lines("one change was refused"), lines("", false)];
-        })()"""), [
-            "natemerge",
-            [["", "14 changes wait to merge as one group"], ["Waits for", "the merge test run of natemerge that runs now"]],
-            [["", "14 changes wait to merge as one group"],
-             ["Waits for", "a release by the merge unit: one change was refused"]],
-            [["", "Merge group of 14 changes: 0 merged, 0 sent back. The next part is in preparation."],
-             ["Waits for", "the next step of its merge test run"]]])
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const group = {...fixtureReading.walk.find(row => row.merge_group).merge_group, id: "g-waiting", changes: 63,
+            merged: 34, sent_back: 0, pending: 29, active: 0, waiting: true, part: "preparing", hold: "", round: 52,
+            since: fixtureReading.read_at - 90000, now: "stopped, because the copy to the Mac failed at the last step"};
+          const state = group.now;
+          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", place: 0,
+            name: "Merge group: 63 changes", unit: "natemerge", showrunner: "linus", pid: 0, need: 0,
+            title: {unit: "", step: "Merge group: 63 changes"},
+            since: fixtureReading.read_at - 90000, reason: state, why: state, merge_group: group};
+          fixtureReading.waiters = [row];
+          fixtureReading.read_at += 1;
+          await pageRefresh.refresh(true);
+          const label = document.querySelector('.wrow[data-tip="wait:land-group:g-waiting"]');
+          return [label.textContent.trim(), label.querySelector('[data-inline-wait-reason]') === null,
+            tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value]).slice(-3)];
+        })()"""), ["natemergelinus", True,
+                   [["Started", "1d 1h ago"], ["Last test run", "52"],
+                    ["", "Stopped, because the copy to the Mac failed at the last step"]]])
+
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
         browser = self.merge_group_browser(shared_commit=True)
