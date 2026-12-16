@@ -715,20 +715,20 @@ def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
     accounts.replay_paused_profile(row.id, group, pending)
 
 
-def _lifecycle(options: CommandLine) -> int:
-    if options.command == "exit" or options.production or options.here:
-        return _select_lifecycle(options)
-    if not staff.is_owner():
-        return _select_lifecycle(options)
+@contextmanager
+def _pause_tree_lock(options: CommandLine) -> Generator[None]:
+    if options.command == "exit" or options.production or options.here or not staff.is_owner():
+        yield
+        return
     lock_path = staff.record_path().with_suffix(".pause-tree.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive(lock_path, wait=False) as hold:
         if hold is LockResult.BUSY:
             raise ValueError("A pause or resume command is already active.")
-        return _select_lifecycle(options)
+        yield
 
 
-def _select_lifecycle(options: CommandLine) -> int:
+def _lifecycle(options: CommandLine) -> int:
     from scripts.production import session_staff
 
     why = options.why
@@ -1447,7 +1447,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{duty}: {previous} -> {destination}")
             return 0
         if options.command in ("pause", "exit", "resume"):
-            return _lifecycle(options)
+            with _pause_tree_lock(options):
+                return _lifecycle(options)
         return _stop_session(options)
     except herdr.RebootLockBusy as error:
         print(error, file=sys.stderr)
