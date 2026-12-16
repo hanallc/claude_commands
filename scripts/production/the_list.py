@@ -526,7 +526,8 @@ class PageFeedback:
 
     @property
     def studio_save_notice(self) -> bool:
-        return ((self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+        return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
+                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -736,6 +737,7 @@ class Ask:
 
 LIST_POST_MAX_BYTES = 100_000
 PAGE_SOURCE = "nate via Studio"
+TOP_PRIORITY_SOURCE = "nate via top-priority"
 # Log lines saved before List 503 name the Studio by its old name. They keep that name.
 PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
 _IMAGE_ANSWER_SOURCE = "nate via Images"
@@ -6800,9 +6802,11 @@ class ReadCurrentPriority(Enum):
 
 def clear_top_priority(keeper: staff.StaffId, identity: str, *,
                        assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
-                       observed: ObservedTopPriority | ReadCurrentPriority = ReadCurrentPriority.AT_COMMAND) -> ListItem:
+                       observed: ObservedTopPriority | ReadCurrentPriority = ReadCurrentPriority.AT_COMMAND,
+                       user_words: str | None = None) -> ListItem:
     """Clear the observed priority while the List assignment stays locked."""
-    with _store(keeper).locked():
+    store = _store(keeper)
+    with store.locked():
         item = load(keeper, identity)
         if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
             raise ListError(f"{item.id} is assigned to another producer")
@@ -6813,8 +6817,15 @@ def clear_top_priority(keeper: staff.StaffId, identity: str, *,
         else:
             producer = staff.authority_snapshot().by_id(item.producer)
             current = producer.top_item if producer is not None else staff.NoTopItem()
+            if user_words is not None and isinstance(current, staff.TopItem) and current.number != item.number:
+                assert producer is not None
+                raise ListError(f"{item.id}: {producer.name} has a different top priority item")
             revision = current.revision if isinstance(current, staff.TopItem) else staff.LegacyTopPriority.UNVERSIONED
             expected = staff.TopItem(item.number, revision)
+        if user_words is not None:
+            notice = _action_words_feedback(item, secrets.token_hex(16), item.producer, user_words,
+                                            label="clear top priority", origin=PageNoticeOrigin.CLI)
+            item = _publish_priority_words(store, item, notice, NoPageRequest.ABSENT)
         try:
             _ = staff.clear_producer_top_item(item.producer, expected)
         except (staff.StaffRefused, staff.StaffNotFound) as error:
@@ -10578,6 +10589,8 @@ def _own_page_entry(entry: ItemChange) -> bool:
     """Find nate's own page entries. They do not change the unread update."""
     if entry.source == _IMAGE_ANSWER_SOURCE:
         return True
+    if entry.source == TOP_PRIORITY_SOURCE and isinstance(entry.what, PageFeedback) and entry.what.studio_save_notice:
+        return True
     return is_page_source(entry.source) and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
 
@@ -11294,6 +11307,8 @@ def is_page_source(source: str) -> bool:
 def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
     if origin is PageNoticeOrigin.CLI and action == "unpause":
         return
+    if origin is PageNoticeOrigin.CLI and action == "action-words" and source == TOP_PRIORITY_SOURCE:
+        return
     if not is_page_source(source):
         raise ListError("a Studio request must use the Studio source")
 
@@ -11416,9 +11431,11 @@ def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReaso
 
 
 def _action_words_feedback(item: ListItem, request: str, recipient: staff.StaffId, words: str, *,
-                           label: str = "feedback") -> PageFeedback:
-    message = new_item_dialog.append_feedback(f"Studio: {label} for item {item.number}.", words)
-    return PageFeedback(request + "-words", message, action="action-words", recipient=recipient, form_words=words)
+                           label: str = "feedback", origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE) -> PageFeedback:
+    source = "List command" if origin is PageNoticeOrigin.CLI else "Studio"
+    message = new_item_dialog.append_feedback(f"{source}: {label} for item {item.number}.", words)
+    return PageFeedback(request + "-words", message, state="sent" if origin is PageNoticeOrigin.CLI else "pending",
+                        action="action-words", recipient=recipient, form_words=words, origin=origin)
 
 
 def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRequest:
@@ -11435,10 +11452,12 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
 
 def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
                             notice: PageFeedback, previous: PageFeedback | NoPageRequest) -> ListItem:
+    source = TOP_PRIORITY_SOURCE if notice.origin is PageNoticeOrigin.CLI else PAGE_SOURCE
     if previous is NoPageRequest.ABSENT:
-        log = (*item.log, ItemChange(now(), notice, PAGE_SOURCE))
+        log = (*item.log, ItemChange(now(), notice, source))
     else:
-        log = tuple(replace(entry, what=notice) if is_page_source(entry.source) and entry.what == previous else entry
+        log = tuple(replace(entry, what=notice) if entry.what == previous
+                    and (is_page_source(entry.source) or entry.source == source) else entry
                     for entry in item.log)
     changed = replace(item, log=log)
     try:
@@ -11452,8 +11471,10 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
 
 
 def _prepare_priority_words(store: record_store.NumberedRecords, item: ListItem,
-                            request: str, words: str) -> tuple[ListItem, PageFeedback]:
-    notice = _action_words_feedback(item, request, item.producer, words)
+                            request: str, words: str, *,
+                            origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE) -> tuple[ListItem, PageFeedback]:
+    notice = _action_words_feedback(item, request, item.producer, words, origin=origin,
+                                    label="set top priority" if origin is PageNoticeOrigin.CLI else "feedback")
     key = staff.PriorityRequestKey(change_keys.review_delivery_key(store.path(item.id), item.id, notice.request))
     prepared = replace(notice, priority=PriorityWordsRequest(PriorityWordsSave.PREPARED, key))
     return _publish_priority_words(store, item, prepared, NoPageRequest.ABSENT), prepared
@@ -11479,20 +11500,27 @@ def _settle_priority_words(store: record_store.NumberedRecords, item: ListItem, 
     return settled
 
 
-def save_priority_words(keeper: staff.StaffId, identity: str, request: str, words: str) -> PriorityWordsSubmission:
+def save_priority_words(keeper: staff.StaffId, identity: str, request: str, words: str, *,
+                        assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
+                        origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE) -> PriorityWordsSubmission:
     """Prepare the words before changing priority."""
     store = _store(keeper)
     with store.locked():
         item = load(keeper, identity)
+        if origin is PageNoticeOrigin.CLI and item.state is ItemState.CLOSED:
+            raise ListError(f"{item.id} is Closed. Only an open item can be the top priority item.")
+        if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
+            raise ListError(f"{item.id} is assigned to another producer")
         previous = action_words_notice(item, request)
         if isinstance(previous, PageFeedback):
             if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
             settled = _settle_priority_words(store, item, previous, staff.RefuseUnappliedPriority.REQUEST)
             return PriorityWordsSubmission(settled, new_request=False)
-        item, prepared = _prepare_priority_words(store, item, request, words)
+        item, prepared = _prepare_priority_words(store, item, request, words, origin=origin)
         command = (staff.RefuseUnappliedPriority.REQUEST if item.state is ItemState.CLOSED else
-                   staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number)))
+                   staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number),
+                                              keep_revision=origin is PageNoticeOrigin.CLI))
         settled = _settle_priority_words(store, item, prepared, command)
         return PriorityWordsSubmission(settled, new_request=True)
 
@@ -12780,6 +12808,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     top = commands.add_parser("top-priority", help="show, set, or clear a producer's top priority item")
     _ = top.add_argument("--id", help="the List item ID, such as L1")
     _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
+    _ = top.add_argument("--user-words", help="the words nate used to ask for this change")
     tag = commands.add_parser("tag", help="add or remove a tag")
     _ = tag.add_argument("--id", required=True)
     _ = tag.add_argument("--source")
@@ -13058,11 +13087,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     name = cast(str, args.command)
     top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
+    top_priority_words = cast(str | None, args.user_words) if name == "top-priority" else None
     if name in ("link", "unlink") and not cast(list[ReviewByShownId | ReviewByKey], args.reviews):
         parser.error("use --review or --review-key")
     if name == "top-priority" and cast(bool, args.clear) and top_priority_id is None:
         parser.error("top-priority --clear requires --id")
     try:
+        if top_priority_id is not None and (top_priority_words is None or not top_priority_words.strip()):
+            raise ListError("top-priority --id needs --user-words: the words nate used to ask for this change.")
         source = cast(str | None, getattr(args, "source", None))
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
         if name != "update":
@@ -13280,13 +13312,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if top_priority_id is not None:
             identity = _cli_item_id(top_priority_id)
+            assert top_priority_words is not None
             if cast(bool, args.clear):
-                item = clear_top_priority(keeper, identity, assigned_to=assigned_to)
+                item = clear_top_priority(keeper, identity, assigned_to=assigned_to, user_words=top_priority_words)
                 producer = record.by_id(item.producer)
                 producer_name = producer.name if producer is not None else item.producer
                 print(f"{producer_name} has no top priority item.")
             else:
-                _print_top_priority(make_top_priority(keeper, identity, assigned_to=assigned_to), record)
+                saved = save_priority_words(keeper, identity, secrets.token_hex(16), top_priority_words,
+                                            assigned_to=assigned_to, origin=PageNoticeOrigin.CLI)
+                if not saved.notice.can_deliver():
+                    raise ListError(f"{identity}: the top priority change did not save")
+                _print_top_priority(load(keeper, identity), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")

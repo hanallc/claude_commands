@@ -77,9 +77,13 @@ EDIT_PROMPT = ("— holding: waiting on the seats\n\n Edit file\n scripts/herdr/
                + " Do you want to make this edit to panes.py?\n ❯ 1. Yes\n   2. No\n")
 BASH_PROMPT = (" Bash command\n\n   sed -n '5,$p' /tmp/saved.txt\n   Read lines 5 to the end of a saved output\n\n"
                + " Do you want to proceed?\n ❯ 1. Yes\n   3. No, and tell Claude what to do differently (esc)\n")
+AUTO_DENY_NOTICE = (" ⚠ Claude Code will automatically deny this request in 0:41, to avoid blocking progress on an"
+                    + " unattended session.\n")
 AUTO_DENY_PROMPT = (" Bash command\n\n   sed -n '5,$p' /tmp/saved.txt\n   Read lines 5 to the end of a saved output\n"
-                    + " ⚠ Claude Code will automatically deny this request in 0:41, to avoid blocking progress on an"
-                    + " unattended session.\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+                    + AUTO_DENY_NOTICE + "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+
+TOP_PRIORITY_COMMAND = ("~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py "
+                        + 'top-priority --id L1 --user-words "Set top priority"')
 
 # Claude Code 2.1.296 shows the description first, then the command, then the warning, each wrapped to the pane.
 SAVED = "/home/natepiano/.claude1/projects/-home-natepiano-rust-cargo-liner-style-types/3d951fc8/tool-results"
@@ -261,6 +265,7 @@ class StallWatchTests(unittest.TestCase):
         self.run_records: dict[str, list[dict[str, object]]] = {}
         self.unheld_runs: set[str] = set()
         self.director_overrides: dict[str, str] = {}
+        self.priority_delivery_hook: Callable[[list[str]], None] | None = None
 
     @override
     def setUp(self) -> None:
@@ -685,15 +690,26 @@ with socket.socket(socket.AF_UNIX) as sock:
         # Supply the workspace field required by the shared pane snapshot parser.
         responses_path = Path(self.environment["FAKE_HERDR_RESPONSES"])
         responses = cast(dict[str, dict[str, object]], json.loads(responses_path.read_text()))
+        proved = {(unit.session, unit.pane) for unit, fields in zip(units, self.panes.values(), strict=True)
+                  if fields.get("proved_input")}
         for session in {unit.session for unit in units}:
             response = responses[f"--session {session} pane list"]
             payload = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(cast(str, response["stdout"])))
             for pane in payload["result"]["panes"]:
                 pane["workspace_id"] = "w1"
+                if (session, pane["pane_id"]) in proved:
+                    pane["terminal_id"] = "fixture-" + str(pane["pane_id"])
             response["stdout"] = json.dumps(payload)
+        for unit in units:
+            if (unit.session, unit.pane) in proved:
+                prefix = f"--session {unit.session} pane read {unit.pane}"
+                responses[f"{prefix} --source visible --format ansi"] = {"code": 0, "stdout": unit.screen}
+                responses[f"{prefix} --source recent-unwrapped --lines {stall_watch.PROMPT_LINES}"] = {
+                    "code": 0, "stdout": unit.screen}
         _ = responses_path.write_text(json.dumps(responses))
         for unit, pid in hosted:
-            fake_unit_host.place_process(self.environment, pid, unit.pane, exec_shell=True)
+            fake_unit_host.place_process(self.environment, pid, unit.pane, session=unit.session,
+                                         exec_shell=(unit.session, unit.pane) not in proved)
         self.hosted = hosted
 
     def tick(self, at: float, *, real_ps: bool = False, subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
@@ -792,6 +808,8 @@ runpy.run_path(str(script), run_name='__main__')
                     stall_watch.checkpoint_pass(command[3])
                 return FixtureProcessExit(command, errors=errors.getvalue())
             if command[:2] == [sys.executable, str(self.bin / "send.py")] and "STALL_TEST_SEND_BARRIER" not in environment:
+                if self.priority_delivery_hook is not None and "--urgent" in command:
+                    self.priority_delivery_hook(command[2:])
                 output = io.StringIO()
                 with mock.patch.object(sys, "argv", command[1:]), redirect_stdout(output):
                     try:
@@ -2924,6 +2942,173 @@ raise SystemExit(stall_watch.main())
 
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
+
+    def stage_priority_prompt(self, name: str = "unit-one", *, command: str = TOP_PRIORITY_COMMAND,
+                              at: float = START, tool: str = "toolu_priority", transcript: bool = True,
+                              auto: bool = False) -> Path:
+        _ = self.watch_settings(prompt_grace_seconds="120")
+        waiting = AUTO_DENY_NOTICE if auto else ""
+        pane = f" Bash command\n\n   {command}\n\n{waiting} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        self.panes[name].update(pane=pane, agent_status="blocked", proved_input=1)
+        path = self.projects / "project" / f"{unit_session(name)}.jsonl"
+        _ = path.write_text(tool_call("Bash", {"command": command}, at, tool) if transcript else "{}\n")
+        return path
+
+    def priority_delay(self) -> float:
+        return stall_watch.prompt_alert_seconds() + stall_watch.prompt_grace_seconds()
+
+    def priority_escapes(self) -> list[list[str]]:
+        return [args for args in fake_unit_host.calls(self.environment) if args[-1:] == ["Escape"]]
+
+    def priority_messages(self) -> list[dict[str, str]]:
+        return [item for item in self.sent() if item["key"].startswith("stall-watch:top-priority:")]
+
+    def test_top_priority_prompt_waits_for_the_full_stall_time(self) -> None:
+        _ = self.stage_priority_prompt()
+        result = self.tick(START + self.priority_delay() - 1)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_top_priority_prompt_refuses_once_at_the_stall_time(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "priority-owner"
+        _ = self.unit(name)
+        session = unit_session(name)
+        producer = fixture_member("producer", name=name, runtime_id=session)
+        priority = staff.set_producer_top_item(producer.id, staff.TopItem(2)).top_item
+        _ = self.stage_priority_prompt(name)
+        with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
+            result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
+        target.assert_called_once()
+        self.assertEqual(target.call_args.args, (session,))
+        self.assertEqual(target.call_args.kwargs["text"], "Do you want to proceed?")
+        caller, push = self.sent()
+        self.assertEqual((caller["to"], push["to"]), (f"session:{session}", "user"))
+        self.assertEqual(caller["key"], push["key"])
+        self.assertEqual((push["text-id"], push["need"]), ("stall_watch.top_priority_refused", "note"))
+        owner = staff.authority_snapshot().by_id(producer.id)
+        assert owner is not None
+        self.assertEqual(owner.top_item, priority)
+
+    def test_top_priority_prompt_sends_nothing_again_on_the_next_tick(self) -> None:
+        path = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        self.assertEqual(self.tick(at).returncode, 0)
+        original = self.sent()
+        self.assertEqual(len(original), 2)
+        self.assertEqual(self.tick(at + 60).returncode, 0)
+        self.assertEqual(self.sent(), original)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        with path.open("a") as transcript:
+            _ = transcript.write(tool_result("toolu_priority"))
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 61).returncode, 0)
+        self.assertEqual(self.priority_messages(), original)
+
+    def test_top_priority_prompt_reads_the_result_after_auto_deny(self) -> None:
+        delay = self.priority_delay()
+        for index, (denied, ran) in enumerate(((False, True), (True, True), (True, False))):
+            with self.subTest(denied=denied, ran=ran):
+                at = START + index * delay
+                tool = f"toolu_priority_{index}"
+                path = self.stage_priority_prompt(at=at, tool=tool, auto=True)
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.sent(), [])
+                block: dict[str, object] = {"type": "tool_result", "tool_use_id": tool,
+                                           "is_error": denied, "content": "L1 Priority item"}
+                result_entry = {"type": "user", "message": {"content": [block]},
+                                "toolDenialUnanswered": denied, "toolDenialAfterRun": denied and ran}
+                with path.open("a") as transcript:
+                    _ = transcript.write(json.dumps(result_entry) + "\n")
+                self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+                result = self.tick(at + 1)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(self.priority_messages()), 2 if denied and not ran else 0)
+                self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.tick(START + 2 * delay + 2).returncode, 0)
+        self.assertEqual(len(self.priority_messages()), 2)
+        self.assertEqual(self.sent(), self.priority_messages())
+
+    def test_producer_prompt_watch_checks_only_top_priority_changes(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        for name in ("priority-producer", "other-producer"):
+            _ = self.unit(name)
+            _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        _ = self.stage_priority_prompt("priority-producer")
+        _ = self.stage_priority_prompt("other-producer", command="git push")
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
+        self.assertEqual([item["to"] for item in self.sent()], [f"session:{unit_session('priority-producer')}", "user"])
+
+    def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
+        command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]
+        _ = self.stage_priority_prompt(command=command)
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.priority_messages(), [])
+        self.assertEqual(len(self.prompt_notices()), 1)
+        self.assertEqual([item["text-id"] for item in self.prompt_followups()], ["stall_watch.permission_prompt"])
+
+    def test_top_priority_words_on_the_screen_cannot_cause_a_deny(self) -> None:
+        _ = self.stage_priority_prompt(transcript=False)
+        self.assertEqual(self.tick(START).returncode, 0)
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.priority_messages(), [])
+        self.assertEqual([item["text-id"] for item in self.prompt_followups()], ["stall_watch.permission_prompt"])
+
+    def test_top_priority_refusal_rechecks_the_prompt_before_pressing_escape(self) -> None:
+        _ = self.stage_priority_prompt()
+        def read(place: unit_lookup.Place, lines: int, *, joined: bool, deadline: float) -> str:
+            if lines == stall_watch.PROMPT_LINES:
+                return BASH_PROMPT
+            return read_place(place, lines, joined=joined, deadline=deadline)
+
+        with mock.patch.object(stall_watch, "read_place", side_effect=read):
+            result = self.tick(START + self.priority_delay())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the permission prompt changed before the key press", result.stderr)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_top_priority_escape_precedes_the_urgent_caller_delivery(self) -> None:
+        from scripts.message import send
+        from scripts.message.test_send import SendTests
+
+        _ = self.stage_priority_prompt()
+        arguments: list[str] = []
+
+        def after_escape(argv: list[str]) -> None:
+            self.assertEqual(len(self.priority_escapes()), 1)
+            arguments.extend(argv)
+
+        self.priority_delivery_hook = after_escape
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        session = unit_session("unit-one")
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"session:{session}")
+        self.assertIn("--urgent", arguments)
+        expected = (f"stall-watch refused your top priority change ({TOP_PRIORITY_COMMAND}). "
+                    + "An agent can change a top priority item only while nate is present to answer the permission prompt. "
+                    + "Do not run it again by yourself. Run it again only on the order of nate, when he is present. "
+                    + "Go on with your other work.")
+        self.assertEqual(arguments[arguments.index("--text") + 1], expected)
+        fixture = SendTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.session(session, "unit-one", listen=True)
+        with redirect_stdout(io.StringIO()) as output:
+            code = send.main([*arguments, "--here"])
+        self.assertEqual(code, 0, output.getvalue())
+        next_prompt, = fixture.relayed
+        self.assertEqual(next_prompt.to, f"uds:{fixture.root / (session + '.sock')}")
+        self.assertTrue(next_prompt.urgent)
+        self.assertIn(expected, send.agent_text(next_prompt, via_relay=True))
 
     def showrunner_pane(self, name: str, *, parent: str = "") -> staff.StaffRow:
         """Use the existing pane fixture with a showrunner staff row."""

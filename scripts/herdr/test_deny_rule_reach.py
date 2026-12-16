@@ -93,6 +93,35 @@ def calls(tree: ast.AST, target: str) -> list[ast.Call]:
 
 
 class DenyRuleReachTests(TestCase):
+    def test_top_priority_ask_rule_reaches_set_and_clear(self) -> None:
+        from scripts.production.stall_watch import TOP_PRIORITY_ASK_RULE
+
+        self.assertEqual(TOP_PRIORITY_ASK_RULE, "Bash(*the_list.py top-priority*--id*)")
+        glob = TOP_PRIORITY_ASK_RULE[5:-1]
+        for prefix in (f"{PYTHON} ~/.claude/scripts/production/",
+                       "/home/user/.claude/scripts/lib/py /home/user/.claude/scripts/production/",
+                       "env -C /home/user/work scripts/lib/py scripts/production/"):
+            command = f"{prefix}the_list.py top-priority"
+            with self.subTest(command=command):
+                self.assertFalse(fnmatchcase(command, glob))
+                self.assertTrue(fnmatchcase(command + ' --id L1 --user-words "Set priority"', glob))
+                self.assertTrue(fnmatchcase(command + ' --id L1 --clear --user-words "Clear priority"', glob))
+
+    def test_top_priority_watcher_matches_the_ask_rule(self) -> None:
+        from scripts.production.stall_watch import PendingTool, TOP_PRIORITY_ASK_RULE, top_priority_command
+
+        glob = TOP_PRIORITY_ASK_RULE[5:-1]
+        for prefix in (f"{PYTHON} ~/.claude/scripts/production/",
+                       "/home/user/.claude/scripts/lib/py /home/user/.claude/scripts/production/",
+                       "env -C /home/user/work scripts/lib/py scripts/production/"):
+            for ending in ("", " --id=L1 --clear", " --id L1 --user-words 'Set priority'"):
+                command = f"{prefix}the_list.py top-priority{ending}"
+                call = PendingTool("toolu_1", "Bash", {"command": command}, 0)
+                with self.subTest(command=command):
+                    self.assertEqual(top_priority_command(call), command if fnmatchcase(command, glob) else None)
+                    self.assertIsNone(top_priority_command(call._replace(name="Edit")))
+        self.assertIsNone(top_priority_command(None))
+
     def test_only_herdr_client_runs_pane_text_and_key_commands(self) -> None:
         self.assertEqual(command_sites(PANE_COMMAND), {HERDR})
         client = python_source(HERDR)
