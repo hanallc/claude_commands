@@ -5603,6 +5603,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                              + f'{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
     request_timeout = settings.whole("page_request_timeout_seconds")
+    action_hover_hold = settings.whole("studio_action_hover_hold_ms")
     undo_seconds = settings_page.undo_seconds(root, settings)
     delivery_window = record_table.delivery_window_seconds(settings)
     park_retry = settings.number("frame_retry_seconds")
@@ -5633,6 +5634,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
+               + f' data-action-hover-hold-ms="{action_hover_hold}"'
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
                + f' data-undo-seconds="{undo_seconds}"'
                + f' data-undo-enabled="{str(undo_seconds > 0).lower()}"'
@@ -6936,14 +6938,19 @@ let studioPointerHold=null;
 function clearStudioPointerHold(hold){
  if(!hold || studioPointerHold!==hold) return;
  studioPointerHold=null;
+ clearTimeout(hold.timer);
  hold.resolve();
 }
-// Keep Ask question in place while a mouse points at it.
+// Hold the button briefly when the mouse enters it.
 document.addEventListener('pointerover',event=>{
  if(!event.isPrimary || event.pointerType!=='mouse' || event.buttons || studioPointerHold) return;
  const button=event.target instanceof Element &&
-  event.target.closest('[data-list-item] [data-feedback-form] button[value="question"]:enabled');
- if(button) studioPointerHold={id:event.pointerId,button,...Promise.withResolvers()};
+  event.target.closest('[data-list-item] [data-feedback-form] button:is([value="question"],[value="read"])');
+ const duration=Number(content.dataset.actionHoverHoldMs);
+ if(!button || !duration || button.contains(event.relatedTarget)) return;
+ const hold={id:event.pointerId,button,...Promise.withResolvers()};
+ hold.timer=setTimeout(()=>clearStudioPointerHold(hold),duration);
+ studioPointerHold=hold;
 },true);
 document.addEventListener('pointerout',event=>{
  const hold=studioPointerHold;
@@ -10035,7 +10042,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
- applyDeliveredSeen(response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''"));
+ const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -10048,6 +10055,11 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
+ if(seenHeader){
+  await waitForStudioPointerHold();
+  if(!current()) return;
+  applyDeliveredSeen(seenHeader);
+ }
  const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
