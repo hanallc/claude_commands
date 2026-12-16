@@ -4815,14 +4815,14 @@ function installCardTransport(view){
         self.assertIn('A List handoff source could not be read.', line)
         if not unreadable_folder:
             atomic_file.write_bytes_atomic(path, good_row)
-        with patch.object(review_save_bug, '_send', return_value=True) as send:
+        with patch.object(review_save_bug, '_send', return_value="sent to morty") as send:
             review_save_bug.file_source_failure(str(failed), 'The List source was unreadable.')
             restored = review_page.build_snapshot(self.root)
         self.assertNotIn(f'Could not load {failed}.', restored.notices)
         self.assertEqual(review_save_bug.failed_sources(), set())
         first, clear = (cast(str, call.args[0]) for call in send.call_args_list)
         self.assertIn(review_save_bug.LOAD_TITLE, first)
-        self.assertIn(f'Review loads {failed} again', clear)
+        self.assertIn('Review loads work again', clear)
 
     def test_snapshot_worker_reports_an_unreadable_list_folder_after_index_rebuild(self) -> None:
         self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=True)
@@ -4919,6 +4919,7 @@ function installCardTransport(view){
         self.assertIn(key, cache.get().records)
 
     def test_snapshot_worker_keeps_rows_when_a_shared_source_is_unreadable(self) -> None:
+        _ = self.enterContext(patch.object(review_save_bug, "_send", return_value="sent to fixture"))
         cache = review_page.ReviewSnapshotCache(self.root)
         self.addCleanup(cache.close)
         original = cache.get()
@@ -10064,7 +10065,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         repository = self.root / "repository"
         sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
         detail = "fatal: bad object refs/heads/gone"
-        with (patch.object(review_save_bug, '_send', return_value=True) as send,
+        with (patch.object(review_save_bug, '_send', return_value="sent to morty") as send,
               self.assertLogs(review_items.__name__, level="WARNING")):
             for name in ("one", "two", "three"):
                 doc = repository / f"{name}.md"
@@ -10073,7 +10074,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         send.assert_called_once()
         alert = cast(str, send.call_args.args[0])
         self.assertTrue(alert.startswith(review_save_bug.LOAD_TITLE))
-        self.assertIn(f"Could not read the Git history in {repository}: {detail}", alert)
+        self.assertIn("Git history is unavailable.", alert)
+        self.assertNotIn(detail, alert)
 
     def test_pending_bug_move_keeps_the_card_and_hides_receipted_reply_copies(self) -> None:
         from scripts.review_links import answer_sources

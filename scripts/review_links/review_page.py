@@ -898,6 +898,10 @@ class ReviewSnapshot:
         entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
 
+    @cached_property
+    def body_sources(self) -> ReviewSourceStamps:
+        return ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
                     list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY,
@@ -912,9 +916,10 @@ class ReviewSnapshot:
                     question_route=question_route, list_copy=list_copy,
                     list_action=list_action, list_item=list_item).encode()
             except Exception as error:
-                review_items.ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True).skipped(review_items.source_path(item), item.id, error)
+                self.body_sources.skipped(
+                    review_items.source_path(item), item.id, error, stage='details')
             else:
-                review_items.ReviewSourceStamps(recover_failures=True).loaded(review_items.source_path(item), item.id)
+                self.body_sources.loaded(review_items.source_path(item), item.id, stage='details')
         return body
 
 
@@ -1556,6 +1561,12 @@ def prepare_review_questions(root: Path, *,
     sources.extend(for_you.source_paths())
     actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error),
                           question_headers_only=True)
+    if sources.pending_loads and not any(entry.source == "actions" for entry in actions.unavailable):
+        folder = ActionStore().folder
+        for label in tuple(sources.pending_loads):
+            path = Path(label)
+            if path.parent == folder and path.suffix == ".json" and (path, "") not in sources.notices:
+                sources.loaded(path)
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
@@ -1628,23 +1639,23 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     native_keys = {item.key for item in items}
     for row in actions.rows:
         if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
-            with guard_source(action_folder, sources, entry=row.key):
+            with guard_source(action_folder, sources, entry=row.key, stage="action"):
                 items.append(for_you.review_item(row, members, zone=zone))
     for item in items:
         path = review_items.source_path(item)
-        with guard_source(path, sources, entry=item.id):
+        with guard_source(path, sources, entry=item.id, stage="snapshot"):
             item = review_items.normalize_times(item, zone)
             try:
                 record_assets, origin = retain_record_assets(item, status, sources, image_root=image_root)
                 validate_body_inputs(item, record_assets)
                 summary = card_entry(item, members, names, zone)
             except (UnicodeError, TypeError, ValueError, OSError, RuntimeError) as error:
-                sources.skipped(path, item.id, error)
+                sources.skipped(path, item.id, error, stage="summary")
                 unavailable_cards.add(item.key)
                 summary = card_entry(replace(item, title='Card unavailable', log=(),
                                              answer_time=question_path.NO_ANSWER_TIME), members, names, zone)
             else:
-                sources.loaded(path, item.id)
+                sources.loaded(path, item.id, stage="summary")
                 assets.update(record_assets)
                 if isinstance(origin, new_item_dialog.ReviewSubmission):
                     submission_keys[origin.request_id] = item.key
@@ -1955,17 +1966,6 @@ class ReviewSnapshotCache:
                     raise unavailable
                 fresh = self.publish_item(current, key, item, members, stamps=sources.before_read)
                 return fresh.list_inline_body(self.root, key, studio_item), fresh.version
-
-    def failure_card_label(self, key: str) -> str:
-        """Use the card title when Review still has it."""
-        with self._condition:
-            current = self._snapshot
-        if isinstance(current, ReviewSnapshot) and key in current.records:
-            item = current.records[key]
-            if item.id and item.id != key:
-                return f'{item.id} · {item.title} ({key})'
-            return f'{key} · {item.title}'
-        return key
 
     def save(self, body: str, status: change_page.DeliveryStatus, *,
              reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED) -> ReviewSave:

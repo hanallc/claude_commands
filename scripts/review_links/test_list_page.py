@@ -6039,7 +6039,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = write_config_fixture(conf.path('accounts'))
         with (self.studio_review_server() as origin,
               patch.object(change_page, "send_to_staff", return_value="sent"),
-              patch.object(review_save_bug, "_send", return_value=True) as send_alert):
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);

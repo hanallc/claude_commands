@@ -28,7 +28,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
-from functools import cache, cached_property, partial
+from functools import cache, partial
 from heapq import merge
 from importlib import import_module
 from itertools import chain, dropwhile, islice, takewhile
@@ -4472,17 +4472,19 @@ class ReviewHandoffIndex:
 
     def __init__(self, zone: ZoneInfo | None = None) -> None:
         self.zone: ZoneInfo | None = zone
+        self._current: tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]] | None = None
 
-    @cached_property
-    def _current(self) -> tuple[HandoffIndex, tuple[tuple[Path, Exception, SavedHandoffMatch], ...], tuple[Path, ...]]:
+    def _scan(self, recover: bool) -> tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]]:
         failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
         successes: list[Path] = []
         index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)),
-                                       successes.append, zone=self.zone)
-        return index, tuple(failures), tuple(successes)
+                                       successes.append if recover else None, zone=self.zone)
+        return index, failures, successes
 
     def read(self, on_read_error: HandoffReadErrorHandler,
              on_read_success: Callable[[Path], None] | None = None) -> HandoffIndex:
+        if self._current is None:
+            self._current = self._scan(on_read_success is not None)
         index, failures, successes = self._current
         for path, error, match in failures:
             on_read_error(path, error, match)

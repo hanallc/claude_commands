@@ -2361,10 +2361,10 @@ class ReviewHandoffKeys:
 
         rows = the_list.review_handoff_list_records(wanted, exchange_keys, zone, sources=sources,
                                                     on_read_error=report_read_error,
-                                                    on_read_success=None if failures is None else failures.loaded,
+                                                    on_read_success=failures.loaded if failures is not None and failures.pending_loads else None,
                                                     index=index)
         for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
-            if failures is not None:
+            if failures is not None and failures.pending_loads:
                 failures.loaded(the_list.folder(row.keeper) / f'{row.item.id}.md')
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)
@@ -2395,14 +2395,14 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
                 saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
                 saved_history.extend(saved)
                 with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                               skip=(OSError, ValueError)):
+                                               skip=(OSError, ValueError), stage='confirm exchange'):
                     confirmed = the_list.confirmed_exchanges(key, destination, saved, sources=sources)
                     if confirmed:
                         destinations.append((destination, tuple(exchange for exchange in saved if exchange in confirmed)))
             if len(destinations) == 1:
                 destination, confirmed_rows = destinations[0]
                 with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                               skip=(OSError, ValueError)):
+                                               skip=(OSError, ValueError), stage='pending exchange'):
                     pending = the_list.pending_exchanges(key, sources=sources)
                     history = the_list.combine_exchange_history(tuple(saved_history), pending)
                     verifier = ExchangeVerifier(item, zone, members, history)

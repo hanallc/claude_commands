@@ -3288,7 +3288,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
               patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
-              patch.object(review_save_bug, "_send", return_value=True) as alert,
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as alert,
               patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline."))):
             status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, "held"))
@@ -3306,7 +3306,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual([(report.kind, report.words) for report in reports],
                          [(the_list.ReportKind.CHANGE, 'The proof failed.')])
         alert.assert_called_once()
-        self.assertIn('The owner is offline.', cast(str, alert.call_args.args[0]))
+        self.assertIn('Delivery failed.', cast(str, alert.call_args.args[0]))
         self.assertEqual(investigation.records(keeper.id), [])
         self.assertEqual(len(items), 1)
 
@@ -10740,9 +10740,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         _ = write_config_fixture(conf.path('accounts'))
         self.save_alerts.clear()
 
-        def capture_alert(message: str) -> bool:
+        def capture_alert(message: str) -> str:
             self.save_alerts.append(message)
-            return True
+            return "sent to save-holder"
+
+        _ = self.enterContext(patch.object(review_save_bug, "_time", return_value="7:30 AM"))
 
         _ = self.enterContext(patch.object(review_save_bug, '_send', side_effect=capture_alert))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
@@ -10758,7 +10760,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return status, cast(dict[str, object], json.loads(body))
 
     def assert_save_fault(self, report: Mapping[str, object]) -> None:
-        self.assertRegex(cast(str, report['save_fault']), r'^Save failed at .+; sent to save-holder$')
+        self.assertEqual(report['save_fault'], 'Save failed at 7:30 AM; sent to save-holder')
         self.assertIs(report['alert_pending'], False)
         self.assertNotIn('bug', report)
 
@@ -10793,7 +10795,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 status, body = self.post(review_page.SAVE_FAILURE_PATH, request, origin=origin,
                                          headers={'Referer': origin + referral})
                 result = cast(dict[str, object], json.loads(body))
-                self.assertEqual((status, result['outcome'], result['reason']), (200, 'refused', reason))
+                self.assertEqual((status, result), (200, {'outcome': 'refused', 'reason': reason,
+                    'save_fault': 'Save failed at 7:30 AM; sent to save-holder', 'alert_pending': False}))
                 self.assert_save_fault(result)
                 self.assertIn(f'Page: {page}.', self.save_alerts[-1])
                 self.assertIn(key, self.save_alerts[-1])
@@ -10803,19 +10806,62 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(investigation.records(holder.id), [])
         self.assertEqual(the_list.records(holder.id), [])
 
-    def test_missing_save_retries_an_alert_after_a_send_failure(self) -> None:
+    def test_missing_save_keeps_the_send_failure_until_the_repeat_interval(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the draft words.')
         attempt, reason = secrets.token_hex(16), 'The connection dropped.'
-        with patch.object(review_save_bug, '_send', return_value=False):
+        with patch.object(review_save_bug, '_send', return_value=review_save_bug.UNSENT):
             status, result = self.review_save_report(form, attempt, reason)
         self.assertEqual((status, result['outcome'], result['reason']), (200, 'missing', reason))
-        self.assertIs(result['alert_pending'], True)
-        status, result = self.review_save_report(form, attempt, reason)
-        self.assertEqual(status, 200)
-        self.assert_save_fault(result)
+        self.assertEqual(result, {"outcome": "missing", "reason": reason, "alert_pending": False,
+                                  "save_fault": "Save failed at 7:30 AM. The alert did not reach the duty holder."})
         self.assertEqual(self.review_save_report(form, attempt, reason), (status, result))
+        self.assertEqual(self.save_alerts, [])
+
+    def test_review_refusal_arrives_while_the_fault_store_is_locked(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
+        attempt = secrets.token_hex(16)
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
+        with file_lock.exclusive(lock):
+            status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=old', form),
+                                     headers={review_page.SAVE_ATTEMPT_HEADER: attempt}, wait_for_delivery=False)
+            self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                                                                 "failure_attempt": attempt}))
+            self.assertEqual(self.save_alerts, [])
+        self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(len(self.save_alerts), 1)
+
+    def test_review_save_refusal_survives_a_failed_fault_write(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
+        attempt = secrets.token_hex(16)
+        with patch.object(review_save_bug, "_write", side_effect=OSError("disk full")):
+            status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=old', form),
+                                     headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+            self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                                                                 "failure_attempt": attempt}))
+            self.assertEqual(self.review_save_report(form, attempt, "lost"), (200, {
+                "outcome": "refused", "reason": review_page.REVIEW_REVISION_CHANGED, "alert_pending": True}))
+        self.assertEqual(self.save_alerts, [])
+        self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
+
+    def test_repeated_review_save_refusals_count_each_attempt_once(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
+        stale = re.sub(r'revision=[^&]+', 'revision=old', form)
+        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=2\n")
+        with patch.object(review_save_bug, "datetime", wraps=datetime) as clock:
+            for minute in (0, 1, 2):
+                clock.now = Mock(return_value=datetime(2026, 6, 3, 12, tzinfo=timezone.utc) + timedelta(minutes=minute))
+                attempt = secrets.token_hex(16)
+                status, body = self.post(review_page.PAGE_PATH, stale, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                                                                     "failure_attempt": attempt}))
+                self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
+        self.assertEqual(len(self.save_alerts), 2)
+        self.assertIn("2 more since 7:30 AM", self.save_alerts[1])
 
     def test_successful_review_save_clears_a_refusal_alert(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
@@ -10898,7 +10944,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(requests[1].result(TEST_HANG_GUARD_SECS)[0], 409)
             self.assertTrue(self.review_posts.wait_until_none_run())
         alert, = self.save_alerts
-        self.assertIn('The first card changed.', alert)
+        self.assertIn('Check the failed operation on the page.', alert)
+        self.assertNotIn('The first card changed.', alert)
 
     def test_lost_review_reply_uses_the_existing_refusal_alert(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
@@ -11598,8 +11645,25 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         snapshot, _ = cache.publish_record(cache.get(), key)
         return key, owner, snapshot
 
+    def test_two_response_saves_with_failed_delivery_send_one_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        owner = fixture_member("producer", name="response-owner")
+        for words in ("First reply.", "Second reply."):
+            key, _, snapshot = self.answered_review_submission(case, cache, recipient=owner)
+            form = case.card_body(snapshot, key, "read", words)
+            headers = {send_hold.HOLD_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
+            with patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")):
+                status, reply = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(reply)["send_failure"], "Delivery failed: The owner is offline.")
+            self.assertEqual(len(self.save_alerts), 1)
+        self.assertIn("Delivery failed.", self.save_alerts[0])
+
     def test_direct_response_delivery_failure_sends_the_alert_after_reply(self) -> None:
-        morty, case, cache = self.review_save_fault_fixture()
+        _, case, cache = self.review_save_fault_fixture()
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
         key, _, snapshot = self.answered_review_submission(case, cache)
         words = 'Thank you for the answer.\nKeep this line.'
         form = case.card_body(snapshot, key, 'read', words)
@@ -11608,9 +11672,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         headers = {send_hold.HOLD_HEADER: '1', review_page.SAVE_ATTEMPT_HEADER: attempt}
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')):
             try:
-                with investigation.recipient_locks(morty.id):
+                with file_lock.exclusive(lock):
                     status, reply = self.post(review_page.PAGE_PATH, form, headers=headers, wait_for_delivery=False)
                     self.assertEqual(status, 200)
+                    self.assertEqual(self.save_alerts, [])
             finally:
                 self.assertTrue(self.review_posts.wait_until_none_run())
         result = cast(dict[str, object], json.loads(reply))
@@ -11755,7 +11820,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertNotEqual(before[1], after[1])
 
     def test_lost_held_response_reply_reports_the_delivery_failure_after_expiry(self) -> None:
-        morty, case, cache = self.review_save_fault_fixture()
+        _, case, cache = self.review_save_fault_fixture()
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
         key, owner, snapshot = self.answered_review_submission(case, cache)
         form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
@@ -11777,9 +11844,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
         with patch.object(change_page, 'send_to_staff', side_effect=fail_delivery):
             try:
-                with investigation.recipient_locks(morty.id):
+                with file_lock.exclusive(lock):
                     self.assertTrue(self.server.send_holds.send_now(hold_id))
                     status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
+                    self.assertEqual(self.save_alerts, [])
             finally:
                 self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(status, 200)
@@ -11788,7 +11856,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIs(reply['words_saved'], True)
         self.assertEqual(reply['send_failure'], 'Delivery failed: The owner is offline.')
         self.assertNotIn('Thank you for the answer.', self.save_alerts[0])
-        self.assertIn('Delivery failed: The owner is offline.', self.save_alerts[0])
+        self.assertIn('Delivery failed.', self.save_alerts[0])
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         with (patch.object(self.server, 'review_attempts', reopened),
               patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING)):
@@ -11832,7 +11900,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(native_path.read_bytes(), closed_response)
 
     def test_failed_got_it_retry_reports_its_failure(self) -> None:
-        morty, case, cache = self.review_save_fault_fixture()
+        _, case, cache = self.review_save_fault_fixture()
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
         key, _, snapshot = self.answered_review_submission(case, cache)
         form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
         attempt = secrets.token_hex(16)
@@ -11846,7 +11916,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         origin = f'http://127.0.0.1:{self.port}'
         with (patch.object(change_page, 'send_to_staff', side_effect=OSError('The relay stopped.')),
               ThreadPoolExecutor(max_workers=1) as worker):
-            with investigation.recipient_locks(morty.id):
+            with file_lock.exclusive(lock):
                 reply = worker.submit(self.post, review_page.DELIVERY_RETRY_PATH, retry, origin=origin)
                 status, body = reply.result(timeout=2)
             self.assertTrue(self.review_posts.wait_until_none_run())
@@ -11857,7 +11927,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         status, report = self.review_save_report(form, attempt, 'The retry reply was lost.')
         self.assertEqual(status, 200)
         self.assert_save_fault(report)
-        self.assertEqual({key: report.get(key) for key in result}, result)
+        self.assertEqual(report, {**result, "save_fault": "Save failed at 7:30 AM; sent to save-holder",
+                                  "alert_pending": False})
         self.assertEqual(len(self.save_alerts), 1)
 
     def test_restart_confirms_a_delivery_outside_response_feedback(self) -> None:
@@ -12050,7 +12121,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
     def test_review_failed_retries_share_an_alert_and_update_both_hold_attempts(self) -> None:
         _, owner, form, _, attempts, hold_id, original_key, retry = self.failed_delivery_on_one_hold()
         first, = self.save_alerts
-        self.assertIn('The owner is offline.', first)
+        self.assertIn('Delivery failed.', first)
         origin = f'http://127.0.0.1:{self.port}'
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The relay stopped.')) as send:
             for _ in range(2):
@@ -14295,7 +14366,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             return read_text(source, *args, **kwargs)
 
         with (patch.object(Path, 'read_text', read),
-              patch.object(review_save_bug, '_send', return_value=True) as alert,
+              patch.object(review_save_bug, '_send', return_value="sent to morty") as alert,
               self.assertLogs(review_items.__name__, level='WARNING') as log):
             snapshot = review_page.build_snapshot(case.root)
             repeated = review_page.build_snapshot(case.root)
@@ -14305,7 +14376,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn(b'data-retry-review-read>Retry', legacy_page)
         morty = the_list.producer_id(staff.snapshot(), 'morty')
         alert.assert_called_once()
-        self.assertIn('The fixture delivery record is unreadable.', cast(str, alert.call_args.args[0]))
+        self.assertIn(review_save_bug.LOAD_TITLE, cast(str, alert.call_args.args[0]))
+        self.assertNotIn('The fixture delivery record is unreadable.', cast(str, alert.call_args.args[0]))
         self.assertEqual(investigation.records(morty), [])
         self.assertEqual(the_list.records(morty), [])
         self.assertEqual(log.output, [

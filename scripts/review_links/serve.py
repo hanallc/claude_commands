@@ -3975,13 +3975,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def review_failure_fields(self, reason: str, key: str | list_page.ListActionRequest,
                               attempt: str) -> dict[str, object]:
         """Record an authenticated failure and name the current duty holder."""
-        server = cast(ReviewLinksServer, self.server)
         result: dict[str, object] = {}
         try:
             if isinstance(key, list_page.ListActionRequest):
                 page, card = review_save_bug.SavePage.STUDIO, f"{key.keeper}/{key.identity}"
             else:
-                page, card = self.review_save_page(), server.review_cache.failure_card_label(key)
+                page, card = self.review_save_page(), key
             if (notice := review_save_bug.save_failed(page, card, reason, attempt)) is not None:
                 result.update(notice)
         except (OSError, ValueError, RuntimeError):
@@ -4211,7 +4210,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.review_attempt_reply(refused, hold_admission=hold_admission)
         finally:
-            print(f"review-links browser answer: {error}", file=sys.stderr)
+            print(f"review-links browser answer: {type(error).__name__}", file=sys.stderr)
             self.report_review_failure(reason, fields, attempt)
 
     def report_review_failure(self, reason: str, fields: dict[str, list[str]], attempt: str) -> None:
@@ -4292,7 +4291,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, RuntimeError, change_page.Refusal, change_review.ChangeReviewError) as error:
             self.review_refusal(503, "The answer could not be saved.", error, fields, attempt, hold_id)
             return
-        self.clear_review_save_fault(self.review_save_page())
         action_delivery = saved.delivery
         pending = not isinstance(action_delivery, change_page.NoMessageDelivery)
         response_send = (pending and saved.submitted_type == review_items.ReviewType.RESPONSE
@@ -4369,6 +4367,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             finally:
                 if isinstance(failure := receipt.delivery_outcome, ReviewDeliveryFailure):
                     self.report_review_failure(failure.message, fields, failure.failure_attempt)
+                elif not pending or isinstance(outcome, change_page.DeliveryConfirmed):
+                    self.clear_review_save_fault(self.review_save_page())
             return
         result.update(receipt.reply_fields())
         if studio_answer_receipt:
@@ -4386,6 +4386,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if isinstance(failure := finished.delivery_outcome, ReviewDeliveryFailure):
                             self.report_review_failure(failure.message, fields, failure.failure_attempt)
                     self.publish_review_delivery(server, key)
+                if not pending or isinstance(outcome, change_page.DeliveryConfirmed):
+                    self.clear_review_save_fault(self.review_save_page())
 
     def record_review_delivery(self, server: ReviewLinksServer, attempt: str, receipt: SavedReviewAttempt,
                                outcome: change_page.DeliveryOutcome, failure_attempt: str) -> SavedReviewAttempt:
@@ -5183,7 +5185,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(409, {"priority_outcome": submission.value, "priority_request": fields["request"][0],
                                      "reason": "The priority request did not save."})
             return
-        self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
         if action in ("top", "clear-top", "remove"):
             server.clear_staff_snapshot()
         if isinstance(submission, list_page.PriorityWordsDelivery):
@@ -5193,11 +5194,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                              "priority_outcome": submission.outcome, "priority_request": fields["request"][0],
                                              "words_receipt": True, "delivery": check})
                 finally:
-                    if submission.send_pending:
-                        try:
+                    try:
+                        if submission.send_pending:
                             list_page.deliver(submission)
-                        except OSError as error:
-                            print(f"review-links priority words delivery: {error}", file=sys.stderr)
+                    except OSError as error:
+                        print(f"review-links priority words delivery: {error}", file=sys.stderr)
+                    else:
+                        self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
         original = submission.action if isinstance(submission, list_page.ListActionWithWords) else submission
         delivery = original.delivery if isinstance(original, list_page.ListUnparkSubmission) else original
@@ -5229,6 +5232,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reply["not_fixed_receipt"] = list_page.NotFixedReceipt(request=delivery.request, state=receipt_state)
             reply["delivery_pending"] = False
             self.json_response(200, reply)
+            if receipt_state == list_page.NotFixedReceiptState.DELIVERED:
+                self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1":
             try:
@@ -5251,6 +5256,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             list_page.deliver(submission.words)
                         except OSError as error:
                             print(f"review-links List words delivery: {error}", file=sys.stderr)
+                if not pending or isinstance(outcome, change_page.DeliveryConfirmed):
+                    self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
         with server.item_delivery(pending or has_words) as check:
             try:
@@ -5260,9 +5267,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             finally:
                 try:
                     if isinstance(submission, review_actions.StudioNoticeDelivery):
-                        _ = server.deliver_list_notice(submission)
+                        if isinstance(server.deliver_list_notice(submission), change_page.DeliveryConfirmed):
+                            self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
                     else:
                         list_page.deliver(submission)
+                        self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
                 except OSError as error:
                     print(f"review-links delivery status: {error}", file=sys.stderr)
 

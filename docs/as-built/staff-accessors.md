@@ -549,7 +549,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
-| `scripts/review_links/review_save_bug.py` | read | `duty_alert.recipient` routes alert 79. `staff.duty_holder` supplies the current display name. |
+| `scripts/review_links/review_save_bug.py` | read | `duty_alert.recipient` routes alert 79. `staff.snapshot` supplies the recipient name at send time. |
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |
 | `scripts/review_links/review_submissions.py` | read | snapshot and by_id find the active recipient and locate the saved record for retries and replies. |
 | `scripts/review_links/new_item.py` | read | snapshot, active, by_current_session and caller_identity resolve the /new_item assignee and this session, name the active producers, and guess a name that is not known |

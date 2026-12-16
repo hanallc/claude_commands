@@ -3,21 +3,23 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from scripts.alerts import registry, switch
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import record_store, staff, unrouted_alert
+from scripts.production import duty_alert, record_store, staff, unrouted_alert
 from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.review_links import review_save_bug as faults
 
 
+REAL_SEND = unrouted_alert.send_message
 NOW = datetime(2026, 6, 3, 12, tzinfo=UTC)
 
 
@@ -49,10 +51,10 @@ class SaveFaultTests(unittest.TestCase):
         _ = self.report_failure("Could not save /tmp/second.md at 08:01, request 200.", "b", 1)
         self.assertEqual(first, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT; sent to receiver",
                                  "alert_pending": False})
-        self.sender.assert_called_once_with(f"staff:{self.holder.id}", "review_save_bug", self.alert(0))
+        self.sender.assert_called_once_with(f"staff:{self.holder.id}", "review_save_bug", self.alert(0), timeout=ANY)
         self.assertIn("Jun 03, 2026, 08:00 EDT", self.alert(0))
         self.assertIn("First look for an open List item", self.alert(0))
-        self.assertIn("first.md", self.alert(0))
+        self.assertNotIn("first.md", self.alert(0))
 
     def test_repeat_counts_distinct_failures_only_when_another_failure_arrives(self) -> None:
         _ = self.report_failure("Could not save the file.", "first")
@@ -66,7 +68,7 @@ class SaveFaultTests(unittest.TestCase):
         _ = self.report_failure("Could not save the file.", "fourth", 20)
         self.assertIn("still failing, 1 more since Jun 03, 2026, 08:10 EDT", self.alert(2))
 
-    def test_clear_applies_to_the_successful_page_and_ends_the_key(self) -> None:
+    def test_clear_applies_to_one_page_and_keeps_the_repeat_limit(self) -> None:
         _ = self.report_failure("The review save failed.", "review")
         _ = self.report_failure("The Studio save failed.", "studio", page=faults.SavePage.STUDIO)
         later = NOW + timedelta(minutes=2)
@@ -77,6 +79,9 @@ class SaveFaultTests(unittest.TestCase):
         self.assertIsNone(self.report_failure("The Studio save failed.", "studio", 3, faults.SavePage.STUDIO))
         _ = self.report_failure("The review save failed.", "second-review", 3)
         _ = self.report_failure("The Studio save failed again.", "second-studio", 3, faults.SavePage.STUDIO)
+        faults.save_succeeded(faults.SavePage.STUDIO, now=NOW + timedelta(minutes=4))
+        self.assertEqual(self.sender.call_count, 3)
+        _ = self.report_failure("Another failure.", "third-studio", 10, faults.SavePage.STUDIO)
         self.assertEqual(self.sender.call_count, 4)
         self.assertIn("First look for an open List item", self.alert(3))
 
@@ -91,9 +96,10 @@ class SaveFaultTests(unittest.TestCase):
         faults.source_loaded("/tmp/first.md", now=NOW)
         self.assertEqual(faults.failed_sources(), {"/tmp/second.md"})
         self.assertTrue(self.alert(0).startswith(faults.LOAD_TITLE))
-        self.assertIn("Review loads /tmp/first.md again", self.alert(1))
+        self.sender.assert_called_once()
         faults.source_loaded("/tmp/second.md", now=NOW)
-        self.assertEqual(self.sender.call_count, 3)
+        self.assertEqual(self.sender.call_count, 2)
+        self.assertIn("Review loads work again", self.alert(1))
         self.assertEqual(faults.failed_sources(), set())
 
     def test_secret_scan_alert_limits_the_finding_to_file_line_and_rule(self) -> None:
@@ -105,24 +111,26 @@ class SaveFaultTests(unittest.TestCase):
         self.assertNotIn(fake, self.alert(0))
         self.assertNotIn("private_key", self.alert(0))
 
-    def test_report_names_the_holder_at_display_time(self) -> None:
+    def test_report_names_the_recipient_after_a_duty_move(self) -> None:
         first = self.report_failure("The save failed.", "same")
         replacement = duty_holder_fixture(staff.Duty.SAVE_FAULTS, "replacement")
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((replacement,))):
             again = self.report_failure("The save failed.", "same", 1)
         self.assertEqual(first, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT; sent to receiver",
                                  "alert_pending": False})
-        self.assertEqual(again, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT; sent to replacement",
+        self.assertEqual(again, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT; sent to receiver",
                                  "alert_pending": False})
         self.sender.assert_called_once()
 
     def test_missing_duty_holder_shows_the_absence(self) -> None:
-        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())):
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              self.assertLogs(faults.__name__, level="WARNING") as log):
             notice = self.report_failure("The save failed.", "first", page=faults.SavePage.STUDIO)
         self.assertEqual(notice, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. "
                                                + "No one holds the save-faults duty.",
                                   "alert_pending": False})
         self.sender.assert_not_called()
+        self.assertIn("agents duty move save-faults", log.output[0])
 
     def test_switch_stops_first_alerts_and_clears(self) -> None:
         _ = self.report_failure("The save failed.", "review")
@@ -132,3 +140,89 @@ class SaveFaultTests(unittest.TestCase):
         self.assertIsInstance(allowed, Mock)
         allowed.assert_called_with(registry.SAVE_FAILED)
         self.sender.assert_called_once()
+
+    def test_failed_send_and_repeat_obey_the_interval_outside_the_lock(self) -> None:
+        def unavailable(*_args: object, **_kwargs: object) -> None:
+            lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+            self.assertIs(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.AVAILABLE)
+            raise OSError("offline")
+
+        self.sender.side_effect = unavailable
+        with self.assertLogs(faults.__name__):
+            first = self.report_failure("offline", "a")
+        self.assertEqual(first, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. " + faults.UNSENT,
+                                 "alert_pending": False})
+        self.assertEqual(self.report_failure("offline", "a", 1), first)
+        _ = self.report_failure("offline", "b", 9)
+        self.sender.assert_called_once()
+        self.sender.side_effect = None
+        _ = self.report_failure("offline", "c", 10)
+        self.assertIn("First look", self.alert(1))
+        self.sender.side_effect = unavailable
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "d", 20)
+        _ = self.report_failure("offline", "e", 21)
+        self.assertEqual(self.sender.call_count, 3)
+        self.sender.side_effect = None
+        _ = self.report_failure("offline", "f", 30)
+        self.assertIn("3 more since", self.alert(3))
+
+    def test_failed_clear_waits_for_the_repeat_interval(self) -> None:
+        _ = self.report_failure("offline", "a")
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
+        self.sender.side_effect = None
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW + timedelta(minutes=1))
+        self.assertEqual(self.sender.call_count, 2)
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.sender.call_count, 3)
+
+    def test_damaged_state_does_not_stop_a_save_or_a_new_alert(self) -> None:
+        root = record_store.state_root() / ".review-save-faults"
+        root.mkdir()
+        for raw in ("{", "{}", '{"faults":{"Review":{"generation":[]}},"attempts":{"bad":null}}'):
+            _ = (root / "state.json").write_text(raw)
+            faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
+            _ = self.report_failure("failed", "first")
+        self.assertEqual(self.sender.call_count, 3)
+
+    def test_unavailable_staff_and_console_fallback(self) -> None:
+        with patch.object(staff, "snapshot", side_effect=OSError("offline")), self.assertLogs(faults.__name__):
+            result = self.report_failure("failed", "first")
+        self.assertEqual(result, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. " + faults.UNSENT,
+                                  "alert_pending": False})
+        fallback = duty_alert.Recipient(self.holder.id, staff.Duty.SAVE_FAULTS)
+        with patch.object(duty_alert, "recipient", return_value=fallback), self.assertLogs(faults.__name__):
+            notice = self.report_failure("failed", "second", 10)
+        self.assertIn("agents duty move save-faults --to STAFF", self.alert(0))
+        self.assertEqual(notice, {"save_fault": "Save failed at Jun 03, 2026, 08:10 EDT. " + faults.MISSING_SENT,
+                                  "alert_pending": False})
+
+    def test_repeated_read_avoids_the_lock_and_expired_sources_do_not_hold_the_key(self) -> None:
+        faults.file_source_failure("gone", "unreadable", now=NOW)
+        with patch.object(file_lock, "exclusive", side_effect=AssertionError("duplicate read")):
+            faults.file_source_failure("gone", "unreadable", now=NOW)
+        faults.file_source_failure("new", "unreadable", now=NOW + timedelta(days=30))
+        self.assertEqual(faults.failed_sources(), {"new"})
+        self.assertIn("First look", self.alert(1))
+
+    def test_secret_values_never_reach_the_send_argument(self) -> None:
+        fake = "made-up-secret-value"
+        report = json.dumps([{"File": "settings.toml", "StartLine": 19, "RuleID": "test-token",
+                              "Secret": fake, "Match": fake, "Line": fake}])
+        completed = subprocess.CompletedProcess(["send"], 0, "SENT: fixture\n", "")
+        run = Mock(return_value=completed)
+        with (patch.object(unrouted_alert, "send_message", REAL_SEND),
+              patch.object(unrouted_alert, "subprocess", Mock(run=run))):
+            _ = self.report_failure(report, "scan")
+            _ = self.report_failure("Delivery failed: " + fake, "delivery", 10)
+            faults.file_source_failure("https://user:" + fake + "@host", "Git stderr " + fake, now=NOW)
+            _ = self.report_failure("browser " + fake, "browser", 20)
+        self.assertEqual(run.call_count, 4)
+        for call in run.call_args_list:
+            command = cast(list[str], call.args[0])
+            message = command[command.index("--text") + 1]
+            self.assertNotIn(fake, message)
+            self.assertNotIn(fake, " ".join(command))
+        self.assertIn("settings.toml:19: test-token", str(run.call_args_list[0]))

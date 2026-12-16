@@ -1115,8 +1115,10 @@ An answer to a valid Change row skips a malformed row in the same list and keeps
 Review skips unreadable records and offers **Retry**.
 Review logs each source failure and shows a notice for its file and row.
 A known source failure uses alert 79 and the title “Review could not load a file.”
-The alert names the source. A Git history error also names the repository.
-Review sends a clear when it reads the failed source successfully.
+The alert identifies the operation. It omits raw errors, Git output and source paths.
+Review tracks each failed read by source and stage. A summary read cannot clear a card body failure.
+Review sends one clear when all failed reads recover. Repeated reads of one failed source count once per interval.
+Review drops stale source records after the snapshot retention period when it processes another fault.
 A List scan can clear an empty folder after it reads the folder.
 The history read skips a ref to a missing object and reads the other refs.
 Mockups and Branches show readable records and name the unavailable source beside **Retry**.
@@ -4833,19 +4835,22 @@ The **Not saved** button opens the list of unsent words. Each entry offers the o
 A change to the card state, action, or recipient stops the retry.
 The entry shows **Open the card** and asks the user to choose again.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
-The first alert is immediate. It includes the page, card, time, and refusal.
+The first alert is immediate. It includes the page, time, a safe card ID when available, and a fixed reason.
 The alert asks the holder to look for an open List item before making one.
 The server creates and closes no List item. The alert omits the draft words.
 A secret scan alert gives the file, line, and rule ID. It omits the secret.
 The save report shows “Save failed at <time>; sent to <holder>” in the user's time zone.
-The report names the current holder. With no holder, it shows “No one holds the save-faults duty.”
-A failure title has a fixed key. File names, times, and IDs do not change the key.
-Review, Studio, and source loads have separate keys.
+The report names the holder who received the alert. A duty change does not change the name on that report.
+With no holder, the server logs the duty command and asks the console owner to assign the duty.
+The page reports the missing holder.
+Review saves, Studio saves, and source loads each have one key. File names, times, and IDs do not change the key.
 The repeat interval comes from `accounts.conf` under `fault_bug.repeat_minutes`.
 A repeat counts further failures since the last alert and asks the holder to keep one List item.
-The next successful save on the same page sends a clear alert and ends the fault.
+The next successful save on the same page sends one clear after the reply and successful delivery.
+A clear preserves the repeat limit. A failed send must also wait for the repeat interval.
+The server records the attempt under the state lock. It releases the lock before the time-limited send.
 If delivery fails after a save, Review reports the delivery failure after the reply.
-The draft stays visible while the browser retries an alert that the sender could not accept.
+The draft stays visible. The browser retries pending reports while the server records the alert.
 Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.
 An HTTP error or a network error keeps the report pending.
 A lost reply or an expired held result shows that the save outcome is unknown.

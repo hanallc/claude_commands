@@ -34,6 +34,24 @@ class ReviewSourceReadTests(unittest.TestCase):
             loaded.assert_called_once_with(str(path))
 
 
+    def test_only_the_failed_read_stage_can_clear_a_load(self) -> None:
+        path = Path("/fixture/change.md")
+        sources = review_items.ReviewSourceStamps(recover_failures=True)
+        with (mock.patch.object(review_save_bug, "failed_sources", return_value={
+                "details: /fixture/change.md (C7)", "change routing: /fixture/change.md"}),
+              mock.patch.object(review_save_bug, "source_loaded") as loaded):
+            sources.loaded(path, "C7", stage="summary")
+            sources.loaded(path, "C7")
+            with review_items.guard_source(path, sources, reports_load=True):
+                pass
+            loaded.assert_not_called()
+            sources.loaded(path, "C7", stage="details")
+            with review_items.guard_source(path, sources, stage="change routing"):
+                pass
+            self.assertEqual(loaded.call_args_list, [mock.call("details: /fixture/change.md (C7)"),
+                                                     mock.call("change routing: /fixture/change.md")])
+
+
 class ReviewProposalOwnersTests(unittest.TestCase):
     def test_legacy_name_and_staff_id_share_one_proposer_and_owner(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
