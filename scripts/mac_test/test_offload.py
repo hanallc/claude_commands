@@ -4936,5 +4936,20 @@ class BackoffReadTests(unittest.TestCase):
                     offload.record_reachable("mac", probe_started_ns=started)
                     self.assertFalse(path.exists(), f"attempt {attempt} kept the older backoff")
 
+
+class OldCopyTargetTest(unittest.TestCase):
+    def test_an_old_copy_call_with_target_and_no_assignment_runs_on_the_mac_and_says_target_is_ignored(self) -> None:
+        # A verify copy made before L2602 part a sends --target; the target does not pick the machine.
+        repo = str(Path(__file__).resolve().parents[2])
+        words = ["run", "--repo-root", repo, "--call-id", "call", "--settings", "", "--target", "natedev"]
+        arguments = offload.parser().parse_args(words, namespace=offload.CliArguments())
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            request = offload.request_from_arguments(arguments)
+        self.assertEqual(request.target, "mac")
+        self.assertEqual(errors.getvalue(),
+                         "offload.py: --target natedev is ignored; the queue's assignment names the machine\n")
+
+
 if __name__ == "__main__":
     _ = unittest.main()
