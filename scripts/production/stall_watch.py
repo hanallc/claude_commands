@@ -19,7 +19,6 @@ import json
 import math
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -45,6 +44,7 @@ from scripts.build_targets.target_config import pinned_target_names
 from scripts.build_targets.targets import (
     ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
 )
+from scripts.copies import shell_syntax
 from scripts.lib import conf as tunables
 from scripts.lib import operation_deadline
 from scripts.message import session_send
@@ -119,12 +119,14 @@ PROMPT_OPTION = re.compile(r"^❯?\s*1\.\s*Yes\b")
 # "make this edit to panes.py" reads as "edit panes.py".
 EDIT_ASK = re.compile(r"make (?:this|these) edits? to (?P<file>.+)")
 BASH_PROMPT_TITLE = "Bash command"
+BASH_PROMPT_QUESTION = "Do you want to proceed?"
+FITTED_BASH_TITLES = ("Run command", "Run command · unsandboxed")
+BASH_PROMPT_TITLES = (BASH_PROMPT_TITLE, "Bash command (unsandboxed)", *FITTED_BASH_TITLES)
+FITTED_BASH_FRAME = re.compile(r"^\s*[│┃] ?(.*?) *[│┃]\s*$")
 # Claude Code's auto-mode banner on a prompt it denies by itself when a countdown ends, so no one has to answer:
 # "⚠ Claude Code will automatically deny this request in 0:41, to avoid blocking progress on an unattended session."
 AUTO_DENY_BANNER = re.compile(r"^⚠ Claude Code will automatically deny this request in \d+:\d{2}\b")
 AUTO_DENY_BANNER_TAIL = ", to avoid blocking progress on an unattended session."
-# Keep the raw quotes until the shell operator check is complete.
-BASH_COMMAND_PART = re.compile(r"""(?P<operator>[;&|<>()\n])|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^'"\\;&|<>()\n]+""")
 # A permission prompt fits in the pane's bottom 40 lines.
 PROMPT_LINES = 40
 # A request that reads "{unit} asks to go on with its work" when neither the transcript nor the screen names one.
@@ -1136,11 +1138,26 @@ def save_prompt(path: Path, prompt: PromptWait) -> None:
     write_text_atomic(path, json.dumps(record) + "\n")
 
 
+def bash_permission_layout(lines: list[str]) -> tuple[int, int, str] | None:
+    """Find the command body and the label for the pane check."""
+    title = next((i for i in reversed(range(len(lines))) if lines[i] in BASH_PROMPT_TITLES), -1)
+    if title < 0:
+        return None
+    choice = next((i for i in reversed(range(title + 1, len(lines))) if PROMPT_OPTION.match(lines[i])), -1)
+    if choice < 0:
+        return None
+    asked = next((i for i in reversed(range(title + 1, choice)) if PROMPT_QUESTION.fullmatch(lines[i])), -1)
+    if lines[title] in FITTED_BASH_TITLES:
+        return (title + 1, choice, lines[title]) if asked < 0 else None
+    return (title + 1, asked, BASH_PROMPT_QUESTION) if asked >= 0 and lines[asked] == BASH_PROMPT_QUESTION else None
+
+
 def prompt_on_screen(pane: str) -> bool:
-    """Whether a permission prompt's question and its first answer show at the pane's bottom."""
+    """Find a permission prompt and its first answer near the pane's bottom."""
     lines = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
     asked = next((index for index, line in enumerate(lines) if PROMPT_QUESTION.search(line)), None)
-    return asked is not None and any(PROMPT_OPTION.match(line) for line in lines[asked + 1:])
+    return (asked is not None and any(PROMPT_OPTION.match(line) for line in lines[asked + 1:])
+            or bash_permission_layout(lines) is not None)
 
 
 def auto_denied(pane: str) -> bool:
@@ -1316,24 +1333,6 @@ def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
-def first_bash_command_words(command: str) -> list[str]:
-    """Read words up to the first unquoted shell operator."""
-    parts: list[str] = []
-    end = 0
-    for part in BASH_COMMAND_PART.finditer(command):
-        if part.start() != end:
-            return []
-        if part["operator"] is not None:
-            break
-        if part[0] != "\\\n":
-            parts.append(part[0])
-        end = part.end()
-    else:
-        if end != len(command):
-            return []
-    return shlex.split("".join(parts), comments=True)
-
-
 def top_priority_command(call: PendingTool | None) -> str | None:
     """Identify a Bash call to change top priority."""
     if call is None or call.name != "Bash":
@@ -1343,19 +1342,25 @@ def top_priority_command(call: PendingTool | None) -> str | None:
     if not isinstance(command, str) or not fnmatchcase(command, glob):
         return None
     try:
-        words = first_bash_command_words(command)
+        parsed = shell_syntax.parse(command).commands
     except ValueError:
         return None
-    if len(words) >= 3 and file_name(words[0]) == "env" and words[1] == "-C":
+    if not parsed or not isinstance(first := parsed[0], shell_syntax.SimpleCommand):
+        return None
+    words = [word.literal() for word in first.words]
+    if (len(words) >= 3 and isinstance(words[0], shell_syntax.LiteralWord)
+            and file_name(words[0].text) == "env" and words[1].text == "-C"):
         words = words[3:]
-    if words and (words[0].endswith("/lib/py") or re.fullmatch(r"python(?:3(?:\.\d+)?)?", file_name(words[0]))):
+    if words and isinstance(words[0], shell_syntax.LiteralWord) and (
+            words[0].text.endswith("/lib/py") or re.fullmatch(r"python(?:3(?:\.\d+)?)?", file_name(words[0].text))):
         words = words[1:]
-    if len(words) < 2 or file_name(words[0]) != "the_list.py" or words[1] != "top-priority":
+    if (len(words) < 2 or not isinstance(words[0], shell_syntax.LiteralWord)
+            or file_name(words[0].text) != "the_list.py" or words[1].text != "top-priority"):
         return None
     for word in words[2:]:
-        if word == "--":
+        if word.text == "--":
             break
-        if word == "--id" or word.startswith("--id="):
+        if word.text == "--id" or word.text.startswith("--id="):
             return command
     return None
 
@@ -1364,16 +1369,13 @@ def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bo
     """Compare the Bash command field with the pending call."""
     lines = herdr.plain_screen(pane).split("\n")[-PROMPT_LINES:]
     labels = [line.strip(FRAME) for line in lines]
-    index = next((i for i in reversed(range(len(labels))) if PROMPT_QUESTION.fullmatch(labels[i])), -1)
-    above = labels[:index]
-    if (index < 0 or labels[index] != "Do you want to proceed?" or BASH_PROMPT_TITLE not in above
-            or not any(PROMPT_OPTION.match(line) for line in labels[index + 1:])):
+    layout = bash_permission_layout(labels)
+    if layout is None:
         return False
-    start = len(above) - above[::-1].index(BASH_PROMPT_TITLE)
-    end = index
-    for i in reversed(range(start, index)):
+    start, end, anchor = layout
+    for i in reversed(range(start, end)):
         if banner := AUTO_DENY_BANNER.match(labels[i]):
-            tail = " ".join([labels[i][banner.end():], *labels[i + 1:index]]).strip()
+            tail = " ".join([labels[i][banner.end():], *labels[i + 1:end]]).strip()
             if tail == AUTO_DENY_BANNER_TAIL:
                 end = i
             break
@@ -1382,6 +1384,9 @@ def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bo
     normal = herdr.screen_without_faint(pane).split("\n")[-PROMPT_LINES:]
     body: list[str | None] = []
     for full, visible in zip(lines[start:end], normal[start:end], strict=True):
+        if anchor in FITTED_BASH_TITLES:
+            full = FITTED_BASH_FRAME.sub(r"\1", full)
+            visible = FITTED_BASH_FRAME.sub(r"\1", visible)
         full = re.sub(r"^\s*[│┃] ", "", full)
         visible = re.sub(r"^\s*[│┃] ", "", visible)
         if full.strip() and not visible.strip():
@@ -1432,8 +1437,9 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         save_top_priority_attempt(path, attempt)
     if attempt["refused"] or now - call.started < delay:
         return
-    question = "Do you want to proceed?"
-    if question not in pane or not pane_budget_left(agent, deadline):
+    labels = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
+    layout = bash_permission_layout(labels)
+    if layout is None or not pane_budget_left(agent, deadline):
         return
 
     def confirm() -> bool:
@@ -1445,7 +1451,7 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
 
     try:
         with operation_deadline.within(deadline):
-            herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=question,
+            herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=layout[2],
                                                  confirm=confirm)
     except (OSError, HerdrFailure, subprocess.TimeoutExpired) as error:
         print(f"stall-watch: {agent}: top priority prompt: {error}", file=sys.stderr)

@@ -3127,6 +3127,40 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(len(self.priority_escapes()), 1)
         self.assertEqual(len(self.priority_messages()), 2)
 
+    def test_top_priority_refusal_checks_both_new_bash_prompt_layouts(self) -> None:
+        description = "Change the top priority item"
+        faint = f"\x1b[2m{description}\x1b[22m"
+        layouts = (
+            ("Do you want to proceed?", " Bash command (unsandboxed)\n\n   {command}\n\n"
+             + " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"),
+            ("Run command", f"╭──────────────────╮\n│ Run command      │\n│ {faint}          │\n"
+             + "│ {command}        │\n│ ❯ 1. Yes         │\n│   2. No          │\n╰──────────────────╯\n"),
+            ("Run command · unsandboxed", " Run command · unsandboxed\n\n   {command}\n\n ❯ 1. Yes\n   2. No\n"),
+        )
+        for index, (anchor, layout) in enumerate(layouts):
+            with self.subTest(anchor=anchor):
+                tool = f"toolu_priority_{index}"
+                transcript = self.stage_priority_prompt(tool=tool)
+                if anchor == "Run command":
+                    _ = transcript.write_text(tool_call(
+                        "Bash", {"command": TOP_PRIORITY_COMMAND, "description": description}, START, tool))
+                at = START + self.priority_delay() + index
+                wrong_command = TOP_PRIORITY_COMMAND.replace("--id L1", "--id L2")
+                self.panes["unit-one"].update(pane=layout.format(command=wrong_command), agent_status="working")
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), index)
+                self.assertEqual(len(self.priority_messages()), 2 * index)
+
+                self.panes["unit-one"].update(pane=layout.format(command=TOP_PRIORITY_COMMAND))
+                with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
+                    result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                target.assert_called_once()
+                self.assertEqual(target.call_args.args, (unit_session("unit-one"),))
+                self.assertEqual(target.call_args.kwargs["text"], anchor)
+                self.assertEqual(len(self.priority_escapes()), index + 1)
+                self.assertEqual(len(self.priority_messages()), 2 * (index + 1))
+
     def test_top_priority_refusal_matches_a_continued_command_on_screen(self) -> None:
         continued = TOP_PRIORITY_COMMAND.replace(" --id ", " \\\n  --id ")
         _ = self.stage_priority_prompt(command=continued)

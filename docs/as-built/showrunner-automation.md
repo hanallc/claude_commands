@@ -1712,7 +1712,9 @@ The rule leaves the show command and the List page buttons available.
 The rule applies to Bash calls. It cannot stop calls to the List functions from Python.
 Stall-watch uses the pending Bash call in the transcript to identify a top priority change.
 It checks the executable, the `top-priority` subcommand and the full `--id` option.
+It reads shell substitutions as part of their arguments without running them.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
+It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
 It uses the pane's text style to separate the description from the command.
 It saves a pending attempt before it presses Escape.
 It records the refusal after Herdr acknowledges Escape or the transcript shows a refusal.
