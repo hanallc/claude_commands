@@ -17756,13 +17756,15 @@ class PaneWorkerMessageTests(unittest.TestCase):
         worker, pane, _ = self.live_codex_worker()
         world = self.fixture.world
         # The screen can show a private draft, so the reason gives no screen text (List 2840).
-        for screen, detail in (("private draft\n\n  Update available\n", "the Codex input box is not shown"),
-                               ("› private draft\n", "the Codex input box holds other text")):
+        for screen, detail, kind in (
+                ("private draft\n\n  Update available\n", "the Codex input box is not shown", send.WorkerInputBoxNotReady),
+                ("› private draft\n", "the Codex input box holds other text", send.WorkerInputDraft)):
             with self.subTest(detail=detail[:40]):
                 world.screens[pane] = screen
                 result = send.deliver_worker_text(worker, staff.snapshot(), "Detached run: codex-run\nResult: PASS",
                                                   sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
                 assert isinstance(result, send.Result)
+                self.assertIs(type(result), kind)
                 self.assertEqual((result.outcome, result.detail), ("retry", detail))
                 self.assertEqual([command for command in world.commands if command[:2] == ("agent", "prompt")], [])
 
