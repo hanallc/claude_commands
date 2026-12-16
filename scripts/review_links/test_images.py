@@ -3791,12 +3791,14 @@ class ImagesServerTests(ImagesFixture):
         with (patch.object(change_page, "send_message", side_effect=send) as answers,
               patch.object(change_page, "send_to_staff", side_effect=outcomes) as alerts):
             images.deliver_saved_answer(saved)
+            initial_sends = answers.call_count
+            self.assertEqual([call.kwargs["recipient_key"] for call in answers.call_args_list].count(producer.id), 1)
             self.assertEqual(alerts.call_count, 1)
             self.recover_mockups_feedback(due=True)
             self.assertEqual(alerts.call_count, 2)
             self.recover_mockups_feedback(due=True)
             self.recover_mockups_feedback(due=True)
-        self.assertEqual(answers.call_count, 2)
+        self.assertEqual(answers.call_count, initial_sends)
         self.assertEqual(alerts.call_count, 3)
         for alert in alerts.call_args_list:
             self.assertEqual(alert.args[0], runner.id)
