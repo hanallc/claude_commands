@@ -1256,7 +1256,8 @@ Pane labels do not identify a consultation.
   When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
   Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
   `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
-  A read with no saved rows can take over five seconds under load, so the provider waits up to 30 seconds.
+  `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
+  A read with no saved rows can take over five seconds under load.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
