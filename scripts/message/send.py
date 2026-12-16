@@ -4952,7 +4952,9 @@ def resolve_recipient(
             return QueuedStaffRecipient(address, member.name, str(member.current_session))
         if to.startswith("session:"):
             return ClaudeRecipient(to)
-        reason = f"no staff row or live session for {to!r}"
+        renamed = [row for row in membership.rows if to in row.former_names]
+        reason = (f"{to} is now {renamed[0].name}; send to {renamed[0].name}" if len(renamed) == 1
+                  else f"no staff row or live session for {to!r}")
         print(f"send.py: {reason}", file=sys.stderr)
         raise RecipientNameMissing(reason)
 

@@ -12927,6 +12927,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / 'unowned.sock'}"])
         self.assertFalse(send.queue_path("unknown-claude").exists())
 
+    def test_a_send_to_a_former_name_names_the_new_name(self) -> None:
+        self.staff_rows = {"renamed": staff.StaffRow(
+            staff.StaffId("renamed"), "producer", "newname", staff.StaffRoot(),
+            current_session=staff.StaffId("renamed-session"), former_names=("oldname",))}
+        _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([], [])))
+        errors = io.StringIO()
+        with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
+            _ = send.send(local_options(["--to", "oldname", "--text", "anyone there"]))
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(errors.getvalue(), "send.py: oldname is now newname; send to newname\n")
+        self.assertEqual(self.relayed, [])
+
     def relay_record(self, pid: int, name: str, *, stale: bool = False) -> str:
         write_relay_record(send.STATE, pid, name)
         path = self.root / "cc-socks" / f"{pid}.sock"
