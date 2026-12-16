@@ -2388,19 +2388,19 @@ def _forget_decoded_item(path: Path) -> None:
         _decoded_items_bytes -= old.size
 
 
+def _trim_decoded_items(limit: int) -> None:
+    while _decoded_items_bytes > limit:
+        _forget_decoded_item(next(iter(_decoded_items)))
+
+
 def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
     global _decoded_items_bytes
     with _list_cache_lock:
         _forget_decoded_item(path)
         if item.size <= limit:
-            limit_for_others = limit - item.size
-        else:
-            limit_for_others = limit
-        while _decoded_items_bytes > limit_for_others:
-            _forget_decoded_item(next(iter(_decoded_items)))
-        if item.size <= limit:
             _decoded_items[path] = item
             _decoded_items_bytes += item.size
+        _trim_decoded_items(limit)
 
 
 def forget_deleted_items(seen: set[Path]) -> None:
@@ -2449,20 +2449,25 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
             with _list_cache_lock:
                 _forget_decoded_item(path)
         raise
+    limit = _detail_cache_limit() if retain or path in _decoded_items else None
     with _list_cache_lock:
         kept = _decoded_items.get(path)
         if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
             if retain:
                 _decoded_items.move_to_end(path)
+            if limit is not None:
+                _trim_decoded_items(limit)
             return kept.item
         _forget_decoded_item(path)
+        if limit is not None:
+            _trim_decoded_items(limit)
     fields, body = store.parse_text(identity, text)
     allowance = AllowanceRead()
     item = read_item(store, identity, fields, body, allowance=allowance)
     # Settings can change a legacy allowance with no change to the saved text.
-    if retain and zone is not None and not allowance.read:
+    if retain and limit is not None and zone is not None and not allowance.read:
         size = _decoded_size(text, item) + sys.getsizeof(path)
-        _keep_decoded_item(path, _DecodedItem(text, zone, item, size), _detail_cache_limit())
+        _keep_decoded_item(path, _DecodedItem(text, zone, item, size), limit)
     return item
 
 

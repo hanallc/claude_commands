@@ -35,7 +35,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, main_publish, operation_deadline
-from scripts.lib.user_zone import shown_time
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records
@@ -258,6 +258,32 @@ class TheListTests(unittest.TestCase):
         scan = the_list.list_projections()
         self.assertEqual(len(scan.rows), 1)
         self.assertNotIn(kept[0], cache)
+
+    def test_detail_hit_applies_a_lower_limit_with_one_read(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        kept = list_records.load(MORTY.id, first.id)
+        _ = list_records.load(MORTY.id, second.id)
+        cache = list_records._decoded_items  # pyright: ignore[reportPrivateUsage]
+        path = list_records.folder(MORTY.id) / f"{first.id}.md"
+        with patch.object(list_records, "_detail_cache_limit", return_value=cache[path].size) as limit:
+            self.assertIs(list_records.load(MORTY.id, first.id), kept)
+            limit.assert_called_once_with()
+        self.assertEqual(list(cache), [path])
+
+    def test_projection_hit_applies_a_lower_limit_with_one_read(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        _ = the_list.list_projections()
+        cache = the_list._decoded_projections  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(the_list, "_projection_cache_limit", return_value=1) as limit,
+              patch.object(the_list, "_studio_display_item", side_effect=AssertionError("decoded again"))):
+            row = the_list.read_review_handoff(MORTY.id, second.id, user_zone())
+            limit.assert_called_once_with()
+        self.assertEqual(row.item.number, second.number)
+        self.assertEqual(len(cache), 1)
+        with patch.object(the_list, "_projection_cache_limit", return_value=1) as limit:
+            scan = the_list.list_projections()
+            limit.assert_called_once_with()
+        self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
 
     def test_projection_repair_decodes_only_the_new_projection(self) -> None:
         item = self.add("Old title")
