@@ -3434,7 +3434,7 @@ def submit_response(item: ReviewItem, outcome: str, words: str, status: change_p
         delivery, answer = review_actions.sent_question_action(item, source.record, scope, 'feedback', words, status,
                                                                verify_revision=verify_feedback)
         return ReviewActionSave(delivery, answer, words_saved=True)
-    with update_registration.wrap_question_locks(source.record.owner):
+    with status.locked(), update_registration.wrap_question_locks(source.record.owner):
         _ = verify_revision()
         saved = review_actions.list_question_action(source.record, 'question', words, status, source.record.owner,
                                                    request=request, verify_revision=verify_revision)

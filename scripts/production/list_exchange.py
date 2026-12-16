@@ -394,6 +394,7 @@ class Message:
     local_question: str = ""
     recipient: StaffId | None = None
     unavailable_producer: StaffId | None = None
+    source_slot: str = ""
 
 
 @dataclass(frozen=True)
@@ -445,6 +446,7 @@ def encode_conversation(conversation: Conversation) -> str:
             "recorded_sender": isinstance(sender, RecordedAnswerer), "words": message.words,
             "time": _time_text(message.time), "reply_to": message.reply_to, "request": message.request,
             "action": message.action, "local_question": message.local_question,
+            "source_slot": message.source_slot,
             "recipient": message.recipient or "", "unavailable_producer": message.unavailable_producer or "",
             "intent": [message.intent.recipient, message.intent.key] if message.intent is not None else None,
         })
@@ -489,7 +491,8 @@ def decode_conversation(raw: str) -> Conversation | None:
         messages.append(Message(identity, sender, _field(row, "words"), _read_time(_field(row, "time")),
                                 reply_to, request, ConversationAction(_field(row, "action")), intent,
                                 _field(row, "local_question"), StaffId(receiver) if receiver else None,
-                                StaffId(unavailable) if unavailable else None))
+                                StaffId(unavailable) if unavailable else None,
+                                _field(row, "source_slot") if "source_slot" in row else ""))
     first = _nonempty_field(data, "first")
     if not messages or first != messages[0].id:
         raise ValueError("Invalid first List message.")
@@ -517,7 +520,8 @@ def project_exchanges(exchanges: Iterable[FiledExchange]) -> tuple[Message, ...]
                      and isinstance(exchange.answerer, str) and not isinstance(exchange.answerer, Nate) else None)
         if exchange.answer is QuestionWithoutAnswer.OPEN and exchange.direction is Direction.ANSWER_TO_NATE and recipient is None:
             return None
-        messages.append(Message(identity, exchange.asker, exchange.question, exchange.asked_at, recipient=recipient))
+        messages.append(Message(identity, exchange.asker, exchange.question, exchange.asked_at,
+                                recipient=recipient, source_slot=exchange.binding.slot_id))
         if isinstance(answer := exchange.answer, ExchangeAnswer):
             messages.append(Message(f"{identity}/reply", exchange.answerer, answer.text, answer.time, identity,
                                     action=ConversationAction.REPLY))

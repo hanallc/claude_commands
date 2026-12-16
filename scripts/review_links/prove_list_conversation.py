@@ -6,13 +6,16 @@ import argparse
 import json
 import os
 import shutil
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import patch
 
 from scripts.production import investigation, issues, list_exchange, record_store, staff, the_list, update_registration
-from scripts.review_links import answer_sources
+from scripts.review_links import answer_sources, list_page, staff_names
+from scripts.review_links.browser_test_support import PageChrome
 
 
 def linked_questions(state: Path, keys: set[str]) -> dict[str, Path]:
@@ -50,7 +53,72 @@ def copy_records(source: Path, target: Path) -> dict[str, Path]:
     return copied
 
 
-def exercise(keeper: staff.StaffId, template: the_list.ListItem, recipient: staff.StaffId) -> None:
+def check_row(keeper: staff.StaffId, original: the_list.ListItem, conversation: list_exchange.Conversation,
+              members: staff.StaffSnapshot) -> dict[str, str]:
+    restored = list_exchange.decode_conversation(list_exchange.encode_conversation(conversation))
+    assert restored == conversation
+    item = replace(original, conversation=restored)
+    assert the_list.unread_answer_ids(item) == the_list.unread_answer_ids(original), item.id
+    marks = {list_exchange.exchange_message_id(row): row.answer.read
+             for row in the_list.displayed_exchanges(item) if isinstance(row.answer, list_exchange.ExchangeAnswer)}
+    for row in original.filed_exchanges:
+        if isinstance(row.answer, list_exchange.ExchangeAnswer):
+            assert marks[list_exchange.exchange_message_id(row)] == row.answer.read, item.id
+    entry = list_page.ListRecord(keeper, item)
+    waiting = item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
+    agent = the_list.has_open_question_to_nate(item)
+    approval = bool(the_list.answerable_asks(item, members))
+    names = staff_names.StaffNames(members, read_colors=False)
+    note = list_page.question_answering_note(entry, names) if waiting else ""
+    if conversation.turn is list_exchange.ConversationTurn.CLOSED:
+        expected = "closed"
+    elif conversation.turn is list_exchange.ConversationTurn.NATE:
+        expected = "question" if conversation.origin is list_exchange.ConversationOrigin.TO_NATE else "answered"
+    else:
+        expected = "answering"
+        owner = staff.StaffId(conversation.turn)
+        label = names.html(owner, list_page.owner_name(members, owner))
+        assert f"{label} answering" in note, item.id
+    assert bool(note) == (expected == "answering"), item.id
+    reply = list_page.item_reply(item, parked=False, unread_reply=bool(the_list.unread_answer_ids(item)),
+                                 open_question=waiting, open_ask=approval, agent_question=agent)
+    chip = reply.chip
+    if not isinstance(chip, the_list.ListChip):
+        assert expected == "closed" and item.question_kind is the_list.NoQuestionItem.ORDINARY, item.id
+        chip = list_page.list_chip(item.state, parked=False, marks=item.marks)
+        expected = chip.value
+    counts: dict[str, Counter[str]] = {facet.name: Counter() for facet in list_page.FILTER_FACETS}
+    followup = the_list.has_open_followup(item)
+    assert list_page.count_list_row(entry, chip, {"show": "all"}, counts, open_ask=approval,
+                                    agent_question=agent, open_followup=followup, parked=False, matches_tags=True)
+    assert counts["show"] == Counter({"all": 1, expected: 1}), (item.id, counts["show"])
+    return {"marks": json.dumps(the_list.ordered_marks(item.marks)), "id": item.id, "state": item.state.value, "replyChip": reply.chip.value,
+            "conversationChip": reply.chip.value if list_page.conversation_membership(item) else "",
+            "agentQuestion": str(agent).lower(), "openAsk": str(approval).lower(),
+            "openFollowup": str(followup).lower(), "expected": expected}
+
+
+def check_filters(root: Path, rows: list[dict[str, str]]) -> None:
+    start = list_page.SCRIPT.index("function listRowChip(")
+    end = list_page.SCRIPT.index("const questionType=", start)
+    page = root / "filters.html"
+    constants = "\n".join(line for line in list_page.SCRIPT.splitlines() if line.startswith((
+        "const deliveryParking=", "const chipByState=", "const isParked=", "const itemMarks=", "const chipByMark=")))
+    _ = page.write_text("<body><script>" + constants + list_page.SCRIPT[start:end] + "const rows=" + json.dumps(rows) + """
+const failures=rows.filter(row=>JSON.stringify(listFilterChips(row))!==JSON.stringify([row.expected]));
+document.body.textContent=failures.length ? JSON.stringify(failures) : "filters passed";
+</script></body>""")
+    browser = PageChrome("google-chrome", ())
+    try:
+        dom = browser.dom(page.as_uri(), None)
+        assert "<body>filters passed</body>" in dom.stdout, dom.stdout[:600]
+    finally:
+        browser.close()
+    print(f"PASS read marks, wait lines, server counts and Chrome filters for {len(rows)} rows")
+
+
+def exercise(keeper: staff.StaffId, template: the_list.ListItem, recipient: staff.StaffId,
+             members: staff.StaffSnapshot, checks: list[dict[str, str]]) -> None:
     origin = template.native_question
     assert isinstance(origin, the_list.NativeQuestionItem)
     initial, = (exchange for exchange in template.filed_exchanges if exchange.exchange_id == "initial")
@@ -73,6 +141,7 @@ def exercise(keeper: staff.StaffId, template: the_list.ListItem, recipient: staf
     assert asked is not None and asked.item.conversation is not None
     assert asked.item.conversation.membership() is list_exchange.ConversationMembership.WAITING
     assert asked.message.words == followup.question
+    checks.append(check_row(keeper, asked.item, asked.item.conversation, members))
     assert isinstance(followup.answer, list_exchange.ExchangeAnswer)
     replied = the_list.save_message(
         keeper, seeded.id, sender=recipient, action=list_exchange.ConversationAction.REPLY,
@@ -153,6 +222,7 @@ def main() -> None:
             print(f"Copied {len(rows)} List records and {len(copies)} linked Question records")
             print(f"Found {len(cases)} items with a filed follow-up")
             assert len(cases) >= 32 and any(item.id == "L2900" for item in cases)
+            checks: list[dict[str, str]] = []
             for item in cases:
                 origin = item.native_question
                 assert isinstance(origin, the_list.NativeQuestionItem)
@@ -169,10 +239,12 @@ def main() -> None:
                     continue
                 conversation = selected.conversation
                 assert len({message.id for message in conversation.messages}) == len(conversation.messages)
+                checks.append(check_row(keeper, item, conversation, members))
                 print(f"PASS {item.id}: {len(conversation.messages)} messages, {conversation.membership()}")
             item = next(item for item in cases if item.id == "L2900")
             assert not isinstance(item.owner, the_list.UnassignedOwner)
-            exercise(keeper, item, item.owner)
+            exercise(keeper, item, item.owner, members, checks)
+            check_filters(root, checks)
 
 
 if __name__ == "__main__":

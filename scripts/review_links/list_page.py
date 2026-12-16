@@ -332,7 +332,7 @@ class ListReply(NamedTuple):
 
 
 def conversation_membership(item: the_list.ListItem) -> list_exchange.ConversationMembership | None:
-    if item.conversation is None or the_list.open_asks(item):
+    if item.conversation is None:
         return None
     membership = item.conversation.membership()
     if (membership is list_exchange.ConversationMembership.CLOSED
@@ -350,7 +350,8 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
         question_state = the_list.NoQuestionItem.ORDINARY
     if (membership := conversation_membership(item)) is not None:
         chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
-        return ListReply(chip, reply_pill(item, ListChip(membership)))
+        pill = ListChip.NEEDS_ME if open_ask else ListChip(membership)
+        return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(

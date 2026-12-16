@@ -2257,17 +2257,23 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
         if prior.words != words or prior.sender != record.owner:
             raise the_list.ListError("This question already has a different reply.")
         return False
-    candidates = tuple(exchange for exchange in source.exchanges
-                       if exchange.direction is Direction.ANSWER_TO_NATE and exchange.question == prompt
-                       and exchange.answer is QuestionWithoutAnswer.OPEN)
-    exact = tuple(exchange for exchange in candidates
-                  if isinstance(exchange.binding, ExchangeBinding) and exchange.binding.slot_id == question_id)
+    conversation = source.conversation
+    replies = conversation.replies()
+    prefix = _native_question_origin(record).source_key + "/"
+    slots = {list_exchange.exchange_message_id(exchange): exchange.binding.slot_id
+             for exchange in source.exchanges if isinstance(exchange.binding, ExchangeBinding)}
+    candidates = tuple(message for message in conversation.messages
+                       if message.id.startswith(prefix) and message.action is list_exchange.ConversationAction.ASK
+                       and message.recipient is not None and message.words == prompt
+                       and message.id not in replies and message.id not in conversation.cancelled)
+    exact = tuple(message for message in candidates
+                  if (message.source_slot or slots.get(message.id)) == question_id)
     if len(exact or candidates) != 1:
         return None
-    exchange, = exact or candidates
+    target, = exact or candidates
     saved = the_list.save_message(source.destination.keeper, f"L{source.destination.number}", sender=record.owner,
                                   action=list_exchange.ConversationAction.REPLY, words=words,
-                                  reply_to=list_exchange.exchange_message_id(exchange), request=request, source=source.exchanges)
+                                  reply_to=target.id, request=request, source=source.exchanges)
     return None if saved is None else not saved.repeated
 
 
