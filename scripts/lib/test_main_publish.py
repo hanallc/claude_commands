@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import final, override
+from typing import cast, final, override
 import unittest
 from unittest import mock
 
@@ -110,6 +110,17 @@ class PublicationTestCase(unittest.TestCase):
 
 
 class MainPublishTests(PublicationTestCase):
+    def test_aws_page_reader_uses_the_private_notice_route(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(platform, 'system', return_value='Linux'),
+              mock.patch.dict(os.environ, {'HOME': str(home), 'XDG_STATE_HOME': str(home / 'state')}),
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run):
+            main_publish.launch_reader('aws-page')
+        argv, = cast(tuple[list[str]], run.call_args.args)
+        self.assertEqual(argv[0], 'systemd-run')
+        self.assertIn(f'--setenv=XDG_STATE_HOME={home / "state"}', argv)
+        self.assertEqual(argv[-3:], ['publish', '--quiet', '--notice-route=private'])
+
 
     @override
     def setUp(self) -> None:

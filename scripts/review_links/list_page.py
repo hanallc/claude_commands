@@ -5999,6 +5999,7 @@ stroke-linejoin:round}
  .sequence-add,.sequence-top [data-unlink-item]{min-height:44px}}
 .list-changes{margin-block:16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 section.list-changes>h3{margin-top:0}
+section.list-changes>:last-child{margin-bottom:0}
 .list-changes .change-empty{margin:0;color:var(--ink-2)}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;

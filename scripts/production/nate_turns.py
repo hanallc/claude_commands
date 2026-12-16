@@ -71,12 +71,17 @@ def _not_typed(fields: dict[str, object]) -> bool:
     return any(fields.get(key) for key in NOT_TYPED_FLAGS) or not fields.keys().isdisjoint(NOT_TYPED_KEYS)
 
 
+def human_user_prompt(fields: dict[str, object]) -> bool:
+    """Identify a human turn before reading its words."""
+    return (fields.get("type") == "user" and fields.get("origin") == {"kind": "human"}
+            and fields.get("turnOrigin") == "human" and not _not_typed(fields))
+
+
 def typed_turn(row: object) -> Iterator[TranscriptPrompt]:
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
-    if (fields.get("type") != "user" or fields.get("origin") != {"kind": "human"}
-            or fields.get("turnOrigin") != "human" or _not_typed(fields)):
+    if not human_user_prompt(fields):
         return
     message = fields.get("message")
     moment = _timestamp(fields.get("timestamp"), all_ages=False)
@@ -97,19 +102,26 @@ def typed_turn(row: object) -> Iterator[TranscriptPrompt]:
         yield from _prompt_words(content, moment)
 
 
+def human_queue_attachment(fields: dict[str, object]) -> dict[str, object] | None:
+    """Identify a queued human turn before reading its words."""
+    attachment = fields.get("attachment")
+    if fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields):
+        return None
+    attachment = cast(dict[str, object], attachment)
+    if (attachment.get("type") == "queued_command" and attachment.get("origin") == {"kind": "human"}
+            and attachment.get("humanTurn") is True and attachment.get("commandMode") == "prompt"):
+        return attachment
+    return None
+
+
 def queued_turn(row: object, *, all_ages: bool = False) -> Iterator[QueuedNateWords]:
     """Read the human prompt in a queued_command attachment."""
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
-    attachment = fields.get("attachment")
-    if (fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields)
+    attachment = human_queue_attachment(fields)
+    if (attachment is None or attachment.keys() - QUEUED_PROMPT_FIELDS
             or (all_ages and "pastedContents" in fields)):
-        return
-    attachment = cast(dict[str, object], attachment)
-    if (attachment.get("type") != "queued_command" or attachment.get("origin") != {"kind": "human"}
-            or attachment.get("humanTurn") is not True or attachment.get("commandMode") != "prompt"
-            or attachment.keys() - QUEUED_PROMPT_FIELDS):
         return
     row_time = _timestamp(fields.get("timestamp"), all_ages=all_ages)
     if row_time is None:
@@ -194,14 +206,14 @@ def _timestamp(stamp: object, *, all_ages: bool) -> datetime | None:
     return moment if all_ages or moment.utcoffset() is not None else None
 
 
-def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) -> Iterator[TranscriptPrompt]:
+def prompt_text(content: object) -> str | None:
     if isinstance(content, str):
-        words = content
-    elif isinstance(content, list):
+        return content
+    if isinstance(content, list):
         parts: list[str] = []
         for part in cast(list[object], content):
             if not isinstance(part, dict):
-                return
+                return None
             fields = cast(dict[str, object], part)
             match fields:
                 case {"type": "text", "text": str(text)} if len(fields) == 2:
@@ -209,9 +221,13 @@ def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) 
                 case {"type": "image", "source": dict()} if len(fields) == 2:
                     continue
                 case _:
-                    return
-        words = "\n".join(parts)
-    else:
+                    return None
+        return "\n".join(parts)
+    return None
+
+
+def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) -> Iterator[TranscriptPrompt]:
+    if (words := prompt_text(content)) is None:
         return
     checked = typed_words(words, all_ages=all_ages)
     if checked or (not all_ages and not words):

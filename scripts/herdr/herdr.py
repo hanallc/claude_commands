@@ -648,10 +648,13 @@ class TranscriptCursor:
         self.current_paths = tuple(paths)
         return [turn for turns in self.turns.values() for turn in turns]
 
-    def submitted_prompt(self, text: str) -> PromptSubmitOutcome:
+    def submitted_prompt(self, text: str, *, exact: bool = False) -> PromptSubmitOutcome:
         for at, row in self.read_turns():
-            if row.get("type") == "user" and not row.get("isMeta", False) and _prompt_matches(text, _turn_text(row)):
-                return PromptSubmitted(at)
+            if row.get("type") == "user" and not row.get("isMeta", False):
+                recorded = _turn_text(row)
+                matches = text == recorded if exact else _prompt_matches(text, recorded)
+                if matches:
+                    return PromptSubmitted(at)
         return PromptNotSubmitted("no matching non-meta user turn after launch")
 
     def allows_resend(self) -> bool:
