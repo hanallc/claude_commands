@@ -23,6 +23,7 @@ from scripts.agents.detached_wait_test_support import private_run_roots, private
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf, module_budget, process_group, process_start
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.message.process_test_support import fixture_descendant_programs
 from scripts.production import staff
@@ -212,6 +213,7 @@ class DetachedWaitTests(unittest.TestCase):
 from scripts.agents import detached_runs
 from scripts.lib import process_start
 from unittest.mock import patch
+detached_runs.__file__ = __file__
 detached_runs._scope_stop_graces = lambda: (0.1, 0.1)
 escalate = detached_runs.command_escalate_stop
 def check_stop(args):
@@ -469,7 +471,7 @@ with (runs / '.finish.lock').open('a') as lock:
     def test_a_saved_exit_finishes_while_delivery_in_its_folder_is_blocked(self) -> None:
         self.check_blocked_delivery(other_folder=False)
 
-    def test_two_run_folders_finish_and_deliver_in_parallel(self) -> None:
+    def test_fresh_exit_notifies_within_one_minute_while_another_folder_is_blocked(self) -> None:
         self.check_blocked_delivery(other_folder=True)
 
     def check_blocked_delivery(self, *, other_folder: bool) -> None:
@@ -501,8 +503,9 @@ if path.stem == 'first':
                 with blocked.accept()[0] as connection:
                     connection.settimeout(20)
                     self.assertEqual(connection.recv(1), b"x")
+                    started = time.monotonic()
                     second = self.queue_exit(root / ("two" if other_folder else "one"), queue, entry, "second")
-                    self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                    _ = detached_runs._wake_finisher(record=second)  # pyright: ignore[reportPrivateUsage]
                     self.wait_for_finishes([second], lambda: not second.with_suffix(".exit").exists())
                     saved = detached_run_record.read_detached_record(second)
                     self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 23))
@@ -510,6 +513,8 @@ if path.stem == 'first':
                     if other_folder:
                         self.wait_for_finishes([second], lambda: bool(
                             detached_run_record.read_detached_record(second).get("delivery")))
+                        self.assertLess(time.monotonic() - started, 60)
+                        self.assertEqual((root / "delivered").read_text().splitlines(), ["second"])
                     else:
                         self.assertFalse(saved.get("delivery"))
                     self.assertFalse(detached_run_record.read_detached_record(first).get("delivery"))
@@ -518,6 +523,45 @@ if path.stem == 'first':
                 notices = (root / "delivered").read_text().splitlines()
                 self.assertEqual(notices, ["second", "first"] if other_folder else ["first", "second"])
                 self.assertCountEqual((root / "finished").read_text().splitlines(), ["first", "second"])
+
+    @unittest.skipUnless(Path("/proc/self/status").is_file(), "RSS measurement requires Linux.")
+    def test_peak_rss_for_seventy_saved_exits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            _ = write_config_fixture(root / "conf" / CONFIG.name, "live_run_limit=3\n")
+            entry = self.delivery_fixture(root, """
+import resource
+with (path.parent.parent / 'peak').open('w') as output:
+    output.write(str(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+""")
+            paths = [self.queue_exit(root / str(index), queue, entry, str(index)) for index in range(70)]
+            environment = {**os.environ, **private_run_roots(root)}
+            peak = 0
+            with subprocess.Popen([sys.executable, str(entry), "drain-results"], env=environment) as drain:
+                descriptor = process_group.open_descendant_pidfd(drain.pid)
+                try:
+                    while not select.select([descriptor], [], [], 0.02)[0]:
+                        try:
+                            children = fixture_descendant_programs(drain)
+                        except ProcessLookupError:
+                            break
+                        total = 0
+                        for pid in (drain.pid, *children):
+                            try:
+                                lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                            total += sum(int(line.split()[1]) for line in lines if line.startswith("VmRSS:"))
+                        peak = max(peak, total)
+                finally:
+                    os.close(descriptor)
+            self.assertEqual(drain.returncode, 0)
+            self.assertCountEqual((root / "delivered").read_text().splitlines(), [path.stem for path in paths])
+            delivery = max(int((path.parent.parent / "peak").read_text()) for path in paths)
+            self.assertGreater(peak, delivery)
+            print(f"L2965 peak RSS in KiB, one delivery {delivery}, first drain {peak}", file=sys.__stdout__, flush=True)
 
     def test_a_deferred_delivery_retries_in_its_own_process(self) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:

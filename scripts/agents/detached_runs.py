@@ -61,6 +61,7 @@ from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
 from scripts.production import staff
 
 if TYPE_CHECKING:
+    from scripts.lib.release_waiter import IntervalReleasePolling, LocalReleaseEvents
     from scripts.accounts.session_state import RunEvidence
     from scripts.build_queue.admission_records import ItemPayload, ItemRecord
     from scripts.herdr import worker_panes
@@ -5763,6 +5764,31 @@ def _drain_saved_exits(paths: Sequence[Path]) -> None:
             print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
 
 
+def _wait_for_results(changes: LocalReleaseEvents | IntervalReleasePolling,
+                      children: Collection[subprocess.Popen[bytes]], delay: float) -> None:
+    """Wake when a child exits, even if its last queue change preceded its exit."""
+    from scripts.lib.release_waiter import LocalReleaseEvents
+
+    if not children or not isinstance(changes, LocalReleaseEvents) or not hasattr(os, "pidfd_open"):
+        changes.wait(delay)
+        return
+    with contextlib.ExitStack() as handles:
+        descriptors = [changes.descriptor]
+        for child in children:
+            try:
+                descriptor = os.pidfd_open(child.pid)
+            except ProcessLookupError:
+                return
+            except OSError:
+                changes.wait(delay)
+                return
+            _ = handles.callback(os.close, descriptor)
+            descriptors.append(descriptor)
+        readable, _, _ = select.select(descriptors, [], [], delay)
+        if changes.descriptor in readable:
+            changes.wait(0)
+
+
 def command_drain_results(_args: argparse.Namespace) -> int:
     """Save queued exits and bound the folders that deliver at one time."""
     from scripts.lib.release_waiter import local_release_waiter
@@ -5803,7 +5829,7 @@ def command_drain_results(_args: argparse.Namespace) -> int:
                         children[path.parent] = child
                 if not children:
                     break
-                changes.wait(delay)
+                _wait_for_results(changes, children.values(), delay)
     return 0
 
 
@@ -5886,7 +5912,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                     delivery_due = time.monotonic() + delay
             if not (active or delivery is not None or (ready and not delivery_blocked)):
                 return 0
-            changes.wait(max(0.0, next_attempt - time.monotonic()))
+            _wait_for_results(changes, [delivery] if delivery else [], max(0.0, next_attempt - time.monotonic()))
 
 
 def command_record_exit(args: argparse.Namespace) -> int:
