@@ -33,7 +33,7 @@
     "cap.hana-gpu.hana.gpu_tests": 75,
     "enabled.claude-aws": 124,
     "enabled.hana-gpu": 3,
-    "enabled.mac": 113,
+    "enabled.mac": 137,
     "enabled.mac-linux": 117,
     "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
