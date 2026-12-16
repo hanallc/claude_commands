@@ -102,14 +102,8 @@ def gate_scalers(registry: conf.ConfigRead) -> tuple[target_config.ScalerTarget,
         if isinstance(target, target_config.ScalerTarget) and is_gate_scaler(registry, target))
 
 
-def aws_first_holds(registry: conf.ConfigRead, asked: wire.AskedMachines | wire.NoAskedMachine,
-                    scalers: Sequence[str]) -> bool:
-    """A Claude gate waits for AWS while one of its AWS targets is on (List 2521); a gate that asked for machines keeps them.
-
-    The asked field alone says whether the caller chose the targets (List 2760).
-    """
-    if isinstance(asked, wire.AskedMachines):
-        return False
+def aws_first_holds(registry: conf.ConfigRead, scalers: Sequence[str]) -> bool:
+    """A Claude gate waits for AWS while one of its AWS targets is on (List 2521); no caller names a gate target (L2602)."""
     try:
         return any(isinstance(configured_scaler_gate(registry, name).eligibility, placement.AllowedHost)
                    for name in scalers)
@@ -170,11 +164,6 @@ def gate_reason_labels(names: tuple[str, ...]) -> frozenset[str]:
     registry = target_config.read_registry(repository_if_fixture_missing=True)
     return frozenset(label for target in caller_gate_registry(registry) if target.name in names
                      if (label := gate_reason_label(registry, target)) is not None)
-
-
-def caller_gate_targets(names: tuple[str, ...]) -> placement.GateTargets:
-    return placement.GateTargets((), (), caller_supplied=True).restrict(names, placement.GATE_CALLER_EXCLUSION,
-                                                                       retained_labels=gate_reason_labels(names))
 
 
 def is_claude_gate_source(repo_root: Path) -> bool:
@@ -287,7 +276,7 @@ def gate_placement(source: Path, command: tuple[str, ...], targets: placement.Ga
 def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest | str:
     """The gate with the targets and candidates of the queue's own configuration, or the reason it has none (List 2760).
 
-    The asked field gives the caller's own targets. With none, the queue reads the enabled targets.
+    The queue reads the enabled targets; no caller names one (L2602 part a).
     The aws_only pin keeps only AWS. A local-only gate keeps natedev with the exclusions that its client sent.
     A gate under its parent's reservation keeps no target, as its client sent it.
     A no-handoff gate keeps only the local and guest targets.
@@ -302,8 +291,6 @@ def queue_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest 
         except (OSError, conf.Unusable) as error:
             return f"the queue cannot read the local target: {error}"
         selected = placement.GateTargets((local,), targets.exclusions)
-    elif isinstance(identity.asked, wire.AskedMachines):
-        selected = caller_gate_targets(identity.asked.names)
     else:
         try:
             eligible = eligible_gate_targets(source, constraints.command)

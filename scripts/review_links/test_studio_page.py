@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.production import staff, the_list
+from scripts.production import list_records
+from scripts.production import staff
 from scripts.review_links import list_page, studio_page
 
 
@@ -60,13 +61,13 @@ class StudioPageTests(unittest.TestCase):
         for size in sizes:
             _ = (self.avatars / folder / f"{number}-{size}.webp").write_bytes(b"RIFF" + number.encode())
 
-    def markup(self, producers: Counter[the_list.ItemOwner]) -> str:
+    def markup(self, producers: Counter[list_records.ItemOwner]) -> str:
         identities = studio_page.producer_ids(MEMBERS, producers)
         counts = Counter({f"staff:{identity}": count for identity, count in producers.items()})
         counts["all"] = producers.total()
         return studio_page.tabs(list_page.staff_chips(MEMBERS, identities, counts), "all")
 
-    def tabs(self, producers: Counter[the_list.ItemOwner]) -> list[tuple[str, str, str]]:
+    def tabs(self, producers: Counter[list_records.ItemOwner]) -> list[tuple[str, str, str]]:
         return tab_parts(self.markup(producers))
 
     def test_tabs_put_all_first_then_each_active_producer_by_name(self) -> None:

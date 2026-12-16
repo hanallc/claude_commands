@@ -7,8 +7,9 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from scripts.production import list_records
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import delivery_state, investigation, list_exchange, the_list, staff, update_registration
+from scripts.production import delivery_state, list_destination, list_exchange, the_list, staff, update_registration
 from scripts.review_links import change_page, list_draft, page_question, question_record
 
 
@@ -22,7 +23,7 @@ class QuestionAttention:
     failed: frozenset[str] = frozenset()
 
 
-def question_visibility(keeper: staff.StaffId, item: the_list.ListItem,
+def question_visibility(keeper: staff.StaffId, item: list_records.ListItem,
                         status: change_page.DeliveryStatus, *, answer_seen: bool | None = None
                         ) -> WaitingForAnswer | QuestionAttention:
     """Read the published state of each unanswered question."""
@@ -30,8 +31,8 @@ def question_visibility(keeper: staff.StaffId, item: the_list.ListItem,
     if not unanswered:
         return WaitingForAnswer() if the_list.native_answer_pending(item) else QuestionAttention()
     if answer_seen is None:
-        answer_seen = the_list.question_can_mark_read(item, the_list.unread_answer_ids(item))
-    waiting = item.question_kind is the_list.NoQuestionItem.ORDINARY or not answer_seen
+        answer_seen = the_list.question_can_mark_read(item, list_records.unread_answer_ids(item))
+    waiting = item.question_kind is list_records.NoQuestionItem.ORDINARY or not answer_seen
     failed: set[str] = set()
     for question in unanswered:
         target = list_question_target(keeper, item, question.recipient_id(keeper))
@@ -48,7 +49,7 @@ def _require_question_receiver(shown: the_list.ListQuestionSignature | the_list.
         raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
 
 
-def _prepared_question_receiver(path: Path, request: the_list.PageRequest, routing: the_list.ListQuestionRouting
+def _prepared_question_receiver(path: Path, request: list_records.PageRequest, routing: the_list.ListQuestionRouting
                                 ) -> the_list.ListQuestionReceiver | the_list.ListQuestionRoute:
     try:
         saved = delivery_state.read_fields(path)
@@ -56,19 +57,19 @@ def _prepared_question_receiver(path: Path, request: the_list.PageRequest, routi
         return the_list.ListQuestionRoute.CURRENT
     prepared = saved.get("request")
     if prepared != the_list.request_fields(request):
-        raise the_list.ListError("this request already has a different action or words")
+        raise list_records.ListError("this request already has a different action or words")
     recipient = question_record.read_recipient(saved)
     if recipient is question_record.DefaultQuestionRecipient.PAGE:
-        raise the_list.ListError("the prepared question has no recipient")
+        raise list_records.ListError("the prepared question has no recipient")
     receiver = routing.name_recipient(recipient)
     name = saved.get("receiver_name")
     return replace(receiver, name=name) if isinstance(name, str) else receiver
 
 
 def ask_question(
-    keeper: staff.StaffId, identity: str, request: the_list.PageRequest, status: change_page.DeliveryStatus, *,
+    keeper: staff.StaffId, identity: str, request: list_records.PageRequest, status: change_page.DeliveryStatus, *,
     shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
-    seen: the_list.UnreadUpdate | the_list.NoUnreadUpdate | the_list.ReadCurrentUpdate = the_list.ReadCurrentUpdate.CURRENT,
+    seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate | the_list.ReadCurrentUpdate = the_list.ReadCurrentUpdate.CURRENT,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Check the shown recipient and save the question before delivery."""
     if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
@@ -76,28 +77,28 @@ def ask_question(
     request = replace(request, words=request.words.strip())
     from scripts.review_links.answer_sources import conversation_source, linked_conversation_question
 
-    observed = the_list.load(keeper, identity)
+    observed = list_records.load(keeper, identity)
     members = staff.snapshot()
     legacy_source = (linked_conversation_question(observed, members)
-                     if observed.conversation is None and observed.native_question is not the_list.NoQuestionItem.ORDINARY
+                     if observed.conversation is None and observed.native_question is not list_records.NoQuestionItem.ORDINARY
                      else None)
     source_lock = update_registration.wrap_question_locks(legacy_source.owner) if legacy_source is not None else nullcontext()
     with status.locked(), source_lock, the_list.locked_store(keeper) as locked:
         store = locked.records()
-        item = the_list.load(keeper, identity)
+        item = list_records.load(keeper, identity)
         repeat = saved_question(item, request.request)
         if repeat is not None:
             if repeat.words != request.words:
-                raise the_list.ListError("this request already has a different action or words")
+                raise list_records.ListError("this request already has a different action or words")
             return claim_saved_question(keeper, item, repeat, status)
         previous = the_list.previous_page_request(item, request)
-        if item.state == the_list.ItemState.CLOSED:
-            if isinstance(previous, the_list.QuestionRequestReceipt):
+        if item.state == list_records.ItemState.CLOSED:
+            if isinstance(previous, list_records.QuestionRequestReceipt):
                 return change_page.NoMessageDelivery()
             raise question_record.AnswerRefused("This item is Closed.")
-        request_key = json.dumps([str(store.path(item.id).resolve()), the_list.request_id(request.request)]).encode()
+        request_key = json.dumps([str(store.path(item.id).resolve()), list_records.request_id(request.request)]).encode()
         preparation = status.root / (".review-link-list-ask-" + hashlib.sha256(request_key).hexdigest())
-        if isinstance(previous, the_list.QuestionRequestReceipt):
+        if isinstance(previous, list_records.QuestionRequestReceipt):
             question = next((saved for saved in item.questions
                              if saved.question_id == previous.question_id and saved.answer is None), None)
             if question is None:
@@ -111,9 +112,9 @@ def ask_question(
         routing = the_list.ListQuestionRouting(staff.snapshot())
         prepared = _prepared_question_receiver(preparation, request, routing)
         signed_followup = (shown is not the_list.ListQuestionRoute.CURRENT
-                           and isinstance(item.question_kind, the_list.QuestionItemKind)
+                           and isinstance(item.question_kind, list_records.QuestionItemKind)
                            and shown == routing.item_followup_receiver(keeper, item).signature)
-        current = routing.ask_receiver(keeper, item, the_list.unread_answer_ids(item), shown_linked_answer=signed_followup)
+        current = routing.ask_receiver(keeper, item, list_records.unread_answer_ids(item), shown_linked_answer=signed_followup)
         followup = current.followup
         if followup:
             if seen is not the_list.ReadCurrentUpdate.CURRENT and the_list.unread_update(item) != seen:
@@ -128,9 +129,9 @@ def ask_question(
                 if any(question.question_id == original.local_question and question.answer is None
                        for question in item.questions):
                     return claim_saved_question(keeper, item, original, status)
-        if (item.question_kind is not the_list.NoQuestionItem.ORDINARY
-                and item.state is not the_list.ItemState.WORKING and not followup):
-            raise the_list.ListError("Ask the question while the item is Working.")
+        if (item.question_kind is not list_records.NoQuestionItem.ORDINARY
+                and item.state is not list_records.ItemState.WORKING and not followup):
+            raise list_records.ListError("Ask the question while the item is Working.")
         for pending in item.questions:
             if pending.answer is None and pending.words == request.words and pending.recipient_id(keeper) == receiver.identity:
                 prior = list_question_target(keeper, item, receiver.identity).saved(pending)
@@ -142,9 +143,9 @@ def ask_question(
             # TEMPORARY: removed in List 2973 phase 4
             current_source = update_registration.read_question_record(legacy_source.path, legacy_source.owner)
             source = conversation_source(current_source, members,
-                                         destination=investigation.ListDestination(keeper, item.number))
+                                         destination=list_destination.ListDestination(keeper, item.number))
         if (item.conversation is not None or source is not None
-                or item.native_question is the_list.NoQuestionItem.ORDINARY):
+                or item.native_question is list_records.NoQuestionItem.ORDINARY):
             try:
                 result = the_list.save_message(
                     keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
@@ -180,17 +181,17 @@ def ask_question(
         return delivery
 
 
-def saved_question(item: the_list.ListItem, request: str) -> list_exchange.Message | None:
+def saved_question(item: list_records.ListItem, request: str) -> list_exchange.Message | None:
     return next((message for message in item.conversation.messages
                  if message.request == request and message.local_question), None) if item.conversation else None
 
 
 def claim_saved_question(
-    keeper: staff.StaffId, item: the_list.ListItem, message: list_exchange.Message, status: change_page.DeliveryStatus,
+    keeper: staff.StaffId, item: list_records.ListItem, message: list_exchange.Message, status: change_page.DeliveryStatus,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     intent = message.intent
     question = next((question for question in item.questions if question.question_id == message.local_question), None)
-    if intent is None or question is None or question.answer is not None or item.state is the_list.ItemState.CLOSED:
+    if intent is None or question is None or question.answer is not None or item.state is list_records.ItemState.CLOSED:
         return change_page.NoMessageDelivery()
     saved = list_question_target(keeper, item, intent.recipient).saved(question)
     page = saved.page()
@@ -217,7 +218,7 @@ def claim_saved_question(
         return change_page.ready_and_claim_question(status, path, attempt, saved)
 
 
-def _claim_question(questions: the_list.ListQuestionStore, item: the_list.ListItem, words: str,
+def _claim_question(questions: the_list.ListQuestionStore, item: list_records.ListItem, words: str,
                     recipient: staff.StaffId | question_record.KeeperForUnavailableProducer,
                     status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
     recipient_id = recipient.keeper if isinstance(recipient, question_record.KeeperForUnavailableProducer) else recipient
@@ -225,9 +226,9 @@ def _claim_question(questions: the_list.ListQuestionStore, item: the_list.ListIt
     return page_question.ask(questions, replace(target, initial_recipient=recipient), words, status)
 
 
-def list_question_target(keeper: staff.StaffId, item: the_list.ListItem,
+def list_question_target(keeper: staff.StaffId, item: list_records.ListItem,
                          recipient: staff.StaffId) -> change_page.QuestionDeliveryTarget:
     """Use the saved keeper and recipient for a List question."""
-    owner = None if isinstance(item.owner, the_list.UnassignedOwner) else item.owner
-    return change_page.list_question_target(list_draft.list_records(keeper, the_list.ListError).path(item.id), item.id, item.number, item.title,
+    owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
+    return change_page.list_question_target(list_draft.list_records(keeper, list_records.ListError).path(item.id), item.id, item.number, item.title,
                                            recipient, keeper=keeper, alert_owner=owner)

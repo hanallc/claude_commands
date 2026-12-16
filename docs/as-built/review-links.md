@@ -110,7 +110,7 @@ The New item dialog uses the console dialog frame.
 Select **Close**, press Esc, or select the backdrop to close the dialog.
 
 Staff names and explicit role labels use the current role colors from the Accounts reader.
-The reader gets the colors from `statusline.conf` through `accounts.role_colors()` and `accounts.role_color()`.
+The reader gets the colors from `statusline.conf` through `account_colors.role_colors()` and `account_colors.role_color()`.
 `staff_names.StaffNames` shares one staff snapshot and one color reading across each server render.
 It resolves fixed IDs, session IDs, and unambiguous staff names.
 The shared renderer escapes unknown names and free text without a role color.
@@ -2160,7 +2160,7 @@ A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
-Each process keeps the List items it decodes (`the_list.load`), by path.
+Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
 One render reads the state root and finds each List folder and its link target once (`record_store.shared_record_folders`).
@@ -3040,7 +3040,10 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
-A question send that stays unconfirmed retries later.
+A question with a pending send retries later.
+When the relay reports that it used all tries without a receipt, the review server records a failure.
+It alerts once and removes the delivery from recovery.
+A restart cannot start another round for that delivery.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
@@ -3514,6 +3517,11 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
+Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
+The column shows a count and a progress bar while the command runs.
+Each switch changes when the command reports that member's state.
+A paused member appears grey. A member paused with its parent has a disabled switch.
+
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.
@@ -3880,7 +3888,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
-  `console.place_query` builds the query from the console's place key.
+  `console_paths.console_place_query` builds the query from the console's place key.
 - The server serves the copy, so the user never needs the source path.
 
 A card with an image shows these parts in order.

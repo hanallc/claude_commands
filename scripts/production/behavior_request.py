@@ -6,9 +6,10 @@ from datetime import date, datetime
 from pathlib import Path
 import re
 
+from scripts.production import list_records
 from scripts.lib import transcripts
 from scripts.lib.showrunner_state import state_root
-from scripts.production import record_store, staff, the_list, transcript_quotes, update_registration
+from scripts.production import record_store, staff, transcript_quotes, update_registration
 from scripts.production.nate_turns import NateWords
 from scripts.production.transcript_quotes import (
     UNRECORDED_QUOTE as UNRECORDED_QUOTE,
@@ -19,18 +20,18 @@ from scripts.review_links import review_events
 
 
 def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
-    item = the_list.load(keeper, path.stem)
+    item = list_records.load(keeper, path.stem)
     for event in item.log:
-        if isinstance(event, the_list.ImageAnswerChange):
+        if isinstance(event, list_records.ImageAnswerChange):
             yield NateWords(event.what, event.time)
-        elif (the_list.is_page_source(event.source) and isinstance(event.what, the_list.PageFeedback)
+        elif (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
                 and event.what.action == "tell" and event.what.state == "sent"):
             yield NateWords(event.what.words, event.time)
     for question in item.questions:
         answer = question.answer
         if answer is None:
             continue
-        events = [event for event in item.log if isinstance(event.what, the_list.QuestionAnswered)
+        events = [event for event in item.log if isinstance(event.what, list_records.QuestionAnswered)
                   and event.what.question_id == question.question_id]
         if len(events) == 1 and events[0].source == "nate":
             yield NateWords(answer.text, datetime.fromisoformat(answer.answered_at))

@@ -239,7 +239,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     *kept_sites("scripts/copies/test_live_roots_guard.py", Access.TEMPORARY, Effect.READ,
                 "Reads the caller’s temporary root so the assertion can exclude it.", (
         ("test_copy_operations_and_cleanup_use_only_private_roots",
-         'build_folders.inherited_temporary_parent(), copies.remote_registry(),'),
+         'build_folders.inherited_temporary_parent(), remote_copy_records.remote_registry(),'),
     )),
     *kept_sites("scripts/direct/test_end_session.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
@@ -1461,7 +1461,7 @@ class TestCaseScan:
             frame.isolation.covered.add(Access.STAFF)
         if target == "scripts.accounts.home_test_support.scratch_accounts_config":
             frame.isolation.covered.add(Access.CONFIG)
-        if last == "scratch_account_home":
+        if last == "scratch_account_home" or target == "scripts.accounts.move_test_support.world_home":
             frame.isolation.covered.update({Access.HOME, Access.CONFIG, Access.STATE, Access.STAFF})
         if last in {"director_wait_fixture", "isolated_staff_snapshot"}:
             frame.isolation.covered.add(Access.STAFF)

@@ -142,7 +142,7 @@ for action in drop-copy return-copy; do
     status=0
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" place-step --once --wait-events --episode "$action" \
         --since "$EPOCHREALTIME" --pid "$$" --repo-root "$PWD" --package sample --kind lint \
-        --source-key "$source_key" --local-only --writes-tree --assignment-file "$HOME/$action.json" \
+        --source-key "$source_key" --writes-tree --assignment-file "$HOME/$action.json" \
         -- cargo mend --workspace --fix || status=$?
     test "$status" = 78
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$action" --pid "$$"

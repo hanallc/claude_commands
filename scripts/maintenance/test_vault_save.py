@@ -63,7 +63,11 @@ class VaultSaveTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(root),
             "CONF_DIR": str(root),
+            "STAFF_FILE": str(root / "staff.json"),
         }, clear=True))
+        _ = (root / "staff.json").write_text('{"schema": 2, "rows": []}\n', encoding="utf-8")
+        _ = self.enterContext(patch.object(vault_save, "producer_folders", return_value=tuple(
+            self.vault / name for name in ("bob", "brain", "dwight", "morty"))))
         _ = self.git("init", "-q", "-b", "main")
         _ = self.git("init", "-q", "--bare", "-b", "main", repo=self.origin)
         self.write(".gitignore", ".obsidian/\nsettings.local.json\n")

@@ -13,7 +13,8 @@ from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import patch
 
-from scripts.production import investigation, issues, list_exchange, record_store, staff, the_list, update_registration
+from scripts.production import list_records
+from scripts.production import list_destination, issues, list_exchange, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, list_page, staff_names
 from scripts.review_links.browser_test_support import PageChrome
 
@@ -53,19 +54,19 @@ def copy_records(source: Path, target: Path) -> dict[str, Path]:
     return copied
 
 
-def check_row(keeper: staff.StaffId, original: the_list.ListItem, conversation: list_exchange.Conversation,
+def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversation: list_exchange.Conversation,
               members: staff.StaffSnapshot) -> dict[str, str]:
     restored = list_exchange.decode_conversation(list_exchange.encode_conversation(conversation))
     assert restored == conversation
     item = replace(original, conversation=restored)
-    assert the_list.unread_answer_ids(item) == the_list.unread_answer_ids(original), item.id
+    assert list_records.unread_answer_ids(item) == list_records.unread_answer_ids(original), item.id
     marks = {list_exchange.exchange_message_id(row): row.answer.read
              for row in the_list.displayed_exchanges(item) if isinstance(row.answer, list_exchange.ExchangeAnswer)}
     for row in original.filed_exchanges:
         if isinstance(row.answer, list_exchange.ExchangeAnswer):
             assert marks[list_exchange.exchange_message_id(row)] == row.answer.read, item.id
     entry = list_page.ListRecord(keeper, item)
-    waiting = item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
+    waiting = item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
     agent = the_list.has_open_question_to_nate(item)
     approval = bool(the_list.answerable_asks(item, members))
     names = staff_names.StaffNames(members, read_colors=False)
@@ -80,11 +81,11 @@ def check_row(keeper: staff.StaffId, original: the_list.ListItem, conversation: 
         label = names.html(owner, list_page.owner_name(members, owner))
         assert f"{label} answering" in note, item.id
     assert bool(note) == (expected == "answering"), item.id
-    reply = list_page.item_reply(item, parked=False, unread_reply=bool(the_list.unread_answer_ids(item)),
+    reply = list_page.item_reply(item, parked=False, unread_reply=bool(list_records.unread_answer_ids(item)),
                                  open_question=waiting, open_ask=approval, agent_question=agent)
     chip = reply.chip
     if not isinstance(chip, the_list.ListChip):
-        assert expected == "closed" and item.question_kind is the_list.NoQuestionItem.ORDINARY, item.id
+        assert expected == "closed" and item.question_kind is list_records.NoQuestionItem.ORDINARY, item.id
         chip = list_page.list_chip(item.state, parked=False, marks=item.marks)
         expected = chip.value
     counts: dict[str, Counter[str]] = {facet.name: Counter() for facet in list_page.FILTER_FACETS}
@@ -92,7 +93,7 @@ def check_row(keeper: staff.StaffId, original: the_list.ListItem, conversation: 
     assert list_page.count_list_row(entry, chip, {"show": "all"}, counts, open_ask=approval,
                                     agent_question=agent, open_followup=followup, parked=False, matches_tags=True)
     assert counts["show"] == Counter({"all": 1, expected: 1}), (item.id, counts["show"])
-    return {"marks": json.dumps(the_list.ordered_marks(item.marks)), "id": item.id, "state": item.state.value, "replyChip": reply.chip.value,
+    return {"marks": json.dumps(list_records.ordered_marks(item.marks)), "id": item.id, "state": item.state.value, "replyChip": reply.chip.value,
             "conversationChip": reply.chip.value if list_page.conversation_membership(item) else "",
             "agentQuestion": str(agent).lower(), "openAsk": str(approval).lower(),
             "openFollowup": str(followup).lower(), "expected": expected}
@@ -117,21 +118,21 @@ document.body.textContent=failures.length ? JSON.stringify(failures) : "filters 
     print(f"PASS read marks, wait lines, server counts and Chrome filters for {len(rows)} rows")
 
 
-def exercise(keeper: staff.StaffId, template: the_list.ListItem, recipient: staff.StaffId,
+def exercise(keeper: staff.StaffId, template: list_records.ListItem, recipient: staff.StaffId,
              members: staff.StaffSnapshot, checks: list[dict[str, str]]) -> None:
     origin = template.native_question
-    assert isinstance(origin, the_list.NativeQuestionItem)
+    assert isinstance(origin, list_records.NativeQuestionItem)
     initial, = (exchange for exchange in template.filed_exchanges if exchange.exchange_id == "initial")
     initial = list_exchange.FiledExchange(
         initial.source, initial.source_key, initial.exchange_id, initial.direction, initial.question, initial.asked_at,
         initial.asker, initial.answerer, list_exchange.QuestionWithoutAnswer.OPEN,
         binding=list_exchange.ExchangeBinding(list_exchange.QuestionRecord("initial"), list_exchange.ReplyWithoutEvent.NO_ANSWER))
     seeded = the_list.add(keeper, "Copied proof question to Nate", owner=recipient, source="nate", changes={})
-    store = record_store.NumberedRecords(keeper, "list", "L", "list item", the_list.ListError)
+    store = record_store.NumberedRecords(keeper, "list", "L", "list item", list_records.ListError)
     with store.locked():
         fields, body = store.read(seeded.id)
         fields.update(question_kind=origin.kind.value, question_source_key=origin.source_key,
-                      item_type=the_list.ItemType.QUESTION.value,
+                      item_type=list_records.ItemType.QUESTION.value,
                       filed_exchanges=list_exchange.encode((initial,)))
         store.write(seeded.id, fields, body)
     followup, = (exchange for exchange in template.filed_exchanges if exchange.exchange_id == "followup:1")
@@ -193,7 +194,7 @@ def exercise(keeper: staff.StaffId, template: the_list.ListItem, recipient: staf
     assert saved is not None and saved.message.intent is not None
 
     def send(_: list_exchange.SendIntent) -> None:
-        current = the_list.load(keeper, item.id)
+        current = list_records.load(keeper, item.id)
         assert current.conversation is not None and current.conversation.messages == (saved.message,)
         raise OSError("Proof transport failure")
 
@@ -225,7 +226,7 @@ def main() -> None:
             checks: list[dict[str, str]] = []
             for item in cases:
                 origin = item.native_question
-                assert isinstance(origin, the_list.NativeQuestionItem)
+                assert isinstance(origin, list_records.NativeQuestionItem)
                 path = copies.get(origin.source_key)
                 if path is None:
                     print(f"LEGACY {item.id}: no unique source Question")
@@ -233,7 +234,7 @@ def main() -> None:
                 # TEMPORARY: removed in List 2973 phase 4
                 record = update_registration.read_question_record(path)
                 selected = answer_sources.conversation_source(
-                    record, members, destination=investigation.ListDestination(keeper, item.number))
+                    record, members, destination=list_destination.ListDestination(keeper, item.number))
                 if selected is None:
                     print(f"LEGACY {item.id}: no verified binding or message order")
                     continue
@@ -242,7 +243,7 @@ def main() -> None:
                 checks.append(check_row(keeper, item, conversation, members))
                 print(f"PASS {item.id}: {len(conversation.messages)} messages, {conversation.membership()}")
             item = next(item for item in cases if item.id == "L2900")
-            assert not isinstance(item.owner, the_list.UnassignedOwner)
+            assert not isinstance(item.owner, list_records.UnassignedOwner)
             exercise(keeper, item, item.owner, members, checks)
             check_filters(root, checks)
 

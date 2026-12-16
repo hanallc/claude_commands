@@ -38,6 +38,7 @@ if __name__ == "__main__":
     # The CLI and its readers must use the same QuestionRecord class.
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
+from scripts.production import list_destination, list_records
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
@@ -46,7 +47,7 @@ from scripts.production import change_routing, delivery_state, showrunners, sess
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
 from scripts.console_text import check as console_text
-from scripts.production import investigation, list_exchange, new_item_answer, production_log, record_store
+from scripts.production import list_exchange, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -1877,7 +1878,7 @@ class StudioFilingReason(StrEnum):
 def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFilingReason:
     """Get a plain reason from the type and cause of the failure."""
     list_module = import_module("scripts.production.the_list")
-    read_errors = (cast(type[OSError], list_module.IncompleteListScan),
+    read_errors = (list_records.IncompleteListScan,
                    cast(type[OSError], list_module.SavedReadFailed))
     reason = StudioFilingReason.NONE
     cause: BaseException | None = error
@@ -1904,7 +1905,7 @@ def _refusal_needs_filing(record: QuestionRecord) -> bool:
 
 
 def closed_by_nate(item: OutstandingItem) -> bool:
-    return item.get("closed_by") in (cast(str, _list_module().PAGE_SOURCE), "nate")
+    return item.get("closed_by") in (list_records.PAGE_SOURCE, "nate")
 
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
@@ -1934,9 +1935,12 @@ def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnap
 
 
 def _save_refusal_studio_error(record: QuestionRecord, reason: StudioFilingReason) -> None:
-    """Save the filing error without changing the question or its status."""
+    """Save the filing error without changing the question or its status.
+
+    Wait for the question lock: a short write by another process must not drop the fault or keep a cleared one.
+    """
     try:
-        with wrap_question_locks(record.owner, wait=False):
+        with wrap_question_locks(record.owner):
             current = _read_refusal_question(record.path, record.owner)
             if (current.status != "open" or current.owner != record.owner or current.asker != record.asker
                     or current.item.get("permission_refusals") != record.item.get("permission_refusals")):
@@ -3381,7 +3385,7 @@ class NoCloserName(Enum):
 
 @dataclass(frozen=True)
 class ListQuestionWithdrawal:
-    destination: investigation.ListDestination
+    destination: list_destination.ListDestination
     caller: staff.StaffId
     source: str
     words: str
@@ -3455,7 +3459,7 @@ def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal |
                              or closer_name.splitlines() != [closer_name]))
                         or not isinstance(legacy, bool)):
                     raise ValueError(f"{record.path}: invalid List withdrawal")
-                return ListQuestionWithdrawal(investigation.ListDestination.decode(address), staff.StaffId(caller),
+                return ListQuestionWithdrawal(list_destination.ListDestination.decode(address), staff.StaffId(caller),
                                               source, words, moment, list_state, closer_name, legacy)
         case _:
             pass

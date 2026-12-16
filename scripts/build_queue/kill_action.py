@@ -25,6 +25,7 @@ from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, fina
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
+from scripts.aws_target import gpu_trial_records
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, placement
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
@@ -1166,17 +1167,16 @@ def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
     """Confirm that the exact GPU trial or Mac claim has ended."""
     try:
         if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
-            from scripts.aws_target.gpu_size_trial import assigned_gpu_cleanup_confirmed, settled_gpu_attempt_never_booked
-
             trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
             if trial != claim.claim_id:
                 return False
-            if assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
+            if gpu_trial_records.assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
                 return True
             status = admission_client.placement_status(claim.episode, claim.attempt).status
             return (isinstance(status, admission_wire.KnownPlacementStatus) and status.claim == claim
                     and placement.assigned_claim_reference(status.assignment) == claim
-                    and isinstance(status.state, placement.ClosedAssignment) and settled_gpu_attempt_never_booked(trial))
+                    and isinstance(status.state, placement.ClosedAssignment)
+                    and gpu_trial_records.settled_gpu_attempt_never_booked(trial))
         if (claim.target, claim.provider) == ("mac", "mac"):
             paths = claim_state.state_paths()
             identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)

@@ -26,6 +26,7 @@ from scripts.build_queue import admission_wire as wire
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.buildlog import repository, store, sync as buildlog_sync
 from scripts.build_targets import build_targets, mac_linux, target_config
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.direct import phase_wait_holder
 from scripts.lib import build_folders, conf, process_start as process_identity
@@ -43,11 +44,11 @@ ORIGIN = "https://github.com/hanallc/claude_commands.git"
 REPOSITORY_KEY = ORIGIN.removesuffix(".git")
 HANA_ORIGIN = "https://fixture.invalid/team/hana.git"
 # A new interpreter has none of the patches of setUp; the forked claim child takes back these two.
-UNPATCHED = (claim_state.submitting_session, copies.remote_registry)
+UNPATCHED = (claim_state.submitting_session, remote_copy_records.remote_registry)
 
 
 def unpatched_child() -> None:
-    claim_state.submitting_session, copies.remote_registry = UNPATCHED
+    claim_state.submitting_session, remote_copy_records.remote_registry = UNPATCHED
 
 
 @final
@@ -95,7 +96,7 @@ class MacRunTests(unittest.TestCase):
             "MAC_TEST_STATE_DIR": str(self.root / "state"),
         }))
         _ = self.enterContext(mock.patch.object(claim_state, "submitting_session", return_value=NoOwningSession()))
-        _ = self.enterContext(mock.patch.object(copies, "remote_registry", return_value=self.root / "remote-registry"))
+        _ = self.enterContext(mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "remote-registry"))
         _ = self.enterContext(mock.patch.object(offload, "remote_fixed_folder", self.hold_fixed_folder))
         _ = self.enterContext(redirect_stdout(StringIO()))
         self.paths = claim_state.state_paths("mac")
@@ -454,8 +455,8 @@ sys.exit(71)
                 "pid": os.getpid(), "proc_start": f"{start.start}-ended", "what": "retained", "worktree": str(self.checkout),
                 "since": f"2026-11-22T00:00:0{index}+00:00", "remote_host": path.stem,
             })
-        registry = copies.remote_registry()
-        lease = registry / (copies.remote_key("first", "") + ".host-lease")
+        registry = remote_copy_records.remote_registry()
+        lease = registry / (remote_copy_records.remote_key("first", "") + ".host-lease")
         lease.mkdir(parents=True)
         before = first.read_bytes()
         args = build_targets.CliArguments()
@@ -1545,7 +1546,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     self.assertEqual(mac_test.command_release(waiting, self.paths), 0)
                     return offload.CommandOutput(0, "", "")
 
-                with mock.patch.object(copies, "remote_registry", return_value=self.root / "remote-registry"), \
+                with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "remote-registry"), \
                         mock.patch.object(offload, "claim_for_run", side_effect=claim) as take, \
                         mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()) as check, \
                         mock.patch.object(controller, "capture", side_effect=release) as release_child, \
@@ -1858,7 +1859,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("fixture", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
             1, 1, 1, "1", {"abandoned_session_minutes": "1", "kinds": "check", "linux_only.checkout": ""})
 
-        def remote_command(_: copies.RemoteMirror, command: str) -> str:
+        def remote_command(_: remote_copy_records.RemoteMirror, command: str) -> str:
             return command
 
         with (
@@ -1965,7 +1966,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                 self.shell_mirror_contention(interrupted=interrupted)
 
     def shell_mirror_contention(self, *, interrupted: bool) -> None:
-        mirror = copies.RemoteMirror("fixture", copies.SelectedRepository("checkout"),
+        mirror = remote_copy_records.RemoteMirror("fixture", copies.SelectedRepository("checkout"),
                                      "fixture-mac", "/fixture/checkout", "fixture-session")
         copies.register_remote(mirror)
         args = mac_queue_run.Arguments()
@@ -1976,7 +1977,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                      _environment: dict[str, str], **_options: object) -> int:
             if phase == "prepare":
                 _ = argv_file.write_text('["true"]')
-                _ = argv_file.with_suffix(".json.lease").write_text(str(copies.remote_lease_path(mirror)))
+                _ = argv_file.with_suffix(".json.lease").write_text(str(remote_copy_records.remote_lease_path(mirror)))
                 if interrupted:
                     raise KeyboardInterrupt
             else:

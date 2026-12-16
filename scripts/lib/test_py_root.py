@@ -436,7 +436,7 @@ class PythonRootTests(unittest.TestCase):
         environment = {
             **os.environ, **private.environment, "BUILDLOG_DIR": str(queue / "log"),
             "PYTHONPATH": os.pathsep.join((str(other), str(other), str(selected))),
-            "EXPECTED_CHECKOUT": str(selected), "DETACHED_RUN_SLICE": "", "BUILDLOG_GATE_TARGETS": "",
+            "EXPECTED_CHECKOUT": str(selected), "DETACHED_RUN_SLICE": "",
             "HOME": str(queue), "XDG_STATE_HOME": str(queue / "state"),
             "GATE_STATE_DIR": str(base / "gate-state"), "GATE_PASSED_DIR": str(base / "gate-passes"),
             "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0", "TMPDIR": str(base),

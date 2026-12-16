@@ -99,14 +99,14 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from scripts.copies import copies
+from scripts.copies import copies, remote_copy_records
 from scripts.copies.copies_test_support import mirror_arguments
 from scripts.lib import build_folders
 from scripts.mac_test import floor_claims
 
 root, action = sys.argv[1:]
 tree = Path(root) / "repository"
-mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
 if action == "refuse":
     for operation in ("mirror-receive", "mirror-remove"):
         args = mirror_arguments(mirror, operation)
@@ -166,13 +166,13 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.copies import copies
+from scripts.copies import copies, remote_copy_records
 from scripts.copies.copies_test_support import mirror_arguments
 from scripts.lib import build_folders, removal_guard
 from scripts.mac_test import floor_claims
 
 tree = Path.home() / "mirrors/ordinary/repository"
-mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
 copies.receive_metadata(tree, mirror_arguments(mirror, "mirror-receive"))
 payload = tree / "payload"
 payload.write_text("keep")

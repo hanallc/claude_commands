@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     from scripts.production import staff
 
 
+def gpu_trial_root() -> Path:
+    """Return the folder for GPU trials and their exported sources."""
+    return Path.home() / ".local/state/gpu-size-trial"
+
+
 @dataclass(frozen=True)
 class AwsOn:
     """At least one named target has an on switch."""

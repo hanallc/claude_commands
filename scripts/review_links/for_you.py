@@ -20,6 +20,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.for_you.action import (
     PRICE_READ_REQUESTER, SERVICE_REQUESTER_KEYS, ActionClearCheck, ActionStore, ActionStoreError,
     UserAction, action_id,
@@ -505,7 +506,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
                 destination, item = saved
-                if (item.state is the_list.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
+                if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
                         and the_list.parking_active(item.parked_until, now))):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
