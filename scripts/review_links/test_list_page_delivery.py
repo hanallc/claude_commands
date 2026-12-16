@@ -2509,7 +2509,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
             def before_release() -> None:
                 _ = the_list.update(MORTY.id, item.id, {"next_step": "Review the current menu."}, source="morty")
-                _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-created'))")
+                _ = self.studio_evaluate("""
+ window.studioRefreshReady=false;
+ document.dispatchEvent(new Event('review-item-created'));
+""")
                 self.studio_wait("window.studioRefreshReady===true")
 
             self.studio_click(chip, before_release=before_release)
@@ -2557,6 +2560,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         script = list_page.SCRIPT.replace(ready, """
  await new Promise(resolve=>{window.releaseRedraw=resolve;});
  """ + ready, 1)
+        timer = "setTimeout(()=>clearStudioPointerHold(hold),duration)"
+        self.assertIn(timer, script)
+        script = script.replace(timer, "setTimeout(()=>{window.hoverExpired=true;clearStudioPointerHold(hold);},duration)", 1)
         script = script.replace(seen, seen + "window.onDeliveredHeader?.();", 1)
         script = script.replace(apply, apply + "window.redrawApplied=true;", 1)
 
@@ -2585,6 +2591,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     }, source="morty")
                     _ = self.studio_evaluate("""
  window.releaseRedraw=null;
+ window.hoverExpired=false;
  window.redrawApplied=false;
  document.dispatchEvent(new Event('review-item-created'));
 """)
@@ -2630,6 +2637,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     else:
                         pointer("mouseMoved", {"x": 0, "y": 0})
                         self.studio_wait("window.redrawApplied===true")
+                        self.assertIs(self.studio_evaluate("window.hoverExpired"), False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
