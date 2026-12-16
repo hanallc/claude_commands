@@ -43,6 +43,7 @@
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 129,
     "lanes.natedev.nateroids": 138,
+    "lanes.natedev.obsidian_knife": 139,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
     "needs.hana-gpu.hana.gpu_tests": 75
