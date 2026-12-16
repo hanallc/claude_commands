@@ -3317,7 +3317,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     if item.state is the_list.ItemState.CLOSED:
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
-                             change_keys=change_keys)
+                             changes_html=changes_html, change_keys=change_keys)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -3359,7 +3359,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
                   reviews: ReviewRecords, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
-                  change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "", links: ListLinks | None = None) -> str:
+                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "",
+                  links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
@@ -3374,7 +3375,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += '<p role="status" data-send-status hidden></p>'
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
-                        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
+                        changes_html=changes_html, change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
                         report_evidence=report_evidence(item, reviews))
 
@@ -3403,9 +3404,9 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
                    linked_items=sequence_html(entry, links.group(item, today), names.members, secret), links=links,
-                   changes_html=(render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                     frozenset(reply.change.key for reply in replies.linked), names.members)
-                                 if item.state is not the_list.ItemState.CLOSED else ''),
+                   # List 2929: a Closed item shows its changes too; most old finished items are Closed.
+                   changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
+                                                    frozenset(reply.change.key for reply in replies.linked), names.members),
                    change_keys=changes.keys)
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
 
@@ -3909,17 +3910,18 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             print(f"review-links List links: {error}", file=sys.stderr)
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = linked_reviews(reading.root, members, review_records, item, defer_missing=True)
+    changes_html = (render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
+                                        frozenset(reply.change.key for reply in replies.linked), members)
+                    if read_closed or has_detail else '')
     if read_closed:
         secret = form_secret(reading.root)
         body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
-                             root=reading.root, change_keys=changes.keys)
+                             root=reading.root, changes_html=changes_html, change_keys=changes.keys)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
-        changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
-                                           frozenset(reply.change.key for reply in replies.linked), members)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
