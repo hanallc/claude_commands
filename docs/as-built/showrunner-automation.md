@@ -774,7 +774,8 @@ An empty optional time removes that time.
     It prints one line when the producer has no priority or the item is Closed or unavailable.
     If the item now belongs to another producer, the command prints that producer's name or staff ID.
     Set the item with `top-priority --id <n> --user-words "<nate's words>"` and get the same five lines.
-    Add `--clear` to clear the named item.
+    Clear the item with `top-priority --id <n> --clear --user-words "<nate's words>"`.
+    Set and clear require `--id` as the first argument after `top-priority`.
     Set and clear require nate's words and save them in the item log.
     A producer can name only its own item. Morty can name the item of any producer.
 
@@ -1715,22 +1716,31 @@ The watcher retires the key when the prompt clears or the scan confirms the pane
 The watcher checks showrunner panes only for permission prompts.
 It checks producer panes only for top priority permission prompts.
 
-The Bash ask rule `"Bash(*the_list.py top-priority*--id*)"` covers top priority changes.
-Nate installs the rule in `permissions.ask` by hand.
-The rule leaves the show command and the List page buttons available.
-The rule applies to Bash calls. It cannot stop calls to the List functions from Python.
-Stall-watch uses the pending Bash call in the transcript to identify a top priority change.
-It checks the executable, the `top-priority` subcommand and the full `--id` option.
+Nate replaces the old top priority rule with these three Bash rules in `permissions.ask` by hand.
+
+```text
+Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py top-priority --id *)
+Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/the_list.py top-priority --id *)
+Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/the_list.py top-priority --id *)
+```
+
+The rules leave the show command and the List page buttons available.
+Calls through `env -C`, `python3`, other paths, or the Python API fall outside these rules.
+Stall-watch checks the first simple command in the pending Bash call for one of these prefixes.
 It reads shell substitutions as part of their arguments without running them.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
 It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
 It uses the pane's text style to separate the description from the command.
+It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
-It records the refusal after Herdr acknowledges Escape or the transcript shows a refusal.
-It sends an urgent message to the caller and one note to nate for that call.
-It retries delivery from the saved refusal even if the transcript is unavailable.
+It logs the latest skip reason and time in the attempt and writes the reason to stderr.
+It saves the latest plain screen excerpt if the layout or command check fails.
+It marks Escape as sent after Herdr acknowledges it.
+It sends an urgent message to the caller and one note to nate after a transcript refusal confirms that Escape.
+A transcript result that shows an unanswered Claude Code refusal also permits both notices.
+A manual refusal without a recorded Escape deletes the attempt.
+It retries delivery from the saved refusal if the transcript becomes unavailable.
 This path replaces the normal permission prompt alerts for that call.
-If the prompt closes first, stall-watch checks the saved call's transcript result for a refusal.
 A result that shows the command ran causes no refusal message.
 Claude Code can deny the prompt before the first watcher tick sees it.
 In that case, no refusal note goes to nate. The priority change still does not happen.

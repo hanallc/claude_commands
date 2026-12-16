@@ -124,6 +124,8 @@ Say the repeat rule in plain words before saving it. Use `--scope this|following
 Write no time in `--source`.
 
 When nate asks for a change, use `/top_priority <n>` or `/top_priority <n> --clear`.
+Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py top-priority --id <n>` as the Bash command prefix.
+Add `--clear` after the item number to clear it.
 Pass nate's exact words to the List command with `--user-words`.
 Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
