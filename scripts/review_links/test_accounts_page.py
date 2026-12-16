@@ -4655,7 +4655,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts.SessionModelReader, "_footer", return_value=()),
               patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
-              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "session_started_at", return_value=AT - timedelta(minutes=1)),
               patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
               patch.object(accounts, "account_statuses", return_value=[]),

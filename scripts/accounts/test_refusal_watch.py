@@ -2292,7 +2292,7 @@ class RefusalWatchTests(unittest.TestCase):
         started = NOW - timedelta(seconds=2)
         self.reading(SOURCE_LOGIN, 0, five=0, five_reset=NOW + timedelta(minutes=19))
 
-        with patch.object(accounts, "_session_started_at", return_value=started) as process_start:
+        with patch.object(accounts, "session_started_at", return_value=started) as process_start:
             for message in ("You've hit your weekly limit.", "You've hit your session limit."):
                 with self.subTest(message=message):
                     _ = self.transcript("relaunched-unit", message, at=started - timedelta(seconds=1))
@@ -2312,6 +2312,21 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(path)["units"], "claude3")
         moved, = self.moves.calls
         self.assertEqual((moved.session_id, moved.target), ("relaunched-unit", "claude3"))
+
+    def test_group_refusal_starts_a_move_when_the_launch_time_is_unknown(self) -> None:
+        path = self.groups()
+        owner = self.owner("limited-unit", host="unit")
+        _ = self.transcript("limited-unit")
+
+        with patch.object(accounts, "session_started_at", return_value=accounts.NoRunningSessionStart()) as process_start:
+            code, _, error = self.cli()
+
+        process_start.assert_any_call(owner["pid"], owner["proc_start"])
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(stored_group_labels(path)["units"], "claude3")
+        self.assertEqual(refusals.load()[refusals.key("claude", SOURCE_LOGIN)].at, REFUSAL_AT)
+        moved, = self.moves.calls
+        self.assertEqual((moved.session_id, moved.target), ("limited-unit", "claude3"))
 
     def test_weekly_limit_starts_the_head_with_a_stale_source_reading(self) -> None:
         path = self.groups()
