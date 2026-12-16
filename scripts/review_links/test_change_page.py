@@ -5307,6 +5307,25 @@ class ChangePageTests(unittest.TestCase):
         self.assertIsInstance(status.slots(delivery.page, delivery.row).question, change_page.AnsweredQuestion)
         self.assertEqual(status.request_attempts, {})
 
+    def test_review_question_stops_after_the_relay_exhausts_its_tries(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", send.RELAY_FAILED, ""))
+        count = len(delivery.recipients)
+        outcomes = [(pending, "Unconfirmed.")] * (2 * count) + [(failed, send.RELAY_FAILED)] * count
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=outcomes) as transport,
+              patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
+            change_page.deliver(delivery, status)
+            self.assertFalse(status.has_deferred_questions())
+            self.assertIsInstance(status.failed_delivery(delivery.page, delivery.row), change_page.FailedDelivery)
+            change_page.recover_deferred_questions(status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        alert.assert_called_once()
+        self.assertEqual(transport.call_count, 3 * count)
+
     def test_review_question_keeps_a_pending_send_for_recovery(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)

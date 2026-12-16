@@ -10262,14 +10262,16 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
 
 def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
+    if argv is None:
+        argv = sys.argv[1:]
     args = parser.parse_args(argv)
     name = cast(str, args.command)
     top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
     top_priority_words = cast(str | None, args.user_words) if name == "top-priority" else None
     if name in ("link", "unlink") and not cast(list[ReviewByShownId | ReviewByKey], args.reviews):
         parser.error("use --review or --review-key")
-    if name == "top-priority" and cast(bool, args.clear) and top_priority_id is None:
-        parser.error("top-priority --clear requires --id")
+    if name == "top-priority" and (top_priority_id is not None or cast(bool, args.clear)) and argv[1:2] != ["--id"]:
+        parser.error("top-priority set or clear requires --id as the first argument")
     try:
         if top_priority_id is not None and (top_priority_words is None or not top_priority_words.strip()):
             raise ListError("top-priority --id needs --user-words: the words nate used to ask for this change.")
