@@ -294,6 +294,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(refusal_watch, "datetime", WatchTime))
         # Readings are stored at NOW; status re-reads a login live once its reading is older than STALE_AFTER.
         _ = self.enterContext(patch.object(accounts, "datetime", WatchTime))
+        _ = self.enterContext(patch.object(accounts, "session_started_at", return_value=NOW - timedelta(minutes=1)))
         _ = self.enterContext(patch.object(sessions, "live_sessions",
             side_effect=lambda: self.running_registry_records(self.read_session_registry())))
         _ = self.enterContext(patch.object(sessions, "live_session", side_effect=self.prove_live_session))
@@ -2313,7 +2314,7 @@ class RefusalWatchTests(unittest.TestCase):
         moved, = self.moves.calls
         self.assertEqual((moved.session_id, moved.target), ("relaunched-unit", "claude3"))
 
-    def test_group_refusal_starts_a_move_when_the_launch_time_is_unknown(self) -> None:
+    def test_group_refusal_is_skipped_when_the_launch_time_is_unknown(self) -> None:
         path = self.groups()
         owner = self.owner("limited-unit", host="unit")
         _ = self.transcript("limited-unit")
@@ -2323,10 +2324,12 @@ class RefusalWatchTests(unittest.TestCase):
 
         process_start.assert_any_call(owner["pid"], owner["proc_start"])
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(stored_group_labels(path)["units"], "claude3")
-        self.assertEqual(refusals.load()[refusals.key("claude", SOURCE_LOGIN)].at, REFUSAL_AT)
-        moved, = self.moves.calls
-        self.assertEqual((moved.session_id, moved.target), ("limited-unit", "claude3"))
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+        self.assertEqual(self.moves.calls, [])
+        self.assertEqual(moves.read_moves(), [])
+        self.assertEqual(refusals.load(), {})
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(self.head_deliveries, [])
 
     def test_weekly_limit_starts_the_head_with_a_stale_source_reading(self) -> None:
         path = self.groups()

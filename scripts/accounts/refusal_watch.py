@@ -1195,7 +1195,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             refusal = detected[owner["session_id"]]
             if isinstance(refusal, TranscriptRefusal):
                 started = accounts.session_started_at(owner["pid"], owner["proc_start"])
-                if not isinstance(started, accounts.NoRunningSessionStart) and refusal.refused_at.at < started:
+                if isinstance(started, accounts.NoRunningSessionStart) or refusal.refused_at.at < started:
                     continue
             owners.append(owner)
         step_times[moves.MoveStep.OWNER_LOOKUP] = monotonic() - owner_started
