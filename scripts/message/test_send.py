@@ -11412,6 +11412,7 @@ with open(sys.argv[1], "a") as lock:
                 self.assertEqual(len(accepted), 1)
                 self.assertEqual(send.read_queue(queue), [])
                 marker, = send.pending_deliveries(send.read_key_states()[notice_key]).values()
+                assert "postmaster" in marker
                 self.assertEqual(marker["postmaster"]["stage"], "resolved")
                 return
             initial_writes = 1 if review_rejection or fault in ("confirmed-timeout", "forwarded-timeout") else 0
