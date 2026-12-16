@@ -1716,14 +1716,18 @@ The watcher retires the key when the prompt clears or the scan confirms the pane
 The watcher checks live producer, showrunner, unit, and worker panes for permission prompts.
 It checks a live unit for permission prompts even when the unit has no unfinished run or its showrunner is unavailable.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, the watcher checks the pane owner and reads the prompt again.
-The watcher compares the title, question, and command or file shown in the current dialog before pressing Escape.
+The watcher compares the visible dialog with the recent physical lines before pressing Escape.
+It compares unwrapped text with unwrapped text when it checks for changes or verifies the Bash command.
 The watcher leaves the pane alone if the owner or prompt is uncertain.
-A password, passphrase, or token input field prevents the watcher from pressing any key.
-The watcher saves the reason and time for that skip and writes the reason to stderr.
+A password, passphrase, or token input field in or after the dialog prevents the watcher from pressing a key.
+The watcher saves the skip reason, time, and a screen excerpt. It writes the reason to stderr.
+The saved excerpt removes credential fields and all lines after them.
 The watcher records Escape against the dialog and tool call.
 It sends the notice only after the dialog clears and the transcript proves refusal before execution.
 Codex can expose an approval request ID in its event stream.
 The watcher uses that ID when it appears in the transcript and uses the tool call ID otherwise.
+With only a tool call ID, a changed dialog starts a new attempt.
+The watcher accepts structured declines for command execution and patch apply.
 Ordinary Codex rollouts can omit approval events. Equal screens for the same tool call cannot identify separate approvals in that case.
 The existing owner notices and phone alerts still apply to unit and showrunner prompts that the watcher cannot refuse.
 
@@ -1757,7 +1761,7 @@ It uses the pane's text style to separate the description from the command.
 It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
 It logs the latest skip reason and time in the attempt and writes the reason to stderr.
-It saves the latest plain screen excerpt if the layout or command check fails.
+It saves a plain screen excerpt for a credential skip, a delay skip, or a failed layout or command check.
 It marks Escape as sent after Herdr acknowledges it.
 It sends an urgent message to the caller and one note to nate after the dialog clears and Claude Code records refusal before execution.
 A Claude Code result with `toolDenialUnanswered: "stream-closed"` also permits both notices as an unanswered refusal.
@@ -1770,7 +1774,7 @@ In that case, no refusal note goes to nate. The priority change still does not h
 If the watcher stops after the note push and before it saves the push, the next tick can send nate the same note again.
 If the watcher stops after the caller send and before it saves delivery, the next tick can repeat the caller text once.
 If the watcher stops after Escape and before it saves the acknowledgement, it cannot credit itself with the refusal.
-Herdr cannot identify who pressed Escape when a person presses it in the same interval as the watcher.
+If Nate answers No between the final pane read and Escape, the watcher can send the refusal notices.
 
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. When a unit's showrunner is unavailable, the watcher checks the unit only for refusal. A notice does not grant permission to answer a prompt. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 
