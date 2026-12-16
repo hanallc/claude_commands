@@ -5820,6 +5820,9 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         assigned = AssignedOffloadRequest(saved.assignment, saved.item)
         # The queue's assignment names the machine; no caller word names it (L2602 part a).
         arguments.target = saved.assignment.destination.target
+    elif not arguments.target:
+        # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
+        arguments.target = target_config.MAC_TARGET
     return OffloadRequest(
         placement=assigned,
         repo_root=claim_worktree_path(arguments.repo_root),
