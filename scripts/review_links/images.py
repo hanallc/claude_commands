@@ -885,6 +885,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                 linked_destination = destination.identity
             elif destination is image_store.PictureUnavailable.REPLACEMENT_UNAVAILABLE:
                 unavailable.add(f'replacement for image {linked_request}')
+    if linked_destination and _has_saved_answer(directory, linked_destination):
+        linked_destination = ""
     answer_index, answer_errors = page_feedback(directory, token)
     answer_index = answer_index.saved_answers(directory, token)
     for identity, error in answer_errors.items():
@@ -1434,6 +1436,17 @@ def _answer_receipt(directory: Path, identity: str, key: str) -> Path:
     return directory / f".review-link-image-receipt-{identity}-{hashlib.sha256(key.encode()).hexdigest()}"
 
 
+def _has_saved_answer(directory: Path, identity: str) -> bool:
+    try:
+        answers = image_store.read_page_answers(directory, identity)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, RecursionError):
+        # The page reports index errors. Do not restore a hidden card on an uncertain read.
+        return True
+    return any(_answer_receipt(directory, identity, key).is_file() for key in answers["attempts"])
+
+
 def _close_answered_picture(directory: Path, saved: image_store.ImageAnswers, key: str) -> bool:
     """Retire the answered round. Return whether the picture still has a round to answer."""
     folder = directory / saved["id"]
@@ -1490,26 +1503,36 @@ def deliver_saved_answer(saved: SavedImageAnswer) -> None:
         saved.release()
 
 
-def _alert_image_answer(directory: Path, identity: str, key: str, owner: staff.StaffId,
-                        failures: list[change_page.DeliveryFailure]) -> None:
+def _queue_image_alert(directory: Path, identity: str, key: str, owner: staff.StaffId,
+                       failures: list[change_page.DeliveryFailure]) -> bool:
+    """Save the alert before a successful fallback can retire the answer."""
     if not failures:
-        return
+        return False
     receipt = _answer_receipt(directory, identity, key)
-    try:
-        if receipt.read_bytes() != b"saved":
-            return
-        target, = change_page.review_alert_showrunners(owner)
-        message = "\n".join((f"Mockups could not deliver the answer for picture {identity}.",
-                             *(f"{failure.recipient} · {failure.error}" for failure in failures)))
+    pending = receipt.with_suffix(".alert")
+    if pending.exists() or not receipt.is_file() or receipt.read_bytes() != b"saved":
+        return False
+    message = "\n".join((f"Mockups could not deliver the answer for picture {identity}.",
+                         *(f"{failure.recipient} · {failure.error}" for failure in failures)))
+    atomic_file.write_locked_atomic(pending, f"{owner}\n{key}:alert\n{message}".encode(), mode=0o600)
+    return True
+
+
+def _send_image_alert(pending: Path) -> bool:
+    """The caller holds the answer lock. Keep the same message and key until Send confirms delivery."""
+    receipt = pending.with_suffix("")
+    if not pending.exists():
+        return True
+    if receipt.read_bytes() != b"alerted":
+        owner, key, message = pending.read_text().split("\n", 2)
+        target, = change_page.review_alert_showrunners(staff.StaffId(owner))
         route = change_page.alert_recipient(target)
+        result = change_page.send_to_staff(route.staff_id, SENDER, route.message(message), key=key, purpose="alert")
+        if not isinstance(result, change_page.DeliveryConfirmed):
+            return False
         atomic_file.write_locked_atomic(receipt, b"alerted", mode=0o600)
-        _ = change_page.send_to_staff(route.staff_id, SENDER, route.message(message),
-                                      key=f"{key}:alert", purpose="alert")
-    except FileNotFoundError:
-        # Older answers have no receipt.
-        return
-    except (*change_page.SEND_ERRORS, ValueError) as error:
-        print(f"review-links image answer alert {identity}: {error}", file=sys.stderr)
+    pending.unlink()
+    return True
 
 
 def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_id: str | None = None,
@@ -1567,6 +1590,8 @@ def _deliver_answer(directory: Path, identity: str, key: str, *, draft: _AnswerD
                      and _image_delivery_key(delivery_key, recipient, attempt)
                      == _image_delivery_key(delivery_key, recipient, delivery)}
         owner = staff.StaffId(current["owner"])
+        queued = _queue_image_alert(directory, identity, key, owner,
+                                    [failure for failure in failures if failure.recipient in outbound.final_failures])
         drop_owner = (len(delivery["recipients"]) > 1
                       and owner in attempted & outbound.final_failures
                       and owner not in previously_confirmed)
@@ -1598,8 +1623,11 @@ def _deliver_answer(directory: Path, identity: str, key: str, *, draft: _AnswerD
                         for recipient in delivery["recipients"] if recipient in waits)
         accepted = tuple(staff.StaffId(recipient) for recipient in delivery["recipients"] if recipient in confirmed)
         keep_picture = not missing and _close_answered_picture(directory, current, key)
-    _alert_image_answer(directory, identity, key, owner,
-                        [failure for failure in failures if failure.recipient in outbound.final_failures])
+    if queued:
+        try:
+            _ = _send_image_alert(_answer_receipt(directory, identity, key).with_suffix(".alert"))
+        except (*change_page.SEND_ERRORS, ValueError) as error:
+            print(f"review-links image answer alert {identity}: {error}", file=sys.stderr)
     if waiting:
         return ImageAnswerSent(pending=True, waits=notices, accepted=accepted)
     if not missing:
@@ -1630,6 +1658,8 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
     if stopping():
         return
     attempts = {(identity, key) for identity, keys in scan.retry_keys.items() for key in keys}
+    alerts = {(path.name, "alert"): path for path in directory.glob(".review-link-image-receipt-*.alert")}
+    attempts.update(alerts)
     for address in retries.keys() - attempts:
         if address[0] not in scan.saved_ids or address[0] in scan.retry_keys:
             del retries[address]
@@ -1641,8 +1671,14 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
         if previous is not None and monotonic() < previous.due:
             continue
         try:
-            result = send_answer(root, identity, "", "", retry_key=key, recovering=True)
-            if not result.pending and not result.waits:
+            if address in alerts:
+                pending = alerts[address]
+                with file_lock.exclusive(pending.with_suffix(".lock"), wait=False) as claim:
+                    done = claim is not file_lock.LockResult.BUSY and _send_image_alert(pending)
+            else:
+                result = send_answer(root, identity, "", "", retry_key=key, recovering=True)
+                done = not result.pending and not result.waits
+            if done:
                 _ = retries.pop(address, None)
                 continue
         except Exception as error:

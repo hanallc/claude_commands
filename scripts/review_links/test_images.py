@@ -3774,6 +3774,34 @@ class ImagesServerTests(ImagesFixture):
         self.assertEqual(alert.call_args.kwargs["purpose"], "alert")
         self.assertNotIn(f'data-image="{record["id"]}"'.encode(), self.http("GET", images.PAGE_PATH)[2])
 
+    def test_recovery_retries_failed_and_unconfirmed_alert_after_producer_accepts(self) -> None:
+        _, producer, item = self.list_item()
+        record = images.register(self.shot, "Check the layout", self.owner_id(), "Phase check", list_item=item.id)
+        saved = images.submit(self.root, self.feedback_body(record, "", "approved"), self.status, save_only=True)
+        assert isinstance(saved, images.SavedImageAnswer)
+        assert self.owner is not None
+        runner = staff.snapshot().parent_of(self.owner)
+        assert runner is not None
+
+        def send(_address: str, _sender: str, _message: str, *, recipient_key: str, **_options: object) -> None:
+            if recipient_key != producer.id:
+                raise change_page.FinalSendFailure("Offline.")
+
+        outcomes = [RuntimeError("Offline."), change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed()]
+        with (patch.object(change_page, "send_message", side_effect=send) as answers,
+              patch.object(change_page, "send_to_staff", side_effect=outcomes) as alerts):
+            images.deliver_saved_answer(saved)
+            self.assertEqual(alerts.call_count, 1)
+            self.recover_mockups_feedback(due=True)
+            self.assertEqual(alerts.call_count, 2)
+            self.recover_mockups_feedback(due=True)
+            self.recover_mockups_feedback(due=True)
+        self.assertEqual(answers.call_count, 2)
+        self.assertEqual(alerts.call_count, 3)
+        for alert in alerts.call_args_list:
+            self.assertEqual(alert.args[0], runner.id)
+            self.assertEqual(alert.kwargs, {"key": f"{saved.key}:alert", "purpose": "alert"})
+
     def test_images_snapshot_acknowledges_only_an_earlier_approval(self) -> None:
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=60\n')
         identity = self.register()['id']
@@ -4077,7 +4105,7 @@ function refreshImages() {
  });
 }
 """}, browser.session)
-        browser.navigate(url)
+        browser.navigate(f"{url}#image={first}")
         first_hold = run(f"approveImage({json.dumps(first)})")
         self.assertIsInstance(first_hold, str)
         self.assertEqual(run("refreshImages()"), [second])
@@ -4116,6 +4144,7 @@ function refreshImages() {
                 self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
 
         self.assertEqual(run("refreshImages()"), [])
+        self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))
         with patch.object(images, "render", return_value=stale):
             self.assertEqual(run("refreshImages()"), [])
         self.assertEqual(len(self.sent), 2)
