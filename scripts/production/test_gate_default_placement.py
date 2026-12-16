@@ -547,7 +547,15 @@ class GateDefaultPlacementTests(unittest.TestCase):
         """Run a copy gate; targets names the configured gate targets (L2602 part a: no caller word names them)."""
         path = tree / script
         path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(dedent(program))
+        # The child gate reads its targets from the configuration, so the fixture names them there too.
+        configured = dedent(f"""\
+            from unittest import mock as configured_mock
+            from scripts.build_queue import first_step as configured_step
+            from scripts.build_queue.placement_test_support import gate_names as configured_names
+            _ = configured_mock.patch.object(configured_step, "gate_targets",
+                                             return_value=configured_names({tuple(targets.split(","))!r})).start()
+            """)
+        _ = path.write_text(configured + dedent(program))
         repository = Path(__file__).resolve().parents[2]
         with (mock.patch.dict(os.environ, {**scaler_registry(tree), "PYTHONPATH": str(repository)}, clear=True),
               mock.patch.object(first_step, "gate_targets", return_value=gate_names(tuple(targets.split(",")))),
@@ -700,7 +708,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     from scripts.copies import copies
 
                     assert copies.PREPARED_GATE_FD not in os.environ
-                    """, targets="natedev,claude-aws")
+                    """, targets="natedev")
                 self.assertEqual(status, 0)
 
     def test_each_assignment_runs_its_route(self) -> None:

@@ -35,7 +35,7 @@
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
-#   --linux-only         build: the output must be Linux; any free Linux machine builds it
+#   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
 #   --env <name>         Mac pin: forward a variable; repeat for more
 #   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
@@ -160,7 +160,7 @@
 #                     [--release] [--features <list>] [--attached] [--linux-only]
 #
 # Build binaries on an eligible target. A producer's pin moves the step.
-# --linux-only says the output must be Linux. The queue picks any free Linux machine.
+# --linux-only: the output must be Linux. The queue picks a Linux machine.
 # --bin selects one binary. --example selects one example.
 # Enable the example's required features when building an example.
 # --release selects the release profile.
@@ -4832,8 +4832,9 @@ placement_once() {
         placement_args+=(--run "$parent_run")
     fi
     # No caller names a machine: the queue applies a producer's pin itself (L2602 part a).
-    if [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
-        # The code needs macOS (a lint repair of macOS cfg code); the queue picks the macOS target (List 2602).
+    if [[ "${STEP_FORCE_MAC:-0}" != 0 || "${MAC_ONLY:-0}" == 1 ]]; then
+        # The code needs macOS (a lint repair of macOS cfg code), or the queue answered a producer's Mac pin.
+        # The step states the macos fact; the queue picks the macOS target (List 2602).
         placement_args+=(--needs macos)
     fi
     if [[ -n "${LOCAL_FACT:-}" ]]; then

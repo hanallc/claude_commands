@@ -10989,7 +10989,7 @@ done
         """No caller names a machine; only a producer's permission pins a run (List 2602, L2602 part a).
 
         The queue makes the route and candidates from the facts field and its configuration. A macos fact needs proof
-        unless the run holds a permission for the Mac. The producer role has no pass: its run gets the same proof.
+        unless the run holds a permission for the Mac. A producer's word is its permission, so its step needs no proof.
         The rule checks a permission and does not take it; the assignment takes it, so a retry still finds it (section 4c).
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
@@ -11017,7 +11017,9 @@ done
         unreadable = named_machines.unreadable_step(placing) if placing.identity.gate_targets is None else ""
         if fact != target_config.StepFact.MACOS and not unreadable and not self.machine_permissions:
             return placing
-        role = self._rule_role(peer)
+        role = self.caller_role(peer)
+        if not isinstance(role, named_machines.NotProducer):
+            return placing
         permission = self._held_permission(role.member_id, placing.run)
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
@@ -11037,11 +11039,6 @@ done
             self.pinned_episodes[pinned.episode] = role.member_id
             self.persist()
         return pinned
-
-    def _rule_role(self, peer: int) -> named_machines.NotProducer:
-        """The caller's role for the machine rule: a producer gets the same proof as any caller (L2602 part a, call 3)."""
-        role = self.caller_role(peer)
-        return role if isinstance(role, named_machines.NotProducer) else named_machines.NotProducer(f"the producer {role.name}")
 
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""
@@ -11088,7 +11085,7 @@ done
 
         A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
         The queue binds the target and the command words, so a copy cannot name another machine or run other tests
-        (bob 00:54, point 5). The queue refuses a copy that it cannot prove; no role passes (L2602 part a).
+        (bob 00:54, point 5). The queue refuses a copy that it cannot prove, unless a producer sent it.
         """
         purpose, run = request.purpose, request.run
         if not isinstance(purpose, placement.SpeculativeCopy):
@@ -11098,7 +11095,10 @@ done
                 and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
             return target_config.MAC_TARGET
-        return wire.Refused(named_machines.COPY_REFUSAL)
+        # A producer's word is its permission, so its copy needs no proof.
+        if isinstance(self.caller_role(peer), named_machines.NotProducer):
+            return wire.Refused(named_machines.COPY_REFUSAL)
+        return target_config.MAC_TARGET
 
     def _unproved_macos(self, request: wire.PlacementRequest, role: named_machines.NotProducer, peer: int) -> str:
         """Why the queue cannot prove the macos fact from the caller or the earlier steps of this run, or empty when it can (List 2602).

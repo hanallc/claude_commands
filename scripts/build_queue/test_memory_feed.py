@@ -7281,10 +7281,19 @@ const refresh = createPageRefresh(tick);
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
                     gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
-                        # Named targets keep natedev while AWS is on and full (List 2521).
-                        () if mode == "full" else exclusions)))
+                        () if mode == "full" else exclusions),
+                    # A direct gate runs without a prepared handoff, so AWS-first does not hold it (L2602 part a).
+                    facts=("no-handoff",) if mode == "local" else ()))
             if mode == "full":
                 _ = publish_candidate(fixture, request)
+                # No caller names natedev now (L2602 part a). The fixture lifts the AWS-first hold, so natedev
+                # stays a candidate and the wait reports the full AWS limit.
+                def no_aws_first(_request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
+                                 ) -> tuple[placement.CandidateEligibility, ...]:
+                    return candidates
+
+                _ = fixture.enter_context(mock.patch.object(admission_service.AdmissionServer, "_aws_first",
+                                                        staticmethod(no_aws_first)))
             reply, = fixture.connect(request).replies()
             assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
             reason = reply.wait.reason

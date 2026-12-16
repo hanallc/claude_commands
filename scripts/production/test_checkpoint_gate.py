@@ -913,6 +913,8 @@ class BatchProbeTests(GateSuitesFixture):
         environment = {**self.environment, "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": owner.current_session}
         for key in (admission_client.RESERVED_STEP_ENV, "BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE"):
             _ = environment.pop(key, None)
+        # The configuration names the gate targets for the Claude checkout; no caller word names them (L2602 part a).
+        _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf", "repo_word.origin=claude\n")
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_targets.conf",
                                  "targets=natedev,mac-linux\n")
         return environment

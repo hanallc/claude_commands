@@ -167,7 +167,12 @@ def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermi
 
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
     """The route of a step that a producer pinned: the local machine runs it on the local route; another is a pin."""
-    if permission.machine == local_machine():
+    try:
+        local = local_machine()
+    except target_config.ConfigError:
+        # A configuration with no local target has no local route, so the permitted machine is a pin.
+        local = ""
+    if permission.machine == local:
         return target_config.LocalRequired(f"producer {permission.producer} pinned this run to {permission.machine}")
     return target_config.PinnedTarget(permission.machine)
 

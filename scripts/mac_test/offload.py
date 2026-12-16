@@ -2263,8 +2263,13 @@ def parse_cleanup(value: str) -> CleanupOutcome:
     return CleanupFailed(rc) if 0 < rc <= 255 else CleanupUnconfirmed()
 
 
+def machine_label(target: str) -> str:
+    """The machine name in a line for the user: the Mac reads "Mac", another target reads its own name."""
+    return "Mac" if target in ("", "mac") else target
+
+
 def report_cleanup(cleanup: CleanupOutcome, target: str, *, path: str, free_floor_gib: float) -> None:
-    label = target or "Mac"
+    label = machine_label(target)
     if isinstance(cleanup, CleanupDone):
         size = gib(cleanup.size.kib * 1024) if isinstance(cleanup.size, MeasuredCleanupSize) else "size not measured"
         print(f"{label} build output removed: {path}, {size}; "
@@ -2309,7 +2314,7 @@ def write_result(
     fetch: FetchFolder | NoFetch = NO_FETCH,
 ) -> int:
     """Write the wire form and return the exit status for one outcome."""
-    label = target or "Mac"
+    label = machine_label(target)
     linux = (isinstance(destination, ResultFile) and bool(target)
              and not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform))
     if isinstance(result, (PassedOnMac, PassedOnTarget)):
@@ -4854,7 +4859,7 @@ def settle_restarted_mac(controller: ProcessController, config: OffloadConfig,
 
 
 def report_leftover_check(result: LeftoverCheckResult, request: OffloadRequest) -> None:
-    label = request.target or "Mac"
+    label = machine_label(request.target)
     if isinstance(result, LeftoversRemain):
         if not decline_already_shown("busy", request.last_decline):
             remaining = (f"{result.count} leftover processes of a lost run are still" if isinstance(result.count, int)
@@ -5813,8 +5818,11 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
         assigned = AssignedOffloadRequest(saved.assignment, saved.item)
-        # The queue names the machine; no caller word names it (L2602 part a).
+        # The queue's assignment names the machine; no caller word names it (L2602 part a).
         arguments.target = saved.assignment.destination.target
+    elif not arguments.target:
+        # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
+        arguments.target = target_config.MAC_TARGET
     return OffloadRequest(
         placement=assigned,
         repo_root=claim_worktree_path(arguments.repo_root),

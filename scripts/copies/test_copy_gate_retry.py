@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 from textwrap import dedent
-from typing import cast, final, override
+from typing import final, override
 import unittest
 from unittest import mock
 
@@ -20,7 +20,6 @@ from scripts.copies import copies
 from scripts.lib import build_folders, process_supervisor
 from scripts.lib.process_group import watch_process_exit
 from scripts.lib.build_steps import MAC_LINUX_PRELAUNCH_REFUSED_STATUS
-from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 
 
@@ -130,8 +129,7 @@ class CopyGateRetryTests(unittest.TestCase):
         stdout_path = self.root / "stdout"
         stderr_path = self.root / "stderr"
         # The configuration names the gate targets; no caller word names them (L2602 part a).
-        _ = write_config_fixture(self.root / "build_targets.conf", "targets=natedev,mac-linux\n")
-        with (mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
+        with (mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("natedev", "mac-linux"), ())),
               mock.patch("scripts.build_queue.first_step._gate_request", return_value=request),
               mock.patch.object(queue_place, "wait_for_placement", side_effect=(wire.Assignment(guest), second_grant))
               as place,
@@ -196,23 +194,20 @@ class CopyGateRetryTests(unittest.TestCase):
         request = wire.PlacementRequest(assignment.episode, owner, assignment.since, profile,
             placement.PlacementConstraints(source_key, command, str(self.root), "", session,
                                            (placement.PlacementCandidate(destination),)))
-        _ = write_config_fixture(self.root / "build_targets.conf",
-            "targets=claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n")
-        with (mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
+        # The configuration names the gate targets; no caller word names them (L2602 part a).
+        with (mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("claude-aws",), ())),
               mock.patch("scripts.build_queue.first_step._gate_request", return_value=request) as prepare,
               mock.patch.object(queue_place, "wait_for_placement", return_value=wire.Assignment(assignment)) as place):
             yield
         prepare.assert_called_once()
-        # The configuration names the gate targets; no caller word names them (L2602 part a).
-        self.assertEqual(prepare.call_args.args[:2], (list(command), self.root))
-        self.assertEqual(cast(placement.GateTargets, prepare.call_args.args[2]).names, ("claude-aws",))
+        self.assertEqual(prepare.call_args.args[:3], (list(command), self.root, placement.GateTargets(("claude-aws",), ())))
         place.assert_called_once_with(request, "the caller left before first-step admission", team_hint=client.NO_TEAM_RUNS_HINT)
 
     def test_tree_placeholder_in_the_gate_path_can_request_aws(self) -> None:
         command = (sys.executable, "{tree}/scripts/production/gate.py")
         with (self.assigned_aws_gate(command),
               mock.patch.object(client, "cancel_placement", return_value=wire.Ok()) as cancel):
-            status = copies.main(["run", "--repo", str(self.root), "--commit", "HEAD",                                   "--", *command])
+            status = copies.main(["run", "--repo", str(self.root), "--commit", "HEAD", "--", *command])
         self.assertEqual(status, 0)
         cancel.assert_called_once()
 
@@ -271,7 +266,7 @@ class CopyGateRetryTests(unittest.TestCase):
               mock.patch.object(subprocess.Popen, "wait", interrupt_wait),
               mock.patch.object(client, "cancel_placement", side_effect=cancel_after_exit) as cancel,
               self.assertRaises(KeyboardInterrupt)):
-            _ = copies.main(["run", "--repo", str(self.root), "--commit", "HEAD",                              "--", *command])
+            _ = copies.main(["run", "--repo", str(self.root), "--commit", "HEAD", "--", *command])
         cancel.assert_called_once()
         self.assertEqual(second_interrupts, [during])
 

@@ -164,21 +164,45 @@ class ObservedAdmissionServer(service.AdmissionServer):
         with self.wake_lock:
             super().close()
 
+    @staticmethod
+    def _fixture_pin(connection: service.Connection | service.NoConnection) -> wire.MachinePin | None:
+        """The pin in the caller's FIXTURE_MACHINE_PIN, or None when the caller sets none (List 2602)."""
+        from scripts.direct.verify_machine_pin_test_support import PIN_ENVIRONMENT
+
+        if not isinstance(connection, service.Connection):
+            return None
+        pid = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        prefix = f"{PIN_ENVIRONMENT}=".encode()
+        with suppress(OSError):
+            for entry in (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0"):
+                if entry.startswith(prefix):
+                    machine, _, rest = entry[len(prefix):].decode().partition("\t")
+                    producer, _, words = rest.partition("\t")
+                    return wire.MachinePin(machine, producer, words)
+        return None
+
     @override
     def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
         """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
-        from scripts.direct.verify_machine_pin_test_support import PIN_ENVIRONMENT
+        pin = self._fixture_pin(connection)
+        return pin if pin is not None else super()._machine_pin(connection)
 
-        if isinstance(connection, service.Connection):
-            pid = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
-            prefix = f"{PIN_ENVIRONMENT}=".encode()
-            with suppress(OSError):
-                for entry in (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0"):
-                    if entry.startswith(prefix):
-                        machine, _, rest = entry[len(prefix):].decode().partition("\t")
-                        producer, _, words = rest.partition("\t")
-                        return wire.MachinePin(machine, producer, words)
-        return super()._machine_pin(connection)
+    @override
+    def _machine_rule(self, request: wire.Request, connection: service.Connection | service.NoConnection
+                      ) -> wire.Request | wire.Refused | wire.PlacementWait:
+        """A test's FIXTURE_MACHINE_PIN pins its steps as a producer's permission does (L2602 part a).
+
+        No caller word names a machine, so the fixture queue applies the pin that the test set. verify.sh sends
+        the macos fact for a Mac pin, so the queue's own rule routes it.
+        """
+        pin = self._fixture_pin(connection)
+        ruled = super()._machine_rule(request, connection)
+        if (pin is None or not pin.machine or pin.machine == "mac" or not isinstance(ruled, wire.PlacementRequest)
+                or named_machines.writes_tree(ruled)):
+            return ruled
+        permission = wire.MachinePermission("fixture", "fixture", pin.producer, pin.machine, pin.words, float("inf"))
+        pinned = named_machines.pinned_request(ruled, permission)
+        return ruled if isinstance(pinned, wire.Refused) else pinned
 
     def wake_loop(self) -> None:
         with self.wake_lock:

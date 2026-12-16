@@ -105,7 +105,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 with (mock.patch.object(client, "step_request", return_value=local),
                       mock.patch.object(client, "placement_constraint_builder", return_value=mock.Mock(return_value=constraints))):
                     status = client.main(["place-step", "--once", "--pid", str(owner.pid), "--episode", initial.episode,
-                        "--since", str(initial.since), "--target", "hana-gpu", "--region", region,
+                        "--since", str(initial.since), "--region", region,
                         "--assignment-file", str(fixture.root / "assignment.json"), "--request-file", str(request_file),
                         "--", *constraints.command])
                 self.assertEqual(status, 0)
@@ -3126,8 +3126,9 @@ class PlacementTests(unittest.TestCase):
             local = replace(local, prerequisite=placement.TokenNotRequired(),
                 constraints=replace(local.constraints, candidates=(local_candidate(fixture),
                     replace(mac, eligibility=placement.FixedExclusion(local_files.reason)))))
+            # A caller pins no machine (L2602 part a); the macos fact gives the Mac-only route.
             pinned = placement_request(fixture, since=fixture.clock.now() - 30)
-            pinned = with_route_fields(pinned, PinnedTarget("mac"))
+            pinned = with_route_fields(pinned, target_config.MAC_ONLY)
             routed = placement_request(fixture, since=fixture.clock.now() - 10)
             routed = replace(routed, constraints=replace(routed.constraints,
                 candidates=(local_candidate(fixture), replace(mac, eligibility=placement.FixedExclusion("linux_only")))))
@@ -3136,7 +3137,7 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([(row.pid, row.route) for row in view.reading.view.waiting],
-                             [(local.owner.pid, local_files), (pinned.owner.pid, PinnedTarget("mac")),
+                             [(local.owner.pid, local_files), (pinned.owner.pid, target_config.MAC_ONLY),
                               (routed.owner.pid, target_config.LocalRequired("linux_only"))])
             fixture.free(60 * GIB)
             write_pressure_reading(fixture.root / "pressure")
@@ -7597,8 +7598,8 @@ class MacOrderTests(unittest.TestCase):
                 self.assert_probe_recovers_in_order(fixture, order)
 
     def test_waiting_mac_pin_holds_its_place_during_a_block(self) -> None:
-        for selection, route in ((placement.PinnedHost("mac"), ANY_ELIGIBLE_TARGET),
-                                 (placement.ConfiguredOrder(), PinnedTarget("mac"))):
+        # Only the queue's pinned host pins a waiting run; no caller route names the Mac (L2602 part a).
+        for selection, route in ((placement.PinnedHost("mac"), ANY_ELIGIBLE_TARGET),):
             with (self.subTest(selection=selection, route=route), MacProbeFixture() as fixture,
                   mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
                 order = self.probe_mac_order(fixture, "blocked", selection, route)

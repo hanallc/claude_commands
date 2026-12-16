@@ -252,7 +252,8 @@ elif words[0] not in ("release-wait", "register-local", "check-local"):
         self.environment["TEST_MAC_DOC_RUN"] = str(self.root / "mac-doc-run")
         self.environment["TEST_PINNED_DOC"] = "1" if pinned else "0"
         runner_source = runner.read_text().replace('words = sys.argv[1:]', '''words = sys.argv[1:]
-assert words[words.index("--target") + 1] == "mac"
+# The runner takes no --target: a direct call runs on the Mac (L2602 part a).
+assert "--target" not in words
 Path(os.environ["TEST_MAC_DOC_RUN"]).touch()''')
         self.executable(runner, runner_source)
         staged = self.repo / "alpha/src/lib.rs"
