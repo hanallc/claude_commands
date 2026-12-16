@@ -11021,6 +11021,62 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(account_read.call_args_list, [
             call(row.current_session, pane, kind="claude", capture_generation=True) for pane in ("before", "after")])
 
+    def test_move_records_sent_when_the_transcript_confirms_the_resend(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT)
+
+    def test_move_records_unconfirmed_after_two_sends_without_a_receipt(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.UNCONFIRMED)
+
+    def _check_move_resend(self, expected: moves.MoveResumeMessage) -> None:
+        identity = str(uuid4())
+        client = FakeClient([])
+        tab = herdr.TabSession("w1:p2", "alpha", "w1", identity)
+        transcript = herdr.SessionTranscript(self.root, identity)
+        launched = datetime.now(timezone.utc)
+        cursor = herdr.TranscriptCursor(transcript, launched)
+        message = "Resume the last step."
+        missing = herdr.PromptNotSubmitted("no receipt", state="unknown")
+        final = herdr.PromptSubmitted(launched) if expected is moves.MoveResumeMessage.SENT else missing
+
+        def resume(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            up = self.up(session, target)
+            move = stop_resume._move_resume.get()  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(move, stop_resume.MoveResume) and move.attempt is not None
+            attempt = move.attempt
+            attempt.observer = stop_resume.LiveMoveSource(up, 900, "new-generation")
+            attempt.opening = lambda: stop_resume._send_opening_message(  # pyright: ignore[reportPrivateUsage]
+                client, tab, identity, message, transcript, cursor, launched, 100.0, "opening_prompt_seconds",
+                90.0, True, attempt=attempt)
+            return up
+
+        with ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (identity,), [])
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            _ = stack.enter_context(patch.object(stop_resume, "_watch_resume"))
+            _ = stack.enter_context(patch.object(stop_resume, "wait_for_native_session", return_value=identity))
+            _ = stack.enter_context(patch.object(stop_resume, "monotonic", return_value=10.0))
+            submit = stack.enter_context(patch.object(client, "submit_opening_prompt", return_value=missing))
+            resend = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt",
+                                                     return_value=moves.MoveResumeMessage.SENT))
+            read = stack.enter_context(patch.object(cursor, "submitted_prompt", side_effect=[missing, final]))
+            clock = ResumeClock()
+
+            def advance(seconds: float) -> None:
+                clock.elapsed += seconds
+
+            with (patch.object(time, "monotonic", lambda: 99.95 + clock.elapsed),
+                  patch.object(time, "sleep", advance)):
+                result = stop_resume.move_sessions([identity], "claude3", why="fixture")
+        self.assertEqual(result, [self.up(identity)])
+        submit.assert_called_once_with(tab.pane_id, herdr.OpeningPrompt(message, transcript, cursor=cursor),
+                                       launched, 90000)
+        resend.assert_called_once_with(identity, message, report=True)
+        self.assertEqual(read.call_args_list, [call(message), call(message)])
+        progress, = moves.read_move_progress()
+        member, = progress.members
+        self.assertIs(member.resume_message, expected)
+
     def test_47_units_count_independently_of_source_exit_and_resume_message(self) -> None:
         identities = tuple(str(uuid4()) for _ in range(47))
         held, prompting = identities[:2]

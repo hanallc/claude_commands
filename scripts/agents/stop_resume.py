@@ -3049,6 +3049,16 @@ def _send_opening_message(client: herdr.Herdr, tab: herdr.TabSession, expected: 
                                  monotonic() - began, f"resume message to session {identity}: not confirmed")
         if move_prompt and outcome.state == "not_sent" and still_running():
             return _deliver_move_prompt(identity, message, report=True)
+        if move_prompt and outcome.state == "unknown" and still_running():
+            _ = _deliver_move_prompt(identity, message, report=True)
+            reader = opening.transcript_cursors(launched_at)[identity]
+
+            def receipt() -> herdr.PromptSubmitted | herdr.TranscriptReadable | herdr.TranscriptUnreadable:
+                proof = reader.submitted_prompt(message)
+                return proof if isinstance(proof, herdr.PromptSubmitted) else reader.readability
+
+            if client._wait_for_submit(receipt, prompt_deadline) is not None:  # pyright: ignore[reportPrivateUsage]
+                return moves.MoveResumeMessage.SENT
         print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
         return moves.MoveResumeMessage.UNCONFIRMED
     return moves.MoveResumeMessage.SENT

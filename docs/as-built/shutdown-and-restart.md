@@ -357,6 +357,9 @@ The batch reads its setting before it saves the message. A failed read proves no
 A unit counts as moved when the watcher proves its new process generation and destination account.
 A detached stay check watches that generation after the move counts.
 The opening prompt has a separate status in the member record.
+If Herdr cannot confirm the pane submission and the same process still runs, the move resends the message once through `send.py`.
+The move checks the transcript again until the original prompt deadline.
+It records `sent` if the transcript confirms the message. Otherwise, it records `unconfirmed`.
 A pending or unconfirmed message can accompany a moved result.
 The stay observer records a proved early exit for watchdog recovery.
 
