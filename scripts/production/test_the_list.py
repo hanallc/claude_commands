@@ -56,7 +56,7 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
-LIST_CACHE_SETTINGS = "detail_cache_bytes=16777216\nprojection_cache_rows=8192\n"
+LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
 
 def scheduled_send_seconds() -> float:
@@ -259,10 +259,10 @@ class TheListTests(unittest.TestCase):
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
         with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
-            _ = self.list_config.write_text("detail_cache_bytes=16777216\n")
+            _ = self.list_config.write_text("# whole: 1..\ndetail_cache_bytes=16777216\n")
             with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: projection_cache_rows='<missing>'"):
                 _ = the_list.list_projections()
-            _ = self.list_config.write_text("projection_cache_rows=8192\n")
+            _ = self.list_config.write_text("# whole: 1..\nprojection_cache_rows=8192\n")
             with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: detail_cache_bytes='<missing>'"):
                 _ = the_list.load(MORTY.id, item.id)
 
