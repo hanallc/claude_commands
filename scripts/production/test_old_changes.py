@@ -25,6 +25,9 @@ class NamedItemsTest(unittest.TestCase):
         self.assertEqual(old_changes.named_items("fix(list): keep the order (L1035)", ""), {"1035"})
         self.assertEqual(old_changes.named_items("fix: a thing", "This is List 681 work."), {"681"})
 
+    def test_a_backlog_item_number_is_not_a_list_item(self) -> None:
+        self.assertEqual(old_changes.named_items("docs: plan", "Backlog item 7 says no."), set())
+
     def test_a_message_that_names_several_items_keeps_its_trailer_and_subject(self) -> None:
         body = "List 12 and List 13 came before.\n\nChange-Review-Item: L40\n"
         self.assertEqual(old_changes.named_items("fix: List 41 repair", body), {"40", "41"})

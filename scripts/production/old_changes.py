@@ -39,7 +39,8 @@ NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate remo
                      + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
                      re.IGNORECASE)
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
-_NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bitem\s+(\d+)\b")
+# "item N" alone also names other numbers, such as a Hanadocs backlog item, so only "List item N" counts.
+_NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bList\s+item\s+(\d+)\b")
 
 
 @dataclass(frozen=True)
