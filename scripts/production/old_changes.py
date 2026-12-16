@@ -22,7 +22,7 @@ import tempfile
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_reasons, change_review, investigation, item_refs, staff, the_list
+from scripts.production import change_reasons, change_review, item_refs, list_destination, list_records, staff, the_list
 from scripts.review_links import review_events
 
 OLD_VERDICT = "before Dec 16, no check"
@@ -129,7 +129,7 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def whole_item_change(item: the_list.ListItem) -> str:
+def whole_item_change(item: list_records.ListItem) -> str:
     """What an item changed: its Done when line, else closing words that state a result, else its title (rule b)."""
     if done := _words(item.done_when):
         return done
@@ -152,7 +152,7 @@ def _item(row: Mapping[str, str]) -> str:
     return change_review._plain(row.get(change_review.ITEM, "")).strip().removeprefix("L")  # pyright: ignore[reportPrivateUsage]
 
 
-def producer_lists(items: Sequence[the_list.ListItem], rows: Sequence[tuple[str, dict[str, str]]]) -> dict[str, str]:
+def producer_lists(items: Sequence[list_records.ListItem], rows: Sequence[tuple[str, dict[str, str]]]) -> dict[str, str]:
     """Each producer and the list that holds the most rows of its items."""
     producer = {str(item.number): str(item.producer) for item in items}
     counts: dict[str, Counter[str]] = {}
@@ -168,7 +168,7 @@ class Plan:
     skipped: Counter[str]
 
 
-def _merge_row(item: the_list.ListItem, sha: str, text: MergeText, owner: str) -> OldChange:
+def _merge_row(item: list_records.ListItem, sha: str, text: MergeText, owner: str) -> OldChange:
     """A merge row. A check with the same words as the change says NO_CHECK (List 2929 rule 1)."""
     change = text.change or whole_item_change(item)
     check = text.check or _words(item.done_when)
@@ -182,7 +182,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     """
     items = the_list.records(KEEPER, include_closed=True, tolerate_read_errors=True)
     finished = sorted((item for item in items
-                       if item.state in (the_list.ItemState.DELIVERED, the_list.ItemState.CLOSED)),
+                       if item.state in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)),
                       key=lambda item: item.number)
     existing = _rows(paths)
     linked = {_item(row) for _, row in existing}
@@ -253,7 +253,7 @@ def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
         record = records.get(cells[change_review.ITEM])
         if record is None or key in record.item.reviews:
             continue
-        the_list.link_published_change(investigation.ListDestination(record.keeper, record.item.number), key)
+        the_list.link_published_change(list_destination.ListDestination(record.keeper, record.item.number), key)
         linked += 1
     return linked
 

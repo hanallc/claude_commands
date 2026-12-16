@@ -9,6 +9,7 @@ import subprocess
 import unittest
 from unittest import mock
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.test_verify_lint_judgment import VerifyLintJudgmentFixture
@@ -26,7 +27,7 @@ class VerifyLintScopeTests(VerifyLintJudgmentFixture):
         _ = write_config_fixture(config, "lanes.natedev.sample=99\n")
         fixture = caller_admission(self, self.root, self.environment)
         requests: list[wire.AdmitRequest | wire.PlacementRequest | wire.VerifyRunSlotRequest] = []
-        first_release: list[tuple[wire.ReleaseRequest, tuple[service.VerifyRunSlot, ...]]] = []
+        first_release: list[tuple[wire.ReleaseRequest, tuple[admission_state.VerifyRunSlot, ...]]] = []
         handle = fixture.server.handle_request
 
         def record(request: wire.Request, connection: service.Connection | service.NoConnection = service.NO_CONNECTION
@@ -50,7 +51,7 @@ class VerifyLintScopeTests(VerifyLintJudgmentFixture):
             (release, slots), = first_release
             slot, = slots
             self.assertEqual(slot.repository, repository)
-            self.assertEqual(slot.use, service.PendingVerifyGrants(frozenset({release.reservation})))
+            self.assertEqual(slot.use, admission_state.PendingVerifyGrants(frozenset({release.reservation})))
             _ = write_config_fixture(config, f"lanes.natedev.{repository}=0\n")
             requests.clear()
 

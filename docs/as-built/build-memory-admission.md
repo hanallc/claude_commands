@@ -1055,9 +1055,9 @@ It imports live reservations, saved intents, waiter places, token handoffs, prio
 It writes state before it deletes imported files. Later starts import nothing.
 The old `.waiting`, `.reservation`, `.token-wait`, and `queue_priority.json` forms have no live writer.
 There is no admission lock.
-`hold_enforcer` imports `admission_service` inside `admitted_processes()` when it reads durable grants.
+`hold_enforcer.admitted_processes()` reads durable grants through `admission_state.read_state`.
 Importing `build_hold` or `build_targets` does not load the admission service.
-`ServiceState` and `read_state` retain one definition in `admission_service.py` because the state uses several service types.
+`admission_state.py` defines `ServiceState` and `read_state`.
 The service imports `argparse` inside `main()` and the reading alert message helpers inside `deliver_reading_alert()`.
 After each pass, the service publishes `admission/queue.json` atomically through `scripts/build_queue/queue_snapshot.py`.
 Each publication of the view also replaces `admission/view.json` atomically.

@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, override
 from unittest.mock import call, patch
 
+from scripts.production import list_records
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
 )
@@ -256,7 +257,7 @@ with build_folders.hold_publication_names((name,)):
             untouched = the_list.add(first.id, "Other item", owner=parent.id, source="fixture", changes={})
             _ = write_config_fixture(config / "console.conf", f"page.list.owner={second.id}\n")
             delivered = the_list.add(second.id, "Delivered item", owner=unit.id, source="fixture",
-                                     changes={"state": the_list.ItemState.DELIVERED})
+                                     changes={"state": list_records.ItemState.DELIVERED})
             closed = the_list.add(second.id, "Closed item", owner=unit.id, source="fixture", changes={})
             closed = the_list.close(second.id, closed.id, "Checked.", source="fixture")
         settings_path = config / "production.conf"
@@ -294,11 +295,11 @@ with build_folders.hold_publication_names((name,)):
             _ = shutdown.retire_local_unit(retiring, settings=settings, record=members, saved=saved)
         self.assertEqual(staff.by_id(unit.id), unit)
         review_time = review.stat().st_mtime_ns
-        moved: list[tuple[staff.StaffId, the_list.ListItem]] = []
+        moved: list[tuple[staff.StaffId, list_records.ListItem]] = []
         for keeper, before in ((first.id, opened), (second.id, delivered), (second.id, closed)):
-            item = the_list.load(keeper, before.id)
+            item = list_records.load(keeper, before.id)
             entry = item.log[-1]
-            self.assertEqual(entry.what, the_list.FieldChange("Updated", {"owner": parent.id}))
+            self.assertEqual(entry.what, list_records.FieldChange("Updated", {"owner": parent.id}))
             self.assertEqual(entry.source, "agents retire")
             self.assertEqual(item, replace(before, owner=parent.id, log=(*before.log, entry)))
             moved.append((keeper, item))
@@ -308,8 +309,8 @@ with build_folders.hold_publication_names((name,)):
         self.assertIs(result, shutdown.RetirementResult.COMPLETE)
         self.assertIsNone(staff.by_id(unit.id))
         for keeper, item in moved:
-            self.assertEqual(the_list.load(keeper, item.id), item)
-        self.assertEqual(the_list.load(first.id, untouched.id), untouched)
+            self.assertEqual(list_records.load(keeper, item.id), item)
+        self.assertEqual(list_records.load(first.id, untouched.id), untouched)
         self.assertEqual(review.read_text(encoding="utf-8"), expected)
         self.assertEqual(review.stat().st_mtime_ns, review_time)
 
@@ -326,7 +327,7 @@ with build_folders.hold_publication_names((name,)):
         parent = self.owner
         unit = local_unit("fixture-retires", parent.id)
         other = fixture_member("showrunner", name="other")
-        with (patch.object(the_list, "scan_list_records", return_value=()),
+        with (patch.object(list_records, "scan_list_records", return_value=()),
               patch.object(change_review, "move_producer", return_value=[]) as move):
             self.assertEqual(shutdown.main(["_retire-list-owner", unit.id, other.id]), 1)
             move.assert_not_called()

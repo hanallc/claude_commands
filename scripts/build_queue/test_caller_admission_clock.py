@@ -1,6 +1,7 @@
 """Caller fixtures skip idle spacing without changing time or live caller admission."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_records
 
 from dataclasses import replace
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts.build_queue import admission_protocol as wire, admission_service as service
+from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, caller_admission, only_admitted
 from scripts.lint import memory_admit as gate
 
@@ -58,7 +59,7 @@ class CallerAdmissionClockTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.Admitted)
             self.assertEqual(fixture.clock.now(), before)
             self.assertEqual(fixture.server.spacing, admission_records.NextStartAt(deadline))
-            self.assertEqual(service.read_state(fixture.state_dir).spacing, fixture.server.spacing)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).spacing, fixture.server.spacing)
 
     def test_idle_launch_skips_spacing_without_moving_the_clock(self) -> None:
         fixture = self.fixture()
@@ -185,12 +186,12 @@ class CallerAdmissionClockTests(unittest.TestCase):
                 grant = only_admitted(fixture.server.handle_request(request))
                 fixture.release(grant)
                 self.assertEqual(fixture.server.spacing, admission_records.NextStartAt(started + 5))
-                self.assertEqual(service.read_state(fixture.state_dir).spacing, fixture.server.spacing)
+                self.assertEqual(admission_state.read_state(fixture.state_dir).spacing, fixture.server.spacing)
             self.assertLess(fixture.clock.now() - started, time.monotonic() - real_started + 5)
             fixture.advance_idle_spacing()
             self.assertEqual(fixture.server.spacing, admission_records.ReadyToStart())
             _ = fixture.run_pass()
-            self.assertEqual(service.read_state(fixture.state_dir).spacing, admission_records.ReadyToStart())
+            self.assertEqual(admission_state.read_state(fixture.state_dir).spacing, admission_records.ReadyToStart())
 
     def test_reusing_a_caller_keeps_the_opt_out_in_both_orders(self) -> None:
         for first_skip in (True, False):

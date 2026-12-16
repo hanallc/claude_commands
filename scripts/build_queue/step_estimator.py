@@ -16,6 +16,7 @@ from typing import Callable, Literal, cast
 from pathlib import Path
 
 
+from scripts.aws_target import config as aws_config
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue.admission_records import (
@@ -309,11 +310,6 @@ def anonymous_history_rows(path: Path, window: HistoryWindow | AllHistoryRows = 
     return store.locked_rows_in_order(path, reached, may_match)
 
 
-def gpu_trial_root() -> Path:
-    """The folder that holds each GPU trial and its exported source."""
-    return Path.home() / ".local/state/gpu-size-trial"
-
-
 @dataclass(frozen=True)
 class AllFolders:
     """The program history holds rows of every folder."""
@@ -324,7 +320,7 @@ ALL_FOLDERS = AllFolders()
 
 def program_history_folder(profile: ProgramProfile) -> Path | AllFolders:
     """A GPU trial build reads only the builds of GPU trials, never the Cargo builds of a repository."""
-    trial = gpu_trial_root()
+    trial = aws_config.gpu_trial_root()
     return trial if Path(profile.worktree).is_relative_to(trial) else ALL_FOLDERS
 
 
