@@ -422,19 +422,22 @@ class MergeRecordTests(unittest.TestCase):
         source = self.git("rev-parse", f"{seen}^2")
         self.assertEqual(add.call_args.kwargs["selection"], change_review.AddBeforePush((seen, plain), ((seen, "L12", source),)))
         self.assertEqual(added.lines, [
-            f"2 entry(s) not added: would add 0 row(s); a write would close 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
+            f"2 entry(s) not added: would add 0 row(s); would fill 0 row(s); a write would close 0 row(s) as "
+            + f"{merge_records.EARLIER_VERDICT}: none",
             f"2 entry(s) still not on their item: L12 {seen[:10]}, L13 {plain[:10]}"])
 
     def test_the_entry_write_names_each_entry_that_is_still_missing(self) -> None:
         """List 2649: the write reports only rows it wrote, and names each wanted row that is not written."""
         seen, plain = self._two_recorded_merges()
-        with (mock.patch.object(change_review, "entry_keys", return_value=set()),
+        with (mock.patch.object(change_review, "lists_directory", return_value=self.root),
+              mock.patch.object(change_review, "entry_keys", return_value=set()),
               mock.patch.object(change_review, "unfilled_entries", return_value=set()),
               mock.patch.object(change_review, "list_ready_rows", return_value=[]),
               mock.patch.object(change_review, "close_backfilled_entries", return_value=[])):
             added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=True, branch="main")
         self.assertEqual(added.missing, (f"L12 {seen[:10]}", f"L13 {plain[:10]}"))
-        self.assertTrue(added.lines[0].startswith("2 entry(s) not added: added 0 row(s); closed 0 row(s)"), added.lines)
+        self.assertTrue(added.lines[0].startswith("2 entry(s) not added: added 0 row(s); filled 0 row(s); closed 0 row(s)"),
+                        added.lines)
 
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")

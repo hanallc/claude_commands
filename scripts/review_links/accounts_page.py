@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
@@ -1782,32 +1782,38 @@ def _token_steps(token: token_expiry.TokenExpiry) -> str:
 
 
 def github_unlock_board(reading: accounts.StatusReading, *, notice_days: int) -> str:
-    notice = timedelta(days=notice_days)
-    rows: list[str] = []
-    for observation in github_unlock.read_all(reading.checked_at):
+    day = timedelta(days=1)
+    lines: list[str] = []
+    for observation in github_unlock.read_all(reading.checked_at, include_stale=True):
+        if observation.checked_at is None:
+            continue
         machine = html.escape(observation.machine)
         state = observation.state
-        end = days = DASH
         if isinstance(state, github_unlock.Warm):
             remaining = state.ends_at - reading.checked_at
-            if remaining > notice:
+            if remaining > notice_days * day:
                 continue
             at = state.ends_at.astimezone(reading.zone)
             end = f'<time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time>'
-            days = str(ceil(remaining / timedelta(days=1)))
-            status = ('<span class="warning">Unlocked</span>' if remaining <= timedelta(days=1) else "Unlocked")
+            days = ceil(remaining / day)
+            unit = "day" if days == 1 else "days"
+            tone = "warning" if remaining <= day else "default"
+            message = f"GitHub access ends {end}, in {days} {unit}."
         elif isinstance(state, github_unlock.Locked):
-            status = f'<span class="error">Locked: run <code>github-warmup</code> at a terminal on {machine}</span>'
+            tone = "error"
+            message = ("git and gh cannot reach GitHub. Run <code>github-warmup</code> "
+                       + f"at a terminal on {machine} to enter the passphrase.")
         else:
             continue
-        rows.append("<tr>" + _cell(machine) + _cell(end) + _cell(days, "right") + _cell(status) + "</tr>")
-    if not rows:
+        if observation.late:
+            minutes = (reading.checked_at - observation.checked_at) // timedelta(minutes=1)
+            age = f"{minutes // 60} h" if minutes >= 60 else f"{minutes} min"
+            tone = "muted"
+            message = f"not known. The last check was {age} ago."
+        lines.append(f'<p class="{tone}">{machine}: {message}</p>')
+    if not lines:
         return ""
-    head = "".join(f'<th class="{align}" scope="col">{heading}</th>' for heading, align in (
-        ("machine", "left"), ("ends", "left"), ("days left", "right"), ("state", "left")))
-    return ('<section class="card github-unlock-card"><h2>GitHub unlock</h2><div class="scroll">'
-            f'<table aria-label="GitHub unlock"><thead><tr>{head}</tr></thead>'
-            f'<tbody>{"".join(rows)}</tbody></table></div></section>')
+    return f'<section class="card github-unlock-card"><h2>GitHub access</h2>{"".join(lines)}</section>'
 
 
 def tokens_board(reading: accounts.StatusReading) -> str:
@@ -2235,33 +2241,33 @@ def _fault_time(at: datetime, now: datetime, zone: tzinfo) -> str:
     return f"{local:%H:%M}" if local.date() == now.astimezone(zone).date() else f"{local:%a %H:%M}"
 
 
-def _fault_bug(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo,
-               listed: Callable[[int], account_faults.ListedBug | None]) -> str:
-    if not fault.bug:
-        return (f'<span class="next-muted">No bug yet: a bug at {_fault_time(fault.bug_at, now, zone)}'
-                ' if it stays</span>')
-    found = listed(fault.bug)
-    if found is None:
-        return f"#{fault.bug}"
-    link = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(found.keeper, fault.bug)
-    unit = f" · {html.escape(found.unit)}" if found.unit else ""
-    return (f'<a href="{html.escape(link, quote=True)}" target="_top">#{fault.bug} '
-            f'{html.escape(found.title.removeprefix("Bug: "))}</a>{unit}')
+def _fault_alert(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo) -> str:
+    if fault.last_alert is not None:
+        return f"alert sent {_fault_time(fault.last_alert, now, zone)}"
+    if now >= fault.alert_at:
+        return '<span class="next-muted">Alert pending</span>'
+    return f'<span class="next-muted">Alert at {_fault_time(fault.alert_at, now, zone)} if it stays</span>'
 
 
-def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta,
-                  listed: Callable[[int], account_faults.ListedBug | None]) -> str:
-    """Show each active fault and the List bug filed from it, in the dialog of the Active faults page action."""
+def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta) -> str:
+    """Show each active fault and when its alert was sent."""
     minutes = round(hold.total_seconds() / 60)
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for brain. '
-            'A repeat updates the count on that bug.</p>')
+    hold_note = f"A fault that stays {minutes} minutes is due for an alert."
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.ACCOUNT_FAULTS)
+    except (OSError, ValueError, staff.StaffRefused):
+        alert_note = hold_note + " The account-faults duty holder is unavailable."
+    else:
+        alert_note = (f"A fault that stays {minutes} minutes sends an alert to {html.escape(holder.name)}."
+                      if isinstance(holder, staff.StaffRow) else hold_note + " No one holds the account-faults duty.")
+    note = f'<p class="fault-note next-muted">{alert_note}</p>'
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
-            ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "bug")))
+            ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "alert")))
         rows = "".join(
             "<tr>" + _cell(html.escape(fault.note)) + _cell(fault.machine) + _cell(_fault_time(fault.first, now, zone))
             + _cell(_fault_time(fault.last, now, zone)) + _cell(str(fault.count), "right")
-            + _cell(_fault_bug(fault, now, zone, listed)) + "</tr>" for fault in faults)
+            + _cell(_fault_alert(fault, now, zone)) + "</tr>" for fault in faults)
         body = ('<div class="scroll"><table aria-label="Active faults"><thead><tr>' + head + "</tr></thead><tbody>"
                 + rows + "</tbody></table></div>")
     else:
@@ -2271,10 +2277,9 @@ def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, z
 
 
 def active_faults(reading: accounts.StatusReading) -> str:
-    """Render the faults that the last fault watch pass saw, with their List bugs."""
+    """Show the faults and alert times from the last read."""
     hold = account_faults.hold_time()
-    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold,
-                         account_faults.BrainList().listed)
+    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold)
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
@@ -2597,6 +2602,9 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 [data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
+.github-unlock-card p{margin:0;font-weight:inherit;overflow-wrap:anywhere}
+.github-unlock-card p + p{margin-top:4px}
+.github-unlock-card p.muted{color:var(--ink-2)}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
 .lg-heading h2{margin:0}
 [data-read-logins]{font-size:.86rem}
