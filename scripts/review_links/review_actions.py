@@ -1230,7 +1230,7 @@ def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, mess
                        status: change_page.DeliveryStatus
                        ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Save the copy under the delivery lock before the first-message claim."""
-    row = request + ':assignee'
+    row = request + change_page.ASSIGNEE_ROW_SUFFIX
     path = status.previous_submission_source(row, source)
     placeholder = change_page.ReviewPage(path, path.parent, (row,), '')
     stored = status.metadata_page(placeholder)
