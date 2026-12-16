@@ -901,6 +901,7 @@ class StatusTests(IsolatedBuildTargetTest):
     def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
         from scripts.build_queue import limits_view
 
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
         mark = self.mac_state / "failed_probe"
         _ = mark.write_text("failed\n")
         now = NOW.timestamp()
