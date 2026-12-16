@@ -91,7 +91,7 @@ from scripts.rebuild import need
 from scripts.review_links import list_question_delivery
 from scripts.review_links import test_change_page
 from scripts.review_links import (
-    console_tune, for_you_page, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
+    console_tune, for_you_page, go_check, go_ledger, new_item_dialog, page_frame, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
@@ -12052,7 +12052,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         attempt = secrets.token_hex(16)
         folder = self.server.review_attempts.folder
         send = Mock(return_value='sent') if delivered else Mock(side_effect=OSError('The owner is offline.'))
-        with self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', send):
+        result = question_outcome() if delivered else question_outcome("refused", "The owner is offline.")
+        with (self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', send),
+              patch.object(change_page, 'send_question', return_value=result)):
             self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                        headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
@@ -12397,8 +12399,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(status, 200, answer)
         keeper = record_store.list_keeper(conf.read("console"), members)
         assert keeper is not None
-        item, = the_list.records(keeper.id)
-        exchange, = item.filed_exchanges
+        item, = the_list.records(keeper.id, include_closed=True)
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
+        exchange, = the_list.displayed_exchanges(item)
         self.assertEqual(exchange.source_key, key)
         self.assertIsInstance(exchange.answer, answer_sources.ExchangeAnswer)
         assert isinstance(exchange.answer, answer_sources.ExchangeAnswer)
@@ -12874,14 +12877,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         shown = re.search(rb'name="revision" value="([^"]+)"', data)
         assert shown is not None
         new_owner = fixture_member("producer", name="new-layout-owner")
-        action = review_actions.studio_question_action
+        action = review_actions.save_studio_question_action
 
         def reassign_then_save(*args: object, **kwargs: object) -> object:
             _ = the_list.update(row.keeper, row.item.id, {"owner": new_owner.id}, source="nate")
             return cast(Callable[..., object], action)(*args, **kwargs)
 
         with (capture_sender("send_to_staff") as send,
-              patch.object(review_actions, "studio_question_action", side_effect=reassign_then_save) as save):
+              patch.object(review_actions, "save_studio_question_action", side_effect=reassign_then_save) as save):
             for outcome in ("answer", "question"):
                 with self.subTest(outcome=outcome):
                     _ = the_list.update(row.keeper, row.item.id, {"owner": row.item.owner}, source="nate")
@@ -12899,9 +12902,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         shown = re.search(rb'name="revision" value="([^"]+)"', data)
         assert shown is not None
         body = case.body(key, "question", "Does the wide layout fit on a laptop?") + "&" + urlencode({"revision": shown[1].decode()})
-        with capture_sender("send_to_staff") as send:
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
-            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            send.assert_called_once()
         self.assertEqual(status, 200, reply)
         current = self.server.review_cache.get()
         self.assertIs(current.records[key].state, review_items.ReviewState.WAITING)
@@ -13112,6 +13115,31 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 release.set()
         send.assert_called_once()
 
+    def test_studio_keeps_the_ask_and_answer_in_one_conversation(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
+        with (patch.object(change_page, "send_question", return_value=question_outcome()) as ask,
+              capture_sender("send_to_staff") as answer):
+            for action, text in zip(("question", "answer"), words, strict=True):
+                data = self.server.review_cache.get().body(
+                    key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+                shown = re.search(rb'name="revision" value="([^"]+)"', data)
+                assert shown is not None
+                body = case.body(key, action, text) + "&" + urlencode({"revision": shown[1].decode()})
+                status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})
+                self.assertEqual(status, 200, reply)
+            ask.assert_called_once()
+            answer.assert_called_once()
+        saved = list_records.load(row.keeper, row.item.id)
+        assert saved.conversation is not None
+        question, response = saved.conversation.messages[-2:]
+        self.assertEqual((question.words, response.words), words)
+        assert question.intent is not None and response.intent is not None
+        self.assertNotEqual(question.intent.key, response.intent.key)
+        self.assertEqual(response.reply_to, saved.conversation.first)
+
+    # The old Studio path keeps a separate delivery record for each action.
+    @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_answer_retries_when_the_team_record_write_fails(self) -> None:
         case, key, row = self.filed_studio_team_question()
         data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
@@ -13135,6 +13163,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn(words, cast(str, retry.args[2]))
         self.assertFalse(case.status.has_deferred_questions())
 
+    @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_ask_and_answer_keep_their_own_pending_delivery_records(self) -> None:
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
@@ -14051,6 +14080,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         returned, = (entry.what for entry in saved.log if isinstance(entry.what, list_records.ReturnedAnswer))
         self.assertEqual(returned.words, words)
 
+    # The old filing path still needs a separate receipt until phase 2.
+    @patch.object(answer_sources, "save_source_reply", new=Mock(return_value=None))
     def test_review_answer_returns_to_the_linked_list_log_once(self) -> None:
         case = self.review_fixture()
         owner = fixture_member("producer", name="layout-owner")
@@ -18723,16 +18754,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = the_list.link(keeper, item.id, (change.key,), source="morty")
         parked = the_list.park(keeper, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
         list_locked, finish_ask = threading.Event(), threading.Event()
-        ask = page_question.ask
+        save = the_list.save_message
 
-        def claim(store: page_question.QuestionStore, target: change_page.QuestionDeliveryTarget, words: str,
-                  status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
+        def pause_save(*args: object, **kwargs: object) -> the_list.SavedMessage | None:
             list_locked.set()
             if not finish_ask.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError("The test did not finish Ask.")
-            return ask(store, target, words, status)
+            return cast(Callable[..., the_list.SavedMessage | None], save)(*args, **kwargs)
 
-        with (patch.object(page_question, "ask", side_effect=claim),
+        with (patch.object(the_list, "save_message", side_effect=pause_save),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               patch.object(change_page, "send_question", return_value=question_outcome()),
               ExitStack() as running):

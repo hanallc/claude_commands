@@ -135,9 +135,15 @@ def ask_question(
         for pending in item.questions:
             if pending.answer is None and pending.words == request.words and pending.recipient_id(keeper) == receiver.identity:
                 prior = list_question_target(keeper, item, receiver.identity).saved(pending)
-                attempt = change_page.question_delivery_view(status, prior).attempt
+                view = change_page.question_delivery_view(status, prior)
+                attempt = view.attempt
                 if isinstance(attempt, delivery_state.QuestionAttempt) and not prior.matches(attempt):
                     return change_page.NoMessageDelivery()
+                if (isinstance(view, change_page.QuestionSendPermitted)
+                        and view.state is delivery_state.QuestionSendState.FAILED
+                        and isinstance(attempt, delivery_state.QuestionAttempt)):
+                    return change_page.ready_and_claim_question(status, status.path(prior.page(), prior.source.row),
+                                                                attempt, prior)
         source = None
         if legacy_source is not None:
             # TEMPORARY: removed in List 2973 phase 4

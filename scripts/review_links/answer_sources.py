@@ -2540,6 +2540,8 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
                     row = next(entry for entry in rows.exchanges if entry.destination == destination)
                     if isinstance(handoff, review_items.FiledReviewExchange) and row.item.conversation is not None:
                         membership = row.item.conversation.membership()
+                        if membership is list_exchange.ConversationMembership.WAITING:
+                            item = replace(item, state=review_items.ReviewState.WAITING)
                         handoff = replace(handoff, membership=membership, hides_card=True,
                                           open_staff_question=handoff.open_staff_question
                                           and membership is not list_exchange.ConversationMembership.CLOSED)

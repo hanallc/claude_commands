@@ -457,6 +457,8 @@ def list_question_action(
 
     if not request or "permission_refusals" in record.item or "refusal_card" in record.item:
         return None
+    if destination is None:
+        _ = verify_revision()
     source = conversation_source(record, staff.snapshot(), destination=destination, create=True)
     if source is None:
         return None
