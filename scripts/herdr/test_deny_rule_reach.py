@@ -276,7 +276,7 @@ class DenyRuleReachTests(TestCase):
                 ("agents/stop_resume.py", "_start_codex_resume", "client.prompt"),
             ),
             "Stall watch": (
-                ("production/stall_watch.py", "tick", "herdr.pane_snapshot"),
+                ("production/stall_watch.py", "tick", "pane_reader.pane_snapshot"),
                 ("production/stall_watch.py", "delivery", "session_send.send_argv"),
                 ("production/stall_watch.py", "send_all", "subprocess.Popen"),
                 (SEND, "_bound_relay", "unit_lookup.connect_claude_socket"),

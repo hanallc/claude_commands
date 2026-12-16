@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
@@ -941,8 +941,8 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.start.reset_mock()
                 shell = herdr.HerdrProcess(991001, place, marks, "zsh", str(self.root))
                 with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-                      mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-                      mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                      mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                           "shell_pid": 991001, "foreground_process_group_id": 991001,
                           "foreground_processes": [{"pid": 991001, "argv": ["zsh"]}],
                       }})):

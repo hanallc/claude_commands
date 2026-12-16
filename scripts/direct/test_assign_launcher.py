@@ -31,7 +31,7 @@ from scripts.direct.assign_claude_test_support import AssignClaudeLauncherFixtur
 from scripts.direct.assign_launcher_test_support import ASSIGN, ROOT, HookAssignmentFixture, InProcessAssignment, assignment_helpers, invoke_assignment, read_object
 from scripts.direct.findings_test_support import invoke_findings
 from scripts.direct.test_phase_reservation import make_fixture_worktree
-from scripts.herdr import herdr, turn_end, worker_panes
+from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
 from scripts.lib import conf, models_registry, unit_runs
 from scripts.lint import style_review
@@ -588,7 +588,7 @@ from unittest.mock import patch
 
 from scripts.direct.test_assign_launcher import PaneReviewLauncherTests
 from scripts.direct import progress_history
-from scripts.herdr import herdr, turn_end
+from scripts.herdr import pane_reader, herdr, turn_end
 from scripts.lib import conf
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
@@ -737,7 +737,7 @@ with ExitStack() as cleanup:
                             write_text_atomic(target, source.read_text())
                             pid = case.fixture.fixture.world.foreground[case.fixture.agent.submitted[-1][0]][0]
                             process = case.fixture.fixture.world.processes[pid]
-                            case.fixture.fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(identity))
+                            case.fixture.fixture.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(identity))
                             case.fixture.agent.complete(case.fixture.agent.submitted[-1][0])
                         self.assertEqual(case.fixture.finish("astra-reviewer"), turn_end.TurnOutcome.DONE)
                         self.assertIsNone(staff.by_id(row.id))

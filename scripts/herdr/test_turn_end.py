@@ -36,7 +36,7 @@ from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
-from scripts.herdr import herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
 from scripts.message import codex_daemon, roster, send
@@ -1668,7 +1668,7 @@ class TurnEndTests(unittest.TestCase):
             assert isinstance(consultation, side_pane.OpenSidePane)
             pid = self.case.fixture.world.foreground[consultation.pane][0]
             process = self.case.fixture.world.processes[pid]
-            process = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+            process = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
             self.case.fixture.world.processes[pid] = process
             self.assertEqual(turn_end.handle(turn_end.WorkerEvent(str(process.current_identity))), turn_end.TurnOutcome.IGNORED)
             self.assertIn(consultation.pane, self.case.fixture.world.locations)
@@ -2147,7 +2147,7 @@ class TurnEndTests(unittest.TestCase):
         assert isinstance(friend, side_pane.OpenSidePane)
         pid = self.case.fixture.world.foreground[friend.pane][0]
         process = self.case.fixture.world.processes[pid]
-        self.case.fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+        self.case.fixture.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
         self.case.fixture.world.locations[friend.pane]["agent_status"] = "working"
         self.assertIsNone(staff.snapshot().by_current_session(process.identity.id))
         self.case.fixture.world.locations[friend.pane]["label"] = "unrelated pane label"
@@ -2203,7 +2203,7 @@ class TurnEndTests(unittest.TestCase):
         assert isinstance(friend, side_pane.OpenSidePane)
         pid = self.case.fixture.world.foreground[friend.pane][0]
         process = self.case.fixture.world.processes[pid]
-        self.case.fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+        self.case.fixture.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
         self.case.fixture.world.locations[friend.pane]["agent_status"] = "working"
         with (patch.object(worker_admission, "transcript_entries", side_effect=OSError("transcript unreadable")),
               patch.object(turn_end, "_log_hook_event", wraps=turn_end._log_hook_event) as log):  # pyright: ignore[reportPrivateUsage]

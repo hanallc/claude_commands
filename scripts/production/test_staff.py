@@ -38,7 +38,7 @@ from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
-from scripts.herdr import herdr, launch_records, worker_panes
+from scripts.herdr import pane_reader, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -134,7 +134,7 @@ class StaffKindTests(StaffTestCase):
 
         process = staff.UnitProcess(199101, 123, local_probe=alive)
         with (mock.patch.object(os, "fsync", side_effect=sync),
-              mock.patch.object(herdr.Herdr, "result", side_effect=AssertionError("staff queried Herdr")),
+              mock.patch.object(pane_reader.HerdrReader, "result", side_effect=AssertionError("staff queried Herdr")),
               self.assertRaisesRegex(staff.StaffRefused, "generation changed")):
             _ = staff.ensure("test_unit", name="process-test", parent=staff.ReportsTo(runner.id),
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
@@ -301,7 +301,7 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
         registry = session_records.sessions_dir() / f"{pid}.json"
         with (mock.patch.object(session_records, "process_start", return_value="fixture-start"),
               mock.patch.object(Path, "exists", autospec=True, return_value=False) as exists,
-              mock.patch("scripts.herdr.herdr.process_environment") as process_environment):
+              mock.patch("scripts.herdr.pane_reader.process_environment") as process_environment):
             self.assertEqual(staff.runtime_id(pid), "")
         exists.assert_called_once_with(registry)
         process_environment.assert_not_called()

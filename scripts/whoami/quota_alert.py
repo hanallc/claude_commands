@@ -2527,7 +2527,7 @@ def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
 
 
 def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dict[ProcessLifetime, str]:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
     from scripts.herdr.herdr_types import HerdrFailure
 
     owners = {leader: pending["session"] for leader, pending in leaders.items() if "session" in pending}
@@ -2540,7 +2540,7 @@ def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dic
             except TimeoutError:
                 break
             try:
-                native = herdr.native_process(leader.pid, "codex")
+                native = pane_reader.native_process(leader.pid, "codex")
                 operation_deadline.check()
                 if native.started == leader.start:
                     owners[leader] = native.current_identity

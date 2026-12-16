@@ -13,7 +13,7 @@ from typing import cast, final, override
 from unittest import TestCase, mock
 
 from scripts.agents import remote
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import prompt_ledger, script_prompts
 from scripts.message import roster, session_records, sessions
 from scripts.production import delegate, session_pane, staff
@@ -82,14 +82,14 @@ class DelegateTests(TestCase):
         registry = session_records.RegistryRead((session_records.RegistryObservation(record, {}),), ())
         _ = self.enterContext(mock.patch.object(sessions, "read_registry", return_value=registry))
         _ = self.enterContext(mock.patch.object(sessions, "live_session", return_value=True))
-        _ = self.enterContext(mock.patch.object(herdr, "process_placement", return_value=PLACE))
-        _ = self.enterContext(mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {}}))
+        _ = self.enterContext(mock.patch.object(pane_reader, "process_placement", return_value=PLACE))
+        _ = self.enterContext(mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {}}))
         _ = self.enterContext(mock.patch.object(
-            herdr, "foreground_pane_owner", return_value=herdr.ProvedClaudeForeground(123, [], str(self.home))))
-        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(TARGET), "start", {"HOME": str(self.home)})
+            herdr, "foreground_pane_owner", return_value=pane_reader.ProvedClaudeForeground(123, [], str(self.home))))
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(TARGET), "start", {"HOME": str(self.home)})
 
-        def pane_owner(*_: object) -> herdr.NativeAgentProcess:
-            return replace(process, identity=herdr.PaneSessionReport(self.owner))
+        def pane_owner(*_: object) -> pane_reader.NativeAgentProcess:
+            return replace(process, identity=pane_reader.PaneSessionReport(self.owner))
 
         def readiness(*_: object) -> herdr.WorkerReadiness:
             return {"interactive_ready": self.status.idle, "agent_status": self.status}
@@ -97,12 +97,12 @@ class DelegateTests(TestCase):
         def run(_: herdr.Herdr, *args: str) -> str:
             return self.transport(*args)
 
-        _ = self.enterContext(mock.patch.object(herdr, "read_foreground_pane_owner", new=pane_owner))
+        _ = self.enterContext(mock.patch.object(pane_reader, "read_foreground_pane_owner", new=pane_owner))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "native_pane_process", return_value=process))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "native_session", return_value=TARGET))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "command_terminal", return_value="terminal"))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "readiness", new=readiness))
-        _ = self.enterContext(mock.patch.object(herdr.Herdr, "run", new=run))
+        _ = self.enterContext(mock.patch.object(pane_reader.HerdrReader, "run", new=run))
         self.commands = []
         self.sent = []
 

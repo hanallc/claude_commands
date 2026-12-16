@@ -17,7 +17,7 @@ from unittest import mock
 
 from scripts.herdr import foreground_test_support
 from scripts.hooks import direct_run, staff_session_identity
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import pane_reader, herdr_types, pane_launch
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
 from scripts.agents import pane_record
@@ -81,7 +81,7 @@ class SessionStartPaneRecordTests(StaffTestCase):
               }),
               mock.patch('sys.stdin', io.StringIO(json.dumps(payload))),
               mock.patch.object(pane_record, 'process_arguments', return_value=arguments),
-              mock.patch.object(herdr, "session_socket_request", return_value={"process_info": info}),
+              mock.patch.object(pane_reader, "session_socket_request", return_value={"process_info": info}),
               mock.patch.object(os, 'getppid', return_value=457),
               mock.patch.object(pane_record, "process_parent", return_value=1),
               mock.patch.object(staff, 'runtime_id', return_value='')):
@@ -96,8 +96,8 @@ class SessionStartPaneRecordTests(StaffTestCase):
         with (mock.patch.dict(os.environ, environment, clear=True),
               mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
               mock.patch("sys.stderr", output),
-              mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("no binary")),
-              mock.patch.object(herdr, "session_socket_request", side_effect=OSError("socket denied")) as request,
+              mock.patch.object(pane_reader, "herdr_binary", side_effect=herdr_types.HerdrMissing("no binary")),
+              mock.patch.object(pane_reader, "session_socket_request", side_effect=OSError("socket denied")) as request,
               mock.patch.object(staff_session_identity, "handle") as handle,
               mock.patch.object(pane_record, "write") as write):
             main()
@@ -131,7 +131,7 @@ class SessionStartPaneRecordTests(StaffTestCase):
               foreground_test_support.process_table(self.root / "nested-proc", info),
               mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
               mock.patch("sys.stderr", output),
-              mock.patch.object(herdr, "session_socket_request", return_value={"process_info": info}),
+              mock.patch.object(pane_reader, "session_socket_request", return_value={"process_info": info}),
               mock.patch.object(os, "getppid", return_value=457),
               mock.patch.object(pane_record, "process_parent", return_value=456),
               mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),

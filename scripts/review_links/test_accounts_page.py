@@ -39,7 +39,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -3257,7 +3257,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                          [f'<span class="default">{n}</span>' for n in (2, 3, 5)] + ["0"]))
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
-        from scripts.herdr import herdr, pane_launch
+        from scripts.herdr import pane_reader, pane_launch
         from scripts.lib import transcripts
         from scripts.message import sessions
 
@@ -3287,7 +3287,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
-              patch.object(herdr, "process_environment",
+              patch.object(pane_reader, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
               patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
               patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
@@ -7395,7 +7395,7 @@ window.fetch=async(path,options)=>{
               patch.object(pane_launch, "record_directory", return_value=root / "launches"),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
               patch.object(accounts.SessionModelReader, "worker", return_value=model),
-              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(pane_reader, "process_environment", return_value={}),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
             observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
         row = replace(status_row("claude1"), folder=str(home), roles=("workers",))

@@ -48,7 +48,7 @@ from uuid import uuid4
 from scripts.adhoc_review import migrate_legacy
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
-from scripts.herdr import herdr, herdr_types
+from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lib import atomic_file, file_lock, session_folder
@@ -343,7 +343,7 @@ send._bound_relay(message, 2, [], {}, attempt)
         self.assertEqual(kept.claude_attempt, attempt)
 
     def test_routing_refuses_two_live_generations_when_one_environment_is_unreadable(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         conversation = fixture_runtime_id("routing-recipient")
         mailbox = send.ConversationRecipient("fixture", conversation)
@@ -377,8 +377,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                   mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
                   mock.patch.object(herdr, "herdr_processes", return_value=[
                       herdr.HerdrProcess(pid, place, {}, "claude", directory) for pid in pids]),
-                  mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-                  mock.patch.object(herdr.Herdr, "result", return_value=info)):
+                  mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+                  mock.patch.object(pane_reader.HerdrReader, "result", return_value=info)):
                 for second_start, expected in (("2", send.RelayAttempt), ("1", send.ClaudeRoutingFailed)):
                     with self.subTest(second_start=second_start):
                         second["procStart"] = second_start
@@ -393,7 +393,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                             self.assertIn("Permission denied", plan.failure.reason)
 
     def test_delivery_refuses_an_unbound_socket_and_sends_over_the_checked_connection(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         with (short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener,
               mock.patch.object(send, "STATE", Path(directory) / "message"),
@@ -479,7 +479,7 @@ send._bound_relay(message, 2, [], {}, attempt)
             invalid = sessions.RegistryObservation({**registered, "sessionId": "invalid-id"}, {})
             place = herdr.HerdrPlace("fixture", "w1:p1")
             other_conversation = fixture_runtime_id("other-pane-conversation")
-            other = herdr.NativeAgentProcess(herdr.PaneSessionReport(other_conversation),
+            other = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(other_conversation),
                                             registered.get("procStart", ""), {})
             registry_path = Path(directory) / f"{pid}.json"
             changed_record: sessions.SessionRecord = {**registered, "sessionId": other_conversation}
@@ -527,13 +527,13 @@ send._bound_relay(message, 2, [], {}, attempt)
                     return [pane]
 
                 with (self.subTest(case=case),
-                      mock.patch.object(herdr, "proc_root", return_value=proc),
+                      mock.patch.object(pane_reader, "proc_root", return_value=proc),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
                       mock.patch.object(herdr, "herdr_processes",
                           return_value=[herdr.HerdrProcess(pid, place, {}, "claude", directory)]),
-                      mock.patch.object(herdr, "native_process", return_value=other),
-                      mock.patch.object(herdr.Herdr, "listed", return_value=[pane]) as read_panes,
-                      mock.patch.object(herdr.Herdr, "result", return_value=info)):
+                      mock.patch.object(pane_reader, "native_process", return_value=other),
+                      mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[pane]) as read_panes,
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value=info)):
                     launch.reset_mock()
                     late = late_refusals.get(case)
                     change_report = (None if late is None or late[0] is None
@@ -9981,12 +9981,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         proc = self.root / "restart-processes"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
 
-        def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
+        def read_native(pid: int, *_arguments: object) -> pane_reader.NativeAgentProcess:
             if pid == old_pid:
                 old_file.unlink()
-                raise herdr.NativeRegistryChanging(herdr.process_exit_reason(old_pid))
+                raise pane_reader.NativeRegistryChanging(pane_reader.process_exit_reason(old_pid))
             self.assertEqual(pid, new_pid)
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recipient"), replacement.get("procStart", ""), {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread("recipient"), replacement.get("procStart", ""), {})
 
         for change in ("pane closed", "process exited", "new process", "pane closed before scan", "shell", "new pane"):
             with self.subTest(change=change):
@@ -10038,13 +10038,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
 
                 with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
-                      mock.patch.object(herdr, "herdr_binary", return_value="fixture"),
+                      mock.patch.object(pane_reader, "herdr_binary", return_value="fixture"),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
                       mock.patch.object(herdr, "herdr_processes", side_effect=scan_processes),
                       mock.patch.object(sessions, "process_liveness", side_effect=process_liveness),
-                      mock.patch.object(herdr.Herdr, "listed", side_effect=list_panes),
-                      mock.patch.object(herdr.Herdr, "result", side_effect=process_info),
-                      mock.patch.object(herdr, "native_process", side_effect=read_native)):
+                      mock.patch.object(pane_reader.HerdrReader, "listed", side_effect=list_panes),
+                      mock.patch.object(pane_reader.HerdrReader, "result", side_effect=process_info),
+                      mock.patch.object(pane_reader, "native_process", side_effect=read_native)):
                     result = send.send(options)
 
                 self.assertEqual(result.outcome, "queued", result.detail)
@@ -17410,7 +17410,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             self.assertEqual(batch.count(report), 1)
 
     def test_prompt_failure_routes_to_the_holder_only_when_input_was_not_submitted(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.lib import script_prompts
 
         world = self.fixture.world
@@ -17455,14 +17455,14 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 if case == "invalid readiness bytes" and arguments == ("agent", "get", pane):
                     decode_error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")
                     with mock.patch.object(subprocess, "run", side_effect=decode_error):
-                        _ = herdr.run_program(world.argv(*arguments))
+                        _ = pane_reader.run_program(world.argv(*arguments))
                 return pane_result(*arguments, deadline=deadline)
 
             def run(*arguments: str, deadline: float = math.inf) -> str:
                 if arguments[:2] != ("agent", "prompt"):
                     return pane_run(*arguments, deadline=deadline)
                 if case == "launch refused":
-                    raise herdr.HerdrLaunchRefused("prompt command did not start")
+                    raise pane_reader.HerdrLaunchRefused("prompt command did not start")
                 if case == "prompt stalled":
                     _ = pane_run(*arguments, deadline=deadline)
                     raise herdr_types.HerdrFailure(stall, code="agent_prompt_stalled")
@@ -17475,8 +17475,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     return mock.MagicMock(communicate=mock.Mock(side_effect=decode_error))
 
                 with mock.patch.object(subprocess, "Popen", side_effect=spawn):
-                    reply = herdr.run_program(world.argv(*arguments))
-                    herdr.require_success(reply, "herdr agent prompt")
+                    reply = pane_reader.run_program(world.argv(*arguments))
+                    pane_reader.require_success(reply, "herdr agent prompt")
                     return reply.stdout
 
             with (self.subTest(case=case), mock.patch.object(world, "run", side_effect=run),

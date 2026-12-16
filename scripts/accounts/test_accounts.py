@@ -66,7 +66,7 @@ from scripts.agents import remote, restart, stop_results, worker_lifecycle
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import codex_daemon, process_table, sessions
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
@@ -175,7 +175,7 @@ def _older_decode_session_counts(text: str, machine: str) -> accounts.MachineSes
 class PaneMoveFixture(Protocol):
     session: str
     locations: dict[str, dict[str, object]]
-    processes: dict[int, herdr.NativeAgentProcess]
+    processes: dict[int, pane_reader.NativeAgentProcess]
     foreground: dict[str, tuple[int, str, list[str]]]
     commands: list[tuple[str, ...]]
     closed: list[tuple[str, str]]
@@ -185,10 +185,10 @@ class PaneMoveFixture(Protocol):
     outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted
     process_root: Path
     descendants: Callable[..., object]
-    native_process: Callable[..., herdr.NativeAgentProcess]
+    native_process: Callable[..., pane_reader.NativeAgentProcess]
     launch: Callable[..., herdr.AgentLaunched]
     stop: Callable[[staff.StaffRow, herdr.Herdr], bool]
-    panes: Callable[[], list[herdr.PaneIdentity]]
+    panes: Callable[[], list[pane_reader.PaneIdentity]]
     prompt: Callable[..., None]
     launch_directories: list[Path]
 
@@ -496,14 +496,14 @@ class LaunchWarningTests(unittest.TestCase):
             if failure == "deadline":
                 listing = herdr.Herdr.panes
 
-                def read_panes(client: herdr.Herdr) -> list[herdr.PaneIdentity]:
+                def read_panes(client: herdr.Herdr) -> list[pane_reader.PaneIdentity]:
                     nonlocal now
                     panes = listing(client)
                     now = 102.625
                     return panes
 
                 with (worker_lifecycle.operation_deadline(deadline=102.5),
-                      patch.object(herdr.Herdr, "panes", new=read_panes)):
+                      patch.object(pane_reader.HerdrReader, "panes", new=read_panes)):
                     _ = accounts._observe_worker_panes(account_reader, [parent], membership)  # pyright: ignore[reportPrivateUsage]
             else:
                 _ = accounts._observe_worker_panes(account_reader, [parent], membership)  # pyright: ignore[reportPrivateUsage]
@@ -514,8 +514,8 @@ class LaunchWarningTests(unittest.TestCase):
               patch.object(accounts, "_launch_warning_now", return_value=self.start),
               patch.object(time, "monotonic", side_effect=lambda: now),
               patch.object(herdr, "shared_session", return_value="agents"),
-              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr, "run_program", new=program),
+              patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader, "run_program", new=program),
               patch.object(pane_launch, "record_directory", return_value=self.record.parent)):
             return accounts.read_status(source=accounts.StoredUsageOnly(), account_config=self.config).notes
 
@@ -1560,7 +1560,7 @@ class AccountsTests(unittest.TestCase):
         _ = (records / "fixture.json").write_text(json.dumps(history))
         if evidence == "damaged history":
             _ = (records / "damaged.json").write_text('{"broken-pane": {}}')
-        from scripts.herdr import herdr, worker_panes
+        from scripts.herdr import pane_reader, herdr, worker_panes
         from scripts.production.staff_test_support import fixture_worker
         world = pane_move_fixture()
         world.bind_process_root(self)
@@ -1611,7 +1611,7 @@ class AccountsTests(unittest.TestCase):
                   patch.object(staff, "snapshot", side_effect=AssertionError("no owner fetch")),
                   patch.object(inventory, "showrunner_registrations", return_value=runners),
                   patch.object(worker_panes, "_client", return_value=world),
-                  patch.object(herdr, "native_process", side_effect=world.native_process),
+                  patch.object(pane_reader, "native_process", side_effect=world.native_process),
                   patch.object(herdr, "_startup_processes", side_effect=world.descendants),
                   patch.object(subprocess, "run", side_effect=AssertionError("no process or network discovery")),
                   patch.object(subprocess, "Popen", side_effect=AssertionError("no process or network discovery"))):
@@ -2182,7 +2182,7 @@ class AccountsTests(unittest.TestCase):
 
     def test_native_codex_counts_share_one_conversation_and_activity_read(self) -> None:
         from scripts.agents import pane_record
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         agents = [herdr.AgentOccupant(pane_id="w1:p1", agent="codex", agent_status=herdr.AgentStatus.WORKING,
                      agent_session=herdr.ReportedAgentSession("busy-thread")),
@@ -2192,18 +2192,18 @@ class AccountsTests(unittest.TestCase):
                      agent_session=herdr.ReportedAgentSession("starting-thread"))]
         processes = {pid: process_table.Process(pid, 1, "codex", "/bin/codex") for pid in range(990, 993)}
         processes[993] = process_table.Process(993, 1, "codex", "/bin/codex app-server --managed-daemon")
-        conversations = [herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "start", {})
+        conversations = [pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "start", {})
                          for identity in ("busy-thread", "idle-thread", "starting-thread")]
 
         def arguments(pid: int) -> list[str]:
             return processes[pid].arguments.split()
 
-        with (patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN),
+        with (patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN),
               patch.object(herdr.Herdr, "agents", return_value=agents) as activity,
               patch.object(process_table, "snapshot", return_value=processes) as table,
               patch.object(pane_record, "process_arguments", new=arguments),
               patch.object(herdr, "observed_process_candidates", wraps=herdr.observed_process_candidates) as candidates,
-              patch.object(herdr, "native_process", side_effect=conversations) as native):
+              patch.object(pane_reader, "native_process", side_effect=conversations) as native):
             observed = local_codex_processes()
         activity.assert_called_once_with()
         table.assert_called_once_with()
@@ -2218,7 +2218,7 @@ class AccountsTests(unittest.TestCase):
 
         folder = self.home / ".codex2"
         process = process_table.Process(990, 1, "codex", "/bin/codex --no-daemon resume thread")
-        native = herdr.NativeAgentProcess(herdr.LaunchArgument("thread"), "start", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument("thread"), "start", {})
         started = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
         observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
         with (patch.object(accounts, "_local_codex_processes", new=local_codex_processes),
@@ -2228,7 +2228,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr.Herdr, "agents", return_value=[]),
               patch.object(process_table, "snapshot", return_value={process.pid: process}),
               patch.object(pane_record, "process_arguments", return_value=process.arguments.split()),
-              patch.object(herdr, "native_process", return_value=native),
+              patch.object(pane_reader, "native_process", return_value=native),
               patch.object(process_start, "process_start", side_effect=[
                   process_start.Started("start"), process_start.Started("start"),
                   process_start.Started("start"), process_start.Started("reused PID"), process_start.Started("start")]),
@@ -2269,7 +2269,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr.Herdr, "agents", return_value=[]),
               patch.object(process_table, "snapshot", return_value=processes),
               patch.object(pane_record, "process_arguments", new=arguments_for),
-              patch.object(herdr, "native_process", side_effect=ValueError("no conversation report")),
+              patch.object(pane_reader, "native_process", side_effect=ValueError("no conversation report")),
               patch.object(process_start, "process_start", return_value=process_start.Started("start"))):
             observed = local_codex_processes()
         self.assertEqual(observed, {pid: accounts.CodexRoleProcess(pid, "idle", "start") for pid in (990, 991)})
@@ -2722,7 +2722,7 @@ class AccountsTests(unittest.TestCase):
         read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
         with (patch.dict(os.environ, {"CODEX_HOME": str(shared.parent)}),
               patch.object(worker_panes, "_client", return_value=world),
-              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(pane_reader, "native_process", side_effect=world.native_process),
               patch.object(herdr, "_startup_processes", side_effect=world.descendants)):
             observed = read_sessions(accounts.GroupAccounts())
         self.assertEqual(observed.counts[(numbered, "workers")], {row.current_session: "idle"})
@@ -2947,7 +2947,7 @@ class AccountsTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CODEX_HOME": str(home)}),
               patch.object(worker_panes, "_client", return_value=world),
               patch.object(herdr, "Herdr", return_value=world),
-              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(pane_reader, "native_process", side_effect=world.native_process),
               patch.object(herdr, "_startup_processes", side_effect=world.descendants),
               patch.object(accounts, "session_started_at", return_value=started),
               patch.object(world, "run", return_value=screen) as read_screen,
@@ -11233,7 +11233,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "runs"))
         _ = self.enterContext(patch.object(unit_runs, "FORMER_RUN_ROOT", self.root / "former"))
         _ = self.enterContext(patch.object(herdr, "Herdr", return_value=self.world))
-        _ = self.enterContext(patch.object(herdr, "native_process", side_effect=self.world.native_process))
+        _ = self.enterContext(patch.object(pane_reader, "native_process", side_effect=self.world.native_process))
         _ = self.enterContext(patch.object(herdr, "_startup_processes", side_effect=self.world.descendants))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch))
         self.stop = cast(MagicMock, self.enterContext(patch.object(restart, "stop_row", side_effect=self.stop_worker)))

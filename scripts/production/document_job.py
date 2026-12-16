@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from scripts.accounts import accounts
 from scripts.agents import remote
 from scripts.astra import astra_work, design_roles
-from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
 from scripts.production import staff, worker_admission
@@ -213,7 +213,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
                 raise ValueError(str(prepared))
             client = herdr.Herdr(herdr.shared_session())
             parent_pane = os.environ.get("HERDR_PANE_ID", "")
-            if not parent_pane or isinstance(client.pane_row(parent_pane), herdr.NoPane):
+            if not parent_pane or isinstance(client.pane_row(parent_pane), pane_reader.NoPane):
                 raise ValueError("The document job has no caller pane.")
             config = conf.read("direct")
             destination = herdr.SplitPane(parent_pane, "right", config.number("worker_split_ratio"), job.name)
@@ -261,12 +261,12 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
                 return job
             pane = matches[0]["pane_id"]
         row = client.pane_row(pane)
-        if isinstance(row, herdr.NoPane) or not (terminal := row.get("terminal_id")):
+        if isinstance(row, pane_reader.NoPane) or not (terminal := row.get("terminal_id")):
             return job
         if job.profile.family == "codex" and not row.get("session_id"):
-            info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "job process")
-            owner = herdr.foreground_pane_owner(info)
-            if not isinstance(owner, herdr.ProvedCodexForeground):
+            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "job process")
+            owner = pane_reader.foreground_pane_owner(info)
+            if not isinstance(owner, pane_reader.ProvedCodexForeground):
                 return job
             _ = worker_panes.first_turn_session(client, pane, terminal)
         observed = client.foreground_launch(pane, job.profile.family)
@@ -282,7 +282,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
         prompt = (folder / "brief.md").read_text(encoding="utf-8")
         def save_submission() -> None:
             current = client.pane_row(pane)
-            if isinstance(current, herdr.NoPane) or current.get("terminal_id") != terminal:
+            if isinstance(current, pane_reader.NoPane) or current.get("terminal_id") != terminal:
                 raise ValueError("The native terminal changed before the brief.")
             astra_work.write_document_job(folder, replace(job, launch=submitting))
 
@@ -542,7 +542,7 @@ def recover_document_job(folder: Path, *,
             receipt = _document_reply_receipt(folder, job, source) if source is not None else worker.DispatchNotSubmitted()
             expired = (isinstance(stopping, staff.NoDocumentJob) and not isinstance(receipt, worker.DispatchComplete)
                        and _idle_limit_reached(launch, source))
-            same_terminal = not isinstance(row, herdr.NoPane) and row.get("terminal_id") == launch.terminal
+            same_terminal = not isinstance(row, pane_reader.NoPane) and row.get("terminal_id") == launch.terminal
             if (not isinstance(receipt, worker.DispatchComplete) and same_terminal and not expired
                     and isinstance(stopping, staff.NoDocumentJob)
                     and not isinstance(client.pane_activity(launch.pane), herdr.PaneAtShell)):
@@ -567,7 +567,7 @@ def recover_document_job(folder: Path, *,
             _ = _saved_transcript(folder, job, launch, preserve=True)
             client = herdr.Herdr(launch.herdr_session)
             row = client.pane_row(launch.pane)
-            if not isinstance(row, herdr.NoPane) and row.get("terminal_id") == launch.terminal:
+            if not isinstance(row, pane_reader.NoPane) and row.get("terminal_id") == launch.terminal:
                 if not client.close_terminal_pane(launch.pane, launch.terminal):
                     return job
             if _client_still_running(launch):

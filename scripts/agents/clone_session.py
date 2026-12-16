@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from scripts.accounts import accounts
 from scripts.agents import member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
@@ -29,11 +29,11 @@ _ACCOUNT_KEYS = {
 }
 
 
-def _account_environment(kind: AgentKind, process: herdr.NativeAgentProcess) -> dict[str, str]:
+def _account_environment(kind: AgentKind, process: pane_reader.NativeAgentProcess) -> dict[str, str]:
     return {key: process.environment[key] for key in _ACCOUNT_KEYS[kind] if key in process.environment}
 
 
-def _account_home(kind: AgentKind, process: herdr.NativeAgentProcess) -> Path:
+def _account_home(kind: AgentKind, process: pane_reader.NativeAgentProcess) -> Path:
     configured = process.environment.get(_ACCOUNT_VARIABLE[kind])
     path = Path(configured) if configured else Path(process.environment.get("HOME", "")) / f".{kind}"
     if not path.is_absolute():
@@ -114,8 +114,8 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
             raise ValueError(f"{reference}: {reason}")
     places: set[herdr.HerdrPlace] = set()
     for pid in live.pids:
-        place = herdr.herdr_place_of(pid)
-        if isinstance(place, herdr.UnprovedHerdrPlacement):
+        place = pane_reader.herdr_place_of(pid)
+        if isinstance(place, pane_reader.UnprovedHerdrPlacement):
             raise ValueError(f"{reference}: {place.reason}")
         if isinstance(place, herdr.HerdrPlace):
             places.add(place)
@@ -251,7 +251,7 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
     pane, terminal = launched.pane, launched.terminal
     try:
         native = stop_resume.wait_for_native_session(client, pane,
-            monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS, kind=source.kind)
+            monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS, kind=source.kind)
         clone = client.foreground_launch(pane, source.kind)
         if native == source.identity or native != clone.process.current_identity:
             raise ValueError(f"{name}: pane {pane} did not start a separate session")

@@ -62,7 +62,7 @@ from scripts.message import send, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
@@ -279,7 +279,7 @@ class DispatchAgent:
                 pane = arguments[2]
                 if self.fixture.world.locations.get(pane, {}).get("agent_status") == "blocked":
                     self.fixture.world.commands.append(arguments)
-                    raise herdr.AgentBlocked(f"agent {pane} is blocked and requires interactive input", "agent_blocked")
+                    raise pane_reader.AgentBlocked(f"agent {pane} is blocked and requires interactive input", "agent_blocked")
             result = run(*arguments, deadline=deadline)
             if arguments[:2] == ("pane", "read"):
                 question = self.questions.get(arguments[2], result)
@@ -2082,9 +2082,9 @@ class WorkerCommandTests(unittest.TestCase):
                 "staff_id": row.id, "slot": row.name, "launcher_pid": 0}))
         atomic_file.write_text_atomic(self.run_dir / "impl_status_native-child", "implementing")
         darwin_launcher = SimpleNamespace(
-            pid=os.getpid(), parent=1, arguments=herdr.ReadProcessArguments(tuple(command)))
+            pid=os.getpid(), parent=1, arguments=pane_reader.ReadProcessArguments(tuple(command)))
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.fixture.root / "usage")}),
-              patch.object(herdr, "_darwin_processes", return_value=[darwin_launcher])):
+              patch.object(pane_reader, "darwin_processes", return_value=[darwin_launcher])):
             dispatch = progress_history.begin_dispatch(self.run_dir, slot="native-child", phase="8", role="impl",
                 worker_name=native.name, worker_id=native.id, launcher_command=["assign.sh"], prompt=self.prompt,
                 kind="impl", lens="")
@@ -2294,13 +2294,13 @@ class WorkerCommandTests(unittest.TestCase):
         native_process = self.fixture.world.native_process
         published: list[str] = []
 
-        def read_process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+        def read_process(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
             observed = native_process(pid, kind, reported)
             if kind == "codex" and observed.current_identity not in published:
                 published.append(observed.current_identity)
             return observed
 
-        with (patch.object(herdr, "native_process", side_effect=read_process),
+        with (patch.object(pane_reader, "native_process", side_effect=read_process),
               redirect_stderr(io.StringIO()) as errors):
             code = worker.assign(self.fixture.parent.id, "impl", self.prompt, session_dir=self.run_dir,
                 slot="impl", phase="8", kind="impl", name="impl", launcher_command=["assign.sh"], reply=self.reply)
@@ -4862,7 +4862,7 @@ class WorkerCommandTests(unittest.TestCase):
                     _ = self.fixture.world.locations[opened.pane].pop("agent_session", None)
                     pid = self.fixture.world.foreground[opened.pane][0]
                     process = self.fixture.world.processes[pid]
-                    self.fixture.world.processes[pid] = replace(process, identity=herdr.UnreportedResume(opened.row.current_session))
+                    self.fixture.world.processes[pid] = replace(process, identity=pane_reader.UnreportedResume(opened.row.current_session))
                 self.assertEqual(self.command("answer", "impl", "--text", answer_text), (0, "done\n", ""))
                 self.assertEqual(len(self.agent.answers), index)
                 self.assertEqual(self.agent.answers[-1][0], opened.pane)
@@ -4972,7 +4972,7 @@ class WorkerCommandTests(unittest.TestCase):
             with patch.object(self.fixture.world, "run", side_effect=accept_followup):
                 with self.subTest(sequence="holder fallback, answer, repeated answer before DONE"):
                     before = len(self.agent.submitted)
-                    with patch.object(self.fixture.world, "_prompt", side_effect=herdr.HerdrCommandNotStarted("not started")):
+                    with patch.object(self.fixture.world, "_prompt", side_effect=pane_reader.HerdrCommandNotStarted("not started")):
                         code, output, error = self.command("answer", row.name, "--text", text)
                     self.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
                     self.assertIn("answer did not submit: not started", error)
@@ -6827,7 +6827,7 @@ class WorkerCommandTests(unittest.TestCase):
             fake_unit_host.process(os.environ, hook_pid, hook_parent, hook_arguments, {})
             return ended
 
-        def fresh_codex(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+        def fresh_codex(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
             if hook_parent and kind == "codex" and not reported:
                 raise ValueError("Codex launch identity is unavailable")
             return native_process(pid, kind, reported)
@@ -6842,7 +6842,7 @@ class WorkerCommandTests(unittest.TestCase):
 
         with (patch.object(world, "wait_turn_end", side_effect=warmup_ended),
               patch.object(world, "result", side_effect=with_hook),
-              patch.object(herdr, "native_process", side_effect=fresh_codex)):
+              patch.object(pane_reader, "native_process", side_effect=fresh_codex)):
             self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         self.assertGreater(hook_parent, 0)
         self.assertEqual(len(self.agent.submitted), 1)

@@ -27,7 +27,8 @@ from uuid import UUID
 
 from scripts.accounts import refusals
 from scripts.herdr.herdr_types import HerdrFailure
-from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
+from scripts.herdr.pane_reader import proc_root
+from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
@@ -1140,7 +1141,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                              ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
     """Read an admitted claim for this exact leader within its own deadline."""
     from scripts.accounts import moves
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.production import staff
 
     pid = leader.lifetime.pid
@@ -1151,7 +1152,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                 return moves.NoAdmittedMemberMove.NONE
             if reader.identity(pid) != leader:
                 return moves.NoAdmittedMemberMove.NONE
-            identity = herdr.native_process(pid, "codex").current_identity
+            identity = pane_reader.native_process(pid, "codex").current_identity
             operation_deadline.check()
             if not identity:
                 return moves.NoAdmittedMemberMove.NONE

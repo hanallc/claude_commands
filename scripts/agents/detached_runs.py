@@ -104,7 +104,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.direct.plan_history", "scripts.direct.progress_history", "scripts.direct.recorder_state",
     "scripts.direct.turn_wait", "scripts.herdr", "scripts.herdr.herdr", "scripts.herdr.herdr_types",
     "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_env",
-    "scripts.herdr.pane_launch", "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end",
+    "scripts.herdr.pane_launch", "scripts.herdr.pane_reader", "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end",
     "scripts.herdr.worker_panes", "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
     "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.berth_bound", "scripts.lib.boot_identity",
     "scripts.lib.build_folder_lock", "scripts.lib.build_folder_names", "scripts.lib.build_folders",
@@ -1184,7 +1184,7 @@ def _stop_slice_command(
 def _stop_caller_is_owner(owner: object, environment: Mapping[str, str]) -> bool:
     """Match the caller's native process to the run's worker staff ID."""
     from scripts.agents import pane_record
-    from scripts.herdr import herdr, herdr_types
+    from scripts.herdr import pane_reader, herdr, herdr_types
     from scripts.message import session_records
 
     pid = os.getpid()
@@ -1198,8 +1198,8 @@ def _stop_caller_is_owner(owner: object, environment: Mapping[str, str]) -> bool
                 if herdr.is_claude_process(arguments):
                     return False
                 if herdr.is_codex_process(arguments):
-                    native = herdr.native_process(pid, "codex")
-                    current = native.identity.id if isinstance(native.identity, herdr.PaneSessionReport) else ""
+                    native = pane_reader.native_process(pid, "codex")
+                    current = native.identity.id if isinstance(native.identity, pane_reader.PaneSessionReport) else ""
                     break
             else:
                 current = staff.runtime_id(pid)

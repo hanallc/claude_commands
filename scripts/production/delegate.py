@@ -21,7 +21,7 @@ import time
 from typing import cast
 
 from scripts.agents import remote
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.hooks import conversation_pause
 from scripts.lib import operation_deadline, prompt_ledger
@@ -249,7 +249,7 @@ def target_place(target: LiveTarget) -> herdr.HerdrPlace:
     if isinstance(target.entry.pane, herdr.HerdrPlace):
         return target.entry.pane
     pids = herdr.codex_conversations(wanted=native).live.get(native, ())
-    if len(pids) == 1 and isinstance(place := herdr.process_placement(pids[0]), herdr.HerdrPlace):
+    if len(pids) == 1 and isinstance(place := pane_reader.process_placement(pids[0]), herdr.HerdrPlace):
         return place
     raise Refused(f"{target.row.name}: the live Codex pane is missing or ambiguous")
 
@@ -289,7 +289,7 @@ def deliver(use: Use, home: Path) -> None:
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or settings.parent)
     if config != settings.parent:
         require_ask_rule(config / settings.name)
-    with operation_deadline.within(time.monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS):
+    with operation_deadline.within(time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS):
         require_words(caller.current_session, use.words, config / "projects")
     target = target_by_name(use.target.name, membership, caller.current_session)
     native = target.row.current_session
@@ -301,7 +301,7 @@ def deliver(use: Use, home: Path) -> None:
         if staff.worktree_host(machine) != local:
             raise Refused(f"{target.row.name} runs on {machine}; delegate types only on this machine")
     codex = target.entry.kind == "codex"
-    deadline = time.monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS
+    deadline = time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS
     with operation_deadline.within(deadline):
         place = target_place(target)
         use.target.pane = session_pane.where_place(place)

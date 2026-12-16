@@ -87,8 +87,9 @@ from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
 from scripts.copies import remote_copy_records
-from scripts.herdr import herdr
-from scripts.herdr.herdr import is_claude_process, is_codex_process
+from scripts.herdr import pane_reader
+from scripts.herdr.place import HerdrPlace
+from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
@@ -4372,15 +4373,15 @@ class OutsideQueueScan:
                 if (start := (record := entry.record).get("procStart"))}
 
     @cached_property
-    def herdr_places(self) -> herdr.HerdrProcessPlacements:
-        return herdr.herdr_places({pid for pid in self.herdr_pids
+    def herdr_places(self) -> pane_reader.HerdrProcessPlacements:
+        return pane_reader.herdr_places({pid for pid in self.herdr_pids
                                   if isinstance(environment := self.codex_environment(pid), dict)
                                   and environment.get("HERDR_PANE_ID") and not environment.get("TMUX_PANE")})
 
     def codex_environment(self, pid: int) -> dict[str, str] | OutsideEnvironmentUnreadable:
         if pid not in self.codex_environments:
             try:
-                self.codex_environments[pid] = herdr.process_environment(pid)
+                self.codex_environments[pid] = pane_reader.process_environment(pid)
             except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
                 self.codex_environments[pid] = OutsideEnvironmentUnreadable()
         return self.codex_environments[pid]
@@ -4393,19 +4394,19 @@ class OutsideQueueScan:
             if environment.get("HERDR_PANE_ID") and not environment.get("TMUX_PANE"):
                 place = self.herdr_places.get(pid)
             else:
-                place = herdr.process_placement(pid, environment=environment)
-            if isinstance(place, herdr.NotInHerdr):
-                return herdr.codex_resume_thread(pid)
-            if not isinstance(place, herdr.HerdrPlace):
+                place = pane_reader.process_placement(pid, environment=environment)
+            if isinstance(place, pane_reader.NotInHerdr):
+                return pane_reader.codex_resume_thread(pid)
+            if not isinstance(place, HerdrPlace):
                 return OutsideIdentityUnreadable()
-            client = herdr.Herdr(place.session)
-            info = herdr.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
+            client = pane_reader.HerdrReader(place.session)
+            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
                                      "Codex pane process info")
-            owner = herdr.pane_foreground(place, info)
-            if not isinstance(owner, herdr.ProvedCodexForeground) or owner.pid != pid:
+            owner = pane_reader.pane_foreground(place, info)
+            if not isinstance(owner, pane_reader.ProvedCodexForeground) or owner.pid != pid:
                 return OutsideIdentityUnreadable()
-            pane = herdr.json_object(client.result("pane", "get", place.pane).get("pane"), "Codex pane")
-            native = herdr.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
+            pane = pane_reader.json_object(client.result("pane", "get", place.pane).get("pane"), "Codex pane")
+            native = pane_reader.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
             return native.current_identity if native.started == self.processes[pid].start else OutsideIdentityUnreadable()
         except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
             return OutsideIdentityUnreadable()

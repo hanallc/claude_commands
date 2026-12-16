@@ -55,7 +55,7 @@ from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 
 StaffId = staff.StaffId
 
@@ -475,13 +475,13 @@ def transcript_receipt(entries: Iterable[str | dict[str, object] | worker_admiss
 
 def consultation_reply(client: herdr.Herdr, pane: str, source: Path, question: str) -> str:
     """Require acceptance before the turn end and its final reply."""
-    deadline = time.monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS
+    deadline = time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS
     receipt = transcript_receipt(worker_admission.transcript_entries(source, set()), question, FinalReply()).receipt
     while True:
         accepted = isinstance(receipt, (DispatchSubmitted, DispatchComplete))
         if not accepted and time.monotonic() >= deadline:
             raise ValueError("question was not accepted")
-        ended = client.wait_turn_end(pane, int(herdr.PROGRAM_TIMEOUT_SECONDS * 1000))
+        ended = client.wait_turn_end(pane, int(pane_reader.PROGRAM_TIMEOUT_SECONDS * 1000))
         if not accepted:
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -1051,7 +1051,7 @@ def _agent_command(client: herdr.Herdr, worker: worker_panes.OpenWorker, action:
     command = client.argv(*arguments)
     _ = on_submission()
     result = subprocess.run(command, text=True, capture_output=True, check=False)
-    herdr.require_success(result, f"herdr agent {action}")
+    pane_reader.require_success(result, f"herdr agent {action}")
 
 
 @dataclass(frozen=True)
@@ -2138,7 +2138,7 @@ def _dispatch_ready(parent: StaffId, current: worker_panes.OpenWorker, client: h
         try:
             _ = client.wait_turn_end(current.pane, int(conf.read("direct").number("worker_settle_seconds") * 1000))
             observed = worker_panes.observe_worker(parent, current.row, staff.snapshot())
-        except herdr.AgentBlocked as error:
+        except pane_reader.AgentBlocked as error:
             if codex:
                 observed = worker_panes.observe_worker(parent, current.row, staff.snapshot())
                 if isinstance(observed, worker_panes.OpenWorker):
@@ -2280,11 +2280,11 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
         raise OSError(f"{reason}; prompt delivered to pane {current.pane}") from error
     except (herdr_types.HerdrFailure, subprocess.TimeoutExpired) as error:
         if test_role and isinstance(error, herdr_types.HerdrFailure) and (
-                isinstance(error, herdr.AgentBlocked) or error.code in ("agent_not_found", "agent_not_ready", "wrong_target")):
+                isinstance(error, pane_reader.AgentBlocked) or error.code in ("agent_not_found", "agent_not_ready", "wrong_target")):
             if (reservation := transport.reservation) is not None:
                 progress_history.settle_assignment_input(run, instance_id, reservation, "rejected")
             return _busy_dispatch(str(error))
-        if isinstance(error, herdr.AgentBlocked) and codex:
+        if isinstance(error, pane_reader.AgentBlocked) and codex:
             return _blocked_question(client, current, delivered_to=current.pane)
         reason = " ".join(str(error).splitlines())
         print(f"{reason}; prompt delivered to pane {current.pane}", file=sys.stderr)
@@ -3116,7 +3116,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
     if use_box:
         try:
             client.answer_question(state.pane, submitted, target=str(row.current_session))
-        except herdr.HerdrCommandNotStarted:
+        except pane_reader.HerdrCommandNotStarted:
             artifacts.unlink(path)
             raise
         return ExitCode.OK
@@ -3124,7 +3124,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
     try:
         client.prompt(state.pane, submitted, target=str(row.current_session), on_submission=submission)
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-        refused_before_input = isinstance(error, (herdr.AgentBlocked, herdr.HerdrCommandNotStarted)) or (
+        refused_before_input = isinstance(error, (pane_reader.AgentBlocked, pane_reader.HerdrCommandNotStarted)) or (
             isinstance(error, herdr_types.HerdrFailure)
             and error.code in ("agent_not_found", "agent_not_ready", "wrong_target"))
         if refused_before_input or not submission.may_have_submitted:

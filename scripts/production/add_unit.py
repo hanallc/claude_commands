@@ -26,7 +26,7 @@ from uuid import uuid4
 from scripts.production import development_roles, production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.agents import member_launch, pane_record, remote
 from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, git_files, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
@@ -1500,11 +1500,11 @@ def verify_codex_director(place: herdr.HerdrPlace, home: Path, folder: Path,
         raise Refusal("the Codex pane does not prove the launch folder and process")
     expected_panes = {place.pane}
     if moved_from is None:
-        process = herdr.native_process(pid, "codex")
+        process = pane_reader.native_process(pid, "codex")
     else:
         # The process can retain its original pane ID. Prove the foreground on the saved terminal.
         observed = client.pane_agent_process(place.pane, moved_from.terminal)
-        process = client.native_pane_process(place.pane, "codex", herdr.PROGRAM_TIMEOUT_SECONDS)
+        process = client.native_pane_process(place.pane, "codex", pane_reader.PROGRAM_TIMEOUT_SECONDS)
         if (observed.pid != pid or not isinstance(observed.start_ticks, int)
                 or client.pane_agent_process(place.pane, moved_from.terminal) != observed):
             raise Refusal("the Codex process changed during the pane move")
@@ -1525,7 +1525,7 @@ def codex_opening_recipient(pane: VerifiedCodexLaunch, terminal: str) -> herdr.C
     started = pane.launch.get("proc_start", "")
     if generation.pid != pane.launch.get("pid") or not isinstance(generation.start_ticks, int) or not started:
         raise Refusal(f"{pane.place.pane}: the Codex opening recipient changed")
-    native = herdr.native_process(generation.pid, "codex")
+    native = pane_reader.native_process(generation.pid, "codex")
     if native.started != started or native.current_identity != pane.transcript.session_id:
         raise Refusal(f"{pane.place.pane}: the Codex opening recipient changed")
     return herdr.ClaimedPromptRecipient(terminal, herdr.PromptRecipientProcess(generation.pid, started), generation)
@@ -1565,7 +1565,7 @@ def prove_claude_director(transcript: herdr.SessionTranscript, settings: models_
         if len(live) == 1 and (not bridge or sessions.remote_control(live[0]) == "active"):
             pid = live[0]["pid"]
             started = live[0].get("procStart", "")
-            process = herdr.native_process(pid, "claude")
+            process = pane_reader.native_process(pid, "claude")
             if process.current_identity != transcript.session_id or (started and started != process.started):
                 raise Refusal(f"{transcript.session_id}: the Claude process changed before admission")
             pane_record.verify_native_profile(settings, pane_record.process_arguments(pid), process.environment,
@@ -1966,13 +1966,13 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
         terminal = fields.get("terminal", "")
         saved = saved_first_turn(fields)
         marker = fields.get("launch_marker", "")
-        if not terminal and not isinstance(row, herdr.NoPane) and (candidate := row.get("terminal_id")):
+        if not terminal and not isinstance(row, pane_reader.NoPane) and (candidate := row.get("terminal_id")):
             if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 observed = claimed_codex_process(client, place.pane, candidate, saved, marker)
                 if observed is not None:
                     terminal = fields["terminal"] = candidate
                     write_text_atomic(pending, json.dumps(fields) + "\n")
-        if terminal and (isinstance(row, herdr.NoPane) or row.get("terminal_id") != terminal):
+        if terminal and (isinstance(row, pane_reader.NoPane) or row.get("terminal_id") != terminal):
             matches = [pane for pane in client.panes() if pane.get("terminal_id") == terminal]
             if len(matches) > 1:
                 raise Refusal(f"{terminal}: the claimed terminal has more than one pane")
@@ -1983,11 +1983,11 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                 fields["pane"] = place.pane
                 write_text_atomic(pending, json.dumps(fields) + "\n")
             else:
-                row = herdr.NoPane(place.pane)
-        if not isinstance(row, herdr.NoPane) and terminal:
+                row = pane_reader.NoPane(place.pane)
+        if not isinstance(row, pane_reader.NoPane) and terminal:
             if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 return complete_claimed_codex_unit(request, intent, client, pending, fields)
-        missing_pane_owner = enrolled if isinstance(row, herdr.NoPane) else None
+        missing_pane_owner = enrolled if isinstance(row, pane_reader.NoPane) else None
         if missing_pane_owner is not None:
             require_stopped_codex_unit(request.unit_id, missing_pane_owner)
         if marker:
@@ -2007,17 +2007,17 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                     raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
         if missing_pane_owner is not None:
             return reopen_stopped_codex_claim(request, intent, pending, fields, missing_pane_owner.current_session)
-        if isinstance(row, herdr.NoPane) and not identity and saved is None and not marker:
+        if isinstance(row, pane_reader.NoPane) and not identity and saved is None and not marker:
             identity = fields.get("resume", "")
         if not identity:
-            if not terminal and not isinstance(row, herdr.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
+            if not terminal and not isinstance(row, pane_reader.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 inspect = inspect_codex_pane(client, place.pane, "the claimed terminal is unknown")
                 clear = shlex.join(["rm", "--", str(pending)])
                 raise Refusal(f"{inspect} Run {clear} after you confirm the original launch has stopped.")
-            if saved is None and not marker and not isinstance(row, herdr.NoPane):
+            if saved is None and not marker and not isinstance(row, pane_reader.NoPane):
                 raise Refusal(f"Run ps -u {os.getuid()} -o pid,lstart,args to inspect Codex processes. "
                               + f"After you confirm the saved launch has stopped, remove {shlex.quote(str(pending))}.")
-            if not terminal or isinstance(row, herdr.NoPane):
+            if not terminal or isinstance(row, pane_reader.NoPane):
                 pending.unlink(missing_ok=True)
             return NoPendingOpening()
     if not identity and enrolled is not None:
@@ -2052,7 +2052,7 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
         return NoPendingOpening()
     if len(observed.pids) != 1:
         raise Refusal(f"{identity}: expected one Codex process")
-    place = herdr.process_placement(observed.pids[0])
+    place = pane_reader.process_placement(observed.pids[0])
     if not isinstance(place, herdr.HerdrPlace):
         raise Refusal(f"{identity}: the Codex pane is unavailable")
     client = herdr.Herdr(place.session)
@@ -2131,7 +2131,7 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
             if moved_from is not None:
                 return verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings, moved_from=moved_from)
             return verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
-        except (herdr.CodexPaneStarting, herdr.CodexSessionPending):
+        except (pane_reader.CodexPaneStarting, pane_reader.CodexSessionPending):
             raise
         except (Refusal, OSError, ValueError, herdr_types.HerdrFailure) as error:
             observed = claimed_codex_process(client, pane_id, terminal, saved, marker)
@@ -2141,12 +2141,12 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
 
     try:
         pane = verify()
-    except herdr.CodexPaneStarting as error:
+    except pane_reader.CodexPaneStarting as error:
         if fields.get("session_id") or fields.get("resume"):
             raise Refusal(error.reason) from error
         first_pid = error.state.pid
         pane = None
-    except herdr.CodexSessionPending as error:
+    except pane_reader.CodexSessionPending as error:
         raise Refusal(str(error)) from error
     else:
         first_pid = pane.launch.get("pid")
@@ -2193,7 +2193,7 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
     def check_process() -> None:
         try:
             current = client.pane_agent_process(pane.place.pane, terminal)
-            native = herdr.native_process(process.pid, "codex")
+            native = pane_reader.native_process(process.pid, "codex")
         except (herdr_types.HerdrFailure, OSError, ValueError) as error:
             raise staff.StaffRefused(str(inspect_codex_pane(client, pane.place.pane, str(error)))) from error
         if current != process or native.started != started or native.current_identity != pane.transcript.session_id:
@@ -2303,10 +2303,10 @@ def launched_unit(request: UnitLaunch | RequestedUnitLaunch) -> LabeledSessionFo
     pending = _pending_launch(request)
     if isinstance(pending, LivePendingOpening):
         native = pending.session_id
-        place = herdr.process_placement(pending.process.pid)
-        if isinstance(place, herdr.UnprovedHerdrPlacement):
+        place = pane_reader.process_placement(pending.process.pid)
+        if isinstance(place, pane_reader.UnprovedHerdrPlacement):
             raise Refusal(place.reason)
-        if isinstance(place, herdr.NotInHerdr):
+        if isinstance(place, pane_reader.NotInHerdr):
             raise Refusal(f"pending session {native} runs outside herdr")
         observed = herdr.Herdr(place.session).native_session(place.pane, "claude", request.timeout)
         if observed != native:

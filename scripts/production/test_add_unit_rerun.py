@@ -24,7 +24,7 @@ from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
 from scripts.accounts import accounts, moves, role_map
 from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume, worker_lifecycle
-from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
@@ -111,14 +111,14 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             if starting:
                 (claim,) = (Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json")
                 self.assertEqual(add_unit.read_opening(claim)["pane"], pane)
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
             entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
             entry.update(pid=foreground_pid, proc_start=foreground_started)
             return entry
 
-        def native_process(observed_pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(observed_pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual((observed_pid, kind), (foreground_pid, "codex"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(foreground_identity), foreground_started, environment)
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(foreground_identity), foreground_started, environment)
 
         def foreground_process(_pane: str, _terminal: str) -> herdr.AgentProcessIdentity:
             return herdr.AgentProcessIdentity(foreground_pid, 123)
@@ -145,13 +145,13 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
               patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr.Herdr, "native_session", return_value=identity),
               patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)) as locate,
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
-              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(pane_reader, "native_process", side_effect=native_process),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted,
               patch.object(add_showrunner, "running", return_value=False),
@@ -184,7 +184,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 return
             self.assertEqual(retry.returncode, 91, retry.stderr)
             if name.endswith("-stopped-after-opening"):
-                locate.return_value = herdr.NotInHerdr()
+                locate.return_value = pane_reader.NotInHerdr()
                 unproved = self.run_command(name)
                 self.assertEqual(unproved.returncode, 2, unproved.stderr)
                 self.assertIn("the saved opening is unconfirmed", unproved.stderr)
@@ -545,8 +545,8 @@ class AddUnitRerunTests(AddUnitTestCase):
             with self.subTest(evidence=evidence):
                 claim = json.dumps({"herdr_session": "agents", "pane": "w1:p2", "terminal": "old-terminal", **evidence})
                 _ = opening.write_text(claim)
-                with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p2")),
-                      patch.object(herdr.Herdr, "panes", return_value=[]),
+                with (patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p2")),
+                      patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
                       patch.object(herdr, "agent_process_identity", return_value=None),
                       patch.object(herdr, "codex_processes_for_launch", return_value=()),
                       patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (199100,))) as read,
@@ -606,7 +606,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         claim = pending.read_bytes()
         pid = 199111
         live_pid = True
-        native = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", {})
 
         def observe(asked: str, kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
             self.assertIn(kind, ("", "codex"))
@@ -623,8 +623,8 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertEqual((target, started), (pid, native.started))
             return live_pid
 
-        with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+        with (patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p1")),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(herdr, "agent_process_identity", return_value=None),
               patch.object(herdr, "codex_processes_for_launch", return_value=()),
               patch.object(herdr, "read_conversation", side_effect=observe),
@@ -638,7 +638,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             command = shlex.split(stop_text)
             self.assertEqual(command, ["agents", "stop", member.id])
             with (patch.object(stop_resume, "_record_launches"), patch.object(stop_resume, "_retire_prompt"),
-                  patch.object(herdr, "native_process", return_value=native),
+                  patch.object(pane_reader, "native_process", return_value=native),
                   patch.object(herdr, "check_native_target", return_value=True),
                   patch.object(stop_resume, "_same_process", side_effect=process_exists),
                   patch.object(stop_resume, "_signal_process", side_effect=stop_process)):
@@ -653,8 +653,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         launch_record = pane_launch.launch(pane, identity, str(self.unit_tree(pilot.name)), {}, [], kind="codex")
         launch_record.update(pid=pid, proc_start=native.started)
         verified = add_unit.VerifiedCodexLaunch(place, herdr.SessionTranscript(home.path, identity), launch_record, [])
-        with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+        with (patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p1")),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(herdr, "agent_process_identity", return_value=None),
               patch.object(herdr, "codex_processes_for_launch", return_value=()),
               patch.object(herdr, "read_conversation", side_effect=observe),
@@ -665,7 +665,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(add_unit, "verify_codex_director", return_value=verified),
               patch.object(add_unit, "claimed_codex_process", return_value=process),
               patch.object(herdr.Herdr, "pane_agent_process", return_value=process),
-              patch.object(herdr, "native_process", return_value=native),
+              patch.object(pane_reader, "native_process", return_value=native),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(add_unit, "submit_codex_director", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))) as submit):
             if not replacement:
@@ -823,7 +823,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             if case == "other-wrong-home":
                 raise Refusal("the Codex pane has another account home")
             if not has_session:
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
             entry = pane_launch.launch(target, identity, str(worktree), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
@@ -849,11 +849,11 @@ class AddUnitRerunTests(AddUnitTestCase):
                 raise herdr_types.HerdrFailure("the Codex process exited")
             return process
 
-        def pane_row(target: str) -> dict[str, str] | herdr.NoPane:
+        def pane_row(target: str) -> dict[str, str] | pane_reader.NoPane:
             if case == "reused-pane" and target == "w1:p2":
                 return {"pane_id": target, "terminal_id": "another-terminal"}
             return ({"pane_id": current_pane, "terminal_id": terminal} if target == current_pane
-                    else herdr.NoPane(target))
+                    else pane_reader.NoPane(target))
 
         def wait_first_turn(target: str, _timeout: int) -> herdr.ObservedAgentState:
             self.assertEqual(target, current_pane)
@@ -922,8 +922,8 @@ class AddUnitRerunTests(AddUnitTestCase):
                 events.append("opening")
                 raise SystemExit(91)
 
-            with (patch.object(herdr.Herdr, "result", side_effect=result),
-                  patch.object(herdr.Herdr, "run", side_effect=run),
+            with (patch.object(pane_reader.HerdrReader, "result", side_effect=result),
+                  patch.object(pane_reader.HerdrReader, "run", side_effect=run),
                   patch.object(herdr.Herdr, "submit_opening_prompt", REAL_OPENING_SUBMIT),
                   patch.object(sessions, "running_sessions", return_value=[])):
                 stopped = pilot_cli(self, name, *options, "--account", "codex2")
@@ -936,7 +936,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                         "payload": {"type": "user_message", "message": sent}}) + "\n")
                 return pilot_cli(self, name, *options, "--account", "codex2")
 
-        native_process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "pilot-start", environment)
+        native_process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "pilot-start", environment)
         launch = nullcontext() if case == "standby" else patch.object(herdr, "launch_prepared_agent", side_effect=start)
         lock = (patch.object(worker_lifecycle, "acquire_flock", side_effect=exit_at_record_lock)
                 if case == "exit-during-staff-lock" else nullcontext())
@@ -949,8 +949,8 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "start_command", autospec=True, side_effect=start_command),
               patch.object(herdr.Herdr, "open_tab", return_value="w2:p2" if case == "reused-editor" else pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
-              patch.object(herdr.Herdr, "panes", side_effect=lambda: [pane_row(current_pane)] if running else []),
-              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
+              patch.object(pane_reader.HerdrReader, "panes", side_effect=lambda: [pane_row(current_pane)] if running else []),
+              patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
               patch.object(herdr, "agent_process_identity", side_effect=process_identity),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
@@ -960,14 +960,14 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "native_session", side_effect=native_session),
               patch.object(herdr.Herdr, "prompt_terminal") as prompted,
               patch.object(herdr.Herdr, "wait_turn_end", side_effect=wait_first_turn),
-              patch.object(herdr, "native_process", return_value=native_process),
+              patch.object(pane_reader, "native_process", return_value=native_process),
               patch.object(herdr.Herdr, "native_pane_process", return_value=native_process),
               patch.object(pane_record, "process_arguments", return_value=arguments)):
             _ = patches.enter_context(launch)
             _ = patches.enter_context(lock)
             if case == "resumed-replacement":
                 _ = patches.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))))
-                _ = patches.enter_context(patch.object(herdr, "process_placement", return_value=replacement_pane))
+                _ = patches.enter_context(patch.object(pane_reader, "process_placement", return_value=replacement_pane))
                 _ = patches.enter_context(patch.object(add_unit, "verify_codex_director", return_value=replacement_launch))
             _ = patches.enter_context(patch.object(herdr, "start_server"))
             _ = patches.enter_context(patch.object(herdr, "local_process_generation_matches",
@@ -1310,7 +1310,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
-                raise herdr.CodexSessionPending(f"pid {pid}: Codex launch identity is unavailable")
+                raise pane_reader.CodexSessionPending(f"pid {pid}: Codex launch identity is unavailable")
             entry = pane_launch.launch(pane, identity, str(worktree), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
@@ -1336,14 +1336,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_prepared_agent", side_effect=start),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value="pilot-terminal"),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(identity), "pilot-start", environment)),
+              patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.EnvironmentThread(identity), "pilot-start", environment)),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
               patch.object(add_unit, "verify_codex_director", side_effect=verify_then_lose_capacity),
               patch.object(quota_state, "no_worker_mode", side_effect=lambda: capacity_lost),

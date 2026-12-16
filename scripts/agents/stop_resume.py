@@ -37,7 +37,7 @@ from uuid import uuid4
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
 from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
@@ -144,26 +144,26 @@ def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening 
         return code_mode.DirectorOpeningDelivery.COMPLETE
     path = _director_opening_path(row)
     try:
-        fields = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
+        fields = pane_reader.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
     except FileNotFoundError:
         return code_mode.DirectorOpeningDelivery.COMPLETE
-    session = staff.native_id(herdr.json_text(fields.get("session"), str(path)))
-    source = staff.native_id(herdr.json_text(fields.get("source"), str(path)))
+    session = staff.native_id(pane_reader.json_text(fields.get("session"), str(path)))
+    source = staff.native_id(pane_reader.json_text(fields.get("source"), str(path)))
     if row.current_session not in {source, session}:
         return code_mode.DirectorOpeningDelivery.COMPLETE
     source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane = code_mode.NoTakeoverSourcePane.CURRENT
     if "source_pane" in fields:
-        pane = herdr.json_object(fields["source_pane"], str(path))
+        pane = pane_reader.json_object(fields["source_pane"], str(path))
         source_pane = code_mode.TakeoverSourcePane(
-            herdr.json_text(pane.get("server"), str(path)), herdr.json_text(pane.get("pane"), str(path)),
-            herdr.json_text(pane.get("terminal"), str(path)), herdr.json_text(pane.get("written_at"), str(path)))
-    home = Path(herdr.json_text(fields.get("home"), str(path)))
-    text = herdr.json_text(fields.get("text"), str(path))
-    since = datetime.fromisoformat(herdr.json_text(fields.get("since"), str(path)))
+            pane_reader.json_text(pane.get("server"), str(path)), pane_reader.json_text(pane.get("pane"), str(path)),
+            pane_reader.json_text(pane.get("terminal"), str(path)), pane_reader.json_text(pane.get("written_at"), str(path)))
+    home = Path(pane_reader.json_text(fields.get("home"), str(path)))
+    text = pane_reader.json_text(fields.get("text"), str(path))
+    since = datetime.fromisoformat(pane_reader.json_text(fields.get("since"), str(path)))
     if "source_owner" in fields:
         return RecordedDirectorOpening(path, session, home, text, since, source, source_pane,
             source_owner=staff.StaffRow.from_json(fields["source_owner"]),
-            destination_host=herdr.json_text(fields.get("destination_host"), str(path)))
+            destination_host=pane_reader.json_text(fields.get("destination_host"), str(path)))
     return code_mode.PendingDirectorOpening(path, session, home, text, since, source, source_pane)
 
 
@@ -173,7 +173,7 @@ def takeover_source_pane(publication: pane_launch.LaunchPublication | None
         server, pane = publication.path.stem, publication.entry["pane_id"]
         try:
             observed = herdr.Herdr(server).pane_row(pane)
-            if not isinstance(observed, herdr.NoPane) and isinstance(terminal := observed.get("terminal_id"), str) and terminal:
+            if not isinstance(observed, pane_reader.NoPane) and isinstance(terminal := observed.get("terminal_id"), str) and terminal:
                 return code_mode.TakeoverSourcePane(server, pane, terminal, publication.entry["written_at"])
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
             pass
@@ -249,7 +249,7 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
                              client: herdr.Herdr) -> str:
     """Prove takeover delivery in the new session's pane."""
     for pid in live.pids:
-        place = herdr.herdr_place_of(pid)
+        place = pane_reader.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
         test_role = is_test_kind(row.kind)
@@ -329,7 +329,7 @@ class ProducerFamilyChange(ProducerFirstStart):
     source_owner: StaffRow
     kind: Literal["claude", "codex"]
     client: herdr.Herdr
-    pane: herdr.PaneIdentity | herdr.NoPane
+    pane: pane_reader.PaneIdentity | pane_reader.NoPane
     configuration: models_registry.LaunchModelConfiguration
 
     @property
@@ -352,7 +352,7 @@ def _pending_producer_opening(name: str, saved: dict[str, object]) -> PendingPro
     path = producer_creation.record_path(name)
     if not saved or isinstance(saved.get("opening_confirmed"), str):
         return herdr.NoOpeningPrompt()
-    folder = Path(herdr.json_text(saved.get("folder"), "producer folder"))
+    folder = Path(pane_reader.json_text(saved.get("folder"), "producer folder"))
     stamp = saved.get("opening_since")
     since = datetime.fromisoformat(stamp) if isinstance(stamp, str) else datetime.min.replace(tzinfo=timezone.utc)
     return PendingProducerOpening(path, folder, since, saved)
@@ -387,9 +387,9 @@ def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", 
         environment = configuration.environment(environment)
     pane = client.open_tab(workspace, request.name, str(request.folder), environment)
     row = client.pane_row(pane)
-    if isinstance(row, herdr.NoPane):
+    if isinstance(row, pane_reader.NoPane):
         raise ValueError("reserved producer pane is unavailable")
-    return PendingProducerAdmission(row["pane_id"], herdr.json_text(row.get("terminal_id"), "producer terminal"),
+    return PendingProducerAdmission(row["pane_id"], pane_reader.json_text(row.get("terminal_id"), "producer terminal"),
                                     kind, home)
 
 
@@ -454,10 +454,10 @@ def producer_conflicts(name: str, client: herdr.Herdr) -> list[tuple[str, str]]:
         places = [pane["pane_id"] for pane in panes if pane["session_id"] == identity]
         if not places:
             for pid in pids:
-                place = herdr.herdr_place_of(pid)
+                place = pane_reader.herdr_place_of(pid)
                 if isinstance(place, herdr.HerdrPlace):
                     places.append(place.pane if place.session == client.session else f"{place.session}:{place.pane}")
-                elif isinstance(place, herdr.UnprovedHerdrPlacement):
+                elif isinstance(place, pane_reader.UnprovedHerdrPlacement):
                     places.append(f"placement unknown for pid {pid}")
         conflicts.append((identity, ",".join(places) or "outside herdr"))
     locations: dict[str, set[str]] = {}
@@ -477,12 +477,12 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
     """Prove a named native conversation before staff admission."""
     pane = pane.removeprefix(client.session + ":")
     if any(row["pane_id"] == pane for row in client.panes()):
-        info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
+        info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
                                  "producer adoption process info")
-        owner = herdr.foreground_pane_owner(info)
-        if isinstance(owner, herdr.UnprovedForegroundOwner):
+        owner = pane_reader.foreground_pane_owner(info)
+        if isinstance(owner, pane_reader.UnprovedForegroundOwner):
             raise ValueError(f"producer has no unique native foreground process: {owner.reason}")
-        if isinstance(owner, herdr.NoForegroundAgent):
+        if isinstance(owner, pane_reader.NoForegroundAgent):
             raise ValueError("producer has no unique native foreground process")
         entry = client.producer_admission_launch(pane, owner.kind)
         if entry["session_id"] != identity:
@@ -495,7 +495,7 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
         raise ValueError("producer conversation has several native processes")
     if isinstance(observed, herdr.LiveConversation) and len(observed.pids) == 1:
         pid = observed.pids[0]
-        native = herdr.native_process(pid, observed.kind)
+        native = pane_reader.native_process(pid, observed.kind)
         if native.current_identity != identity:
             raise ValueError("producer process runs another conversation")
         if observed.kind == "claude":
@@ -519,10 +519,10 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
         key = "CLAUDE_CONFIG_DIR" if observed.kind == "claude" else "CODEX_HOME"
         entry["config_dir"] = native.environment.get(key) or str(Path.home() / (".claude" if observed.kind == "claude" else ".codex"))
         entry.update(pid=pid, proc_start=native.started)
-        place = herdr.herdr_place_of(pid)
+        place = pane_reader.herdr_place_of(pid)
         if isinstance(place, herdr.HerdrPlace):
             herdr.forget_pane_evidence(place.session, place.pane)
-        if herdr.native_process(pid, observed.kind) != native:
+        if pane_reader.native_process(pid, observed.kind) != native:
             raise ValueError("producer process changed before adoption")
         return entry
     for daemon in codex_daemon.read_daemons(os.environ):
@@ -816,13 +816,13 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             raise ValueError("producer sessions conflict: " + "; ".join(
                 f"session {identity}, pane {pane}" for identity, pane in conflicts))
         if recovering_admission:
-            saved = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), "pending producer admission")
+            saved = pane_reader.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), "pending producer admission")
             if saved.get("kind") != kind or saved.get("folder") != str(request.folder):
                 raise ValueError("pending producer settings differ; retain its pane and inspect the admission record")
             confirmed = saved.get("opening_confirmed")
-            pending = PendingProducerAdmission(herdr.json_text(saved.get("pane"), "producer pane"),
-                herdr.json_text(saved.get("terminal"), "producer terminal"), kind,
-                Path(herdr.json_text(saved.get("home"), "producer account")),
+            pending = PendingProducerAdmission(pane_reader.json_text(saved.get("pane"), "producer pane"),
+                pane_reader.json_text(saved.get("terminal"), "producer terminal"), kind,
+                Path(pane_reader.json_text(saved.get("home"), "producer account")),
                 ConfirmedProducerOpening(confirmed) if isinstance(confirmed, str) else ProducerOpeningUnconfirmed(),
                 source_owner=staff.StaffRow.from_json(saved["source_owner"]) if "source_owner" in saved else None)
             _check_producer_admission_account(pending, to)
@@ -847,9 +847,9 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             entry = producer_adoption_launch(identity, pane, client)
             home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
             pane_row = client.pane_row(pane)
-            if not isinstance(home, staff.SessionHome) or isinstance(pane_row, herdr.NoPane):
+            if not isinstance(home, staff.SessionHome) or isinstance(pane_row, pane_reader.NoPane):
                 raise ValueError("cannot find the admitted producer's pane and account")
-            pending = PendingProducerAdmission(pane, herdr.json_text(pane_row.get("terminal_id"), "producer terminal"),
+            pending = PendingProducerAdmission(pane, pane_reader.json_text(pane_row.get("terminal_id"), "producer terminal"),
                                               kind, home.path, source_owner=source_owner)
             _check_producer_admission_account(pending, to)
             _write_producer_reservation(request, pending)
@@ -858,7 +858,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                               source_owner=source_owner)
             _save_producer_reservation(request, pending, client)
         pane_row = client.pane_row(pending.pane)
-        if isinstance(pane_row, herdr.NoPane) or pane_row.get("terminal_id") != pending.terminal:
+        if isinstance(pane_row, pane_reader.NoPane) or pane_row.get("terminal_id") != pending.terminal:
             if resend_opening:
                 raise ValueError("the reserved pane changed. Run agents resume without the resend option.")
             lost = pending
@@ -993,11 +993,11 @@ def _stop_producer_for_family_change(change: ProducerFamilyChange) -> None:
         raise ValueError(result.reason)
     if isinstance(result, SessionNotFound):
         raise ValueError(f"{change.session}: the old producer session is unavailable")
-    if isinstance(change.pane, herdr.NoPane):
+    if isinstance(change.pane, pane_reader.NoPane):
         return
     pane = change.pane["pane_id"]
     pane_record.end(change.client.session, pane, change.session)
-    terminal = herdr.json_text(change.pane.get("terminal_id"), "old producer terminal")
+    terminal = pane_reader.json_text(change.pane.get("terminal_id"), "old producer terminal")
     if not terminal or not change.client.close_tab_confirmed(pane, terminal=terminal):
         raise ValueError(f"{change.session}: the old producer pane {pane} did not close")
 
@@ -1293,26 +1293,26 @@ class MoveBatchProgress:
 @dataclass
 class MoveSourcePanes:
     membership: StaffSnapshot
-    reads: herdr.MovePaneReads = field(default_factory=herdr.MovePaneReads)
-    identities: herdr.RuntimeIdentities = field(default_factory=dict)
+    reads: pane_reader.MovePaneReads = field(default_factory=pane_reader.MovePaneReads)
+    identities: pane_reader.RuntimeIdentities = field(default_factory=dict)
 
     @cached_property
     def client(self) -> herdr.Herdr:
         return herdr.Herdr(herdr.shared_session())
 
     @cached_property
-    def panes(self) -> list[herdr.PaneIdentity]:
+    def panes(self) -> list[pane_reader.PaneIdentity]:
         return self.client.panes()
 
     @cached_property
-    def reported(self) -> dict[str, list[herdr.PaneIdentity]]:
-        by_session: dict[str, list[herdr.PaneIdentity]] = {}
+    def reported(self) -> dict[str, list[pane_reader.PaneIdentity]]:
+        by_session: dict[str, list[pane_reader.PaneIdentity]] = {}
         for pane in self.panes:
             if identity := pane["session_id"]:
                 by_session.setdefault(identity, []).append(pane)
         return by_session
 
-    def reported_panes(self, identity: str) -> Sequence[herdr.PaneIdentity]:
+    def reported_panes(self, identity: str) -> Sequence[pane_reader.PaneIdentity]:
         return self.reported.get(identity) or ()
 
     @cached_property
@@ -1491,11 +1491,11 @@ def _signal_process(pid: int, number: int) -> None:
             for pane in client.panes():
                 if pane["workspace_id"] != workspace:
                     continue
-                info = herdr.json_object(client.result(
+                info = pane_reader.json_object(client.result(
                     "pane", "process-info", "--pane", pane["pane_id"]).get("process_info"), "proof process info")
-                if any(isinstance(observed := herdr.json_object(process, "proof pane process").get("pid"), int)
+                if any(isinstance(observed := pane_reader.json_object(process, "proof pane process").get("pid"), int)
                        and not isinstance(observed, bool) and observed == pid
-                       for process in herdr.json_items(info.get("foreground_processes"), "proof pane processes")):
+                       for process in pane_reader.json_items(info.get("foreground_processes"), "proof pane processes")):
                     break
             else:
                 raise ValueError("herdr did not place the pid in a workspace pane")
@@ -1534,7 +1534,7 @@ def _record_launches(selected: list[str]) -> None:
         retained_references = {pane_launch.launch_reference(entry, record) for entry in entries.values()}
         locations.update(str(pane["pane_id"]) for reference in references - retained_references
             for pane in pane_launch.reference_panes(reference, record, client, entries))
-        def selected_pane(pane: herdr.PaneIdentity) -> bool:
+        def selected_pane(pane: pane_reader.PaneIdentity) -> bool:
             return pane["pane_id"] in locations or pane["session_id"] in identities
         with _launch_note_output, redirect_stdout(StringIO()):
             _ = pane_record.seed(client.session, select=selected_pane)
@@ -1583,7 +1583,7 @@ class ProfileRollbackTarget:
     pane: ProfileSwitchPane
     foreground: herdr.ForegroundLaunch
 
-    def verify(self, family: staff.NativeFamily, pid: int, process: herdr.NativeAgentProcess) -> None:
+    def verify(self, family: staff.NativeFamily, pid: int, process: pane_reader.NativeAgentProcess) -> None:
         try:
             current = self.pane.observe(self.client, family)
             if (current.pid, current.process.started, current.process.current_identity) == (
@@ -2436,7 +2436,7 @@ def _stop(session: str, kind: str = "", *,
             return StopFailed(identity, "conversation has no unique signal target; no signal sent")
         live = sessions.LiveSessionProcess(observed.pids[0])
         kind = observed.kind
-        proved = herdr.native_process(live.pid, kind)
+        proved = pane_reader.native_process(live.pid, kind)
         if proved.current_identity != identity:
             return StopFailed(identity, "process runs another conversation; no signal sent")
         started = proved.started
@@ -2502,7 +2502,7 @@ def _stop(session: str, kind: str = "", *,
                 confirm_exit()
                 release_after_stop = True
                 return Stopped(identity, live.pid)
-            except herdr.NativeRegistryUnavailable:
+            except pane_reader.NativeRegistryUnavailable:
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 print(f"{identity}: stop identity anomaly after SIGTERM: {error}; waiting for exit", file=sys.stderr)
@@ -3107,8 +3107,8 @@ def _unrecorded_codex_launch(identity: str) -> pane_record.PaneLaunch | SessionN
     if kind != "codex":
         return SessionNotFound(identity)
     with open_transcript(path) as stream, TextIOWrapper(stream, encoding="utf-8") as transcript:
-        meta = herdr.json_object(cast(object, json.loads(transcript.readline())), "Codex rollout metadata")
-    folder = herdr.json_text(herdr.json_object(meta.get("payload"), "Codex session metadata").get("cwd"), "Codex rollout cwd")
+        meta = pane_reader.json_object(cast(object, json.loads(transcript.readline())), "Codex rollout metadata")
+    folder = pane_reader.json_text(pane_reader.json_object(meta.get("payload"), "Codex session metadata").get("cwd"), "Codex rollout cwd")
     command = member_launch.codex_command(arguments, environment=environment)
     return pane_record.launch("", identity, folder, command.environment, command.argv, kind=kind)
 
@@ -3471,7 +3471,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             current_kind = _producer_current_kind(row, entry)
             if isinstance(current_kind, str) and current_kind != kind:
                 request = _producer_start_request(row)
-                old_pane: herdr.PaneIdentity | herdr.NoPane = herdr.NoPane(row.name)
+                old_pane: pane_reader.PaneIdentity | pane_reader.NoPane = pane_reader.NoPane(row.name)
                 if isinstance(tab, herdr.TabSession):
                     source_client = client
                     old_pane = client.pane_row(tab.pane_id)
@@ -4007,7 +4007,7 @@ def _confirm_failure_stay(identity: str, account: str, pid: int, generation: str
         if monotonic() < stay.at or not _same_process(pid, generation):
             return False
         if stay.kind == "codex":
-            native = herdr.native_process(pid, stay.kind)
+            native = pane_reader.native_process(pid, stay.kind)
             if native.current_identity != identity or native.started != generation:
                 return False
         shutdown_failures.close(identity, account, stay.failure_id)
