@@ -2948,7 +2948,8 @@ raise SystemExit(stall_watch.main())
                               auto: bool = False) -> Path:
         _ = self.watch_settings(prompt_grace_seconds="120")
         waiting = AUTO_DENY_NOTICE if auto else ""
-        pane = f" Bash command\n\n   {command}\n\n{waiting} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        shown = command.replace("\n", "\n   ")
+        pane = f" Bash command\n\n   {shown}\n\n{waiting} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
         self.panes[name].update(pane=pane, agent_status="blocked", proved_input=1)
         path = self.projects / "project" / f"{unit_session(name)}.jsonl"
         _ = path.write_text(tool_call("Bash", {"command": command}, at, tool) if transcript else "{}\n")
@@ -3075,6 +3076,59 @@ raise SystemExit(stall_watch.main())
         self.assertIn("the permission prompt changed before the key press", result.stderr)
         self.assertEqual(self.priority_escapes(), [])
         self.assertEqual(self.sent(), [])
+
+    def test_top_priority_refusal_requires_the_displayed_command(self) -> None:
+        transcript = self.stage_priority_prompt()
+        description = "Set the top priority item"
+        _ = transcript.write_text(tool_call("Bash", {"command": TOP_PRIORITY_COMMAND, "description": description},
+                                           START, "toolu_priority"))
+        question = "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        at = START + self.priority_delay()
+        for unrelated in (f"   git status\n   Inspect before {TOP_PRIORITY_COMMAND}\n",
+                          f"   {TOP_PRIORITY_COMMAND.replace('--id L1', '--id L2')}\n   {description}\n"):
+            with self.subTest(unrelated=unrelated):
+                self.panes["unit-one"].update(pane=f" Bash command\n\n{unrelated}{question}")
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(self.sent(), [])
+        self.panes["unit-one"].update(pane=f" Bash command\n\n   {description}\n   {TOP_PRIORITY_COMMAND}\n{question}")
+        self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_refusal_matches_a_continued_command_on_screen(self) -> None:
+        continued = TOP_PRIORITY_COMMAND.replace(" --id ", " \\\n  --id ")
+        _ = self.stage_priority_prompt(command=continued)
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_refusal_retries_from_the_record_saved_before_escape(self) -> None:
+        _ = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        session = unit_session("unit-one")
+        send_keys = herdr.Herdr._send_keys  # pyright: ignore[reportPrivateUsage]
+
+        def check_record(client: herdr.Herdr, pane: str, *keys: str) -> None:
+            record, = (self.state / "top-priority").glob("*.json")
+            saved = stall_watch.read_top_priority_attempt(record)
+            self.assertTrue(saved["refused"])
+            self.assertEqual((saved["session"], saved["tool"], saved["command"]),
+                             (session, "toolu_priority", TOP_PRIORITY_COMMAND))
+            send_keys(client, pane, *keys)
+
+        _ = self.fail_file.write_text(json.dumps([f"session:{session}", "user"]))
+        with mock.patch.object(herdr.Herdr, "_send_keys", autospec=True, side_effect=check_record):
+            self.assertEqual(self.tick(at).returncode, 0)
+        original = self.priority_messages()
+        self.assertEqual(len(original), 2)
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        _ = self.fail_file.write_text("[]")
+        with mock.patch.object(stall_watch, "top_priority_result", side_effect=OSError("transcript unreadable")) as read:
+            self.assertEqual(self.tick(at + 60).returncode, 0)
+            read.assert_not_called()
+        self.assertEqual(self.priority_messages(), original + original)
+        self.assertEqual(len(self.priority_escapes()), 1)
 
     def test_top_priority_escape_precedes_the_urgent_caller_delivery(self) -> None:
         from scripts.message import send

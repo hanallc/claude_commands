@@ -12805,7 +12805,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
     _ = withdrawal.add_argument("--reason", required=True, help="why the ask is no longer needed")
-    top = commands.add_parser("top-priority", help="show, set, or clear a producer's top priority item")
+    top = commands.add_parser("top-priority", allow_abbrev=False,
+                              help="show, set, or clear a producer's top priority item")
     _ = top.add_argument("--id", help="the List item ID, such as L1")
     _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
     _ = top.add_argument("--user-words", help="the words nate used to ask for this change")

@@ -3852,6 +3852,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertTrue(all(notice.studio_save_notice for notice in notices))
         self.assertEqual(the_list.unread_update(item), the_list.unread_update(saved))
 
+    def test_top_priority_command_rejects_abbreviated_id(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        arguments = ("top-priority", "--user-words", "Change this priority.")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            for options in ((), ("--clear",)):
+                with self.subTest(options=options), redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as failure:
+                        _ = the_list.main([*arguments, "--i", item.id, *options])
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn("unrecognized arguments: --i", errors.getvalue())
+            self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
+
     def test_producer_cli_update_reads_staff_once(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         record = staff.snapshot()

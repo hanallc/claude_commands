@@ -1711,8 +1711,11 @@ Nate installs the rule in `permissions.ask` by hand.
 The rule leaves the show command and the List page buttons available.
 The rule applies to Bash calls. It cannot stop calls to the List functions from Python.
 Stall-watch uses the pending Bash call in the transcript to identify a top priority change.
-After `prompt_alert_seconds` plus `prompt_grace_seconds`, it rechecks the prompt and presses Escape in the proved pane.
+It checks the executable, the `top-priority` subcommand and the full `--id` option.
+After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
+It saves the refusal before it presses Escape.
 It sends an urgent message to the caller and one note to nate for that call.
+It retries delivery from the saved refusal even if the transcript is unavailable.
 This path replaces the normal permission prompt alerts for that call.
 If the prompt closes first, stall-watch checks the saved call's transcript result for a refusal.
 A result that shows the command ran causes no refusal message.

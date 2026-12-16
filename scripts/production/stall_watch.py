@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
 from socket import gethostname
+from textwrap import dedent
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from zoneinfo import ZoneInfo
 from uuid import uuid4
@@ -99,7 +101,6 @@ BLOCKED = herdr.AgentStatus.BLOCKED
 AT_REST = (herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 PROMPT_TEXT_ID = "stall_watch.permission_prompt"
 TOP_PRIORITY_ASK_RULE = "Bash(*the_list.py top-priority*--id*)"
-TOP_PRIORITY_CALL = re.compile(r"(^|[\s/])the_list\.py\s+top-priority\b.*\s--id\b")
 TOP_PRIORITY_TEXT_ID = "stall_watch.top_priority_refused"
 TOP_PRIORITY_REFUSAL = (
     "stall-watch refused your top priority change ({command}). An agent can change a top priority item only "
@@ -1318,20 +1319,53 @@ def top_priority_command(call: PendingTool | None) -> str | None:
         return None
     command = call.input.get("command")
     glob = TOP_PRIORITY_ASK_RULE.removeprefix("Bash(").removesuffix(")")
-    if isinstance(command, str) and fnmatchcase(command, glob) and TOP_PRIORITY_CALL.search(command):
-        return command
+    if not isinstance(command, str) or not fnmatchcase(command, glob):
+        return None
+    separators = ";&|<>\n"
+    lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=separators)
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    if len(words) >= 3 and file_name(words[0]) == "env" and words[1] == "-C":
+        words = words[3:]
+    if words and (words[0].endswith("/lib/py") or re.fullmatch(r"python(?:3(?:\.\d+)?)?", file_name(words[0]))):
+        words = words[1:]
+    if len(words) < 2 or file_name(words[0]) != "the_list.py" or words[1] != "top-priority":
+        return None
+    for word in words[2:]:
+        if word == "--" or (word and all(char in separators for char in word)):
+            break
+        if word == "--id" or word.startswith("--id="):
+            return command
     return None
 
 
-def top_priority_screen(pane: str) -> tuple[str, list[list[str]]] | None:
-    lines = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
-    for index in reversed(range(len(lines))):
-        if question := PROMPT_QUESTION.search(lines[index]):
-            if question["ask"] == "proceed" and any(PROMPT_OPTION.match(line) for line in lines[index + 1:]):
-                paragraphs = bash_paragraphs(lines[:index])
-                if paragraphs and any(TOP_PRIORITY_CALL.search(" ".join(paragraph)) for paragraph in paragraphs):
-                    return question.group(0), paragraphs
-            break
+def top_priority_screen(pane: str, call: PendingTool, command: str) -> str | None:
+    """Compare the Bash prompt with the command and its optional description."""
+    lines = [line.strip("│┃") for line in pane.splitlines()[-PROMPT_LINES:]]
+    labels = [line.strip() for line in lines]
+    shown_command = command.strip("\n")
+    description = call.input.get("description")
+    layouts = {shown_command}
+    if isinstance(description, str) and description.strip():
+        shown_description = description.strip("\n")
+        for gap in ("\n", "\n\n"):
+            layouts.update((shown_command + gap + shown_description, shown_description + gap + shown_command))
+    for index in reversed(range(len(labels))):
+        if question := PROMPT_QUESTION.fullmatch(labels[index]):
+            above = labels[:index]
+            if (question["ask"] != "proceed" or BASH_PROMPT_TITLE not in above
+                    or not any(PROMPT_OPTION.match(line) for line in labels[index + 1:])):
+                return None
+            body = lines[len(above) - above[::-1].index(BASH_PROMPT_TITLE):index]
+            while body and not body[-1].strip():
+                _ = body.pop()
+            if body and AUTO_DENY_BANNER.match(body[-1].strip()):
+                _ = body.pop()
+            return question.group(0) if dedent("\n".join(body)).strip("\n") in layouts else None
     return None
 
 
@@ -1370,7 +1404,7 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         save_top_priority_attempt(path, attempt)
     if attempt["refused"] or now - call.started < delay:
         return
-    screen = top_priority_screen(pane)
+    screen = top_priority_screen(pane, call, command)
     if screen is None or not pane_budget_left(agent, deadline):
         return
 
@@ -1378,17 +1412,21 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         if pending_tool(session) != call:
             return False
         fresh = read_place(place, PROMPT_LINES, joined=True, deadline=deadline)
-        return top_priority_screen(fresh) == screen
+        if top_priority_screen(fresh, call, command) != screen:
+            return False
+        save_top_priority_attempt(path, {**attempt, "refused": True})
+        attempt["refused"] = True
+        return True
 
     try:
         with operation_deadline.within(deadline):
-            herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=screen[0],
+            herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=screen,
                                                  confirm=confirm)
     except (OSError, HerdrFailure, subprocess.TimeoutExpired) as error:
         print(f"stall-watch: {agent}: top priority prompt: {error}", file=sys.stderr)
-        return
-    attempt["refused"] = True
-    save_top_priority_attempt(path, attempt)
+        if attempt["refused"]:
+            attempt["refused"] = False
+            save_top_priority_attempt(path, attempt)
 
 
 def top_priority_result(attempt: TopPriorityAttempt) -> bool | None:
@@ -1426,24 +1464,24 @@ def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> N
             return
         try:
             attempt = read_top_priority_attempt(path)
-            if not attempt["result_seen"]:
+            delivered = attempt["caller_sent"] and attempt["push_sent"]
+            if delivered and attempt["result_seen"]:
+                path.unlink()
+                continue
+            if delivered or not attempt["refused"]:
                 try:
                     with operation_deadline.within(deadline):
                         result = top_priority_result(attempt)
                 except FileNotFoundError:
                     result = None
-                if result is not None:
-                    if not result:
-                        path.unlink()
-                        continue
-                    attempt["result_seen"] = True
-                    attempt["refused"] = True
-                    save_top_priority_attempt(path, attempt)
-            if not attempt["refused"]:
-                continue
-            if attempt["caller_sent"] and attempt["push_sent"] and attempt["result_seen"]:
-                path.unlink()
-                continue
+                if result is None:
+                    continue
+                if delivered or not result:
+                    path.unlink()
+                    continue
+                attempt["result_seen"] = True
+                attempt["refused"] = True
+                save_top_priority_attempt(path, attempt)
             key = f"stall-watch:top-priority:{path.stem}"
             if not attempt["caller_sent"]:
                 text = TOP_PRIORITY_REFUSAL.format(command=attempt["command"])
