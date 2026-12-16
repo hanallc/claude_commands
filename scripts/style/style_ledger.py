@@ -3355,6 +3355,8 @@ class Ledger:
         self._reader_source: style_config.ReaderSource = style_config.refill_reader()
         self._membership_source: style_config.ReaderSource = style_config.refill_membership()
         self._finding_source: style_config.ReaderSource = style_config.finding_source()
+        self._ticket_source: style_config.ReaderSource = style_config.ticket_source()
+        self._ticket_writer: style_reader.TicketWriter | None = None
         self._reader_word_class: style_reader.NameWordClass = style_reader.names_word_class(self._search_locale())
         self._maintain_judgments: bool = access == LedgerAccess.READ_WRITE
         self._maintaining_cell: bool = False
@@ -4219,6 +4221,14 @@ class Ledger:
             raise LedgerError(f"{ticket}: rule body changed for {rule}; ordinary refill must judge it again")
         return rule_blob
 
+    def _write_rust_ticket(self, action: str, request: dict[str, object]) -> dict[str, object]:
+        try:
+            if self._ticket_writer is None:
+                self._ticket_writer = style_reader.TicketWriter(self._connection)
+            return self._ticket_writer.write(action, request)
+        except (OSError, sqlite3.Error, style_reader.ReaderError, ValueError) as error:
+            raise LedgerError(str(error)) from error
+
     @_ticket_operation("add")
     def ticket_add(
         self, id: str, unit: str, kind: TicketKind, family: str, crate: str,
@@ -4305,6 +4315,20 @@ class Ledger:
                 texts.append(PinnedRuleText(rule_id, hashed, text))
             with self._write_transaction(immediate=True):
                 if added():
+                    return
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    result = self._write_rust_ticket("add", {
+                        "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
+                        "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
+                        "sites": json.dumps(sites or []), "cells": json.dumps(cells),
+                        "proposal": proposal, "decisions": [str(path) for path in decisions],
+                        "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
+                        "finding_ids": json.dumps(finding_ids), "recorded_at": _now(),
+                        "pins": [{"rule": pin.rule_id, "blob": pin.blob, "text": list(pin.text)} for pin in texts],
+                        "rule_blobs": json.dumps({pin.rule_id: pin.blob for pin in texts}, sort_keys=True),
+                    })
+                    if result.get("status") not in ("queued", "matching"):
+                        raise LedgerError(f"{id}: unexpected cargo style ticket add result")
                     return
                 _ = self._connection.executemany(
                     "INSERT INTO rule_texts VALUES (?,?) ON CONFLICT(blob) DO NOTHING", [(pin.blob, pin.text) for pin in texts],
@@ -4583,6 +4607,12 @@ class Ledger:
     def next_ticket_id(self) -> str:
         """Reserve one number across every unit in this ledger."""
         with self._write_transaction(immediate=True):
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                result = self._write_rust_ticket("reserve-id", {})
+                identity = result.get("id")
+                if result.get("status") != "reserved" or not isinstance(identity, str) or not TICKET_NUMBER.fullmatch(identity):
+                    raise LedgerError("unexpected cargo style ticket reserve-id result")
+                return identity
             if self._connection.execute("SELECT 1 FROM tickets WHERE id GLOB '*[^0-9]*' LIMIT 1").fetchone():
                 raise LedgerError("legacy ticket ids remain; run migrate-staff-ids before creating tickets")
             row = cast(tuple[int], self._connection.execute(
