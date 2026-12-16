@@ -171,7 +171,8 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         mac, local = requests.values()
         self.assertEqual(local.constraints.command, mac.constraints.command)
         self.assertEqual(local.identity.verify, mac.identity.verify)
-        self.assertEqual(named_machines.field_route(local), target_config.LocalRequired("the package has Linux-only code"))
+        # The client sends the linux-only fact and no route; the queue keeps the step on Linux machines (L2602 part a).
+        self.assertIn("linux-only", local.identity.facts)
         self.assert_removed()
 
     def test_linux_only_check_reports_a_natedev_failure_after_mac(self) -> None:

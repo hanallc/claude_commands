@@ -11031,7 +11031,7 @@ done
         # A tree write stays on natedev, and a step with no run of its own holds no permission.
         if permission is None or named_machines.writes_tree(placing):
             return placing
-        pinned = named_machines.pinned_request(placing, permission)
+        pinned = named_machines.pinned_request(self.permitted_candidates(placing, permission), permission)
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
             return placing
@@ -11039,6 +11039,21 @@ done
             self.pinned_episodes[pinned.episode] = role.member_id
             self.persist()
         return pinned
+
+    def permitted_candidates(self, request: wire.PlacementRequest, permission: wire.MachinePermission
+                             ) -> wire.PlacementRequest:
+        """The request with the candidates of the permitted machine, which the configured order can leave out (hana-gpu).
+
+        A caller no longer names the machine, so the queue builds the pinned candidate from its own configuration
+        (L2602 part a). A configuration read error keeps the request, and the pin then refuses as before.
+        """
+        try:
+            built = self.step_candidates(request, permission.machine)
+        except (OSError, conf.Unusable, target_config.ConfigError):
+            return request
+        if isinstance(built, str):
+            return request
+        return replace(request, constraints=replace(request.constraints, candidates=built))
 
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""

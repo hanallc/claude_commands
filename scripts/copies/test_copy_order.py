@@ -198,7 +198,7 @@ os.chdir(source)
 assignment = Path(os.environ["TMPDIR"]) / "assignment.json"
 status = client.main(["place-step", "--pid", str(os.getpid()), "--episode", f"capacity-{os.getpid()}",
     "--since", str(time.time()), "--repo-root", str(source), "--source-key", source_key,
-    "--kind", "test", "--package", "sample", "--local-only", "--assignment-file", str(assignment),
+    "--kind", "test", "--package", "sample", "--needs", "linux-only", "--assignment-file", str(assignment),
     "--", "cargo", "nextest", "run"])
 if status:
     raise SystemExit(status)
@@ -995,7 +995,16 @@ placement_once
             """))
         _ = copies.git(self.source, "add", "scripts/production/gate.py")
         _ = copies.git(self.source, "commit", "-qm", "Add the fixture gate")
-        process = self.start((sys.executable, "scripts/production/gate.py", "--tests-only"), "--targets", "natedev", real=True)
+        # No caller names the gate's machines (L2602 part a): the fixture's configuration gives natedev.
+        natedev_only = dedent("""\
+            from unittest import mock
+            from scripts.build_queue import first_step, placement
+            from scripts.copies import copies
+
+            _ = mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('natedev',), ())).start()
+            raise SystemExit(copies.main())
+            """)
+        process = self.start((sys.executable, "scripts/production/gate.py", "--tests-only"), real=True, exec_gap=natedev_only)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         checkout = self.copy_root / "origin/copy-order/1"

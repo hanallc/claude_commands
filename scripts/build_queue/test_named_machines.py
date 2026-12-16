@@ -393,12 +393,12 @@ class NamedMachineServiceTests(unittest.TestCase):
         self.assertIn("the caller is unproved: the session registry is unreadable (", refusal)
         self.assertIn("session_retries.conf", refusal)
         _ = retries.write_text(settings)
-        refusal, = named_refusals(case.replies(request))
-        self.assertIn("the caller is the producer", refusal)
+        self.assertEqual(named_refusals(case.replies(request)), [])
 
+        # A gate's request names its targets, so the queue reads no caller role for it.
         case = self.service()
         case.role_for(named_machines.NotProducer("the unit verify"))
-        self.assertEqual(named_refusals(case.fixture.server.handle_request(request)), [])
+        self.assertEqual(named_refusals(case.fixture.server.handle_request(case.request())), [])
         self.assertEqual(case.peers, [])
 
 

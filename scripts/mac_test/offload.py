@@ -2265,7 +2265,7 @@ def parse_cleanup(value: str) -> CleanupOutcome:
 
 def machine_label(target: str) -> str:
     """The machine name in a line for the user: the Mac reads "Mac", another target reads its own name."""
-    return "Mac" if target in ("", "mac") else target
+    return "Mac" if target in ("", target_config.MAC_TARGET) else target
 
 
 def report_cleanup(cleanup: CleanupOutcome, target: str, *, path: str, free_floor_gib: float) -> None:
@@ -2336,7 +2336,7 @@ def write_result(
         )
         if verb == "mend-fix":
             print("mac_test: the Mac fix pass did not pass; natedev repairs the tree")
-        elif target:
+        elif target not in ("", target_config.MAC_TARGET):
             print(f"mac_test: this ran on {label}. Treat the failure as real. Fix it in the local worktree.")
         else:
             print("mac_test: this ran on the Mac (macOS). Treat the failure as real and fix it; " + advice)
@@ -5820,9 +5820,6 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         assigned = AssignedOffloadRequest(saved.assignment, saved.item)
         # The queue's assignment names the machine; no caller word names it (L2602 part a).
         arguments.target = saved.assignment.destination.target
-    elif not arguments.target:
-        # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
-        arguments.target = target_config.MAC_TARGET
     return OffloadRequest(
         placement=assigned,
         repo_root=claim_worktree_path(arguments.repo_root),
@@ -6090,6 +6087,9 @@ def main() -> int:
     settings = arguments.settings
     if arguments.target:
         target_settings = eligibility.configured_ssh_target(arguments.target).settings.expanduser().resolve()
+        # A Mac run keeps a settings file of its own, as a run with no target did before L2602 part a.
+        if settings and arguments.target == target_config.MAC_TARGET:
+            target_settings = Path(settings).expanduser().resolve()
         if settings and Path(settings).expanduser().resolve() != target_settings:
             cli.error(f"--settings {Path(settings).expanduser().resolve()} differs from "
                       + f"the assigned {arguments.target} settings {target_settings}")

@@ -201,7 +201,7 @@ class ObservedAdmissionServer(service.AdmissionServer):
                 or named_machines.writes_tree(ruled)):
             return ruled
         permission = wire.MachinePermission("fixture", "fixture", pin.producer, pin.machine, pin.words, float("inf"))
-        pinned = named_machines.pinned_request(ruled, permission)
+        pinned = named_machines.pinned_request(self.permitted_candidates(ruled, permission), permission)
         return ruled if isinstance(pinned, wire.Refused) else pinned
 
     def wake_loop(self) -> None:
@@ -516,6 +516,17 @@ def _fixture_alert_recipient(duty: staff.Duty, record: staff.StaffSnapshot | Non
     return _resolve_alert_duty(duty, record)
 
 
+def fixture_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+    """The test's own candidates; a pin to a machine outside them reads the configuration, as the queue does (L2602 part a).
+
+    No caller names a machine, so a step that a producer pinned to hana-gpu sends no hana-gpu candidate.
+    """
+    candidates = request.constraints.candidates
+    if not pin or any(candidate.destination.target == pin for candidate in candidates):
+        return candidates
+    return service._configured_candidates(request, pin)  # pyright: ignore[reportPrivateUsage]
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
@@ -597,7 +608,7 @@ class AdmissionFixture(ExitStack):
             self.member_producer: Callable[[str], staff.StaffRow | None] = lambda member_id: None
             # The queue builds candidates and gate targets from its configuration (List 2760). A fixture keeps the
             # test's own candidates and targets; a test of the queue's reading sets the real function.
-            self.step_candidates: service.StepCandidates = lambda request, pin: request.constraints.candidates
+            self.step_candidates: service.StepCandidates = fixture_candidates
             self.gate_request: service.GateRequestMaker = lambda request: request
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:

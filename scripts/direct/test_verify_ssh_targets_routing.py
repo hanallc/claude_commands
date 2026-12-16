@@ -366,19 +366,19 @@ raise SystemExit(15)
         _ = Path(self.environment["LINT_CONFIG_READER"]).write_text("lint_config_enabled() { return 0; }\n")
         requests: list[wire.PlacementRequest] = []
         reason = "The fixture closed placement before launch"
-        previous = self.admission.server.handle_request
+        rule = self.admission.server._machine_rule  # pyright: ignore[reportPrivateUsage]
 
-        def close_placement(request: wire.Request,
-                            connection: service.Connection | service.NoConnection = service.NO_CONNECTION
-                            ) -> list[wire.Reply]:
-            if isinstance(request, wire.PlacementRequest):
-                requests.append(request)
-                if request.constraints.selection == placement.PinnedHost("hana-gpu"):
-                    return [wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
-                        placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason))]
-            return previous(request, connection)
+        def close_placement(request: wire.Request, connection: service.Connection | service.NoConnection
+                            ) -> wire.Request | wire.Refused | wire.PlacementWait:
+            # The queue applies the producer's pin, so the test reads the request that the queue made (L2602 part a).
+            ruled = rule(request, connection)
+            if isinstance(ruled, wire.PlacementRequest):
+                requests.append(ruled)
+                if ruled.constraints.selection == placement.PinnedHost("hana-gpu"):
+                    return wire.Refused(reason)
+            return ruled
 
-        with mock.patch.object(self.admission.server, "handle_request", side_effect=close_placement):
+        with mock.patch.object(self.admission.server, "_machine_rule", side_effect=close_placement):
             result = self.verify("test", "sample", "--test", "shader_variants", "--target", "hana-gpu")
             check = self.verify("check", "sample", "--target", "hana-gpu")
             lint = self.verify("lint", "--check", "--target", "hana-gpu")
@@ -402,7 +402,8 @@ raise SystemExit(15)
         self.assertIsInstance(candidate.eligibility, placement.AllowedHost)
         self.assertEqual(lint.returncode, 2, lint.stdout + lint.stderr)
         self.assertFalse(any(event["args"][:2] == ["mend", "--all-targets"] for event in self.cargo_events()))
-        self.assertEqual(output.count(f"verify.sh: target hana-gpu refused: {reason}\n"), 1, output)
+        # The queue's rule refuses the pinned step, so verify.sh prints the refusal of the queue reply (L2602 part a).
+        self.assertEqual(output.count(f"verify.sh: target hana-gpu refused: admission service unavailable: {reason}\n"), 1, output)
         self.assertEqual(self.local_runs(), [])
 
     def test_pinned_gpu_prints_the_cost_from_its_ledger(self) -> None:
@@ -674,12 +675,21 @@ with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object
         self.admission.free(32 * GIB)
         self.admission.hold_starts()
         previous = self.admission.server.handle_request
+        rule = self.admission.server._machine_rule  # pyright: ignore[reportPrivateUsage]
         local_admissions: list[tuple[wire.AdmitRequest, bool, list[wire.Reply]]] = []
+
+        def pinned_only(request: wire.Request, connection: service.Connection | service.NoConnection
+                        ) -> wire.Request | wire.Refused | wire.PlacementWait:
+            # The queue applies the producer's pin, so the test reads the request that the queue made (L2602 part a).
+            ruled = rule(request, connection)
+            if isinstance(ruled, wire.PlacementRequest) and ruled.constraints.selection != placement.PinnedHost("hana-gpu"):
+                return wire.Refused("A Hana GPU run entered the natedev line")
+            return ruled
+
+        _ = self.enterContext(mock.patch.object(self.admission.server, "_machine_rule", side_effect=pinned_only))
 
         def observe(request: wire.Request,
                     connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
-            if isinstance(request, wire.PlacementRequest) and request.constraints.selection != placement.PinnedHost("hana-gpu"):
-                return [wire.Refused("A Hana GPU run entered the natedev line")]
             replies = previous(request, connection)
             if isinstance(request, wire.AdmitRequest):
                 holds_claim = any(isinstance(saved.holder, placement.ClaimHolderIdentity)
@@ -799,14 +809,15 @@ if sys.argv[1] == "run-hana-gpu":
 raise SystemExit(build_targets_status())
 ''')
         requests: list[wire.PlacementRequest] = []
-        previous = self.admission.server.handle_request
+        rule = self.admission.server._machine_rule  # pyright: ignore[reportPrivateUsage]
 
-        def record_placement(request: wire.Request,
-                             connection: service.Connection | service.NoConnection = service.NO_CONNECTION
-                             ) -> list[wire.Reply]:
-            if isinstance(request, wire.PlacementRequest):
-                requests.append(request)
-            return previous(request, connection)
+        def record_placement(request: wire.Request, connection: service.Connection | service.NoConnection
+                             ) -> wire.Request | wire.Refused | wire.PlacementWait:
+            # The queue applies the producer's pin, so the test reads the request that the queue made (L2602 part a).
+            ruled = rule(request, connection)
+            if isinstance(ruled, wire.PlacementRequest):
+                requests.append(ruled)
+            return ruled
 
         commands_path = self.runner_state / "gpu-commands.jsonl"
         for invocation, mode, expected_filter in (
@@ -817,7 +828,7 @@ raise SystemExit(build_targets_status())
             with self.subTest(invocation=invocation, mode=mode):
                 requests.clear()
                 commands_path.unlink(missing_ok=True)
-                with mock.patch.object(self.admission.server, "handle_request", side_effect=record_placement):
+                with mock.patch.object(self.admission.server, "_machine_rule", side_effect=record_placement):
                     result = self.verify(*invocation, "--gpu-tests", mode, "--target", "hana-gpu",
                                          extra={"BUILD_TARGETS_SCRIPT": str(helper)})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

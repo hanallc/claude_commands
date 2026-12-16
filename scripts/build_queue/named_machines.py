@@ -115,6 +115,12 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
+    candidates = request.constraints.candidates
+    if ("linux-only" in request.identity.facts and candidates
+            and all(candidate.destination.provider == "local" for candidate in candidates)):
+        # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
+        # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
+        return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
     if writes_tree(request):
         return target_config.WRITES_TREE
     if "macos" in request.identity.facts:
