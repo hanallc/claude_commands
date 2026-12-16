@@ -24,7 +24,7 @@ import unittest
 from threading import current_thread, main_thread
 from types import ModuleType
 from unittest import mock
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -55,7 +55,7 @@ from scripts.production.session_pane import HerdrFailure, read_place, agent_stat
 from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
 from scripts.hooks import context_usage
 from scripts.message import rca, sessions
-from scripts.notify import pushover
+from scripts.notify import push_texts, pushover
 from scripts.whoami import account, usage_store
 from scripts.whoami.agent_accounts import UsageReadOutcome
 from scripts.production.cli_fixture import invoke_cli
@@ -3116,6 +3116,134 @@ raise SystemExit(stall_watch.main())
         self.panes["priority-producer"].update(pane=PANE, agent_status="idle")
         self.assertEqual(self.tick(START + self.priority_delay() + 1).returncode, 0)
         self.assertEqual([item["to"] for item in self.sent()], [f"session:{unit_session('priority-producer')}", "user"])
+
+    def test_producer_delegate_prompt_uses_the_shared_refusal_checks(self) -> None:
+        from scripts.production.delegate import DELEGATE_ASK_RULE
+
+        self.states["unit-one"] = "run-finished"
+        for name in ("delegate-producer", "other-producer"):
+            _ = self.unit(name)
+            _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        command = "~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py --to builds --words 'go check Mac'"
+        name = "delegate-producer"
+        path = self.stage_priority_prompt(name, command=command, tool="toolu_delegate")
+        self.panes[name]["pane"] = str(self.panes[name]["pane"]).replace(
+            " Do you want to proceed?", f" Rule {DELEGATE_ASK_RULE} from user settings says to ask.\n Do you want to proceed?"
+        )
+        _ = self.stage_priority_prompt("other-producer", command=f'echo "{command}"')
+        due = START + self.priority_delay()
+        self.assertEqual(self.tick(due - 1).returncode, 0)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+        result = self.tick(due)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertCountEqual(self.priority_escapes(), [
+            ["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"],
+            ["--session", "agents", "pane", "send-keys", "w3:p1", "Escape"],
+        ])
+        self.assertEqual(self.sent(), [])
+        refusal = {"type": "user", "toolDenialKind": "user-rejected", "toolDenialBeforeRun": True, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_unrelated", "is_error": True}]}}
+        with path.open("a") as transcript:
+            _ = transcript.write(json.dumps(refusal) + "\n")
+        self.panes[name].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(due + 1).returncode, 0)
+        self.assertEqual(self.sent(), [])
+        rejected_tool(path, "toolu_delegate")
+        self.assertEqual(self.tick(due + 2).returncode, 0)
+        caller, push = self.sent()
+        self.assertEqual((caller["to"], push["to"]), (f"session:{unit_session('delegate-producer')}", "user"))
+        self.assertEqual(caller["key"], push["key"])
+        self.assertEqual(caller["text"],
+                         f"stall-watch refused your delegate call to builds ({command}). "
+                         + "nate did not answer the permission prompt. Do not run it again by yourself. "
+                         + "Run it again only when nate asks again. Go on with your other work.")
+        self.assertEqual((push["text-id"], push["need"]), ("stall_watch.delegate_refused", "note"))
+        rendered = push_texts.render(push["text-id"], **self.last_alert_values())
+        self.assertEqual(rendered.body, "delegate-producer tried to type your words to builds while you were away. "
+                         + "The prompt was refused. delegate-producer is not stuck at the permission prompt. "
+                         + "It continues to work.")
+        self.assertEqual(self.tick(due + 3).returncode, 0)
+        self.assertEqual(self.sent(), [caller, push])
+        self.assertEqual(len(self.priority_escapes()), 2)
+
+    def test_producer_delegate_auto_denial_sends_no_notice(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "delegate-producer"
+        _ = self.unit(name)
+        _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        command = "scripts/lib/py scripts/production/delegate.py --to builds --words 'go check Mac'"
+        path = self.stage_priority_prompt(name, command=command, tool="toolu_delegate", auto=True)
+        self.assertEqual(self.tick(START).returncode, 0)
+        with path.open("a") as transcript:
+            _ = transcript.write(json.dumps({
+                "type": "user", "toolDenialUnanswered": True,
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_delegate", "is_error": True}]},
+            }) + "\n")
+        self.panes[name].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_producer_delegate_that_ran_after_escape_sends_no_notice(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "delegate-producer"
+        _ = self.unit(name)
+        _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        command = "scripts/lib/py scripts/production/delegate.py --to builds --words 'go check Mac'"
+        results: tuple[tuple[dict[str, object], dict[str, object]], ...] = (
+            ({}, {"is_error": False}),
+            ({"toolDenialKind": "user-rejected", "toolDenialAfterRun": True}, {"is_error": True}),
+            ({}, {"is_error": True, "content": "The user rejected this tool use"}),
+        )
+        for index, (fields, outcome) in enumerate(results):
+            with self.subTest(outcome=outcome, fields=fields):
+                tool = f"toolu_delegate_{index}"
+                start = START + index * (self.priority_delay() + 2)
+                path = self.stage_priority_prompt(name, command=command, at=start, tool=tool)
+                due = start + self.priority_delay()
+                self.assertEqual(self.tick(due).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), index + 1)
+                self.assertEqual(self.sent(), [])
+                block = {"type": "tool_result", "tool_use_id": tool, **outcome}
+                with path.open("a") as transcript:
+                    _ = transcript.write(json.dumps({"type": "user", "message": {"content": [block]}, **fields}) + "\n")
+                self.panes[name].update(pane=PANE, agent_status="idle")
+                self.assertEqual(self.tick(due + 1).returncode, 0)
+                self.assertEqual(self.sent(), [])
+                self.assertEqual(list((self.state / "top-priority").glob("*.json")), [])
+
+    def test_producer_delegate_delivery_record_suppresses_refusal_notices(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "delegate-producer"
+        session = unit_session(name)
+        _ = self.unit(name)
+        _ = fixture_member("producer", name=name, runtime_id=session)
+        words = "go check Mac"
+        command = f"scripts/lib/py scripts/production/delegate.py --to builds --words '{words}'"
+        uses = self.root / ".local/state/delegate/uses.jsonl"
+        uses.parent.mkdir(parents=True)
+        for index, delivered in enumerate((True, False)):
+            with self.subTest(delivered=delivered):
+                start = START + index * (self.priority_delay() + 2)
+                tool = f"toolu_delegate_{index}"
+                path = self.stage_priority_prompt(name, command=command, at=start, tool=tool)
+                due = start + self.priority_delay()
+                result = self.tick(due)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(self.priority_escapes()), index + 1)
+                self.assertEqual(self.sent(), [])
+                records = [(session, start - 1, "delivered"), (unit_session("other-producer"), due, "delivered"),
+                           (session, due, "delivered" if delivered else "refused: withheld")]
+                _ = uses.write_text("".join(json.dumps({
+                    "time": datetime.fromtimestamp(at, UTC).isoformat(), "producer": {"session": producer},
+                    "words": words, "target": {"name": "builds"}, "outcome": outcome,
+                }) + "\n" for producer, at, outcome in records))
+                rejected_tool(path, tool)
+                self.panes[name].update(pane=PANE, agent_status="idle")
+                result = self.tick(due + 1)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(self.sent()), 0 if delivered else 2)
 
     def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
         command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]

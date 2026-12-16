@@ -1780,6 +1780,37 @@ If the watcher stops after the caller send and before it saves delivery, the nex
 If the watcher stops after Escape and before it saves the acknowledgement, it cannot credit itself with the refusal.
 If Nate answers No between the final pane read and Escape, the watcher can send the refusal notices.
 
+### Delegate
+
+`/delegate` lets a Claude producer type Nate's exact words into one live agent session on the same machine.
+The producer runs it only on Nate's own message in that session.
+The Bash prompt shows the target and words.
+Nate answers it in the producer pane.
+
+Nate adds `"Bash(*scripts/production/delegate.py*)"` to `permissions.ask` in `~/.claude/settings.json` by hand.
+The command checks the live settings for that exact rule before it types.
+The newest human prompt in the caller's transcript must match the ledger entry with the newest prompt time across both sources.
+The command compares ledger entries of type `typed` and `queued`.
+This check includes queued prompts and refuses if the newest prompt has unreadable words.
+It requires the words to appear exactly in that prompt and fit on one line.
+It refuses a Codex caller and any caller whose staff row is outside the producer role.
+The ask rule cannot match a copy of the script or a `python -c` call.
+The ask rule does not match an agent that imports the Herdr module in Python.
+
+The command matches one live staff name and proves the recipient session and pane.
+Herdr checks that the pane is idle and its composer is empty.
+Nate can start typing in the target after the last composer check and before Herdr submits the words.
+It submits the words as they are and records them as script input for the hooks.
+The command reports delivery after it finds the new user turn in the target transcript.
+It saves the outcome, words, sender, and target in `~/.local/state/delegate/uses.jsonl`.
+
+The watcher uses the same pane and dialog checks for delegate and top priority prompts.
+It applies the delegate notices only to Claude producer panes.
+The watcher sends the urgent message and note after its own Escape clears the dialog and the transcript proves refusal before execution.
+It skips both notices if the use record shows a delivery from that producer session after the call began.
+The notices report the refusal. Delivery can remain unconfirmed if Escape interrupts the command before it saves the use record.
+If Claude Code denies the prompt first, the producer gets the tool refusal.
+
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. When a unit's showrunner is unavailable, the watcher checks the unit only for refusal. A notice does not grant permission to answer a prompt. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 
 The pass shares one absolute monotonic deadline across discovery, pane text and agent-status reads, sends and RCA work. Each discovery lookup receives a share of the remaining time, reserving time for later productions and inspection; a failed lookup prints once and leaves healthy results available in the same pass. The discovery result carries each failed production and its reason alongside the rows; one formatter renders log diagnostics, while single-value callers receive reason text without the command prefix; the showrunner listing, name, address and tree commands, and stall-watch, finish their healthy work before returning non-zero when a lookup failed. Single-name and address APIs still raise on unknown liveness rather than treating it as a stopped showrunner; incomplete registrations keep their existing warning-and-skip behavior. Herdr caps each pane command at the smaller of its usual 10 seconds and the remaining pass time. Once inspection time expires, each skipped unit prints one line and retains its saved prompt and idle state for the next pass. A status read that exhausts the budget also leaves that unit unchanged. Inspection ends `delivery_reserve_seconds` before the pass deadline (10 seconds in `config/stall_watch.conf`, read at use). This leaves time to deliver alerts found in that pass. The process snapshot shares the inspection deadline and reserves the configured cleanup time within it. A failed, timed-out or unavailable `ps` produces one process-snapshot diagnostic and unknown liveness, never an empty process table. That pass retains pane prompt and idle state, sends already pending deliveries and retires, then exits non-zero. Snapshot and sender children start in separate process groups. On timeout the watcher signals the owned group through the shared checked process-group helper, bounds pipe draining and child reaping by the cleanup deadline, and closes pipes that still remain open. A timed-out retire keeps its state for retry; neither inherited output pipes nor sender cleanup can extend the pass deadline. The pass reads and validates both sender limits once from `config/stall_watch.conf`, then shares them between the snapshot and delivery batch. An invalid override prints one sender-config diagnostic and uses the packaged limits, so pending relays and retires still run within the pass deadline; the pass returns non-zero after that work.

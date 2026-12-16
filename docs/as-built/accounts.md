@@ -614,6 +614,8 @@ The move path creates no ready mark, conductor, follow command, or cancellation 
 
 `TranscriptRefusal`, `ProofRefusal`, and `NoSessionRefusal` distinguish provider evidence from a test assumption and absence.
 Proof evidence stays with its selected session.
+The watcher counts a transcript refusal only if its timestamp is at or after the known start of the current launch.
+If the start time is unknown, the watcher skips the refusal for that pass.
 The watcher saves the first refusal observation and suppresses repeated actions for that entry.
 Known short five-hour resets can wait instead of moving.
 The default wait boundary is strictly less than 20 minutes.

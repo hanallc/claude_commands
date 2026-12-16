@@ -95,6 +95,23 @@ def calls(tree: ast.AST, target: str) -> list[ast.Call]:
 
 
 class DenyRuleReachTests(TestCase):
+    def test_delegate_ask_rule_reaches_the_skill_command(self) -> None:
+        from scripts.production.delegate import DELEGATE_ASK_RULE
+        from scripts.production.stall_watch import PendingTool, delegate_command
+
+        root = SCRIPTS.parent
+        guide = (root / "docs/as-built/showrunner-automation.md").read_text(encoding="utf-8")
+        skill = (root / "commands/delegate.md").read_text(encoding="utf-8")
+        match, = re.finditer(r"^\S+ \S+/delegate\.py --to .+$", skill, flags=re.MULTILINE)
+        command = match.group()
+        command = command.replace("<agent>", "builds").replace("<exact words>", "go check Mac")
+        self.assertEqual(DELEGATE_ASK_RULE, "Bash(*scripts/production/delegate.py*)")
+        self.assertIn(f'`"{DELEGATE_ASK_RULE}"`', guide)
+        self.assertTrue(fnmatchcase(command, DELEGATE_ASK_RULE[5:-1]))
+        pending = PendingTool("toolu_delegate", "Bash", {"command": command}, 0)
+        self.assertEqual(delegate_command(pending), (command, "builds"))
+        self.assertIsNone(delegate_command(pending._replace(input={"command": f'echo "{command}"'})))
+
     def test_top_priority_ask_rules_are_installed(self) -> None:
         from scripts.production.stall_watch import TOP_PRIORITY_ASK_RULES
 
