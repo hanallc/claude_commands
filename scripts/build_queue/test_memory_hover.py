@@ -1197,8 +1197,8 @@ class MemoryHoverTests(unittest.TestCase):
         grid = ElementTree.fromstring(body)
         because = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Because")
         self.assertEqual((because.text, list(because)), ("builder", []))
-        # Can run on names machines, so its words take the machine colors and never a staff color.
-        runs_on = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Can run on")
+        # Runs on names machines, so its words take the machine colors and never a staff color.
+        runs_on = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Runs on")
         self.assertEqual([(span.get("class"), span.text) for span in runs_on.iter("span")], [("machine", "builder")])
         for label, role, color, name in (("Showrunner", "showrunner", "#a379fd", "helper"),
                                          ("Worker", "worker", "#ff0404", "builder")):
@@ -2056,7 +2056,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         data = {"read_at": 200, "waiters": [{"name": "cargo-liner check", "since": 100, "need": 5,
             "runs_on": shown.text(), "because": shown.reason}]}
         hover = str(self.page_expression("tipText('wait:fixture-wait-0', data)", data))
-        self.assertIn("Can run on  natedev", hover)
+        self.assertIn("Runs on  natedev", hover)
         self.assertIn("full gate runs on natedev", hover)
         self.assertNotIn("natedev or mac", hover)
 
