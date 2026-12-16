@@ -2,6 +2,7 @@
 message sender: nothing real starts and nothing real is sent."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.checkout_test_support import write_python_tool
 
 from scripts.agents import remote
@@ -315,7 +316,7 @@ class AddShowrunnerFixture(unittest.TestCase):
         _ = self.doc("kid")
 
     def configure_groups(self, *, units: str = "claude2", showrunners: str = "claude2") -> Path:
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": units, "showrunners": showrunners}))
         return path

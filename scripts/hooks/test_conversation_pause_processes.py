@@ -15,7 +15,7 @@ from typing import ClassVar, cast
 from unittest.mock import patch
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.hooks import hook_budget, idle_update, pause_record
+from scripts.hooks import hook_budget, pause_record
 from scripts.hooks.conversation_pause_test_support import (
     LIBRARY, NOW, PROMPT_HOOK, QUESTION, SESSION, STOP_HOOK, ConversationPauseFixture,
     asked_read, cross_session, scheduled_wakeup,
@@ -103,7 +103,6 @@ signal.signal = refuse_handler
             with pause_record.record_lock():
                 pause_record.write_record(record)
             pause_record.write_scheduled_task_prompts(SESSION, prompts)
-            self.assertEqual(idle_update.state_dir(), root / "idle-update")
 
         self.assertTrue((root / ".lock").is_file())
         self.assertEqual(pause_record.read_record(root / f"{SESSION}.json"), record)

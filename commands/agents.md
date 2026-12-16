@@ -1,6 +1,6 @@
 ---
 description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions. Remove strays, transfer sessions, add producers, and set models.
-argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] [--duty-to STAFF] | duty list | duty move DUTY --to STAFF | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME | add-producer NAME [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] [--duty-to STAFF] | duty list | duty move DUTY --to STAFF | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | restart-one STAFF_ID --why REASON | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME | add-producer NAME [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
@@ -30,12 +30,13 @@ Use the `agents` program.
   Close any pane the command names in an ownership refusal. Then retire the showrunner again.
   It stops the showrunner's workers and removes their records. It keeps the document and merge branch.
 - Use `agents retire STAFF_ID` to remove an old retired unit record. The command checks each branch tip and keeps the Git refs and folders.
-- Use `agents duty list` to show the holder of each duty. The one duty is `scratch-folder-cleaner`.
+- Use `agents duty list` to show the holder of each duty.
 - Use `agents duty move DUTY --to STAFF` to assign a duty to an active unit, showrunner, or producer.
   Supply a staff ID or unique name. An exited member cannot receive duties.
   Use `--duty-to STAFF` when you retire a holder.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
+- Use `agents restart-one STAFF_ID --why REASON` to restart one idle local agent in its current pane.
 - `agents stop SESSION [--dry-run]`: stop the session and its workers. Keep their rows, conversations, and panes at the shell.
   A stop of a closed worker ends its open passes as canceled.
   SESSION can be a staff path, such as `assembly/fix2` or `hana/assembly/fix2`. A unit path stops the unit and its workers.
@@ -149,6 +150,7 @@ When resume selects a running conversation, it prints `unchanged` and returns st
 A closed tab uses the existing restore path.
 An empty current pane can resume its own saved session.
 Resume restores retained workers with their native conversations.
+Resume of a worker row with no machine of its own restores that worker under its parent, on the parent's machine, as `worker.py restore` does.
 In no-worker mode, resume brings back the director alone and keeps every Codex worker stopped.
 The director's resume message then carries the no-worker notice and no worker lines.
 Resume of a Codex worker row is refused in no-worker mode.
@@ -158,9 +160,9 @@ Use a staff id, a staff path, or a unique name for rename.
 A bare name first selects the calling showrunner or unit and its direct children.
 A unit rename changes matching folder and branch suffixes.
 A unit or showrunner rename updates its worker agent names and pane labels to `<new>-<worker>`.
-For `i1716-` test roles, rename moves the named profile to the new encoded key.
+Rename moves a test member's named profile to the new encoded key.
 A test showrunner rename also moves qualified unit profiles in the same registry publication.
-The profile move requires test names for all affected members.
+The profile move requires test kinds for all affected members.
 A worker profile uses its staff ID, so rename keeps its key.
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
@@ -231,6 +233,16 @@ A row without a saved tab says so on the same line.
 One anomaly does not prevent unrelated work.
 Stop uses the limits in `config/shutdown.conf`.
 See `docs/as-built/shutdown-and-restart.md` and `docs/accounts.md`.
+
+## Restart one idle agent
+
+Use `agents restart-one STAFF_ID --why REASON`.
+Supply the active staff row ID and a reason for the restart.
+The command resumes the same conversation in its current Herdr pane.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
 
 ## Reboot
 

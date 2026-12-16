@@ -597,9 +597,11 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
         model = models_registry.claude_model(model, environment)
     except (OSError, ValueError) as error:
         return StructuredCall(model, ModelUnavailable(str(error)))
-    command = [str(binary), "-p", "--model", model, "--effort", effort, "--system-prompt", system_prompt,
-               "--json-schema", json.dumps(schema), "--output-format", "json",
-               "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
+    command = [str(binary), "-p", "--model", model]
+    if effort:
+        command.extend(["--effort", effort])
+    command.extend(["--system-prompt", system_prompt, "--json-schema", json.dumps(schema), "--output-format", "json",
+                    "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt])
     try:
         launch = session_folder.claude_launch(command[1:])
         with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
@@ -894,8 +896,22 @@ def reviewer_environment(group: accounts.ClaudeGroup = "units") -> tuple[dict[st
     return environment, selected.label
 
 
-def reviewer_assignment() -> tuple[str, str]:
-    """Return the model alias and effort for message review."""
+def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
+                        timeout: float) -> tuple[str, str]:
+    try:
+        configuration = models_registry.launch_snapshot(environment)
+        if not any(row.section == "roles" and row.key == models_registry.MESSAGE_REVIEW_MODEL_KEY
+                   for row in configuration.rows):
+            return MESSAGE_REVIEW_MODEL, MESSAGE_REVIEW_EFFORT
+        result = runner(["bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
+                         "review-model",
+                         str(Path(__file__).resolve().parents[1] / "agents/models_config.sh")],
+                        timeout=timeout, env=configuration.environment(environment))
+        fields = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)
+        if result.returncode == 0 and fields.get("agent") and "effort" in fields:
+            return fields["agent"], fields["effort"]
+    except (OSError, subprocess.SubprocessError):
+        pass
     return MESSAGE_REVIEW_MODEL, MESSAGE_REVIEW_EFFORT
 
 
@@ -1729,7 +1745,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
                 binary = reviewer_binary()
             if isinstance(binary, MissingReviewerBinary):
                 return binary
-            model, effort = reviewer_assignment()
+            model, effort = reviewer_assignment(runner, model_environment, min(2.0, remaining()))
             call = structured_call(runner, binary.path, model_environment, model=model, effort=effort,
                                    system_prompt=system_prompt, schema=schema, prompt=text,
                                    deadline=started + timeout)

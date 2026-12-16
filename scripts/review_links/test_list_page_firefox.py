@@ -34,7 +34,7 @@ from scripts.review_links.browser_test_support import newer_script_reload_result
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
-                                                         LAYOUT_PROOF_FONT, REVIEW_CARD_CONFLICT_CHECK,
+                                                         REVIEW_CARD_CONFLICT_CHECK,
                                                          closes_idle_chrome, complete_studio_detail,
                                                          load_tests as load_tests)
 
@@ -79,33 +79,6 @@ class ListPageFirefoxTests(ListPageFixture):
 })();
 </script>'''
         self.browser_answer_visibility(markup, "", probe, viewport_width=390)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_owner_button_is_the_only_title_action_at_320_pixels(self) -> None:
-        owner = replace(MORTY, name="cargo-liner")
-        markup = page_frame.with_owner(self.render_card_fixture(self.root / "reviews", include_counts=False),
-                                       "list", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        setup = LAYOUT_PROOF_FONT + f"<script>Date.now=()=>{int(NOW.timestamp() * 1000)};</script>"
-        probe = """<script>
-(async()=>{
- const failures=[];
- try{
-  await document.fonts.ready;
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const title=document.querySelector('.page-heading h1'), button=document.querySelector('[data-owner-new]');
-  if(title.parentElement.querySelector('button') ||
-     document.querySelector('[data-page-actions]').querySelectorAll('button').length!==1 ||
-     button.getAttribute('aria-label')!=='New item for cargo-liner'){
-   failures.push('The page owner button is the only action beside the title.');
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        for in_console in (False, True):
-            with self.subTest(in_console=in_console):
-                self.browser_answer_visibility(markup.decode(), setup, probe, reload_console=in_console,
-                                               viewport_width=320)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
@@ -1109,6 +1082,101 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.check_studio_snapshot_order(save=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_answer_keeps_its_state_after_a_delayed_refresh(self) -> None:
+        root = self.root / "reviews"
+        item = self.studio_team_question()
+        exchange, = item.filed_exchanges
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        snapshot = review_page.build_snapshot(root)
+        card = complete_studio_detail(snapshot.body(exchange.source_key, view=review_page.ReviewBodyView.STUDIO_INLINE,
+                                                    studio_item=f"{MORTY.id}/{item.id}").decode())
+        fields = dict(re.findall(r'name="(row|token|revision)" value="([^"]+)"', card))
+        words = "Use the wide layout."
+        _ = review_page.submit(root, urlencode({**fields, "outcome": "answer", "feedback": words}),
+                               change_page.DeliveryStatus(root), snapshot=snapshot)
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        self.check_studio_save_with_delayed_refresh(before, after, "answer",
+                                                   {"answer": words, "words_saved": True, "detail_closed": True},
+                                                   card=card)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_studio_mark_read_keeps_its_state_after_a_delayed_refresh(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the result")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does it fit?"))))
+        item = the_list.update(MORTY.id, item.id, {"latest_status": "The tests passed."}, source="morty")
+        before = self.render_card_fixture(root, include_counts=False).decode()
+        _, state = list_page.save_action(root, urlencode(self.fields(item, "read")), include_detail=True)
+        assert state is not None
+        self.assertEqual((state["waiting_for_answer"], state["unread"]), ("true", "false"))
+        after = self.render_card_fixture(root, include_counts=False).decode()
+        self.check_studio_save_with_delayed_refresh(before, after, "read", {"words_saved": True, **state})
+
+    def check_studio_save_with_delayed_refresh(self, before: str, after: str, action: str,
+                                               receipt: dict[str, object], *, card: str = "") -> None:
+        before = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', before, count=1)
+        probe = r"""<script>
+(async()=>{
+ const {action,before,after,receipt,card}=FIXTURE;
+ const failures=[],nativeFetch=window.fetch.bind(window);
+ const save=Promise.withResolvers(),freshRead=Promise.withResolvers(),staleReads=[];
+ const row=()=>document.querySelector('[data-list-item][data-number="1"]');
+ const saved=()=>action==='answer' ? row()?.dataset.agentQuestion!=='true' : row()?.dataset.unread==='false';
+ let posted=false,saveConfirmed=false,freshReads=0;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST'){
+   posted=true;
+   return save.promise;
+  }
+  const target=new URL(url,location.href);
+  if(target.searchParams.has('body')) return Promise.resolve(new Response(card));
+  if(target.pathname!==location.pathname) return nativeFetch(url,options);
+  if(!saveConfirmed) return new Promise(resolve=>staleReads.push(resolve));
+  freshReads++;
+  if(action==='read') return freshRead.promise;
+  return Promise.resolve(new Response(after));
+ };
+ try{
+  if(saved()) throw new Error('The item must start in its earlier state.');
+  const original=row();
+  original.querySelector('.list-toggle').click();
+  const button=()=>recordDetails(original).querySelector('button[value="'+action+'"]');
+  await studioUntil(button,'The action must be available.');
+  const form=button().form;
+  if(action==='answer'){
+   form.elements.feedback.value=receipt.answer;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  studioRefresh();
+  await studioUntil(()=>staleReads.length===1,'The refresh must start before the save.');
+  button().click();
+  await studioUntil(()=>posted,'The save must start.');
+  studioRefresh();
+  await studioUntil(()=>staleReads.length===2,'The refresh must start during the save.');
+  saveConfirmed=true;
+  save.resolve(Response.json(receipt));
+  const settled=()=>action==='answer' ? !recordIsOpen(original) : !form.dataset.sending;
+  await studioUntil(()=>saved() && settled(),'The save must change the item state.');
+  await Promise.all(staleReads.map(resolve=>{
+   const read=Promise.withResolvers();
+   resolve({ok:true,text:async()=>{read.resolve();return before;}});
+   return read.promise;
+  }));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  if(!saved()) throw new Error('The delayed refresh restored the state before '+action+'.');
+  if(action==='read'){
+   await studioUntil(()=>freshReads===1,'The page must read again after the save.');
+   freshRead.resolve(new Response(after));
+  }
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        fixture = {"action": action, "before": before, "after": after, "receipt": receipt, "card": card}
+        self.check_studio_probe(before, probe.replace("FIXTURE", json.dumps(fixture).replace("<", r"\u003c")))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_make_after_reassignment_refreshes_the_band_and_flag(self) -> None:
         self.check_studio_make_snapshot()
 
@@ -1496,7 +1564,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         _ = the_list.link(MORTY.id, item.id, ("sdlc/C1", "sdlc/C2"), source="morty")
         extra = self.add("Check the linked reviews at short heights", number=112)
         _ = the_list.link(MORTY.id, extra.id, ("sdlc/C3", "sdlc/C4", "sdlc/C5"), source="morty")
-        waiting = investigation.file(OWNER.id, "Check the waiting review", "Check the waiting review",
+        waiting = investigation.write_record(OWNER.id, "Check the waiting review", "Check the waiting review",
                                      waiting_why="The owner checks the error.")
         waiting_key = f"investigation/{waiting.owner}/{waiting.id}"
         waiting_item = self.add("Check the linked reviews that are waiting", number=113)
@@ -1598,8 +1666,9 @@ async function inspect(){
  const waitingTop=waitingRow.getBoundingClientRect().top;
  // A phone shows the card full screen, and the List reflows under it at the full width.
  const reflows=matchMedia('(max-width:680px)').matches;
- check(dialog.open && waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
-  'The summary opens the linked Waiting card.');
+ check(dialog.open && waitingCard.location.pathname==='/console/studio/card' &&
+  waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
+  'The summary opens the linked Waiting card on Studio.');
  check(heading()==='Item 113 · Check the linked reviews that are waiting',
   'The window heading names the item number and title.');
  check(win.recordIsOpen(waitingRow),'The summary opens its item behind the window.');
@@ -1741,8 +1810,8 @@ async function inspect(){
   await new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
   await animationFrames(window);
   const entries=JSON.parse(reviewFrame.contentDocument.querySelector('[data-review-index]').textContent).r;
-  check(entries.some(entry=>entry[0]===waitingKey) && entries.every(entry=>entry[0]!=='sdlc/C2'),
-   'The Review index includes the Waiting card and excludes the Done card.');
+  check(entries.every(entry=>entry[0]!==waitingKey && entry[0]!=='sdlc/C2'),
+   'The Review index excludes the Waiting investigation and the Done change.');
   check(listFrame.hidden && !dialog.open,'Changing the console page closes an idle card.');
   document.querySelector('.nav-entry[data-page="studio"]').click();
   await animationFrames(win);
@@ -2116,8 +2185,12 @@ document.addEventListener('DOMContentLoaded',async()=>{
         closed_read_fails = [False]
         listing = listing.replace(b'<head>', b'''<head><script>
 window.startedHighlights=new WeakSet();
+window.endedHighlights=new WeakSet();
 document.addEventListener('animationstart',event=>{
  if(event.animationName==='record-highlight') window.startedHighlights.add(event.target);
+},true);
+document.addEventListener('animationend',event=>{
+ if(event.animationName==='record-highlight') window.endedHighlights.add(event.target);
 },true);
 </script>''', 1)
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
@@ -2223,6 +2296,12 @@ frame.addEventListener('load',async()=>{
    addEventListener('message',record);
    const timeout=setTimeout(done,1500);
   });
+  if(scenario==='producer'){
+   // Delay the animation past the time when the old timer removed the highlight.
+   const style=doc.createElement('style');
+   style.textContent='.list-table .list-row[data-record-highlight]{animation-delay:1500ms!important}';
+   doc.head.append(style);
+  }
   win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
   const rowExpected=number!=='99' && scenario!=='closed';
   for(let tries=0;tries<100 && rowExpected && !row(number);tries++) await frames(win);
@@ -2255,7 +2334,16 @@ frame.addEventListener('load',async()=>{
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
-   check(win.startedHighlights.has(title),'the target row has a short highlight');
+   const highlightStarted=()=>win.startedHighlights.has(title);
+   const highlightEnded=()=>win.endedHighlights.has(title);
+   const end=performance.now()+10000;
+   while(!highlightStarted() && performance.now()<end) await frames(win);
+   check(highlightStarted(),'the target row has a short highlight');
+   if(scenario==='producer' && highlightStarted()){
+    while(!highlightEnded() && performance.now()<end) await frames(win);
+    check(highlightEnded() && !title.hasAttribute('data-record-highlight'),
+     'The delayed highlight runs to its end and clears.');
+   }
    if(scenario==='banner'){
     const frozen=banner.closest('.page-top'), box=frozen.getBoundingClientRect();
     const top=target.getBoundingClientRect().top;

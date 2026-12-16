@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, Unpack, cast
 
 from scripts.lib import operation_deadline, process_group
-from scripts.production import codex_hard_stop, development_roles
+from scripts.production import codex_hard_stop, development_roles, duty_alert
 
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
@@ -99,8 +99,10 @@ OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 def quota_test_role() -> str:
     """Return the test role only when HOME and the quota state are private."""
+    from scripts.production import staff
+
     name = os.environ.get(QUOTA_TEST_ROLE, "")
-    if not development_roles.is_test_role(name):
+    if not name:
         return ""
     try:
         login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -110,6 +112,12 @@ def quota_test_role() -> str:
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
     except (KeyError, OSError, RuntimeError):
+        return ""
+    try:
+        member = staff.local_snapshot().resolve_member_reference(name)
+    except (OSError, RuntimeError):
+        return name
+    if isinstance(member, staff.StaffRow) and not development_roles.is_test_kind(member.kind):
         return ""
     return name
 
@@ -616,20 +624,38 @@ def showrunners_now() -> list[Showrunner]:
         return []
 
 
-def recipients(config: Config, here: str | None = None) -> list[str]:
+@dataclass(frozen=True)
+class QuotaRecipient:
+    address: str
+    duty: duty_alert.Recipient | None = None
+
+    def message(self, text: str) -> str:
+        return self.duty.message(text) if self.duty is not None else text
+
+
+def recipients(config: Config, here: str | None = None) -> list[QuotaRecipient]:
     """Recipients for five-hour, Claude no-room and blocked next-head notices."""
     from scripts.message import send
     from scripts.production import staff
 
     membership = staff.snapshot()
     test_role = quota_test_role()
-    names = [*config["always"], *(runner["name"] for runner in showrunners_now() if runner["session"])]
+    duty = config["always"]
+    try:
+        standing = duty_alert.recipient(duty, membership)
+    except (OSError, ValueError) as error:
+        print(f"quota-alert: cannot route {duty}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        standing = None
+    standing_address = standing.address if standing is not None else ""
+    names = [runner["name"] for runner in showrunners_now() if runner["session"]]
+    if standing is not None:
+        names.insert(0, standing_address)
     excluded = send.staff_named(here, membership) if here and not here.startswith("uds:") else None
-    found: list[str] = []
+    found: dict[str, QuotaRecipient] = {}
     identities: set[str] = set()
     for target in names:
         member = send.staff_named(target, membership) if not target.startswith("uds:") else None
-        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
+        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_kind(member.kind)):
             continue
         if isinstance(member, staff.StaffRow):
             if isinstance(excluded, staff.StaffRow) and member.id == excluded.id:
@@ -637,14 +663,14 @@ def recipients(config: Config, here: str | None = None) -> list[str]:
             if member.id in identities:
                 continue
             identities.add(member.id)
-            address = target if target.startswith("session:") else str(member.id)
+            address = target if target == standing_address or target.startswith("session:") else str(member.id)
         elif target.startswith(("session:", "uds:")):
             address = target
         else:
             raise ValueError(f"{target}: no staff recipient")
-        if address != here and address not in found:
-            found.append(address)
-    return found
+        if address != here:
+            _ = found.setdefault(address, QuotaRecipient(address, standing if address == standing_address else None))
+    return list(found.values())
 
 
 def _normalize_notice_text(notice: ZeroEpisodeNotice) -> None:
@@ -678,19 +704,19 @@ def _quota_unit(unit: str) -> str:
     return f"{unit}-test-{scope}"
 
 
-def _start_detached(what: str, script: str, arguments: Callable[[], list[str]], *,
+def _start_detached(what: str, script: str | Callable[[], list[str]], arguments: Callable[[], list[str]] = list, *,
                     environment: tuple[str, ...] = (), unit_options: tuple[str, ...] = ()) -> bool:
     """Start one transient unit for a script; a failed start prints one line."""
     try:
         scripts = Path(__file__).resolve().parents[1]
+        child = [str(scripts / "lib/py"), str(scripts / script), *arguments()] if isinstance(script, str) else script()
         if quota_test_role():
             environment = (*_quota_child_environment(), *environment)
             unit_options = ("--expand-environment=no", *unit_options)
         command = [os.environ.get("SHUTDOWN_SYSTEMD_RUN", "systemd-run"), "--user", "--collect", "--quiet", "--no-block",
                    *unit_options,
                    "--working-directory=" + str(scripts.parent), *(f"--setenv={item}" for item in environment),
-                   "--", str(scripts / "lib/py"),
-                   str(scripts / script), *arguments()]
+                   "--", *child]
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"quota-alert: {what} failed: {' '.join(str(error).split())}")
@@ -708,8 +734,10 @@ def _worker_mode_text(active: bool) -> str:
 def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     """Announce the mode after the state lock closes.
 
-    Each producer in `no_worker_mode_fyi` gets one copy marked as information only.
+    The duty in `no_worker_mode_fyi` gets one copy for information only.
     """
+    from scripts.production import staff
+
     def notice() -> list[str]:
         text = _worker_mode_text(active)
         return [*(("--here",) if test_role else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
@@ -722,14 +750,16 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     else:
         started = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice)
     try:
-        producers = conf.read("accounts").text("no_worker_mode_fyi").split()
-    except conf.Unusable as error:
+        value = conf.read("accounts").text("no_worker_mode_fyi")
+        if value:
+            duty = duty_alert.parse("no_worker_mode_fyi", value)
+            members = staff.snapshot()
+            recipient = duty_alert.recipient(duty, members)
+            member = members.by_id(recipient.staff_id)
+            if not test_role or member is not None and development_roles.is_test_kind(member.kind):
+                _ = _start_detached(f"no-worker mode FYI to {recipient.address}", _fyi(recipient, active))
+    except (OSError, ValueError) as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")
-        producers = []
-    for producer in producers:
-        if test_role and not development_roles.is_test_role(producer):
-            continue
-        _ = _start_detached(f"no-worker mode FYI to {producer}", "message/send.py", _fyi(producer, active))
     if active and stop_on_entry:
         _start_worker_stop(["stop"])
     return started
@@ -765,11 +795,13 @@ def _worker_stop_due(state: State, *, mode_before: bool) -> bool:
     return False
 
 
-def _fyi(producer: str, active: bool) -> Callable[[], list[str]]:
-    def arguments() -> list[str]:
-        return [*(("--here",) if quota_test_role() else ()), "--to", producer, "--from", NO_WORKER_MODE_SENDER,
-                "--text", f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}"]
-    return arguments
+def _fyi(recipient: duty_alert.Recipient, active: bool) -> Callable[[], list[str]]:
+    def command() -> list[str]:
+        return session_send.send_argv(*(("--here",) if quota_test_role() else ()), "--to", recipient.address,
+                                      "--from", NO_WORKER_MODE_SENDER,
+                                      "--text", recipient.message(f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}"),
+                                      urgent=False, python_interpreter=session_send.PYTHON_LAUNCHER)
+    return command
 
 
 def _start_no_worker_mode(state: State, readiness: agent_accounts.CodexWorkReadiness,
@@ -1343,6 +1375,11 @@ class TargetLoginRenewalFailed:
 
 
 @dataclass(frozen=True)
+class TargetLoginExpired:
+    """The available evidence confirms that the login ended."""
+
+
+@dataclass(frozen=True)
 class TargetAccountUnavailable:
     reason: str
 
@@ -1375,7 +1412,7 @@ class TargetIsCurrentAccount:
 
 BlockedHeadReason = (TargetReadingUnavailable | TargetAccountUnavailable | TargetAtOrBelowThreshold
                      | TargetUnresolvedRefusal | TargetPreparationRefused | TargetIsCurrentAccount
-                     | TargetLoginRenewalFailed | TargetHeldByShutdown | ClaudePaneMoveFailed)
+                     | TargetLoginRenewalFailed | TargetLoginExpired | TargetHeldByShutdown | ClaudePaneMoveFailed)
 
 
 def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
@@ -1388,9 +1425,10 @@ def blocked_next_move_reason_key(reason: BlockedHeadReason) -> str:
 def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: BlockedHeadReason) -> str:
     if isinstance(reason, TargetHeldByShutdown):
         return f"{group} 1 → {target} due, {reason.reason}"
+    if isinstance(reason, TargetLoginExpired):
+        return f"{group} 1 → {target} due, {target}'s login expired. {claude_login.step(target)}"
     if isinstance(reason, TargetLoginRenewalFailed):
-        return (f"{group} 1 → {target} due, {target}'s login expired, and a probe session on it failed "
-                f"({reason.detail}). {claude_login.step(target)}")
+        return f"{group} 1 → {target} due, {target}'s login state is unknown. A probe session failed ({reason.detail})."
     if isinstance(reason, TargetIsCurrentAccount):
         return f"{group} 1 → {target} due, {target} is already the current account"
     if isinstance(reason, ClaudePaneMoveFailed):
@@ -1416,7 +1454,7 @@ def notify_blocked_next_move(group: str, target: str, entry_id: str, reason: Blo
                              now: datetime) -> bool:
     config = load_config()
     text = blocked_next_move_line(group, target, entry_id, reason)
-    return deliver_notice([Job("", recipient, text, "account move blocked")
+    return deliver_notice([Job("", recipient.address, recipient.message(text), "account move blocked")
         for recipient in recipients(config)], now.isoformat())
 
 
@@ -1946,7 +1984,7 @@ class RelayOnceKey:
 def relay(recipient: str, text: str, key: str | RelayOnceKey | None) -> str | None:
     """Deliver text to one session; None when it arrived, otherwise why not."""
     timeout = conf.read("accounts").whole("quota_relay_timeout_seconds") - KILL_GRACE
-    command = session_send.send_argv("--to", recipient, "--from", "quota_alert", "--timeout", str(timeout))
+    command = session_send.send_argv("--to", recipient, "--from", "quota_alert", "--timeout", str(timeout), urgent=False)
     if isinstance(key, RelayOnceKey):
         command.extend(("--key", key.value, "--once-per-key"))
     elif key:

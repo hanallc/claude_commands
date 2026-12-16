@@ -71,12 +71,12 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
         self.assertNotIn("copies.py", counts, rows)
         # The trace counts interpreter starts, not calls inside the helper.
         self.assertEqual(counts["tree_watch.py"], 2, rows)
-        self.assertEqual(counts["memory_kill.py"], 1, rows)
+        self.assertEqual(counts["memory_kill.py"], 0, rows)
         self.assertEqual(counts["step_context.py"], 0, rows)
         # The live helper serves context and folder calls without new interpreters.
         self.assertEqual(counts["build_folders.py"], 0, rows)
-        # The dev features read also runs in the helper, so no inline Python starts for it.
-        self.assertEqual(len(rows), 6, counts)
+        # Count 6 starts plus 1 per local step. Subtract 1 for memory_kill.py in the restarted helper.
+        self.assertEqual(len(rows), 12, counts)
         # The per-run helper reads the dev features; no Python process of its own starts.
         calls = [line.split("\t") for line in Path(str(trace) + ".calls").read_text().splitlines()]
         in_helper = Counter(call[0] for call in calls)
@@ -258,13 +258,13 @@ class VerifyOutputRootsTests(unittest.TestCase):
                 + shell_function(VERIFY.read_text(), "set_gate_metadata") + "\n"
                 + shell_function(VERIFY.read_text(), "load_metadata") + "\n"
                 + "cargo() { [[ ${CARGO_FAIL:-0} == 0 ]] || return 1; cat metadata.json; }\n"
-                + 'set_gate_metadata\nprintf "%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
+                + 'GATE_METADATA_FILE=cargo-metadata\nset_gate_metadata\nprintf "%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
                 + 'mkdir .cargo\nprintf \'[build]\\nbuild-dir = "changed-build"\\n\' > .cargo/config.toml\n'
                 + 'METADATA_READY=0; CMD=doc; ARGS=(); load_metadata\n'
                 + 'printf "reused:%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
                 + 'export BUILDLOG_OUTPUT_ROOTS=stale; CARGO_FAIL=1\n'
                 + 'set_gate_metadata || true\n'
-                + 'printf "failed:%s:%s\\n" "$GATE_METADATA" "$BUILDLOG_OUTPUT_ROOTS"\n')
+                + 'test ! -e "$GATE_METADATA_FILE"\nprintf "failed::%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n')
             _ = (workspace / "metadata.json").write_text(metadata)
             environment = verify_test_environment()
             environment.update({"PY": sys.executable, "VERIFY_START_DIR": str(VERIFY.parent),
@@ -301,7 +301,8 @@ class PairedTreeKeyTests(TreeWatchFixture):
         _ = write_config_fixture(session / "direct.conf")
         harness = session / "keys.sh"
         _ = harness.write_text('set -euo pipefail\nCMD=$1; shift; ARGS=("$@")\n'
-                               + 'GATE_METADATA=$TEST_METADATA\n'
+                               + 'GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"\n'
+                               + 'printf "%s\\n" "$TEST_METADATA" > "$GATE_METADATA_FILE"\n'
                                + "\n".join(shell_function(VERIFY.read_text(), name) for name in ("verify_helper", "lint_code_files", "tree_key", "set_verdict_keys")) + '''
 tree_key
 tree_key --tree-content

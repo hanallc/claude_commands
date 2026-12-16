@@ -47,10 +47,12 @@ Claude uses `--resume --fork-session`.
 Codex uses `codex fork`.
 The first prompt names both sessions and asks the clone to wait for a request addressed to it.
 The command refuses occupied names and reserved message addresses.
-The fork uses the source account environment.
-An absent `CLAUDE_CONFIG_DIR` stays absent.
+The fork uses the source account environment for a live producer or a standalone session.
+A producer clone inherits the stored kind of its source.
+A test producer clone uses the saved test route for the source backend.
+A fork on the source account preserves an absent `CLAUDE_CONFIG_DIR`.
 Resume and restart keep the saved implicit Claude home unless an explicit account is selected.
-The command verifies the fork before it saves the launch or adds a root `session` row.
+The command verifies the fork before it saves the launch and adds a staff row.
 It saves the launch before the staff write.
 A definite refusal closes only the fork terminal.
 The staff owner checks the name and ID together before it creates the row.
@@ -102,7 +104,15 @@ The sender moves queued reports and due producer batches into the hold under the
 It seals the batch before delivery and names the sealed file in the continuation.
 The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
-A retry checks each receipt and sends only the notice that still needs delivery.
+The sender also seals the follow-up before delivery.
+Each snapshot carries the IDs of the groups it contains.
+A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
+A read error keeps the transfer for a retry.
+Resume matches a saved transfer by staff ID and continuation key before it seals the file.
+A required transfer write failure keeps the continuation pending.
+Before resume removes the open hold, it saves any group outside both accepted snapshots for retry under its original receipt.
+Resume verifies the retry timer before it removes the open hold.
+An older snapshot can prove a group with the saved markers for all its messages.
 A retry recovers the pending continuation even when the director is active.
 When the required messages have acceptance receipts, resume clears its pending record.
 A remote send saves its destination before delivery.
@@ -121,6 +131,7 @@ Codex checks pending messages with `send.py pending "codex:$CODEX_THREAD_ID"`.
 Messages held for the pause stay held.
 Resume creates no pending continuation. You can start the director from its own pane.
 An account move also keeps a director's pause and sends the pause notice.
+An account move keeps the pending groups and both sealed snapshots.
 Resume the live director to clear the pause and send the continuation.
 For a pause with `--keep-workers`, the continuation requires a live staff recipient.
 If the socket is unavailable, the send fails.
@@ -143,6 +154,15 @@ If Claude Code cannot confirm a keyed input write, the sender keeps the continua
 2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.
+
+### Saved groups during retirement
+
+Retirement recovers saved groups after the staff authority confirms removal.
+It tries the original conversation for a group with no receipt.
+It tries supervisors in reporting order after a confirmed miss.
+For an unread group in the staff mailbox, it tries the supervisors directly.
+An uncertain delivery leaves the group at its attempted destination and keeps the cleanup journal.
+The director's timer uses the local retirement journal to retry group delivery.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
 The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.
@@ -387,7 +407,13 @@ A hand move starts its `move.stuck_seconds` timer when it first records a held r
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
 A detached automatic move takes no deadline.
-The child takes every claim before it confirms readiness. The parent cleans up untaken claims if the handoff fails.
+The child takes transferred hand move claims before it confirms readiness.
+The parent cleans up untaken hand move claims if the handoff fails.
+A local scheduled group move hands off the batch before it takes member locks or claims.
+The child takes the batch record before it confirms readiness.
+It locks and claims one member, then checks its source and sends SIGTERM before it takes the next member.
+A member that cannot stop does not delay other members.
+The batch confirms all stops before it starts sessions on the target.
 On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
 If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
 The child starts the watch when it records a held row and keeps the parent's deadline.
@@ -476,13 +502,21 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
-For a unit under watchdog recovery, the watchdog keeps the pending push with the outage.
-A failed detached start sends the push with its original key.
-A confirmed start clears the pending push.
+Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
+The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
+The watchdog keeps the ID when it removes the outage.
+The watchdog keeps one notice per failure ID while the outage stays open.
+If recovery finishes and the unit stays down, the watchdog attempts each pending notice and keeps any failed delivery pending.
+The launch observer checks the same process at its `shutdown.stay_seconds` deadline and closes only the ID it captured.
+The move check observes the process for `stay_seconds` from the start of the move check.
+If the process exits early, the ID stays active. If the process start time is unavailable, the check measures the stay from observation.
+A failure after a confirmed stay gets a new ID and can send within the previous alert's repeat window.
+An upgrade starts with an empty failure store if the store does not exist.
+The first retry of a failure that started before the upgrade can send one extra alert.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.
 Each detached `stay` command holds a session lock from the start of its check until it closes the log.
-A second `stay` command for the same session writes one line and exits with status zero without checking the session.
+A second `stay` command for the same session can confirm its own failure ID without reporting an early exit.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Each staff member can hold a set of duties. See `staff-accessors.md` for the duty names.
@@ -497,6 +531,9 @@ For producer retirement, `--to PRODUCER` selects the recipient of open List item
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+When staff removes a test unit, it records the model keys for the unit's current and former names.
+`agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
+Prune keeps a named unit override when its only test evidence is a name prefix.
 The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
@@ -666,10 +703,13 @@ The reader skips blocks with empty text.
 If the transcript has no compaction, the reader prints from the start.
 The message and tool line limits come from `config/catch_up.conf`.
 
-`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
+`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads prompts from the saved transcript.
+`nate_turns.transcript_prompts` reads Claude prompts typed between turns and during a turn.
+It includes old human queue attachments without a command ID.
 `near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
 If `ISO_TIME` has no offset, the reader uses the user's time zone.
 The reader prints each prompt in full with its time in the user's zone, in `%m-%d %H:%M:%S` format.
+It prints Claude prompts in time order and uses the time on the queued attachment when available.
 It skips tool results, hook text, system reminders and messages from other sessions.
 
 ### Create a producer
@@ -709,6 +749,11 @@ A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
 It keeps the conversation files and document folder.
 A producer clone skips the handoff.
+When staff removes a test producer, it records the model keys for the producer's current and former names.
+`agents prune-test-state` removes those model overrides after the test producer is absent.
+After the registry save succeeds, prune clears the keys for the overrides it removed.
+A later producer can use the same name and save a new override before admission.
+Prune keeps an override if an enrolled producer owns the name.
 
 ### First start
 
@@ -947,6 +992,9 @@ Worker restore uses the shared run index.
 The stop helpers use the shared Codex snapshot.
 Action checks still prove the target process before a signal.
 Independent rows stop and start in parallel.
+`restart.start_parallel` in `config/shutdown.conf` limits concurrent native history loads during a bulk restart.
+The default is 4. The accepted range is 1 through 64.
+`worker.stop_parallel` limits concurrent worker stops in no-worker mode.
 Each row stop reads the pane list and pane processes once, inside its own `herdr.observation_snapshot()`.
 Each identity check forgets its pane's evidence before it reads that pane again.
 A pane process that exits between the pane read and the process read counts as starting or exiting; the scan prints no notice.
@@ -1222,6 +1270,20 @@ An unconfirmed worker stop needs targeted proof of process absence before restar
 Live or unknown evidence leaves the worker pending.
 The worker check uses the same function as the Codex row check.
 
+### Restart one idle agent
+
+`agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its current Herdr pane.
+The command reads the active staff row by ID and requires a restart reason.
+It checks that the pane's foreground process belongs to the row's current conversation.
+It checks that the agent is idle before it stops the process.
+It resumes the same conversation in the same pane.
+A confirmed restart removes the row's entry from the restart record.
+The command prints one result line.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
+
 ### Legacy Claude launchers
 
 `assign_claude.run` installs no signal handler.
@@ -1251,29 +1313,23 @@ It sends no signal to the process group, the child processes, or the build cgrou
 A normal stop keeps the pane and its shell.
 
 A detached run continues across a session stop or restart.
-`detached_runs.py start` starts its supervisor in a new process session.
-The command runs in a `builds-detached.slice` scope when systemd is available.
-The command runs in its own session, including through the scope prefix.
+`detached_runs.py start` starts the shell waiter in a new process session.
+The command runs in its own session and in a `builds-detached.slice` scope when systemd is available.
 The record saves the command's process group.
-The supervisor uses default TERM, INT, and HUP dispositions.
-It installs no signal handler.
-`detached_runs.py stop` checks the supervisor and the command identity before it signals the command group.
-`stop` takes the record path or a bare run id. It finds a bare id in the `detached_runs` folder of each open run in the staff file.
+The waiter forwards TERM to the group when it receives TERM, INT or HUP.
+`detached_runs.py stop` checks the waiter and command identities before it signals the command group.
+`stop` takes the record path or a bare run ID.
+It finds a bare ID in the `detached_runs` folder of each open run in the staff file.
 When no record matches, it names each folder it searched.
-The supervisor stays alive to record the exit status and deliver the result.
 A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
-The command gate starts a watcher in the command group. The watcher reads the supervisor pipe.
-The supervisor writes "done" to the pipe after the command ends.
-If the pipe closes without "done", the supervisor ended first: a signal, a SIGKILL or a crash.
-The watcher then runs `detached_runs.py supervisor-gone`. It leaves the command group and saves a stop reason.
-It sends TERM to the command group, waits for the command leader and reaps the record.
-So a supervisor end never leaves the command running, and the worker gets a STOPPED result.
-If the supervisor dies, the next start, worker restore, or explicit `detached_runs.py reap` finishes its record and delivers its result.
-The result reports no exit status unless the command or the supervisor saved one. `verify.sh` saves its own status at exit.
-The record, the log and the exit code stay in the run folder's `detached_runs` directory.
-After the command ends, the supervisor starts a new Python process to deliver the result from the current code tree.
-The supervisor waits for delivery before it marks the run finished.
+The shell saves the exit status before it invokes `finish`.
+`finish` loads the current code.
+The shell repeats `finish` after a retry request or a startup failure.
+If no staff row can receive the result, `finish` saves the reason and the shell exits.
+If the waiter dies, the next start, worker restore, or explicit `detached_runs.py reap` checks the saved command identity.
+It completes the record after the command and its processes end.
+The record, log and exit status stay in the run folder's `detached_runs` directory.
 The result goes to the worker's fixed staff row and its current conversation.
 A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
 The relay uses the sender's saved staff ID to read its current account, even after a restart.
@@ -1302,6 +1358,9 @@ The local import and type checks after the cloud result still need the local cal
 
 A surviving run keeps its memory queue place and its age.
 A new process does not take over the place of a dead waiter.
+A restart can kill a shell waiter after its command ends but before its finish step.
+Then `detached_runs.py reap` runs the gate controller cleanup of that step and finishes the record.
+A command that still runs in the run slice keeps its record and its gate controllers.
 
 A session restart is not a machine restart. A reboot or power-off can end local supervisors and waiting processes.
 

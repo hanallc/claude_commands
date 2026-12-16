@@ -35,6 +35,7 @@ from scripts.agents.test_restart import showrunner, top_level, unit
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.agents.test_support import write_machine_config
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 
 # Hang guard: natedev reached load 136 on 2026-10-29; scheduling delays are not failures.
 HANG_GUARD_SECONDS = 300
@@ -60,6 +61,7 @@ class AccountMoveTests(ShutdownTestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "registry"),
         })))
         del context
+        _ = checked_groups_file(accounts.groups_file())
         _ = self.enterContext(patch.object(refusal_watch, "refusal_zone", return_value=timezone.utc))
         self.moves = FakeSessionMoves()
         _ = self.enterContext(patch.object(stop_resume, "move_sessions", side_effect=self.moves))

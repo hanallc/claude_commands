@@ -1218,7 +1218,8 @@ esac
         self.assertIn("has main commits outside the merge branch", result.stdout)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), old_main)
 
-    def test_promote_main_pulls_mac_with_and_without_ci(self) -> None:
+    def test_promote_main_does_nothing_for_the_mac_with_and_without_ci(self) -> None:
+        # nate, Dec 11: the Mac's own 15 minute claude-sync job pulls main, so promotion runs no Mac step.
         self.running()
         _ = self.merge_tip()
         destination = self.promotion_checkout("installed")
@@ -1228,19 +1229,13 @@ esac
         _ = self.git("commit", "-m", "declare promotion")
         _ = self.git("push", "origin", "production")
         tip = self.git("rev-parse", "HEAD")
+        _ = (self.state / "mac-rc").write_text("255\n")
         for options in (("--ci-green", tip, "--smoke-passed", tip), ("--no-ci",)):
             _ = (self.state / "calls").write_text("")
             result = self.run_lifecycle("promote-main", *options)
             self.assert_step(result, "ok")
-            self.assertIn(f"mac {mac} main pulled", result.stdout)
-            calls = [line for line in self.calls().splitlines() if line.startswith("ssh ")]
-            self.assertEqual(len(calls), 1)
-            self.assertIn("ssh mac", calls[0])
-            self.assertIn(f"git fetch -q --no-write-fetch-head natedev:{destination} {tip}", calls[0])
-        _ = (self.state / "mac-rc").write_text("1\n")
-        failed = self.run_lifecycle("promote-main", "--no-ci")
-        self.assert_step(failed, "failed")
-        self.assertIn("promote: failed", failed.stdout)
+            self.assertNotIn(str(mac), result.stdout)
+            self.assertEqual([line for line in self.calls().splitlines() if line.startswith("ssh ")], [])
 
     def test_promote_main_skips_ci_smoke_mac_and_repairs_behind_destination(self) -> None:
         self.running()
@@ -2291,13 +2286,12 @@ esac
 
         codex_child = f"i1716-{uuid4().hex[:8]}-1-codex-child"
         self.showrunner(codex_child)
-        _ = self.reports_to(codex_child, "example")
         owner = staff.by_id(self.owner_id(codex_child))
         assert owner is not None
         _ = staff.publish_owner(owner, owner.current_session, "codex", remote.local_machine(),
                                 started_at=datetime.now(timezone.utc))
         membership = staff.snapshot()
-        cases = ((herdr.LiveConversation("codex", (200,)), f"{codex_child}, kid still report"),
+        cases = ((herdr.LiveConversation("codex", (200,)), "kid still reports"),
                  (herdr.StoppedConversation(), "kid still reports"))
         for reach, reason in cases:
             with (self.subTest(reach=reach),
@@ -2309,7 +2303,6 @@ esac
 
         peer_child = f"i1716-{uuid4().hex[:8]}-1-claude-child"
         self.showrunner(peer_child)
-        _ = self.reports_to(peer_child, "example")
         peer_owner = staff.by_id(self.owner_id(peer_child))
         assert peer_owner is not None
         peer_host = remote.other_machine()
@@ -2320,7 +2313,8 @@ esac
             roster.Messageable(f"session:{peer_owner.current_session}"), str(self.root),
             roster.RunsProduction(peer_child), roster.NoDirector(), roster.NotAWorker(),
             session=roster.ClaudeSession(peer_owner.current_session))
-        for entries, reason in (([peer_entry], f"{peer_child}, kid still report"), ([], "kid still reports")):
+        for entries in ([peer_entry], []):
+            reason = "kid still reports"
             with (self.subTest(peer_entries=entries),
                   mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
                   mock.patch.object(roster, "peer_roster", return_value=roster.Roster(entries, [])),

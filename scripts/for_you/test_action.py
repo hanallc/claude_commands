@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -560,25 +561,55 @@ class ActionTests(unittest.TestCase):
                  "why": "The word arrived.", "what you approve": APPROVES, "what happens after go": AFTER_GO,
                  "what happens if you do nothing": IF_NOTHING}
 
-        def documented(operation: str) -> list[str]:
-            found = re.search(rf"`~/\.claude/scripts/lib/py -m scripts\.for_you\.action ({operation} [^`]*)`",
-                              PRODUCE.read_text(encoding="utf-8"))
-            assert found is not None, operation
-            return shlex.split(re.sub(r"<([^<>]+)>", lambda part: words.get(part[1], part[0]), found[1]))
+        root = self.folder.parent
+        home = root / "home"
+        installed = home / ".claude"
+        shim = installed / "scripts/lib/py"
+        checkout = PRODUCE.parents[2]
+        shim.parent.mkdir(parents=True)
+        _ = shim.write_text(
+            f"#!{sys.executable} -IB\n"
+            + "from pathlib import Path\nimport sys\n"
+            + "assert Path.cwd() == Path(__file__).resolve().parents[2]\n"
+            + "assert sys.argv[1:3] == ['-m', 'scripts.for_you.action']\n"
+            + f"sys.argv[0] = {str(checkout / 'scripts/for_you/action.py')!r}\n"
+            + f"sys.path.insert(0, {str(checkout)!r})\n"
+            + "from scripts.console_text.test_support import accepting_console_text\n"
+            + "from scripts.for_you import action\n"
+            + "with accepting_console_text():\n"
+            + "    raise SystemExit(action.main(sys.argv[3:]))\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+        staff_file = root / "staff.json"
+        parent = self.requester.parent
+        assert isinstance(parent, staff.ReportsTo)
+        showrunner = staff.StaffRow(parent.id, "showrunner", "release", staff.STAFF_ROOT, current_session=parent.id)
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [showrunner.to_json(), self.requester.to_json()]}),
+                                  encoding="utf-8")
+        environment = {**os.environ, "HOME": str(home), "STAFF_FILE": str(staff_file),
+                       "REVIEW_LINKS_HOST": "fixture.invalid", "REVIEW_LINKS_ROOT": str(root / "reviews")}
+        document = PRODUCE.read_text(encoding="utf-8")
 
-        with staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))), \
-                patch.object(action, "card_url", return_value="http://fixture/review"):
-            result, output = self.cli(*documented("add"))
-            self.assertEqual(result, 0)
-            key, _ = output.splitlines()
-            record = self.store.get(key)
-            self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
-            self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
-            arguments = documented("withdraw")
-            self.assertIn("<key>", arguments)
-            result, _ = self.cli(*(key if argument == "<key>" else argument for argument in arguments))
-            self.assertEqual(result, 0)
-            self.assertEqual(self.store.get(key).status, "withdrawn")
+        def run_documented(operation: str) -> str:
+            found = re.search(r"`(env -C ~/\.claude ~/\.claude/scripts/lib/py -m scripts\.for_you\.action "
+                              + rf"{operation} [^`]*)`", document)
+            assert found is not None, operation
+            arguments = shlex.split(re.sub(r"<([^<>]+)>", lambda part: words[part[1]], found[1]))
+            arguments = [str(home / argument[2:]) if argument.startswith("~/") else argument
+                         for argument in arguments]
+            result = subprocess.run(arguments, cwd=root, env=environment, capture_output=True,
+                                    text=True, check=False, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        key, _ = run_documented("add").splitlines()
+        record = self.store.get(key)
+        self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
+        self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
+        words["key"] = key
+        self.assertEqual(run_documented("withdraw").strip(), key)
+        self.assertEqual(self.store.get(key).status, "withdrawn")
 
     def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
         from scripts.review_links import review_link

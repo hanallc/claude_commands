@@ -95,16 +95,19 @@ If notice delivery fails, the assign returns uncertain and reports the pending n
 A replacement for a failed pass starts after the hook delivers the pending notice.
 The recorder gives the replacement a new pass id even when the assignment inputs match.
 
-A dispatch retry matches the slot, phase, role, prompt path, launcher arguments, and saved prompt content digest.
+Each assign call takes a new pass id before submission, so a repeat of a completed dispatch submits its prompt again.
+A dispatch match uses the slot, phase, role, prompt path, launcher arguments, and saved prompt content digest.
 The pass records the digest before submission.
 Changed content at the same prompt path starts a new pass after completion.
 With an active pass, changed content returns busy and names that pass without printing `submitted`.
 This refusal applies when the launcher arguments change.
 The recorder repeats the content check under its lock before it changes the pass.
 The intentional second review stage keeps its existing pass across its separate prompt path.
-An identical rerun of a completed dispatch uses the saved pass notice.
+Only `worker.py restore` retries a recorded assign pass.
+When the pane has no receipt of the prompt, restore reruns the saved `assign.sh` command with `--retry-pass <pass id>`.
+The retry submits the saved prompt once, and refuses when the recorded assignment or prompt changed.
+An identical rerun of a completed managed Astra review uses the saved pass notice.
 It saves the reply without typing another prompt.
-This rule also applies to a completed managed Astra review.
 The saved completion includes the reason and pane for a close anomaly.
 A completed rerun sets its status file to `done` before it checks the notice.
 A replay of a settled hook event sends no second message.
@@ -210,6 +213,7 @@ A DONE at the next second covers a finish time that an old run record saved with
 DONE also covers an ordinary run that started before DONE and names the exact pass.
 The hook waits for those live runs to finish.
 It adds their late results above the DONE line in the saved reply.
+It also adds there the result of a run that finished before DONE when its delivery to the worker is still deferred or failed.
 The result can arrive later without requiring a new DONE.
 The delivery command records coverage and sends no result if it finds a covering DONE.
 The delivery command defers the result when transcript evidence is uncertain.
@@ -280,8 +284,7 @@ This rule also applies when restart cannot confirm that a stop ended the live pr
 An incomplete restore keeps the worker in the restart record.
 The hook runs saved completion actions and records delivery before it closes the pane.
 A failed delivery keeps the notice pending and the pane open.
-The supervisor loads the completion handler before it starts the detached command.
-Deferred completion imports use the same source from before the command.
+`detached_runs.py finish` loads the completion handler from the code on disk after the command exits.
 A prompt launch failure permits another input attempt.
 If the prompt may have sent input, replay reads the transcript receipt before it continues.
 Unreadable completion evidence keeps the run completion pending.
@@ -406,6 +409,8 @@ A family change preserves the fixed staff id.
 The [staff design](staff-accessors.md#staff-identity-and-backends) defines the row fields and backend evidence.
 
 `worker_admission.admit(name, run, *, reference="")` returns `WorkerStartAllowed` before a backend starts.
+The launcher uses the stored kind for an existing worker.
+For a new worker, it uses the parent's kind to select the account route.
 Its slot is `NewWorkerSlot` or `ExistingWorkerSlot(row)`.
 `PublishedWorker(row, handoff)` means that staff publication succeeds.
 Only successful publication permits successful dispatch.
@@ -780,29 +785,62 @@ It refuses `review` and `astra-reviewer` before it creates a folder, takes a loc
 The command prints one line to stderr and exits 2.
 Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
-The run record saves the caller's staff ID. The supervisor starts in a separate process session.
-After the supervisor starts, the command prints the start line first and then cleans up old runs.
-An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
+The run record saves the caller's staff ID. The waiter starts in a separate process session.
+After the waiter starts, `start` saves its identity and prints the start line.
+When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
+The cleanup process delivers old results and prunes finished runs.
+The run log records cleanup errors (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
-After the command ends, the supervisor starts `detached_runs.py deliver <record>` in a new Python process.
-This process imports the current delivery code and saves the delivery outcome in the run record.
-The supervisor records the command exit before it starts delivery.
-After the first delivery attempt, it marks the run finished and keeps the latest delivery outcome.
+`detached_wait.sh` waits for the command. The waiter starts no Python process.
+`start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
+The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
+The waiter waits with `wait -n`. In bash 5.3, `wait` with a PID allocates a table of about 512 KiB.
+The command waits for `start` to save its PID, group, and start identity before it can run.
+For Verify, `start` also accepts the script pin before the command can run.
+If the scope fails before admission, the waiter starts the unscoped command once.
+The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+On TERM, INT, or HUP, the waiter records the signal in the machine queue.
+The finisher uses the saved process identity to send TERM to the command group.
+If the command group already ended, the finisher completes the saved exit and sends no signal.
+It checks the identity again before it sends KILL after `stop_grace_seconds`.
+The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
+The waiter exits. Its shell launcher waits for that exit, moves to `/`, enters a separate session, and tries the machine lock once.
+The launcher starts the finisher if the exit record still needs work. `start`, `stop`, and `reap` also wake the finisher for saved exits.
+A live finisher can hold the machine lock for hours. A launcher that meets the held lock becomes one standby: a small shell that waits with `flock`.
+The standby holds `.finish.standby.lock`. A second launcher that meets both held locks exits. The live finisher or the standby finishes its exit.
+With the machine lock, the standby runs `finish-pending` once for the whole queue. No Python launcher waits, and no launcher holds a work tree.
+The machine lock lets one `finish-pending` process handle signals and complete the queued exits.
+The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
+A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
+Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
+The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
+`finish` records the command exit before it starts delivery.
+A slice read error keeps the exit file and requests another attempt.
+Worker restore reports a saved exit status and its log path while completion is pending.
+After the first delivery attempt, `finish` marks the run finished and keeps the latest delivery outcome.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
+Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
 The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-A live supervisor retains control of retries and alerts.
+The finisher owns retries and alerts for a saved exit.
 A deferred replay keeps a saved push failure.
-The supervisor uses the retry count and delay in `detached_runs.conf` after it releases the completion lock.
-The supervisor sends again only when the previous attempt sent nothing.
-If a pane or relay does not confirm delivery, the supervisor checks only for a receipt.
-After the last retry, the supervisor sends the delivery state to the director.
+`finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
+The finisher uses `result_push_retry_seconds` between delayed attempts and retries outcome 81 at once.
+Outcomes 0, 78, and 80 end the attempt for that record. The finisher continues with other records.
+A delivered result can wait only on the next worker reply. If that worker is not in a turn, `finish` returns 0 and keeps `completion_pending`.
+Not in a turn means no open pane, or an open pane with the status idle or done.
+The next worker turn end or a reap then completes the pass. A worker that is not in a turn writes no reply, so a retry cannot change the result.
+The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
+Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
+`finish` sends again only when the previous attempt sent nothing.
+If a pane or relay does not confirm delivery, `finish` checks for a receipt.
+After the last retry, `finish` sends the delivery state to the director.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.
@@ -845,14 +883,15 @@ The record saves the command's process group as `command_group`.
 The added wait lets a merge batch roll back and a gate step stop its AWS unit before KILL.
 
 An unreadable slice, a replacement directory, or a slice that stays populated after KILL produces an error.
-The record stays running until the supervisor or recovery can confirm that the slice is empty.
-The supervisor saves the exit code and cleanup intent before it releases the watcher.
+The record stays running until `finish` or recovery confirms that the slice is empty.
+`finish` checkpoints the exit code and cleanup intent before it checks the slice.
 The run record saves `finished_at` when it records the confirmed end of the slice.
 The caller saves the stop commit before it sends a signal. The stop commit is final.
 Recovery syncs the record directory before it signals a slice for a saved stop commit.
 A sync error leaves the record available for another attempt.
 A read error before the commit leaves the run record unchanged.
-After supervisor loss, the watcher retries slice reads within the stop grace.
+After waiter loss, the next reap uses the saved process identity to check whether the command and group ended.
+If the waiter saved an exit status, reap resumes slice cleanup before it checks the end.
 The hold enforcer checks the active holder set again after it acquires the stop lock.
 If pruning removes the run during the lock wait, the stop returns a refusal.
 Builds Kill recovery uses the same locked route check for a first commit.
@@ -868,14 +907,10 @@ A run that ends by itself just after the stop commit reports as stopped.
 Recovery finishes committed stops and the pending cleanup of runs without a supervisor.
 On Linux with pidfds, a run without a saved slice can receive TERM and reports an unconfirmed stop.
 On systems without pidfds, the stop checks the saved leader identity and sends TERM to the group.
-The watcher confirms the command group from its own membership before it leaves the group.
-It can send TERM to surviving members after the leader exits.
-The watcher waits for the saved leader and the group to end before it reaps the run.
-The stop grace limits this wait.
-After a normal command exit, the supervisor gives the slice members the stop grace to exit.
-It stops any processes that remain and reports them as a cleanup in the result.
+After a normal command exit, `finish` gives the slice members the stop grace to exit.
+`finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
-The supervisor stays alive to record the exit status and deliver the result.
+The finisher delivers the result after the waiter ends.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
@@ -893,9 +928,8 @@ If the worker's staff row is gone, the director receives the run result.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.
 For older runs, the stop checks the fixed worker ID, run folder, and pass start time.
-The supervisor records the leader's exit status.
-The supervisor waits for the entire group to end.
-The supervisor starts delivery once the group ends.
+The waiter records the leader's exit status.
+`finish` checks that a stopped group ended before it delivers the result.
 The run stays pending for completion readers until delivery or the reaper confirms that the group ended.
 The folder reader finds pending stops by index and verifies their status in the run record.
 The stop uses the same command and group checks as the orphan reaper for other runs of the worker.
@@ -1091,6 +1125,10 @@ A repeated `finish-pass --status canceled` can retry closure for the same pass.
 The stop report names each pane that stays open.
 `worker.py end` recovers a matching DONE before it retires the worker.
 It also retries a saved unfinished completion.
+If the slot is interrupted or empty, `worker.py end` can use a newer retained canceled pass for the same worker session.
+It uses the saved STOPPED receipt to recover that pass.
+An unfinished saved completion in the interrupted slot blocks the switch.
+`end` keeps the worker and names the interrupted pass and its run.
 It keeps the staff row if the notice or role release remains pending.
 `worker.py end` and `worker.py answer` read the same receipt, `dispatch_receipt`, for the active pass.
 A detached run result that arrives after the DONE needs a new matching DONE.

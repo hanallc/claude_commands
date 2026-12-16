@@ -39,12 +39,12 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file, recorded_showrunner
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 from scripts.worktree import worktree_records, worktrees
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 SCRIPT = Path(add_style.__file__)
 STUB = '''import json

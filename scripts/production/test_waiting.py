@@ -46,7 +46,7 @@ from scripts.production import merge_checkpoint
 from scripts.production import production_doc, staff
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
-from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file, showrunner_relationship, unit_membership
 from scripts.production.fake_showrunner import write_timer
 from scripts.production import waiting
 from scripts.production.cli_fixture import invoke_cli, production_paths
@@ -235,7 +235,7 @@ class WaitingTests(unittest.TestCase):
         (self.root / "sessions").mkdir()
         configuration = copies_environment(self.root)
         _ = write_config_fixture(Path(configuration["CONF_DIR"]) / "showrunners.conf",
-                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=\n")
+                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=quota-notices\n")
         self.write(self.root / "herdr-responses.json", json.dumps({
             "default": CommandResponse(stdout="", code=1),
         }))
@@ -328,7 +328,7 @@ class WaitingTests(unittest.TestCase):
     def refs(self, cwd: Path) -> str:
         return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=cwd)
 
-    def claude(self, name: str, pane: str) -> None:
+    def claude(self, name: str, pane: str, *, member: staff.StaffRow | None = None) -> None:
         """Record a live Claude called `name` in the fixture pane."""
         path = Path(self.enterContext(short_socket_directory())) / f"claude-{pane.removeprefix("w").split(":")[0]}.sock"
         if not path.exists():
@@ -342,10 +342,12 @@ class WaitingTests(unittest.TestCase):
         process = Path(os.environ["HERDR_PROC"]) / str(pid) / "environ"
         if not process.exists():
             fake_unit_host.place_process(os.environ, pid, pane, exec_shell=True)
-        unit = (ALPHA, BETA, GAMMA)[int(pane[1:].split(":")[0]) - 1]
+        if member is None:
+            unit = (ALPHA, BETA, GAMMA)[int(pane[1:].split(":")[0]) - 1]
+            member = unit_membership("showrunner-example", unit)
         self.write(self.root / "sessions" / f"{pid}.json", json.dumps({
             "pid": pid, "procStart": sessions.process_start(pid),
-            "sessionId": unit_membership("showrunner-example", unit).id,
+            "sessionId": member.current_session,
             "name": name, "messagingSocketPath": str(path), "updatedAt": 1, "tmux": "",
         }))
 
@@ -416,6 +418,30 @@ class WaitingTests(unittest.TestCase):
         production = production_doc.read_production("showrunner-example")
         with self.assertRaisesRegex(waiting.WaitingFailure, f"unknown unit {ALPHA}"):
             _ = waiting.named_unit(production, ALPHA)
+
+    def test_named_unit_uses_the_showrunners_role_family(self) -> None:
+        production = production_doc.read_production("showrunner-example")
+        owner = fixture_member("test_showrunner", name="i1716-waiting-showrunner")
+        unit = fixture_member("test_unit", name="i1716-waiting-unit", parent=owner.id,
+                              worktree=staff.PresentWorktree(local_machine(), self.checkout))
+        test_pane = "w3:p1"
+        fake_unit_host.write(os.environ, [
+            labeled_host(ALPHA, "w1:p1", ALPHA, production_name=production.name),
+            labeled_host(BETA, "w2:p1", BETA, production_name=production.name),
+            fake_unit_host.HostedUnit("test-host", test_pane, {"CLAUDE_CODE_SESSION_ID": unit.current_session}),
+        ])
+        for pane, pid in self.host_pids.items():
+            fake_unit_host.place_process(os.environ, pid, pane, exec_shell=True)
+        session_name = "waiting-test-session"
+        self.claude(session_name, test_pane, member=unit)
+        test_production = replace(production.for_owner(owner), name=owner.name)
+        self.assertEqual(waiting.named_unit(test_production, unit.name).staff_id, unit.id)
+        selected = waiting.named_unit(test_production, session_name)
+        self.assertEqual((selected.staff_id, selected.session, selected.pid),
+                         (unit.id, session_name, self.host_pids[test_pane]))
+        self.assertCountEqual([row.name for row in waiting.units_from_doc(production)], (ALPHA, BETA))
+        with self.assertRaisesRegex(waiting.WaitingFailure, f"unknown unit {ALPHA}"):
+            _ = waiting.named_unit(test_production, ALPHA)
 
     def push_scratch_branches(self) -> None:
         _ = self.git("push", "origin", "production")

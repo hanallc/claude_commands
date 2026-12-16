@@ -1,6 +1,6 @@
 """Test gate retries with a fixture queue and a local command."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import os
 from pathlib import Path
@@ -17,7 +17,8 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records as records, execution_identity, first_step, placement, queue_place
 from scripts.copies import copies
-from scripts.lib import build_folders
+from scripts.lib import build_folders, process_supervisor
+from scripts.lib.process_group import watch_process_exit
 from scripts.lib.build_steps import MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
@@ -107,7 +108,8 @@ class CopyGateRetryTests(unittest.TestCase):
         command = (sys.executable, gate_path, str(repository), "{tree}", str(self.runs),
                    "report" if report_failure else "no-report")
 
-        remote = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", claim_state.WHOLE_MAC, 1)
+        remote = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest",
+                                                claim_state.RepositoryScope("claude"), 1)
         local = placement.PlacementDestination("local", "natedev", "fixture-local", claim_state.WHOLE_MAC)
         owner = placement.SubmittingOwner("fixture-local", os.getpid(), "123")
         source_key = execution_identity.SourceKeyKnown("fixture-source")
@@ -215,32 +217,41 @@ class CopyGateRetryTests(unittest.TestCase):
         cancel.assert_called_once()
 
     def test_interrupt_reaps_the_gate_before_cancelling_placement(self) -> None:
-        for during in ("kill", "wait"):
+        for during in ("close", "wait"):
             with self.subTest(during=during):
                 self.assert_interrupt_reaps_the_gate(during)
 
     def assert_interrupt_reaps_the_gate(self, during: str) -> None:
         command = (sys.executable, "scripts/production/gate.py", "--wait")
-        kill = subprocess.Popen[str].kill
+        close = process_supervisor.ManagedProcess[str].close
+        command_wait = process_supervisor.ManagedProcess[str].wait
         wait = subprocess.Popen[str].wait
-        launched: list[subprocess.Popen[str]] = []
+        launched: list[process_supervisor.ManagedProcess[str]] = []
         second_interrupts: list[str] = []
         cleanup_steps: list[str] = []
+        owned = self.enterContext(ExitStack())
+        child_exit: list[Callable[[float], None]] = []
 
         def interrupt_cleanup(operation: str) -> None:
             if operation == during:
                 second_interrupts.append(operation)
                 signal.raise_signal(signal.SIGINT)
 
-        def interrupt_kill(process: subprocess.Popen[str]) -> None:
-            interrupt_cleanup("kill")
-            kill(process)
-            cleanup_steps.append("kill")
+        def interrupt_close(process: process_supervisor.ManagedProcess[str]) -> None:
+            interrupt_cleanup("close")
+            cleanup_steps.append("close")
+            close(process)
 
-        def interrupt_wait(process: subprocess.Popen[str], timeout: float | None = None) -> int:
+        def first_interrupt(process: process_supervisor.ManagedProcess[str], timeout: float | None = None) -> int:
             if not launched:
+                # The gate waits for a signal. Keep the watch open until cancellation.
+                child_exit.append(owned.enter_context(watch_process_exit(process.pid, process.args)))
+                _ = owned.callback(close, process)
                 launched.append(process)
                 raise KeyboardInterrupt
+            return command_wait(process, timeout=timeout)
+
+        def interrupt_wait(process: subprocess.Popen[str], timeout: float | None = None) -> int:
             interrupt_cleanup("wait")
             status = wait(process, timeout=timeout)
             cleanup_steps.append("wait")
@@ -248,26 +259,22 @@ class CopyGateRetryTests(unittest.TestCase):
 
         def cancel_after_exit(_request: wire.CancelPlacement) -> wire.Ok:
             child, = launched
-            self.assertEqual(cleanup_steps, ["kill", "wait"])
+            self.assertEqual(cleanup_steps, ["close", "wait"])
             self.assertEqual(child.returncode, -signal.SIGKILL)
-            with self.assertRaises(ChildProcessError):
-                _ = os.waitpid(child.pid, os.WNOHANG)
+            check_exit, = child_exit
+            check_exit(0)
             return wire.Ok()
 
-        try:
-            with (self.assigned_aws_gate(command),
-                  mock.patch.object(subprocess.Popen, "kill", interrupt_kill),
-                  mock.patch.object(subprocess.Popen, "wait", interrupt_wait),
-                  mock.patch.object(client, "cancel_placement", side_effect=cancel_after_exit) as cancel,
-                  self.assertRaises(KeyboardInterrupt)):
-                _ = copies.main(["run", "--repo", str(self.root), "--commit", "HEAD", "--targets", "claude-aws",
-                                 "--", *command])
-            cancel.assert_called_once()
-            self.assertEqual(second_interrupts, [during])
-        finally:
-            for child in launched:
-                kill(child)
-                _ = wait(child, timeout=3)
+        with (self.assigned_aws_gate(command),
+              mock.patch.object(process_supervisor.ManagedProcess, "close", interrupt_close),
+              mock.patch.object(process_supervisor.ManagedProcess, "wait", first_interrupt),
+              mock.patch.object(subprocess.Popen, "wait", interrupt_wait),
+              mock.patch.object(client, "cancel_placement", side_effect=cancel_after_exit) as cancel,
+              self.assertRaises(KeyboardInterrupt)):
+            _ = copies.main(["run", "--repo", str(self.root), "--commit", "HEAD", "--targets", "claude-aws",
+                             "--", *command])
+        cancel.assert_called_once()
+        self.assertEqual(second_interrupts, [during])
 
     def test_non_gate_runs_once_without_admission(self) -> None:
         script = self.root / "ordinary.py"

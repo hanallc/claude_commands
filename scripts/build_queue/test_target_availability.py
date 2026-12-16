@@ -178,7 +178,7 @@ class MacRouteTests(unittest.TestCase):
         (root / "mac.conf").touch()
         _ = (root / "build_targets.conf").write_text(
             "targets=mac,natedev\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\nenabled.mac=on\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE,
             encoding="utf-8",
         )
@@ -299,6 +299,7 @@ class MacRouteTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
 
     def test_retired_mac_claim_leaves_no_kept_row(self) -> None:
+        self.use_target_config()
         with tempfile.TemporaryDirectory() as directory:
             paths = claim_state.StatePaths(Path(directory))
             saved = claim_state.CleanupOnlyMacRepository("hana-key", "hana", "hana.json", "hana",
@@ -333,6 +334,7 @@ class MacRouteTests(unittest.TestCase):
             self.assertEqual(len(claim_state.read_lost_mac_fences(paths)), 1)
 
     def test_target_status_omits_kept_work_without_removing_the_claim(self) -> None:
+        self.use_target_config()
         with tempfile.TemporaryDirectory() as directory:
             paths = claim_state.StatePaths(Path(directory))
             record: claim_state.RemoteJobClaim = {

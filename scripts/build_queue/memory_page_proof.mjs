@@ -530,7 +530,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       }
       const missingLane = await evaluate(`(() => {
         const sample = latest.waiters.find(row => row.key === 'gate-proof-aws-off');
-        const row = {...sample, runs_on:'natedev only', targets:['natedev'],
+        const row = {...sample, runs_on:'natedev', targets:['natedev'],
           why:'1 of 1 claude_commands runs on natedev',
           because:'mac-linux: busy · aws: The lane is missing. Set lanes.claude-aws.claude_commands in build_targets.conf.'};
         const probe = document.createElement('div');
@@ -542,7 +542,10 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           const value = name.nextElementSibling.textContent ? name.nextElementSibling
             : name.nextElementSibling.nextElementSibling;
           const style = getComputedStyle(value);
-          return [value.textContent, style.gridColumnStart, style.gridColumnEnd];
+          // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+          const words = value.cloneNode(true);
+          words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+          return [words.textContent, style.gridColumnStart, style.gridColumnEnd];
         };
         const result = ['Waits for', 'Because', 'Details'].map(field);
         probe.remove();
@@ -550,7 +553,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       })()`);
       assert.deepEqual(missingLane, [
         ['1 of 1 claude_commands runs on natedev', '1', '-1'],
-        ['mac-linux: busy · AWS: no lane set', '1', '-1'],
+        ['[mac-linux] busy · [aws] no lane set', '1', '-1'],
         ['lanes.claude-aws.claude_commands in build_targets.conf', '1', '-1'],
       ], `The missing AWS lane hover differs at ${width} px.`);
     }
@@ -1247,9 +1250,12 @@ try {
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
   const lanePosts = [];
+  const laneHolds = new Set();
+  const laneUndos = [];
+  let laneSaveMode = 'save';
   const server = createServer(async (req, res) => {
     if (laneLimitsProof && req.url === '/console/tune') {
-      res.writeHead(200, {'Content-Type':'application/json'});
+      res.setHeader('Content-Type','application/json');
       if (req.method === 'GET') {
         res.end(JSON.stringify({token:'lane-token'}));
       } else {
@@ -1257,9 +1263,30 @@ try {
         for await (const chunk of req) chunks.push(chunk);
         const fields = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
         lanePosts.push(fields);
-        res.end(JSON.stringify({state:'saved', live_value:fields.key === 'lanes.claude-aws.claude_commands' ? '9' : '2',
-          live_read_at:readings.lane_limits.build_limits.lane_read_at + 1}));
+        assert.equal(req.headers['x-undo-hold'], '1');
+        if (laneSaveMode === 'hold') {
+          const hold = req.headers['x-undo-request'];
+          laneHolds.add(hold);
+          res.writeHead(202, {'X-Send-Hold':'held'}).end(JSON.stringify({hold, seconds:30}));
+          return;
+        }
+        if (laneSaveMode === 'refuse') {
+          res.writeHead(409).end(JSON.stringify({reason:'The fixture refused the change.'}));
+          return;
+        }
+        const liveValue = fields.key.startsWith('enabled.') ? fields.value
+          : fields.key === 'lanes.claude-aws.claude_commands' ? '9' : '2';
+        res.end(JSON.stringify({state:'saved', live_value:liveValue,
+          live_read_at:(fields.key.startsWith('enabled.') ? readings.lane_target_switches : readings.lane_limits)
+            .build_limits.lane_read_at + 1}));
       }
+      return;
+    }
+    if (laneLimitsProof && req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/undo')) {
+      const hold = req.url.split('/')[2];
+      assert.ok(laneHolds.delete(hold));
+      laneUndos.push(hold);
+      res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({outcome:'undone'}));
       return;
     }
     if (req.url.split('?', 1)[0] === '/console/review/new-item') {
@@ -1752,7 +1779,7 @@ try {
             const tipLimit = limits => limitTooltipRows(key, limits).find(row => row.label === 'Limit').value;
             const send = requestSettingSave;
             const sent = [];
-            requestSettingSave = fields => { sent.push(fields); return send(fields); };
+            requestSettingSave = (fields, undoText) => { sent.push(fields); return send(fields, undoText); };
             const observer = new MutationObserver(() => {
               if (value() !== '2') return;
               observer.disconnect();
@@ -1789,8 +1816,8 @@ try {
             }, 3000);
             select(selector + ' [data-step="-1"]').click();
             showTip(key, 0, 0, select(selector));
-            if (!select('#tip.on')?.innerHTML.includes('<dt>Limit</dt><dd>4</dd>')) {
-              reject(new Error('The open GPU tooltip does not show the original limit.'));
+            if (!select('#tip.on')?.innerHTML.includes('<dt>Limit</dt><dd>3</dd>')) {
+              reject(new Error('The open GPU tooltip does not show the pending limit.'));
             }
           })`);
           const request = {page:'builds',key:'lanes.hana-gpu.hana.gpu_tests',value:'3',shown_value:'4'};
@@ -1805,7 +1832,7 @@ try {
               .map(value => value.textContent);
             renderBuildLimits(proofData.build_limits);
             const observer = new MutationObserver(() => {
-              if (!sharedValues().includes('9')) return;
+              if (!sharedValues().includes('9') || document.querySelector('[data-lane-key="lanes.claude-aws.claude_commands"][aria-busy="true"]')) return;
               observer.disconnect();
               clearTimeout(timeout);
               resolve(sharedValues());
@@ -1816,6 +1843,87 @@ try {
           })`);
           assert.deepEqual(sharedSave, ['9','9']);
           assert.deepEqual(lanePosts[1], {page:'builds',key:'lanes.claude-aws.claude_commands',value:'9',shown_value:'8',token:'lane-token'});
+          const switches = await evaluate(`(async () => {
+            const limits = ${JSON.stringify(readings.lane_target_switches.build_limits)};
+            renderBuildLimits(limits);
+            const section = document.querySelector('#build-limits-content');
+            const targets = [...section.querySelectorAll('[data-lane-target]')].map(group => group.dataset.laneTarget);
+            const cell = () => section.querySelector('[data-tip="limit:cell:mac_linux:claude_commands"]');
+            const values = () => [...section.querySelectorAll('.build-limit-value')].map(node => node.textContent);
+            const guest = () => [cell().querySelector('.build-limit-value').textContent,
+              cell().classList.contains('build-limit-target-off'),
+              cell().querySelector('[data-step="1"]').disabled];
+            const before = guest();
+            const quotas = values();
+            const click = state => new Promise((resolve, reject) => {
+              const button = () => section.querySelector('[data-lane-target="mac-linux"] [data-target-state="' + state + '"]');
+              const observer = new MutationObserver(() => {
+                if (button().getAttribute('aria-pressed') !== 'true' || button().closest('[aria-busy="true"]')) return;
+                observer.disconnect();
+                clearTimeout(timer);
+                resolve(guest());
+              });
+              const timer = setTimeout(() => {
+                observer.disconnect();
+                reject(new Error('The target switch did not save.'));
+              }, 3000);
+              observer.observe(section, {childList:true, subtree:true});
+              button().click();
+            });
+            const on = await click('on');
+            const off = await click('off');
+            return {targets,before,on,off,kept:JSON.stringify(values()) === JSON.stringify(quotas)};
+          })()`);
+          assert.deepEqual(switches, {targets:['hana-gpu','natedev','mac','mac-linux','claude-aws'],
+            before:['1',true,true], on:['1',false,true], off:['1',true,true], kept:true});
+          assert.deepEqual(lanePosts.slice(2), [
+            {page:'builds', key:'enabled.mac-linux', value:'on', shown_value:'off', token:'lane-token'},
+            {page:'builds', key:'enabled.mac-linux', value:'off', shown_value:'on', token:'lane-token'},
+          ]);
+          const checkPendingSave = async (mode, control, button) => {
+            laneSaveMode = mode;
+            return evaluate(`(async () => {
+              const control = ${JSON.stringify(control)};
+              const button = ${JSON.stringify(button)};
+              const section = document.querySelector('#build-limits-content');
+              const value = () => section.querySelector(control).dataset.value;
+              const busy = () => section.querySelector(control).getAttribute('aria-busy') === 'true';
+              const until = read => new Promise((resolve, reject) => {
+                const observer = new MutationObserver(check);
+                const timer = setTimeout(() => {
+                  observer.disconnect();
+                  reject(new Error('The Builds save did not change state.'));
+                }, 3000);
+                function check() {
+                  const answer = read();
+                  if (!answer) return;
+                  observer.disconnect();
+                  clearTimeout(timer);
+                  resolve(answer);
+                }
+                observer.observe(document.body, {childList:true, subtree:true, attributes:true});
+                check();
+              });
+              const before = value();
+              section.querySelector(control + ' ' + button).click();
+              const pending = [value(), busy()];
+              if (${mode === 'hold'}) {
+                const undo = await until(() => document.querySelector('[data-send-undo] button'));
+                undo.click();
+              }
+              await until(() => !busy());
+              return [before, pending, value(), document.querySelector('#build-limit-status').textContent];
+            })()`);
+          };
+          for (const [control, button, before, pending] of [
+            ['[data-lane-key="lanes.mac.hana"]', '[data-step="-1"]', '1', '0'],
+            ['[data-lane-target="mac-linux"]', '[data-target-state="on"]', 'off', 'on'],
+          ]) {
+            assert.deepEqual(await checkPendingSave('hold', control, button), [before, [pending, true], before, '']);
+            assert.deepEqual(await checkPendingSave('refuse', control, button),
+              [before, [pending, true], before, 'The fixture refused the change.']);
+          }
+          assert.equal(laneUndos.length, 2);
           console.log(JSON.stringify({pass:true,proof:'Build limits',shot:comparison,rows:fixtureCard.editable.length}));
           break browserProof;
         }
@@ -1929,11 +2037,14 @@ try {
             const cells = document.querySelector('tr.wait');
             const box = chart.getBoundingClientRect();
             const right = cells.getBoundingClientRect().right;
-            return {text:note.textContent, fits:note.scrollWidth <= note.clientWidth,
+            // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+            const words = note.cloneNode(true);
+            words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+            return {text:words.textContent, fits:note.scrollWidth <= note.clientWidth,
               width:innerWidth, scale:devicePixelRatio, dark:matchMedia('(prefers-color-scheme: dark)').matches,
               clip:{x:box.left + scrollX,y:box.top + scrollY,width:right - box.left,height:box.height,scale:1}};
           })()`);
-          assert.equal(row.text, 'natedev: memory pressure · mac: busy');
+          assert.equal(row.text, '[natedev] memory pressure · [mac] busy');
           assert.deepEqual([row.fits, row.width, row.scale, row.dark], [true, 1440, 1, true], JSON.stringify(row));
           const {data} = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:row.clip});
           await writeFile(join(folder, 'waiting-reasons-dark.png'), Buffer.from(data, 'base64'));
@@ -3097,7 +3208,7 @@ try {
                 ['Step','nextest'],['Folder','/Mac/hana']]);
               const {row, facts, staff} = result;
               assert.deepEqual([staff.title, staff.unit, staff.visible], ['builder', 'builder', true]);
-              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev only');
+              assert.equal(row.find(field => field.label === 'Can run on').value, 'natedev');
               assert.equal(row.find(field => field.label === 'Because').value, 'creates a Linux install');
               assert.equal(row.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
               assert.equal(facts.call, "verify final sample --local 'creates a Linux install'");
@@ -3297,7 +3408,10 @@ try {
                   const box = tooltip.getBoundingClientRect();
                   const viewport = document.documentElement;
                   const labels = [...tooltip.querySelectorAll('dt')];
-                  const fields = Object.fromEntries(labels.map(cell => [cell.textContent, cell.nextElementSibling.textContent]));
+                  // nate, 12-16 (L2918): Runs on shows machine icons; read each icon by its name.
+                  const shown = cell => cell.textContent || [...cell.querySelectorAll('[role=img]')]
+                    .map(icon => icon.getAttribute('aria-label')).join(' ');
+                  const fields = Object.fromEntries(labels.map(cell => [cell.textContent, shown(cell.nextElementSibling)]));
                   const card = document.querySelector('#walk').closest('.card').getBoundingClientRect();
                   const left = Math.min(card.left, box.left), top = Math.min(card.top, box.top);
                   const right = Math.max(card.right, box.right), bottom = Math.max(card.bottom, box.bottom);
@@ -4298,18 +4412,21 @@ try {
           tip.innerHTML = pageTooltipHtml(${JSON.stringify('wait:' + key)}, displayedQueue);
           const because = [...tip.content.querySelectorAll('dt')].find(label => label.textContent === 'Because');
           const value = because?.nextElementSibling;
-          return value?.textContent || value?.nextElementSibling?.textContent || '';
+          const shown = value?.textContent ? value : value?.nextElementSibling;
+          // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+          shown?.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+          return shown?.textContent || '';
         })()`);
         await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
         await navigate('memory_live.html', false);
         const point = await hoverMachine(key, 'mac');
         const before = await tooltip();
-        assert.deepEqual(before, {key:triggerKey, width:1440, dark:true, headings:['Runs on', 'Place', 'Waiting for'],
+        assert.deepEqual(before, {key:triggerKey, width:1440, dark:true, headings:['Can run on', 'Place', 'Waiting for'],
           waits:[['natedev','2nd','memory'], ['mac','4th','the target is busy'], ['mac-linux','1st','—'],
             ['aws','1st','AWS slot']],
           icons:['natedev', 'mac', 'mac-linux', 'aws'],
           aligned:true, widest:true, oldWait:false, because:false, extraReasons:false});
-        assert.equal(await rowTip(), 'aws: cloud slots full');
+        assert.equal(await rowTip(), '[aws] cloud slots full');
         if (waitingMachineShot) {
           const clip = await evaluate(`(() => {
             const bounds = ${row}.getBoundingClientRect();
@@ -4332,7 +4449,7 @@ try {
         assert.deepEqual(await tooltip(), {...before,
           waits:[['natedev','1st','its turn'], ['mac','3rd','the target is busy'], ['aws','1st','AWS slot']],
           icons:['natedev', 'mac', 'aws']});
-        assert.equal(await rowTip(), 'mac-linux: the target does not support this repository · aws: cloud slots full');
+        assert.equal(await rowTip(), '[mac-linux] the target does not support this repository · [aws] cloud slots full');
         servedReading = readings.machine_waits_empty;
         await evaluate('pageRefresh.refresh(true)');
         assert.ok(await evaluate(`Boolean(${row})`));
@@ -4574,15 +4691,16 @@ try {
                 const lines = cell => { const range = document.createRange(); range.selectNodeContents(cell);
                   return new Set([...range.getClientRects()].map(line => Math.round(line.top))).size; };
                 const bumpCell = [...card.querySelectorAll(':scope > dd')].find(cell => cell.textContent === ${JSON.stringify(bump)});
-                return {width:${width}, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
-                  narrow:box.width <= 24 * parseFloat(getComputedStyle(document.documentElement).fontSize) + 0.5,
+                return {width:${width}, tooltipWidth:box.width, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
                   full:[card, ...card.querySelectorAll(':scope > dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1),
                   bump:Boolean(bumpCell), wrapped:[bumpCell, card.querySelector(':scope > dd.folder')].every(cell => cell && lines(cell) > 1),
                   zoom:card.style.zoom};
               });
             })()`);
-            assert.ok(placed.every(place => place.inside && place.narrow && place.full && place.bump && place.wrapped && !place.zoom),
-              'The run tooltip must be narrow, stay inside the window, and wrap long values in full. ' + JSON.stringify(placed));
+            assert.ok(placed.every(place => Math.abs(place.tooltipWidth - 376) <= 0.5),
+              'The tooltip with long values must be 376 px wide. ' + JSON.stringify(placed));
+            assert.ok(placed.every(place => place.inside && place.full && place.bump && place.wrapped && !place.zoom),
+              'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
           // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
@@ -5946,7 +6064,7 @@ try {
             assert.equal(cloudProof.localWaiting.shown,cloudProof.localWaiting.targets);
             assert.equal(cloudProof.waitingVcpus,undefined);
             assert.match(cloudProof.waiting,/waits for a cloud slot: 1 of 1 in use/);
-            assert.match(cloudProof.slots,/Runs on  AWS.*Because  natedev when AWS cannot start/s);
+            assert.match(cloudProof.slots,/Can run on  AWS.*Because  natedev when AWS cannot start/s);
             assert.ok(!cloudProof.cloudCard,'The page retains a separate Cloud card.');
             assert.ok(!cloudProof.cloudMemory,'Cloud work has a memory reservation.');
             assert.ok(cloudProof.localMemory,'The local memory bar is absent.');
@@ -7130,7 +7248,7 @@ try {
           }
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-          const lines=['natedev or mac','natedev only','natedev only (Mac state unknown)'];
+          const lines=['natedev or mac','natedev','natedev (Mac state unknown)'];
           for (const [index,line] of lines.entries()) {
             const reading=structuredClone(after);
             reading.waiters[0].runs_on=line;
@@ -7162,8 +7280,8 @@ try {
           const cloud=structuredClone(readings.cloud.waiters.find(row=>row.kind==='cloud')||readings.step_owners.waiters.find(row=>row.kind==='cloud'));
           Object.assign(cloud,{since:fixtureTime-3*60,name:'claude gate',unit:'builds',reason:'waits for a cloud slot: 9 of 9 in use',
             runs_on:'AWS (natedev only when AWS cannot start the gate)'});
-          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:oldRoom},behind,cloud]],
-            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:room},second,cloud]]];
+          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:oldRoom},behind,cloud]],
+            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:room},second,cloud]]];
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const [version,path,waiters] of cases) {
@@ -7380,8 +7498,9 @@ try {
         }
         await navigate('memory_live.html');
         await show(readings.macroute);
+        // nate, 12-16 (L2918): the machines show as icons, so the first row lists the natedev and mac icons.
         const routeLines = [
-          'natedev or mac',
+          ['natedev', 'mac'],
           'edits the tree',
           'direct cargo command'];
         const routeTips = [];
@@ -7389,9 +7508,11 @@ try {
           await evaluate(`showTip(proofTip('wait',${index}),700,420)`);
           const tip = await evaluate(`(() => {
             const node=document.querySelector('#tip');
-            return {text:node.innerText,html:${comparisonImages} ? node.innerHTML : undefined};
+            return {text:node.innerText,html:${comparisonImages} ? node.innerHTML : undefined,
+              icons:[...node.querySelectorAll('dd [role=img]')].map(icon => icon.getAttribute('aria-label'))};
           })()`);
-          assert.ok(tip.text.includes(line),tip.text);
+          if (Array.isArray(line)) assert.deepEqual(tip.icons.filter(name => line.includes(name)), line, tip.text);
+          else assert.ok(tip.text.includes(line),tip.text);
           if(index>0) assert.ok(!tip.text.includes("Mac: no,"),tip.text);
           if (comparisonImages) routeTips.push(tip.html);
         }
@@ -7557,7 +7678,10 @@ try {
                 const tip=document.querySelector('#tip'), rect=tip.getBoundingClientRect();
                 return {grids:tip.querySelectorAll('dl.tip').length,rows:tooltipRows(${JSON.stringify(key)},latest),
                   text:tipText(${JSON.stringify(key)},latest),
-                  htmlText:[...tip.querySelectorAll('dd')].map(cell=>cell.previousElementSibling?.tagName==='DT'?
+                  // nate, 12-16 (L2918): a cell with machine icons shows no words, so the text check skips it.
+                  iconLabels:[...tip.querySelectorAll('dd')].filter(cell=>cell.querySelector('[role=img]')
+                    && cell.previousElementSibling?.tagName==='DT').map(cell=>cell.previousElementSibling.textContent),
+                  htmlText:[...tip.querySelectorAll('dd')].filter(cell=>!cell.querySelector('[role=img]')).map(cell=>cell.previousElementSibling?.tagName==='DT'?
                     (cell.previousElementSibling.textContent+'  '+cell.textContent).trimEnd():cell.textContent).join('\\n'),
                   values:[...tip.querySelectorAll('dd:not(.caption):not(.long)')].map(cell=>({
                   text:cell.textContent,align:getComputedStyle(cell).textAlign,
@@ -7570,7 +7694,8 @@ try {
               assert.equal(alignment.rows.filter(row=>row.kind==='title').length,1);
               assert.ok(!alignment.rows.some(row=>/:$/.test(row.label)||/[a-z]\.$/.test(row.value)),
                 `${kind} ${key}: sentence punctuation`);
-              assert.equal(alignment.htmlText,alignment.text.filter(Boolean).join('\n'));
+              assert.equal(alignment.htmlText,alignment.text.filter(Boolean).join('\n').split('\n')
+                .filter(line=>!alignment.iconLabels.some(label=>line===label||line.startsWith(label+'  '))).join('\n'));
               for(const row of alignment.rows) if(row.kind==='caption') assert.ok(row.value.length<=44);
               assert.equal(new Set(alignment.rows.map(row=>row.label+'  '+row.value)).size,alignment.rows.length,
                 `${kind} ${key}: a repeated row`);
@@ -7591,7 +7716,7 @@ try {
               const node=document.querySelector('#tip'), rect=node.getBoundingClientRect();
               return {text:node.innerText,left:rect.left,right:rect.right};
             })()`);
-            assert.ok(tip.text.includes('natedev only') && tip.text.includes(localReason),tip.text);
+            assert.ok(tip.text.includes('natedev') && tip.text.includes(localReason),tip.text);
             assert.equal(tip.text.split(localReason).length-1,1,tip.text);
             assert.ok(!tip.text.includes('Mac: no,'),tip.text);
             const memory=await evaluate(`Object.fromEntries(tooltipRows(proofTip('wait', 2),latest).map(row=>[row.label,row.value]))`);
@@ -7624,7 +7749,7 @@ try {
               {label:'− Builds',gib:10.2},
               {label:'− Build reserved',gib:8.1},{label:'= Free',gib:0}]}},
           {name:'cables build',unit:'cables',showrunner:'hana',since:shotAt-51*3600,
-            place:2,why:'its turn',need:1,free:0,runs_on:'natedev only',because:localReason}];
+            place:2,why:'its turn',need:1,free:0,runs_on:'natedev',because:localReason}];
         const waitingState = {...mockState,waiters:[{...mockState.waiters[1],place:1,why:'memory',
           first_in_line:true,because:'edits the merged checkout'}]};
         mockState.walk = [{name:'cables build',unit:'cables',showrunner:'hana',runner:'worker',worker:'codex2',

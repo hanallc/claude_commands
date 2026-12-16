@@ -23,7 +23,7 @@ from scripts.build_queue.placement_test_support import local_candidate, placemen
 from scripts.buildlog.mac_outcome import OffloadDeclined, offload_record
 from scripts.direct import runner_result
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
-from scripts.lib import build_folders
+from scripts.lib import build_folders, test_hang_guard
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
@@ -36,6 +36,61 @@ class MacReturnTests(OffloadCommandFixture):
     machine_id: ClassVar[str] = "11111111-2222-3333-4444-555555555555"
     first_boot: ClassVar[str] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     second_boot: ClassVar[str] = "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff"
+
+    def test_berth_install_builds_the_fetched_main(self) -> None:
+        home = Path(self.environment["HOME"])
+        origin = self.root / "liner-origin"
+        checkout = home / "rust/cargo-liner"
+        checkout.parent.mkdir(parents=True)
+
+        def git(*arguments: str, cwd: Path = self.root) -> None:
+            _ = subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, check=True,
+                               timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+
+        git("init", "-b", "main", str(origin))
+        source = origin / "source"
+        _ = source.write_text("old main\n")
+        git("add", "source", cwd=origin)
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-m", "Source", cwd=origin)
+        git("clone", str(origin), str(checkout))
+        git("switch", "-c", "local-work", cwd=checkout)
+        _ = source.write_text("new main\n")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-am", "Update source", cwd=origin)
+
+        installer = home / ".claude/scripts/berth/install/install.sh"
+        installer.parent.mkdir(parents=True, exist_ok=True)
+        write_shell(installer, '''set -eu
+test "$PWD" = "$1"
+test "${PWD##*/}" = cargo-liner
+test "$MAC_PLACEMENT" = fixture/attempt
+test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+cat source > "$HOME/installed-berth-source"
+''')
+        socket = home / "admission.sock"
+        temporary = self.root / "berth-tmp"
+        temporary.mkdir()
+
+        def capture(arguments: Sequence[str], *, stdin: int, environment: Mapping[str, str]) -> offload.CommandOutput:
+            self.assertEqual(Path(arguments[1]).name, "mac_queue_run.py")
+            self.assertIn("install", arguments)
+            self.assertIn(str(checkout), arguments)
+            self.assertEqual(environment["CLAUDE_SESSION_NAME"], "cargo-liner")
+            self.assertEqual(environment["ADMISSION_SOCKET"], str(socket))
+            command = arguments[arguments.index("--") + 1:]
+            result = subprocess.run(command, cwd=checkout, stdin=stdin,
+                                    env={**self.environment, "MAC_PLACEMENT": "fixture/attempt", "TMPDIR": str(temporary)},
+                                    capture_output=True,
+                                    text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+        with (mock.patch.object(offload.ProcessController, "capture", side_effect=capture),
+              mock.patch.dict(os.environ, {"HOME": str(home)})):
+            self.assertEqual(offload.refresh_cargo_berth(offload.ProcessController(), socket), "")
+        self.assertEqual((home / "installed-berth-source").read_text(), "new main\n")
+        self.assertEqual((checkout / "source").read_text(), "old main\n")
+        self.assertEqual(list(temporary.iterdir()), [])
 
     def set_fixture_boot(self, session_uuid: str) -> None:
         _ = (self.stub_directory / "boot-uuid").write_text(session_uuid + "\n")
@@ -869,7 +924,7 @@ sys.exit(offload.main())
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.local_runs(), [])
-        self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+        self.assertNotIn("verify.sh: test on the Mac refused:", result.stderr)
         self.assertEqual({assignment.episode for assignment in authorizations}, {first.assignment.episode})
         self.assertNotEqual(authorizations[-1].attempt, first.assignment.attempt)
         self.assertEqual(reports[-1].outcome, placement.AttemptCompleted(0))
@@ -911,7 +966,7 @@ fi
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("mac_test: nextest setup failed\n", result.stderr)
-        self.assertIn("verify.sh: test --mac refused: the Mac claim state cannot be read;", result.stderr)
+        self.assertIn("verify.sh: test on the Mac refused: the Mac claim state cannot be read;", result.stderr)
         self.assertNotIn("the Mac does not answer; stop and submit again", result.stderr)
         report, = reports
         self.assertEqual(report.outcome, placement.PrelaunchRefused("state"))

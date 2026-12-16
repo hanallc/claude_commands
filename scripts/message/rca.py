@@ -66,6 +66,7 @@ from scripts.production import showrunners  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, prompt_observations_during_retirement  # noqa: E402
+from scripts.production.development_roles import base_kind
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message" / "rca"
 SEND = Path(os.environ.get("RCA_SEND") or session_send.SEND_SCRIPT)
@@ -219,7 +220,7 @@ def production_of(report: Report) -> str:
     known = sessions.named(report.session, sessions.live_sessions(), membership=record)
     identity = known["sessionId"] if known is not None else ""
     row = record.by_current_session(identity)
-    while row is not None and row.kind != "showrunner":
+    while row is not None and base_kind(row.kind) != "showrunner":
         row = record.parent_of(row)
     if row is None:
         return ""
@@ -293,7 +294,7 @@ def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredS
     if seconds <= 0:
         return False, "owner delivery budget exhausted; retained for the next pass"
     try:
-        result = subprocess.run(session_send.send_argv(*argv, send_script=SEND), capture_output=True, text=True,
+        result = subprocess.run(session_send.send_argv(*argv, send_script=SEND, urgent=False), capture_output=True, text=True,
                                 timeout=seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, str(error)

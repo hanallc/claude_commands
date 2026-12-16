@@ -433,11 +433,12 @@ class StatusTests(IsolatedBuildTargetTest):
         from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service
         from scripts.build_queue.execution_identity import SourceKeyKnown, attempt_key
 
-        _ = (self.root / "mac_linux.conf").write_text("ssh.hops=test-mac linux-guest\n")
+        _ = (self.root / "guest.conf").write_text("ssh.hops=test-mac linux-guest\nguest.user=fixture-user\n")
         config = self.write_config(
-            "targets=mac,mac-linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-            + "kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n")
-        destination = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", claim_state.WholeMacScope())
+            "targets=mac,fixture-guest\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "kind.fixture-guest=ssh\nplatform.fixture-guest=linux\nsettings.fixture-guest=guest.conf\n")
+        destination = placement.PlacementDestination(
+            "ssh", "fixture-guest", "fixture-guest", claim_state.RepositoryScope("claude"), slot=1)
         source = SourceKeyKnown("fixture-source")
         owner = placement.SubmittingOwner("fixture-local", 123, "fixture-start")
         session = NoOwningSession()
@@ -458,10 +459,10 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = path.write_text(wire.encode_record(state))
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
             self.assertEqual(self.capture_status(), (
-                0, f"mac: free\nmac-linux: busy · devtools: test named [{row_id}] since 13:05 PDT\n", ""))
+                0, f"mac: free\nfixture-guest: busy · devtools: test named [{row_id}] since 13:05 PDT\n", ""))
             state.assignments[key] = replace(saved, state=placement.ClosedAssignment("lost"))
             _ = path.write_text(wire.encode_record(state))
-            self.assertEqual(self.capture_status(), (0, "mac: free\nmac-linux: free\n", ""))
+            self.assertEqual(self.capture_status(), (0, "mac: free\nfixture-guest: free\n", ""))
 
     def test_mac_idle_alert_prints_first_with_red_only_on_a_terminal(self) -> None:
         _ = write_idle_alert(self.root / "mac-idle", NOW.timestamp())
@@ -897,6 +898,34 @@ class StatusTests(IsolatedBuildTargetTest):
                         code = build_targets.main()
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, FIXTURE_STATUS, ""))
 
+    def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
+        from scripts.build_queue import limits_view
+
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+        mark = self.mac_state / "failed_probe"
+        _ = mark.write_text("failed\n")
+        now = NOW.timestamp()
+        for enabled, until, state, status in (
+                ("on", now + 1, "Unreachable", "unreachable — failed probe"),
+                ("off", now + 1, "off", "off"),
+                ("off", now, "off", "off"),
+                ("on", now, "On", "free")):
+            with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
+                _ = self.write_config(
+                    "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + f"enabled.mac={enabled}\nkind.natedev=local\nplatform.natedev=linux\n")
+                _ = (self.mac_state / "unreachable_until").write_text(str(until))
+                expected = (0, f"mac: {status}\nnatedev: free\n", "")
+                self.assertEqual(self.capture_status(), expected)
+                if enabled == "off":
+                    with mock.patch.object(offload, "probe_reachability", side_effect=AssertionError("Mac is off")):
+                        self.assertEqual(self.capture_status(probe=True), expected)
+                self.assertEqual(limits_view.mac_state(targets.target_snapshots(), timezone.utc), state)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
+                self.assertEqual(output.getvalue(), status.replace(" — ", ": ") + "\n")
+        self.assertEqual(mark.read_text(), "failed\n")
+
     def test_failed_mac_probe_becomes_unreachable_status(self) -> None:
         calls: list[str] = []
 
@@ -1062,7 +1091,8 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
-        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved)
+        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved,
+                                        identity=claim_state.claim_identity(record))
         release.assert_not_called()
 
     def test_refused_target_cleanup_keeps_relative_legacy_claim(self) -> None:
@@ -1325,11 +1355,9 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                          placement.AllowedHost())
         self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
                                                                  target_config.ANY_ELIGIBLE_TARGET), {})
-        # The client made the route local because the configuration excluded the Mac at the ask: read it again.
+        # The queue builds the route from the fields (List 2760): a local route is an ask, a step fact or a tree write,
+        # so the Mac stays excluded, even when the reasons read the same as a configuration reason.
         configured_local = target_config.LocalRequired("offload_exclude")
-        self.assertEqual(build_targets.current_fixed_eligibility(
-            constraints, configured_local, local_from_configuration=True)["mac"], placement.AllowedHost())
-        # The caller chose natedev (--local): the Mac stays excluded, even when the reasons read the same.
         for route in (target_config.LOCAL_CALLER, configured_local):
             with self.subTest(route=route):
                 self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],
@@ -1931,7 +1959,8 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                             if others and not owner:
                                 send.assert_called_once_with(session_send.send_argv(
                                     "--to", "session:peer", "--text",
-                                    "verify.sh: build has no session; waits on peer hold for peer checks."),
+                                    "verify.sh: build has no session; waits on peer hold for peer checks.",
+                                    urgent=False),
                                     capture_output=True, text=True, errors="replace", timeout=30)
                             else:
                                 send.assert_not_called()
@@ -2047,7 +2076,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                     self.assertEqual(errors.count(line), 1)
                     if label != "unreadable-timeout":
                         send.assert_called_once_with(sender if program else session_send.send_argv(
-                            "--to", "session:hana", "--text", line),
+                            "--to", "session:hana", "--text", line, urgent=False),
                                                      capture_output=True, text=True, errors="replace", timeout=timeout)
 
 

@@ -76,6 +76,7 @@ class ProposalIssueTests(unittest.TestCase):
         self.runtime = home / ".local/state/proposal-issue/locks"
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=home))
         self.enterContext(accepting_console_text())
+        _ = self.enterContext(mock.patch("scripts.review_links.decision_items.file_proposal"))
         _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
         self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York", "XDG_RUNTIME_DIR": str(self.runtime),
                                                      "XDG_STATE_HOME": str(home / "key-state"),

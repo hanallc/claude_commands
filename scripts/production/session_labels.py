@@ -27,7 +27,7 @@ class StaffLabels:
         row = self.record.by_current_session(session_id) if session_id else None
         if row is None:
             return result
-        if not development_roles.is_test_role(row.name):
+        if not development_roles.is_test_kind(row.kind):
             result["CLAUDE_CODE_SESSION_ID"] = row.current_session
             return result
         match staff.resolve_owner(self.record, row.id):

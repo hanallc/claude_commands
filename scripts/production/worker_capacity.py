@@ -39,7 +39,7 @@ from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
 from scripts.production import broadcast, codex_hard_stop, duty_alert, session_staff, showrunners, staff, worker
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.whoami import quota_state
 
 SENDER = "worker-capacity"
@@ -267,7 +267,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             return WorkerNotStopped(row.name, state.reason)
         if isinstance(state, worker_panes.OpenWorker):
             return WorkerNotStopped(row.name, "the stop did not prove that the worker stopped")
-        if isinstance(scope, ExhaustedAccountCleanup) and is_test_role(row.name) and not quota_state.no_worker_mode():
+        if isinstance(scope, ExhaustedAccountCleanup) and is_test_kind(row.kind) and not quota_state.no_worker_mode():
             return WorkerStopped(row.name, process, 0, pane=PaneOpen("kept", "unfinished work stays available for an account move"))
         canceled: int | PassesNotCanceled
         detached_directories = [run / detached_runs.DETACHED_RUNS_DIR]
@@ -540,7 +540,7 @@ def _send_account_notice(notice: CleanupNotice) -> bool:
             recipient = duty_alert.recipient(duty_alert.parse("faults_to", address.removeprefix("duty:")))
             address, text = recipient.address, recipient.message(text)
         argv = session_send.send_argv("--to", address, "--from", SENDER, "--key", notice.key,
-                                     "--once-per-key", "--text", text, send_script=broadcast.SEND)
+                                     "--once-per-key", "--text", text, send_script=broadcast.SEND, urgent=False)
         sent = run_message_command(argv, capture_output=True, text=True, check=False)
     except (OSError, conf.Unusable) as error:
         print(f"worker-capacity: report to {notice.recipient} failed: {error}", file=sys.stderr, flush=True)

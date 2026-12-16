@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
+from scripts.agents import member_launch
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
 from scripts.lib.git_test_support import fixture_git_environment
@@ -763,7 +764,7 @@ raise SystemExit(codex_hooks.main())
                 brief = astra_work.DocumentBrief(caller, f"{family}-{role}", role, "", str(checkout),
                     "Read the plan.", (astra_work.job_revision(checkout, plan.name),), (str(plan), str(linked)))
                 _ = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile(family, "fixture", "high", "", "fixture"))
-                environment = {astra_work.JOB_ENV: str(folder)}
+                environment = {member_launch.DOCUMENT_JOB_ENV: str(folder)}
                 cases: list[tuple[str, dict[str, object], bool]] = [
                     ("Read", {"file_path": str(plan)}, True),
                     ("Read", {"file_path": str(linked)}, False),
@@ -800,11 +801,10 @@ raise SystemExit(codex_hooks.main())
 
         self.prepare_private_hooks(claude=True)
         configuration = Path(self.environment["CONF_DIR"])
-        _ = write_config_fixture(configuration / "compaction_marker.conf", "retention_hours=24\n")
-        _ = write_config_fixture(configuration / "idle_update.conf",
-                                 "after_minutes=5\nrenew_minutes=10\nretention_days=8\n")
-        _ = write_config_fixture(configuration / "staff.conf")
-        _ = write_config_fixture(configuration / "build_folders.conf", f"roots.session={self.root / 'sessions'}\n")
+        _ = (configuration / "compaction_marker.conf").write_text("# range: 0.001..\nretention_hours=24\n", encoding="utf-8")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
+        _ = (configuration / "build_folders.conf").write_text(
+            f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")
         models = write_registry(configuration / "models.conf", {"roles": {"producer": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
             names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")

@@ -2,7 +2,7 @@
   "accounts": {
     "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
-    "github_unlock_days": 106,
+    "github_unlock_days": 133,
     "login_sitting_interval_days": 25,
     "next_move_percent": 82
   },
@@ -12,10 +12,10 @@
     "parts.vault_save.interval_seconds": 54
   },
   "aws_target": {
+    "account_refresh_interval_seconds": 108,
     "accounting_zone": 8,
     "daily_limit_usd": 70,
-    "limit_reserve_usd": 56,
-    "refresh_interval_s": 108
+    "limit_reserve_usd": 56
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
@@ -24,7 +24,7 @@
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
-    "removal.mode": 120,
+    "removal.mode": 136,
     "roots.gate.mac-linux": 105
   },
   "build_targets": {
@@ -33,7 +33,7 @@
     "cap.hana-gpu.hana.gpu_tests": 75,
     "enabled.claude-aws": 124,
     "enabled.hana-gpu": 3,
-    "enabled.mac": 113,
+    "enabled.mac": 137,
     "enabled.mac-linux": 117,
     "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
@@ -42,6 +42,8 @@
     "lanes.natedev.claude_commands": 130,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 129,
+    "lanes.natedev.nateroids": 138,
+    "lanes.natedev.obsidian_knife": 139,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
     "needs.hana-gpu.hana.gpu_tests": 75
@@ -64,6 +66,9 @@
     "spot_candidate_regions": 96,
     "test_machines": 78,
     "unmeasured_region_extra_seconds": 99
+  },
+  "codex_daemon": {
+    "agent_memory.high_gib": 135
   },
   "console": {
     "page.accounts.owner": 7,
@@ -98,9 +103,10 @@
     "role.worker": 12
   },
   "style_reader": {
-    "membership": 68
+    "membership": 68,
+    "selection": 132
   },
   "user_zone": {
-    "zone": 121
+    "zone": 134
   }
 }

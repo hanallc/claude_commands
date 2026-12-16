@@ -8,7 +8,7 @@ import subprocess
 from typing import override
 from unittest import mock
 
-from scripts.aws_target import aws_target, cloud_gate, key_refusal
+from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, key_refusal
 from scripts.aws_target.aws_cli import AwsUnavailable
 from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets import target_config
@@ -125,7 +125,7 @@ class KeyRefusalTests(CostFixture):
 
         service = mock.Mock(side_effect=AssertionError('A cloud gate service started after a refused key'))
         with mock.patch.object(subprocess, 'run', side_effect=record), redirect_stderr(StringIO()):
-            outcome = cloud_gate.run(self.root, mode=gate.SuiteMode.GATE, full=False,
+            outcome = cloud_gate_run.run(self.root, mode=gate.SuiteMode.GATE, full=False,
                                      module_time_limit_s=1800, service=service)
         self.assertEqual(outcome, cloud_gate.CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed'))
         service.assert_not_called()

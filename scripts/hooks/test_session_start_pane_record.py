@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -14,6 +15,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.herdr import foreground_test_support
 from scripts.hooks import direct_run, staff_session_identity
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.production import staff
@@ -40,7 +42,7 @@ class PrivateClaudeCompactionTests(unittest.TestCase):
         heartbeat = run / "heartbeat.log"
         heartbeat.touch()
         identity = staff.native_id(fixture_runtime_id("private-compaction"))
-        row = staff.StaffRow(identity, "unit", "i1716-unit", staff.StaffRoot(), current_session=identity,
+        row = staff.StaffRow(identity, "test_unit", "i1716-unit", staff.StaffRoot(), current_session=identity,
                              unit_type=staff.UnitDetails("direct"), run=staff.OpenRun(run))
         saved = json.dumps({"schema": 2, "rows": [row.to_json()]})
         _ = staff_file.write_text(saved)
@@ -68,15 +70,18 @@ class SessionStartPaneRecordTests(StaffTestCase):
         namespace = runpy.run_path(str(Path(__file__).with_name('session-start-pane-record.py')))
         main = cast(Callable[[], None], namespace['main'])
         payload = {'session_id': session_id, 'cwd': str(self.root), 'source': 'startup'}
-        with (mock.patch.dict(os.environ, {
+        info = process_info or {"foreground_processes": [{"pid": 457, "argv": ["claude"]}]}
+        process_files = (foreground_test_support.process_table(self.root / "start-proc", info)
+                         if process_info is None else nullcontext())
+        with (process_files,
+              mock.patch.dict(os.environ, {
                   'HERDR_ENV': '1', 'HERDR_PANE_ID': 'w16:p3', 'HERDR_SESSION': 'agents',
                   'CLAUDE_CONFIG_DIR': str(self.root / 'account'),
                   pane_launch.CLAUDE_FORK_NAME_ENV: defer_fork,
               }),
               mock.patch('sys.stdin', io.StringIO(json.dumps(payload))),
               mock.patch.object(pane_record, 'process_arguments', return_value=arguments),
-              mock.patch.object(herdr, "session_socket_request", return_value={"process_info": process_info or {
-                  "foreground_processes": [{"pid": 457, "argv": ["claude"]}]}}),
+              mock.patch.object(herdr, "session_socket_request", return_value={"process_info": info}),
               mock.patch.object(os, 'getppid', return_value=457),
               mock.patch.object(pane_record, "process_parent", return_value=1),
               mock.patch.object(staff, 'runtime_id', return_value='')):
@@ -121,11 +126,12 @@ class SessionStartPaneRecordTests(StaffTestCase):
         identity = fixture_runtime_id("nested-claude")
         payload = {"session_id": identity, "cwd": str(self.root)}
         output = io.StringIO()
+        info = {"foreground_processes": [{"pid": 456, "argv": ["claude"]}]}
         with (mock.patch.dict(os.environ, environment, clear=True),
+              foreground_test_support.process_table(self.root / "nested-proc", info),
               mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
               mock.patch("sys.stderr", output),
-              mock.patch.object(herdr, "session_socket_request", return_value={"process_info": {
-                  "foreground_processes": [{"pid": 456, "argv": ["claude"]}]}}),
+              mock.patch.object(herdr, "session_socket_request", return_value={"process_info": info}),
               mock.patch.object(os, "getppid", return_value=457),
               mock.patch.object(pane_record, "process_parent", return_value=456),
               mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),

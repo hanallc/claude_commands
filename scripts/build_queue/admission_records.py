@@ -1248,9 +1248,14 @@ class GpuSlotFree(_FieldlessTag):
 
 @dataclass(frozen=True)
 class GpuSlotWait:
-    """A GPU test step waits until a running GPU test step ends."""
+    """A GPU test step waits until a running GPU test step ends.
+
+    holders names each step in the slots as session and step, so the wait explains itself live.
+    """
     used: int
     slots: int
+    # The names explain the wait; they are no part of its identity.
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 class RunLimitFree(_FieldlessTag):
@@ -1259,11 +1264,15 @@ class RunLimitFree(_FieldlessTag):
 
 @dataclass(frozen=True)
 class RunLimitWait:
-    """The step waits for room under its repository run limit."""
+    """The step waits for room under its repository run limit.
+
+    holders names each run that counts against the limit as session and step.
+    """
     used: int
     limit: int
     repository: str
     machine: str
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -1351,6 +1360,7 @@ class HomeHeld:
     purpose: str
     words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
+
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
              | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | placement.CargoFolderWait)
 
@@ -1388,14 +1398,19 @@ def build_space_text(wait: BuildSpaceHold) -> str:
     return f"/build has {wait.free_gib} GiB free, below the {wait.floor_gib} GiB floor"
 
 
+def holders_text(holders: Sequence[str]) -> str:
+    return ": " + ", ".join(holders) if holders else ""
+
+
 def gpu_slot_text(wait: GpuSlotWait) -> str:
-    return f"waiting for the GPU test slot ({wait.used} of {wait.slots} in use)"
+    return f"waiting for the GPU test slot ({wait.used} of {wait.slots} in use{holders_text(wait.holders)})"
 
 
 def run_limit_text(wait: RunLimitWait) -> str:
     if wait.limit == 0:
         return f"the {wait.repository} lane on {wait.machine} is 0"
-    return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}"
+    held = f" ({', '.join(wait.holders)})" if wait.holders else ""
+    return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}{held}"
 
 
 def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
@@ -1419,7 +1434,7 @@ def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
     if isinstance(cause, ReadyForAdmission):
         return "head: ready for admission"
     if isinstance(cause, placement.CargoFolderWait):
-        return "head: " + placement.CARGO_FOLDER_WAIT_REASON
+        return "head: " + placement.CARGO_FOLDER_WAIT_REASON + holders_text(cause.holders)
     return f"head: needs {reason.need / GIB:.1f} GiB; room {max(0, reason.decision.room.room) / GIB:.1f} GiB"
 
 
@@ -1899,6 +1914,8 @@ class QueueInputs:
     planned_hold_order: PlannedHoldOrder = field(default_factory=PlannedHoldOrder, kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
+    # The session and step of each admitted step, by Cargo folder path, so a folder wait names its holder (List 2862).
+    cargo_folder_holders: Mapping[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]], kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
     # Waiting rows whose queue client stopped asking (List 1188). They keep their place but hold no row behind them.
     stopped_clients: frozenset[str] = field(default=frozenset(), kw_only=True)
@@ -1920,7 +1937,8 @@ class QueueInputs:
 
 
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
-TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "verify-test"})
+# A pre-merge test is a test run: its mark changes the label, not the place.
+TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "pre-merge-test", "verify-test"})
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:
@@ -2195,19 +2213,6 @@ class ReplaceAfterFailNotRead(_FieldlessTag):
     """The configuration has no replace-after-fail settings, so no ended run keeps its place."""
 
 
-NAMED_MACHINE_PERMISSION_KEY = "named_machine_permission.unused_minutes"
-
-
-@dataclass(frozen=True)
-class NamedMachinePermission:
-    """List 2602: how long a producer's machine permission waits for a run to use it."""
-    unused_seconds: float
-
-
-class NamedMachinePermissionNotRead(_FieldlessTag):
-    """The configuration has no machine permission setting, so no producer can give one."""
-
-
 @dataclass(frozen=True)
 class MemoryConfig:
     """The configuration holds admission policy, service timings, and memory estimate settings."""
@@ -2241,8 +2246,6 @@ class MemoryConfig:
     free_floor_gib: int | None = field(default=None, kw_only=True)
     replace_after_fail: ReplaceAfterFail | ReplaceAfterFailNotRead = field(
         default=ReplaceAfterFailNotRead(), kw_only=True)
-    named_machine_permission: NamedMachinePermission | NamedMachinePermissionNotRead = field(
-        default=NamedMachinePermissionNotRead(), kw_only=True)
     diagnostics: tuple[ConfigurationDiagnostic, ...] = field(default=(), compare=False)
 
 
@@ -2370,10 +2373,7 @@ def read_memory_config(*, report: bool = True,
                     if settings_read.effective_key("free_floor_gib") in values else None,
                 replace_after_fail=ReplaceAfterFail(whole(REPLACE_AFTER_FAIL_MAX_KEY),
                                                     whole("replace_after_fail.time_limit_minutes") * 60.0)
-                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead(),
-                named_machine_permission=NamedMachinePermission(whole(NAMED_MACHINE_PERMISSION_KEY) * 60.0)
-                    if settings_read.effective_key(NAMED_MACHINE_PERMISSION_KEY) in values
-                    else NamedMachinePermissionNotRead())
+                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead())
         finally:
             diagnostics = configuration_diagnostics(messages)
     config = replace(config, diagnostics=diagnostics)
@@ -2859,7 +2859,8 @@ def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
                 BlockerAbsentFromView())
 
 
-FREE_MEMORY_WAIT = "free memory"
+# List 2603: name the machine; "free memory" alone does not say what the step waits for.
+LOCAL_MEMORY_WAIT = "memory on natedev"
 
 
 def blocking_waiter_text(label: str, phrase: str = "") -> str:
@@ -2919,11 +2920,11 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: no room"
         case NeedsMemory():
-            return FREE_MEMORY_WAIT
+            return LOCAL_MEMORY_WAIT
         case placement.CargoFolderWait():
-            return placement.CARGO_FOLDER_WAIT_REASON
+            return placement.CARGO_FOLDER_WAIT_REASON + holders_text(reason.holders)
         case GpuSlotWait():
-            return "GPU test slot"
+            return "GPU test slot" + holders_text(reason.holders)
         case RunLimitWait():
             return run_limit_text(reason)
         case BehindHead():

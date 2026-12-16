@@ -2,13 +2,13 @@
   "accounts.login_sitting": {
     "safety": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "37c7f2434717100db2c2fbbefe50f90541565757e8af08c257239b0a837be2be",
-      "time": "2026-11-13T14:34:47.281665-05:00"
+      "sha256": "8c9c033b8b7bda5d6c8143866d5d91f63ee859b931a629ebdb962ad00fea1809",
+      "time": "2026-12-15T03:46:50.301349-05:00"
     },
     "weekly": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "37c7f2434717100db2c2fbbefe50f90541565757e8af08c257239b0a837be2be",
-      "time": "2026-11-13T14:34:39.189148-05:00"
+      "sha256": "8c9c033b8b7bda5d6c8143866d5d91f63ee859b931a629ebdb962ad00fea1809",
+      "time": "2026-12-15T03:46:43.050795-05:00"
     }
   },
   "alert.blocked": {
@@ -257,50 +257,6 @@
       "time": "2026-10-27T11:40:34.667654-04:00"
     }
   },
-  "nightly.assigned": {
-    "tests_failed": {
-      "objections": [
-        {
-          "quote": "Fix assigned to: staff.",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "staff",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Fix assigned to: staff.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "title-names-the-stake"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 10:33 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "50d9148731f23d31ac68e5ad573b89fcd34667ecd3705251041d782e8bba11ff",
-      "time": "2026-11-24T13:37:59.539005-05:00"
-    },
-    "types_failed": {
-      "objections": [
-        {
-          "quote": "Fix assigned to: types.",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "types",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Fix assigned to: types.",
-          "rule": "what-happened-why-what-you-do"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 10:33 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "50d9148731f23d31ac68e5ad573b89fcd34667ecd3705251041d782e8bba11ff",
-      "time": "2026-11-24T13:38:04.770218-05:00"
-    }
-  },
   "nightly.not_run": {
     "cold_credentials": {
       "objections": [
@@ -440,6 +396,20 @@
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
       "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
       "time": "2026-11-23T20:58:14.952403-05:00"
+    }
+  },
+  "nightly.unassigned": {
+    "tests_failed": {
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "0ec6efa84e728e378782cbc3362dc24c5e09274eaf4527a7342c046226eccf89",
+      "time": "2026-12-07T17:29:00-05:00"
+    },
+    "types_failed": {
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "0ec6efa84e728e378782cbc3362dc24c5e09274eaf4527a7342c046226eccf89",
+      "time": "2026-12-07T17:29:00-05:00"
     }
   },
   "nixos.disk_low": {
@@ -1454,6 +1424,14 @@
       "reviewer": "user-spec: nate: Approved on the Images page (image f16104bc1ec5), 11:23 PST Nov 24: Title names the permission prompt. The body shows the request.; reviewer: claude-opus-5-5",
       "sha256": "38485bbb98667dc04b8f8f7d161eca24a6ddb35a9de0c42b655d805ce087c047",
       "time": "2026-11-24T14:45:36.778728-05:00"
+    }
+  },
+  "stall_watch.top_priority_refused": {
+    "typical": {
+      "objections": [],
+      "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. Bob gave GO with the working title.",
+      "sha256": "24670ada6d97eb157892f0f38e2646456ef6c4eb5b1c451d746126969c932b73",
+      "time": "2026-12-16T09:00:00+07:00"
     }
   },
   "sweep.disk_floor": {

@@ -9,7 +9,7 @@ from typing import Literal, NamedTuple, cast, get_args
 from urllib.parse import unquote_to_bytes
 
 
-RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer"]
+RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer", "message_review"]
 _ROLE_KINDS = cast(tuple[RoleKind, ...], get_args(RoleKind))
 RoleSettingName = Literal["model", "service_tier", "compact_window"]
 ROLE_SETTINGS = cast(tuple[RoleSettingName, ...], get_args(RoleSettingName))
@@ -31,7 +31,14 @@ class RoleKey(NamedTuple):
 
     def settings(self) -> tuple[str, ...]:
         """Give the setting keys at this role address."""
-        return tuple(self._replace(setting=setting).encoded() for setting in ROLE_SETTINGS)
+        return tuple(self._replace(setting=setting).encoded() for setting in ROLE_SETTINGS
+                     if _supports_role(self.role, self.components))
+
+
+def _supports_role(role: RoleKind, components: tuple[str, ...]) -> bool:
+    if role == "message_review" and components != ("reviewer",):
+        return False
+    return True
 
 
 def encode_component(name: str) -> str:
@@ -57,7 +64,7 @@ def parse_role_key(key: str) -> RoleKey:
     role = parts[0]
     setting = parts[-1]
     components = tuple(decode_component(part) for part in parts[1].split("/")) if len(parts) == 3 else ()
-    if len(components) > (2 if role == "unit" else 1):
+    if len(components) > (2 if role == "unit" else 1) or not _supports_role(role, components):
         raise ValueError(f"invalid role key {key!r}")
     return RoleKey(role, components, setting)
 

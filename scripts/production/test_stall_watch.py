@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import io
@@ -13,6 +13,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 import json
 import os
 import select
+import signal
 import shutil
 import socket
 import subprocess
@@ -30,10 +31,11 @@ from uuid import uuid4
 from typing import cast, override
 from zoneinfo import ZoneInfo
 
-from scripts.agents import detached_run_process, detached_run_record
+from scripts.agents import detached_run_process, detached_run_record, detached_runs, remote
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
+from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import short_socket_directory
@@ -42,13 +44,15 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 
 from scripts.production import showrunners, staff
 from scripts.agents.remote import local_machine
-from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership, fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import (fixture_member, fixture_runtime_id, isolated_staff_file,
+                                                  showrunner_relationship, unit_membership)
 from scripts.production import fake_unit_host
 from scripts.production.fake_unit_host import HostedUnit
 from scripts.herdr import fake_herdr
 from scripts.herdr import herdr, worker_panes
-from scripts.production import stall_watch
+from scripts.production import checkpoint_store, land_runs, stall_watch, stranded_checkpoints
 from scripts.production.session_pane import HerdrFailure, read_place, agent_status
+from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
 from scripts.hooks import context_usage
 from scripts.message import rca, sessions
 from scripts.notify import pushover
@@ -62,18 +66,24 @@ from scripts.lib import conf_reads
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, copy_config_file_fixture, write_config_fixture
+from scripts.worktree import worktree_records
 
 
 SCRIPT = Path(__file__).with_name("stall_watch.py")
 START = int(datetime(2026, 10, 6, 12, 0, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp())
+CHECKPOINT_TICK_SECONDS = STALL_WATCH_INTERVAL_MINUTES * 60
 PANE = "Ready for the next step.\n"
 EDIT_PROMPT = ("— holding: waiting on the seats\n\n Edit file\n scripts/herdr/panes.py\n"
                + " Do you want to make this edit to panes.py?\n ❯ 1. Yes\n   2. No\n")
 BASH_PROMPT = (" Bash command\n\n   sed -n '5,$p' /tmp/saved.txt\n   Read lines 5 to the end of a saved output\n\n"
                + " Do you want to proceed?\n ❯ 1. Yes\n   3. No, and tell Claude what to do differently (esc)\n")
+AUTO_DENY_NOTICE = (" ⚠ Claude Code will automatically deny this request in 0:41, to avoid blocking progress on an"
+                    + " unattended session.\n")
 AUTO_DENY_PROMPT = (" Bash command\n\n   sed -n '5,$p' /tmp/saved.txt\n   Read lines 5 to the end of a saved output\n"
-                    + " ⚠ Claude Code will automatically deny this request in 0:41, to avoid blocking progress on an"
-                    + " unattended session.\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+                    + AUTO_DENY_NOTICE + "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+
+TOP_PRIORITY_COMMAND = ("~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py "
+                        + 'top-priority --id L1 --user-words "Set top priority"')
 
 # Claude Code 2.1.296 shows the description first, then the command, then the warning, each wrapped to the pane.
 SAVED = "/home/natepiano/.claude1/projects/-home-natepiano-rust-cargo-liner-style-types/3d951fc8/tool-results"
@@ -171,6 +181,9 @@ if retire:
     record['command'] = 'retire'
 if '--value' in args:
     record['values'] = dict(args[i + 1].split('=', 1) for i, arg in enumerate(args) if arg == '--value')
+checkpoint = record.get('key', '').startswith('stall-watch:checkpoint:')
+if checkpoint:
+    record['once-per-key'] = str('--once-per-key' in args)
 line = (repr(record) + '\\n').encode()
 fd = os.open(os.environ['STALL_TEST_SEND_LOG'], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
 os.write(fd, line)
@@ -186,7 +199,11 @@ with open(os.environ['STALL_TEST_FAIL_FILE']) as targets:
 # A failed retire is send.py's FAILED, exit 3; "retire" in the fail list fails only retires.
 if retire:
     raise SystemExit(3 if 'retire' in fail else 0)
-raise SystemExit(1 if record['to'] in fail else 0)
+if record['to'] in fail:
+    raise SystemExit(1)
+if checkpoint:
+    print(os.environ.get('STALL_TEST_CHECKPOINT_SEND_REPLY', 'SENT: fixture accepted'))
+    raise SystemExit(int(os.environ.get('STALL_TEST_CHECKPOINT_SEND_STATUS', '0')))
 """
 SENDER_CODE = compile(SENDER, "fixture/send.py", "exec")
 
@@ -197,10 +214,11 @@ class FixtureProcessExit:
     args: list[str]
     returncode: int = 0
     output: str = ""
+    errors: str = ""
 
-    def communicate(self, *, timeout: float) -> tuple[str, str]:
+    def communicate(self, *, timeout: float | None = None) -> tuple[str, str]:
         del timeout
-        return self.output, ""
+        return self.output, self.errors
 
 
 def stop_child(child: subprocess.Popen[bytes]) -> None:
@@ -247,6 +265,7 @@ class StallWatchTests(unittest.TestCase):
         self.run_records: dict[str, list[dict[str, object]]] = {}
         self.unheld_runs: set[str] = set()
         self.director_overrides: dict[str, str] = {}
+        self.priority_delivery_hook: Callable[[list[str]], None] | None = None
 
     @override
     def setUp(self) -> None:
@@ -265,6 +284,7 @@ class StallWatchTests(unittest.TestCase):
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
+        self.checkpoint_send_settings()
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
         self.environment["HERDR_PANE_RECORD_DIR"] = str(self.root / "pane-records")
         self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
@@ -472,25 +492,42 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             self.assertEqual((watch.stretch_path, watch.prompt_path, watch.prompt_key), before)
 
     def test_legacy_unit_with_a_codex_pane_is_skipped_before_staff_row_lookup(self) -> None:
-        pane = session_staff.LabeledSession(
-            "unit-one", session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
-            process=session_staff.ProvedCodexPaneProcess(456, "codex"),
-            identity=session_staff.LiveSession(unit_session("unit-one")),
-        )
-        observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
-        self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
-        with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
-              mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
-            result = self.tick(START)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lookup.assert_not_called()
+        live = unit_membership("showrunner", "codex-control")
+        live = staff.rename(live.id, "i1716-codex-control")
+        for name, native in ((live.name, live.current_session), ("i1716-unlisted", unit_session("unlisted"))):
+            with self.subTest(name=name):
+                pane = session_staff.LabeledSession(
+                    name, session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
+                    process=session_staff.ProvedCodexPaneProcess(456, "codex"),
+                    identity=session_staff.LiveSession(native),
+                )
+                observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
+                self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
+                with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
+                      mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
+                    result = self.tick(START)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lookup.assert_not_called()
         self.assertEqual(self.sent(), [])
+
+    def test_showrunner_alert_route_uses_the_stored_kind(self) -> None:
+        live = replace(showrunner_relationship("route-live"), name="i1716-route-live")
+        test = replace(live, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())),
+                       kind="test_showrunner", name="fixture-test-route",
+                       ownership=staff.RecordedOwnership(1, "codex", local_machine()))
+        record = staff.StaffSnapshot((live, test))
+        for name, expected in ((live.name, "/fixture.sock"), (test.name, f"staff:{test.id}"),
+                               ("i1716-missing", "/fixture.sock")):
+            with self.subTest(name=name):
+                configured = showrunners.Showrunner(session="", name=name, socket="/fixture.sock", zone="UTC", doc="")
+                route = stall_watch._showrunner_route(configured, record)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(route, expected)
 
     def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         before = datetime.fromtimestamp(START, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=before)
         self.state.mkdir(exist_ok=True)
@@ -539,7 +576,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes={stall_minutes}
 faults_to=showrunner-faults
-always=natedev
+always=quota-notices
 """))
         for session, units in runners.items():
             parent = showrunner_relationship(session)
@@ -653,15 +690,29 @@ with socket.socket(socket.AF_UNIX) as sock:
         # Supply the workspace field required by the shared pane snapshot parser.
         responses_path = Path(self.environment["FAKE_HERDR_RESPONSES"])
         responses = cast(dict[str, dict[str, object]], json.loads(responses_path.read_text()))
+        proved = {(unit.session, unit.pane) for unit, fields in zip(units, self.panes.values(), strict=True)
+                  if fields.get("proved_input")}
         for session in {unit.session for unit in units}:
             response = responses[f"--session {session} pane list"]
             payload = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(cast(str, response["stdout"])))
             for pane in payload["result"]["panes"]:
                 pane["workspace_id"] = "w1"
+                if (session, pane["pane_id"]) in proved:
+                    pane["terminal_id"] = "fixture-" + str(pane["pane_id"])
             response["stdout"] = json.dumps(payload)
+        for unit in units:
+            if (unit.session, unit.pane) in proved:
+                prefix = f"--session {unit.session} pane read {unit.pane}"
+                responses[f"{prefix} --source visible --format ansi"] = {"code": 0, "stdout": unit.screen}
+                recent = f"{prefix} --source recent-unwrapped --lines"
+                plain = herdr.plain_screen(unit.screen)
+                responses[f"{recent} 400"] = {"code": 0, "stdout": plain}
+                responses[f"{recent} {stall_watch.PROMPT_LINES}"] = {"code": 0, "stdout": plain}
+                responses[f"{recent} {stall_watch.PROMPT_LINES} --format ansi"] = {"code": 0, "stdout": unit.screen}
         _ = responses_path.write_text(json.dumps(responses))
         for unit, pid in hosted:
-            fake_unit_host.place_process(self.environment, pid, unit.pane, exec_shell=True)
+            fake_unit_host.place_process(self.environment, pid, unit.pane, session=unit.session,
+                                         exec_shell=(unit.session, unit.pane) not in proved)
         self.hosted = hosted
 
     def tick(self, at: float, *, real_ps: bool = False, subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
@@ -683,8 +734,7 @@ with socket.socket(socket.AF_UNIX) as sock:
                 {"event_type": "run_started", "run_started_at": 1.0,
                  "working_dir": str(Path(f"/tmp/no-worktree-of-{name}").resolve()),
                  "main_agent": {"session_id": unit_session(name)}},
-                *([{"event_type": "run_finished"}] if state == "run-finished" else []),
-            ]
+                *([{"event_type": "run_finished"}] if state == "run-finished" else [])]
         records.update(self.run_records)
         histories = {runs / f"{name}.jsonl": events for name, events in records.items()}
         for history in runs.iterdir():
@@ -755,19 +805,28 @@ runpy.run_path(str(script), run_name='__main__')
                     self.assertIs(options["start_new_session"], True)
                     return self.enterContext(launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                 return FixtureProcessExit(command, output=self.ps_file.read_text())
+            if command[:3] == [sys.executable, str(SCRIPT.resolve()), "checkpoint-pass"]:
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    stall_watch.checkpoint_pass(command[3])
+                return FixtureProcessExit(command, errors=errors.getvalue())
             if command[:2] == [sys.executable, str(self.bin / "send.py")] and "STALL_TEST_SEND_BARRIER" not in environment:
-                with mock.patch.object(sys, "argv", command[1:]):
+                if self.priority_delivery_hook is not None and "--urgent" in command:
+                    self.priority_delivery_hook(command[2:])
+                output = io.StringIO()
+                with mock.patch.object(sys, "argv", command[1:]), redirect_stdout(output):
                     try:
                         exec(SENDER_CODE, {})
                     except SystemExit as result:
                         status = result.code if isinstance(result.code, int) else int(result.code is not None)
                     else:
                         status = 0
-                return FixtureProcessExit(command, status)
+                return FixtureProcessExit(command, status, output.getvalue())
             return real_start(command, *arguments, **options)
 
         def run(command: list[str], *, capture_output: bool, text: bool, check: bool,
-                timeout: float | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                timeout: float | None = None, env: dict[str, str] | None = None,
+                input: str | None = None) -> subprocess.CompletedProcess[str]:
             if command[0] == self.environment["HERDR_BIN"]:
                 self.assertTrue(capture_output and text)
                 self.assertFalse(check)
@@ -782,7 +841,12 @@ runpy.run_path(str(script), run_name='__main__')
             if command[:2] == [sys.executable, str(self.sessions_script)] and current_thread() is main_thread():
                 return invoke_cli(session_module, sessions_main, command[2:],
                                   dict(os.environ) if env is None else env, Path.cwd())
-            return real_run(command, capture_output=capture_output, text=text, check=check, timeout=timeout, env=env)
+            if command[:2] == [sys.executable, str(self.bin / "send.py")] and "STALL_TEST_SEND_BARRIER" not in environment:
+                process = start(command)
+                assert isinstance(process, FixtureProcessExit)
+                return subprocess.CompletedProcess(command, process.returncode, process.output, process.errors)
+            return real_run(command, capture_output=capture_output, text=text, check=check,
+                            timeout=timeout, env=env, input=input)
 
         with (mock.patch.object(subprocess, "run", run),
               mock.patch.object(subprocess, "Popen", start),
@@ -839,6 +903,941 @@ runpy.run_path(str(script), run_name='__main__')
         if not self.send_log.exists():
             return []
         return [ast.literal_eval(line) for line in self.send_log.read_text().splitlines()]
+
+    def open_checkpoint(self, at: float = START - 900) -> checkpoint_store.Checkpoint:
+        _ = self.enterContext(mock.patch.object(stall_watch, "OWNER_MACHINE", local_machine()))
+        checkout = self.root / "worktrees" / "unit-one"
+        checkout.mkdir(parents=True, exist_ok=True)
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(checkout), "init", "-q", "-b", "main"],
+                           env=git_environment, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        main = commit_repository(checkout, "Main", allow_empty=True, env=git_environment)
+        for args in (("remote", "add", "origin", "."), ("checkout", "-qb", "checkpoint"),
+                     ("update-ref", "refs/remotes/origin/main", main)):
+            _ = subprocess.run(["git", "-C", str(checkout), *args], env=git_environment, capture_output=True,
+                               check=True, timeout=TEST_HANG_GUARD_SECS)
+        commit = commit_repository(checkout, "Checkpoint", allow_empty=True, env=git_environment)
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text("[]")
+        self.environment["GATE_STATE_DIR"] = str(gate)
+        owner = unit_membership("showrunner", "unit-one")
+        record = checkpoint_store.Checkpoint(owner.id, "delivery", commit, at, checkout, "delivery-event")
+        self.assertTrue(checkpoint_store.save(self.state, record))
+        return record
+
+    def checkpoint_main(self, checkout: Path, commit: str) -> None:
+        _ = subprocess.run(["git", "-C", str(checkout), "update-ref", "refs/heads/main", commit],
+                           env=fixture_git_environment(self.root), capture_output=True, text=True, check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+
+    def checkpoint_records(self) -> list[checkpoint_store.Checkpoint]:
+        records, problems = checkpoint_store.read_all(self.state)
+        self.assertEqual(problems, [])
+        return records
+
+    def checkpoint_stall_seconds(self) -> float:
+        return showrunners.load_settings_from(self.config)["stall_minutes"] * 60
+
+    def checkpoint_notices(self) -> list[dict[str, str]]:
+        return [item for item in self.sent() if item["key"].startswith("stall-watch:checkpoint:")]
+
+    def check_checkpoint_tick(self, now: float) -> None:
+        result = self.tick(now)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def save_checkpoint_gate(self, folder: Path, unit_id: str, name: str, started: float, end: float,
+                             *, stamped: bool = False) -> None:
+        runs = folder / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(parents=True, exist_ok=True)
+        run_id = f"{name}@{unit_id}"
+        log = runs / f"{run_id}.log"
+        _ = log.write_text("Gate output\n")
+        os.utime(log, (end, end))
+        gate: detached_run_record.RunRecord = {
+            "run_id": run_id, "status": "running", "session_dir": str(folder), "worker": "director",
+            "staff_id": unit_id, "label": "gate", "command": ["scripts/lib/py", "scripts/production/gate.py"],
+            "log": str(log), "started_at": started, "pid": 0, "director_dir": str(folder), "done_message_file": "",
+        }
+        if stamped:
+            gate["status"] = "finished"
+            gate["finished_at"] = datetime.fromtimestamp(end, ZoneInfo("UTC")).isoformat(timespec="microseconds")
+        _ = (runs / f"{run_id}.json").write_text(json.dumps(gate))
+
+    def checkpoint_send_settings(self, *, batch_bytes: int = 32768, timeout: int = 40) -> None:
+        _ = (self.root / "send.conf").write_text(
+            f"# whole: 1..1048576\ndirector_batch_bytes={batch_bytes}\n"
+            + f"# range: 0.001..\ndelivery_timeout={timeout}\n# range: 0.001..\ncheck_timeout=20\n")
+
+    def test_checkpoint_notice_waits_during_twenty_minutes_of_gate_work(self) -> None:
+        record = self.open_checkpoint(START)
+        stall = int(self.checkpoint_stall_seconds())
+        live = detached_runs.GateActivity(live=True)
+        with mock.patch.object(detached_runs, "unit_gate_activity", return_value=live) as activity:
+            self.check_checkpoint_tick(START + stall)
+            activity.assert_not_called()
+            last_tick = START + 20 * 60
+            for now in range(START + stall + CHECKPOINT_TICK_SECONDS, last_tick + 1, CHECKPOINT_TICK_SECONDS):
+                self.check_checkpoint_tick(now)
+                self.assertEqual(self.checkpoint_notices(), [])
+            activity.assert_called_with(record.unit_id)
+        self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=last_tick, gate_active=True)])
+
+    def test_checkpoint_notice_waits_from_the_saved_gate_finish(self) -> None:
+        record = self.open_checkpoint(START)
+        stall = self.checkpoint_stall_seconds()
+        interval = CHECKPOINT_TICK_SECONDS
+        finished = START + 3 * interval / 2
+        first_due = START + stall + 2 * interval
+        with mock.patch.object(detached_runs, "unit_gate_activity",
+                               return_value=detached_runs.GateActivity(finished_at=finished)):
+            self.check_checkpoint_tick(first_due - interval)
+            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=finished)])
+            self.check_checkpoint_tick(first_due)
+            self.assertEqual(self.checkpoint_notices(), [])
+            self.check_checkpoint_tick(first_due + interval)
+        notices = self.checkpoint_notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn("from 2026-10-06 12:00 PDT", notices[0]["text"])
+        self.assertEqual(self.checkpoint_records()[0].reported, first_due + interval)
+
+    def test_checkpoint_notice_survives_an_unreadable_gate_record(self) -> None:
+        record = self.open_checkpoint(START)
+        folder = self.root / "gate-runs"
+        runs = folder / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(parents=True)
+        damaged = runs / f"damaged@{record.unit_id}.json"
+        _ = damaged.write_text("[]\n")
+        due = START + self.checkpoint_stall_seconds()
+        interval = CHECKPOINT_TICK_SECONDS
+        diagnostic = f"stall-watch: checkpoint: {damaged}: worker state unreadable: expected a JSON object"
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
+            self.check_checkpoint_tick(due)
+            first = self.tick(due + interval)
+            self.assertEqual((first.returncode, first.stderr.splitlines()), (0, [diagnostic]))
+            self.assertEqual(self.checkpoint_notices(), [])
+            second = self.tick(due + 2 * interval)
+            self.assertEqual((second.returncode, second.stderr.splitlines()), (0, [diagnostic]))
+        self.assertEqual(len(self.checkpoint_notices()), 1)
+        self.assertEqual(self.checkpoint_records()[0].reported, due + 2 * interval)
+
+    def test_checkpoint_notice_waits_until_overlapping_gates_end(self) -> None:
+        record = self.open_checkpoint(START)
+        stall = self.checkpoint_stall_seconds()
+        interval = CHECKPOINT_TICK_SECONDS
+        detected = START + stall + 3 * interval
+        ended = record._replace(gate_seen=detected)
+        folder = self.root / "gate-runs"
+        self.save_checkpoint_gate(folder, record.unit_id, "stamped", START, detected - 3 * interval / 2, stamped=True)
+        self.save_checkpoint_gate(folder, record.unit_id, "unstamped", START + interval, detected - interval / 2)
+        with mock.patch.object(detached_runs, "unit_gate_activity", return_value=detached_runs.GateActivity(live=True)):
+            self.check_checkpoint_tick(detected - 2 * interval)
+        live, = self.checkpoint_records()
+        self.assertEqual(stall_watch.checkpoint_gate_observation(live, detached_runs.GateActivity(), detected), ended)
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
+            self.check_checkpoint_tick(detected)
+            self.assertEqual(self.checkpoint_records(), [ended])
+            self.check_checkpoint_tick(detected + stall)
+            self.check_checkpoint_tick(detected + stall + interval)
+            self.assertEqual(self.checkpoint_notices(), [])
+            self.check_checkpoint_tick(detected + stall + 2 * interval)
+        self.assertEqual(len(self.checkpoint_notices()), 1)
+        self.assertEqual(self.checkpoint_records()[0].reported, detected + stall + 2 * interval)
+
+    def test_first_gate_check_uses_the_log_time_of_a_dead_gate(self) -> None:
+        record = self.open_checkpoint(START)
+        stall = self.checkpoint_stall_seconds()
+        interval = CHECKPOINT_TICK_SECONDS
+        finished = START + 3 * interval / 2
+        first_due = START + stall + 2 * interval
+        folder = self.root / "gate-runs"
+        self.save_checkpoint_gate(folder, record.unit_id, "unstamped", START - interval, finished)
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
+            self.check_checkpoint_tick(first_due - interval)
+            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=finished)])
+            self.check_checkpoint_tick(first_due)
+            self.assertEqual(self.checkpoint_notices(), [])
+            reported = first_due + interval
+            self.check_checkpoint_tick(reported)
+        self.assertEqual(len(self.checkpoint_notices()), 1)
+        saved, = self.checkpoint_records()
+        self.assertEqual((saved.gate_seen, saved.reported), (finished, reported))
+
+    def test_checkpoint_notice_keeps_its_time_after_an_earlier_dead_gate(self) -> None:
+        interval = CHECKPOINT_TICK_SECONDS
+        first = self.open_checkpoint(START)
+        later = first._replace(phase="later", event_id="later-event", time=START + 2 * interval)
+        self.assertTrue(checkpoint_store.save(self.state, later))
+        finished = START + interval
+        due = finished + self.checkpoint_stall_seconds() + interval
+        folder = self.root / "gate-runs"
+        self.save_checkpoint_gate(folder, first.unit_id, "unstamped", START - interval, finished)
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
+            self.check_checkpoint_tick(due - interval)
+            self.assertCountEqual(self.checkpoint_records(), [first._replace(gate_seen=finished), later])
+            self.check_checkpoint_tick(due)
+            self.assertEqual(self.checkpoint_notices(), [])
+            self.check_checkpoint_tick(due + interval)
+            observed = {record.phase: record for record in self.checkpoint_records()}
+            self.assertEqual(observed[first.phase].reported, due + interval)
+            self.assertIsNone(observed[later.phase].reported)
+            self.check_checkpoint_tick(due + 2 * interval)
+        self.assertEqual(len(self.checkpoint_notices()), 2)
+        observed = {record.phase: record for record in self.checkpoint_records()}
+        self.assertIsNone(observed[later.phase].gate_seen)
+        self.assertEqual(observed[later.phase].reported, due + 2 * interval)
+
+    def test_checkpoint_fetches_only_when_ready_and_sends_one_group(self) -> None:
+        self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
+        record = self.open_checkpoint(START - 510)
+        second = record._replace(phase="second", event_id="second-event")
+        reported = record._replace(phase="reported", event_id="reported-event", reported=START - 60)
+        self.assertTrue(checkpoint_store.update(self.state, record, None))
+        history = self.root / "history"
+        runs = history / "runs"
+        runs.mkdir(parents=True)
+        start = {"event_type": "run_started", unit_runs.OWNER_FIELD: record.unit_id}
+        events = [{"event_type": "checkpoint", "phase_id": item.phase, "checkpoint_commit": item.commit,
+                   "timestamp_epoch": item.time, "event_id": item.event_id, "checkpoint_repository": str(item.repository)}
+                  for item in (record, second)]
+        _ = (runs / "run.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (start, *events)))
+        with (mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)}), redirect_stdout(io.StringIO())):
+            self.assertEqual(stranded_checkpoints.seed(self.state), 0)
+        self.assertCountEqual(self.checkpoint_records(), (record, second))
+        self.assertTrue(checkpoint_store.save(self.state, reported))
+        with mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch:
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+            fetch.assert_not_called()
+            self.assertEqual(self.sent(), [])
+            self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "REFUSED: fixture refused"
+            self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = "2"
+            result = self.tick(START + 180)
+            self.assertIn("fixture refused", result.stderr)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(sum(item.reported is not None for item in self.checkpoint_records()), 1)
+            del self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"]
+            del self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"]
+            result = self.tick(START + 240)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(self.sent()[0]["text"], self.sent()[1]["text"])
+            self.assertIn("unit-one phase delivery", self.sent()[1]["text"])
+            self.assertIn("unit-one phase second", self.sent()[1]["text"])
+            self.assertNotIn("phase reported", self.sent()[1]["text"])
+            result = self.tick(START + 300)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertCountEqual([item.reported for item in self.checkpoint_records()], [START - 60, START + 240, START + 240])
+
+    def test_checkpoint_waits_for_a_carrier_in_the_line_to_leave(self) -> None:
+        record = self.open_checkpoint()
+        carrier = commit_repository(record.repository, "Carrier", allow_empty=True,
+                                    env=fixture_git_environment(self.root))
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        main = subprocess.check_output(["git", "-C", str(record.repository), "rev-parse", "main"],
+                                       text=True, timeout=TEST_HANG_GUARD_SECS).strip()
+        unrelated = {"commits": [main], "batch": ""}
+        _ = line.write_text(json.dumps([unrelated, {"commits": [carrier], "batch": ""}]))
+        for at in (START, START + 60):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.sent(), [])
+        self.assertIsNone(self.checkpoint_records()[0].reported)
+        _ = line.write_text(json.dumps([unrelated]))
+        result = self.tick(START + 120)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(self.checkpoint_records()[0].reported, START + 120)
+
+    def test_checkpoint_waits_for_a_readable_merge_line_on_natedev(self) -> None:
+        record = self.open_checkpoint()
+        later_commit = commit_repository(record.repository, "Unmerged checkpoint", allow_empty=True,
+                                         env=fixture_git_environment(self.root))
+        later = record._replace(phase="later", commit=later_commit, event_id="later-event")
+        self.assertTrue(checkpoint_store.save(self.state, later))
+        self.checkpoint_main(record.repository, record.commit)
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        line.unlink()
+        self.assertEqual(self.tick(START).returncode, 0)
+        with mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched main")):
+            result = self.tick(START + 60)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("merge line unavailable", result.stderr)
+            _ = line.write_text("{")
+            result = self.tick(START + 120)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("Expecting", result.stderr)
+        self.assertCountEqual([item.event_id for item in self.checkpoint_records()], [record.event_id, later.event_id])
+        self.assertEqual(self.sent(), [])
+        _ = line.write_text("[]")
+        result = self.tick(START + 180)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+        pending, = self.checkpoint_records()
+        self.assertEqual(pending.event_id, later.event_id)
+
+    def test_mac_skips_the_checkpoint_pass(self) -> None:
+        with (mock.patch.object(remote, "local_machine", return_value="mac"),
+              mock.patch.object(stall_watch, "run_checkpoint_pass") as run):
+            stall_watch.checkpoint_tick(START, deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+        run.assert_not_called()
+
+    def test_retired_checkpoint_notifies_the_repository_showrunner_once(self) -> None:
+        original = self.open_checkpoint()
+        self.assertTrue(checkpoint_store.update(self.state, original, None))
+        retired = original._replace(unit_id="00000000-0000-0000-0000-000000000009")
+        self.assertTrue(checkpoint_store.save(self.state, retired))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=retired.repository)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch):
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        fetch.assert_called_once()
+        notice, = self.sent()
+        self.assertIn(retired.unit_id, notice["text"])
+        self.assertEqual(notice["to"], f"uds:{self.root / (showrunner_relationship('showrunner').current_session + '.sock')}")
+        record, = self.checkpoint_records()
+        self.assertEqual(record.reported, START + 60)
+
+    def test_retired_checkpoint_notifies_each_repository_showrunner(self) -> None:
+        self.configure({"showrunner": ["unit-one"], "second": []})
+        second = showrunner_relationship("second")
+        second_socket = self.record_session(os.getpid() + 1_000_001, second.current_session, second.name)
+        original = self.open_checkpoint()
+        self.assertTrue(checkpoint_store.update(self.state, original, None))
+        retired = original._replace(unit_id="00000000-0000-0000-0000-000000000009")
+        self.assertTrue(checkpoint_store.save(self.state, retired))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=retired.repository)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch):
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        fetch.assert_called_once()
+        notices = self.sent()
+        self.assertCountEqual([notice["to"] for notice in notices], [
+            f"uds:{self.root / (showrunner_relationship('showrunner').current_session + '.sock')}",
+            f"uds:{second_socket}",
+        ])
+        self.assertEqual(len({notice["key"] for notice in notices}), 2)
+        self.assertTrue(all(retired.unit_id in notice["text"] for notice in notices))
+        record, = self.checkpoint_records()
+        self.assertEqual(record.reported, START + 60)
+
+    def test_shared_checkpoint_completes_when_one_owner_has_no_route(self) -> None:
+        self.configure({"showrunner": ["unit-one"], "unrouted": []})
+        original = self.open_checkpoint()
+        self.assertTrue(checkpoint_store.update(self.state, original, None))
+        retired = original._replace(unit_id="retired")
+        self.assertTrue(checkpoint_store.save(self.state, retired))
+        owner = showrunner_relationship("showrunner").id
+        recipient = stall_watch.CheckpointRecipient(f"staff:{owner}", ZoneInfo("UTC"))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=retired.repository)),
+              mock.patch.object(stall_watch, "checkpoint_routes", return_value={owner: recipient}),
+              mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch):
+            errors: list[str] = []
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual(result.returncode, 0)
+                errors.extend(result.stderr.splitlines())
+        self.assertEqual(errors, ["stall-watch: checkpoint: retired: no route to unrouted"])
+        fetch.assert_called_once()
+        notice, = self.sent()
+        self.assertEqual(notice["to"], f"staff:{owner}")
+        record, = self.checkpoint_records()
+        self.assertEqual(record.reported, START + 60)
+
+    def test_checkpoint_skips_a_bad_file_and_missing_commit(self) -> None:
+        record = self.open_checkpoint()
+        missing = record._replace(phase="missing", commit="f" * 40, event_id="missing-event")
+        self.assertTrue(checkpoint_store.save(self.state, missing))
+        broken = self.state / "checkpoints" / "broken.json"
+        _ = broken.write_text("{")
+        self.assertEqual(self.tick(START).returncode, 0)
+        result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(str(broken), result.stderr)
+        self.assertIn("missing checkpoint", result.stderr)
+        notice, = self.sent()
+        self.assertIn("phase delivery", notice["text"])
+        self.assertNotIn("phase missing", notice["text"])
+
+    def test_checkpoint_group_uses_the_configured_byte_limit(self) -> None:
+        record = self.open_checkpoint()
+        limit = 180
+        self.checkpoint_send_settings(batch_bytes=limit)
+        for index in range(3):
+            item = record._replace(phase=f"phase-{index}-編", event_id=f"event-{index}")
+            self.assertTrue(checkpoint_store.save(self.state, item))
+        self.assertEqual(self.tick(START).returncode, 0)
+        result = self.tick(START + 60)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        notice, = self.sent()
+        self.assertLessEqual(len(notice["text"].encode()), limit)
+        self.assertTrue(notice["text"].endswith("3 more checkpoints."))
+        self.assertTrue(all(item.reported == START + 60 for item in self.checkpoint_records()))
+
+    def test_checkpoint_group_sends_a_compact_notice_at_40_bytes(self) -> None:
+        record = self.open_checkpoint()
+        self.checkpoint_send_settings(batch_bytes=40)
+        other = record._replace(phase="長い-checkpoint-phase", event_id="second")
+        self.assertTrue(checkpoint_store.save(self.state, other))
+        for at in (START, START + 60):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        notice, = self.sent()
+        self.assertLessEqual(len(notice["text"].encode()), 40)
+        self.assertEqual(notice["text"], f"Checkpoint {record.commit[:9]} +1 more.")
+        self.assertTrue(all(item.reported == START + 60 for item in self.checkpoint_records()))
+
+    def test_checkpoint_pass_kills_a_child_blocked_in_a_file_read(self) -> None:
+        marker = self.root / "checkpoint-read-started"
+        script = """
+import signal
+import sys
+from pathlib import Path
+from scripts.production import checkpoint_store, stall_watch
+
+marker = Path(sys.argv[1])
+
+def blocked_read(_state_dir):
+    marker.touch()
+    signal.pause()
+    raise AssertionError("The file read returned.")
+
+checkpoint_store.read_all = blocked_read
+sys.argv = [stall_watch.__file__, *sys.argv[2:]]
+raise SystemExit(stall_watch.main())
+"""
+        processes: list[subprocess.Popen[str]] = []
+        real_start = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
+
+        def start(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str]:
+            self.assertEqual(command[-2], "checkpoint-pass")
+            self.assertIs(options["start_new_session"], True)
+            child = real_start([sys.executable, "-c", script, str(marker), *command[-2:]], *arguments, **options)
+            processes.append(child)
+            self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
+            self.addCleanup(child.kill)
+            return child
+
+        errors = io.StringIO()
+        began = time.monotonic()
+        deadline = began + 5
+        with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
+              mock.patch.object(checkpoint_store, "read_all",
+                                side_effect=AssertionError("The parent read the checkpoint files.")),
+              mock.patch.object(subprocess, "Popen", side_effect=start)):
+            stall_watch.run_checkpoint_pass(START, inspection_deadline=began + 3,
+                                            deadline=deadline, cleanup_seconds=1)
+        child, = processes
+        self.assertTrue(marker.exists(), errors.getvalue())
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        self.assertIn("timeout", errors.getvalue())
+        self.assertLessEqual(time.monotonic(), deadline)
+
+    def test_checkpoint_pass_reserves_time_and_rotates_past_slow_repositories(self) -> None:
+        record = self.open_checkpoint()
+        for phase in ("second", "third"):
+            other = record._replace(phase=phase, repository=self.root / phase, event_id=phase)
+            self.assertTrue(checkpoint_store.save(self.state, other))
+        self.assertEqual(self.tick(START).returncode, 0)
+        order = [item.repository for item in self.checkpoint_records()]
+        attempts: list[Path] = []
+        now = 0.0
+
+        def slow_fetch(repository: Path, deadline: float) -> None:
+            nonlocal now
+            attempts.append(repository)
+            now = deadline
+            raise subprocess.TimeoutExpired("git fetch", deadline)
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(stall_watch, "STATE_DIR", self.state),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(stranded_checkpoints, "known_tips", return_value=(record.commit,)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=slow_fetch),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(stall_watch.checkpoint_deliveries(START + 60, 5, deadline=20), [])
+            self.assertEqual(attempts, order[:2])
+            self.assertEqual(stall_watch.checkpoint_deliveries(START + 120, 5, deadline=40), [])
+            self.assertEqual(attempts[2:], [order[2], order[0]])
+
+        pane_deadlines: list[float] = []
+        elapsed = 0.0
+        processes = stall_watch.processes
+        send_all = stall_watch.send_all
+
+        def snapshot(*, deadline: float, limits: stall_watch.SenderLimits) -> object:
+            pane_deadlines.append(deadline)
+            return processes(deadline=deadline, limits=limits)
+
+        def exhaust_inspection(_work: object) -> list[stall_watch.PaneInspection]:
+            nonlocal elapsed
+            start.assert_not_called()
+            elapsed = pane_deadlines[0]
+            return []
+
+        def exhaust_delivery(pending: list[stall_watch.Delivery], at: float, *,
+                             deadline: float, limits: stall_watch.SenderLimits) -> None:
+            nonlocal elapsed
+            start.assert_not_called()
+            self.assertEqual(deadline, 110)
+            send_all(pending, at, deadline=deadline, limits=limits)
+            elapsed = deadline
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(showrunners, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(stall_watch, "processes", side_effect=snapshot),
+              mock.patch.object(stall_watch, "inspection_order", side_effect=exhaust_inspection),
+              mock.patch.object(stall_watch, "send_all", side_effect=exhaust_delivery),
+              mock.patch.object(stranded_checkpoints, "known_tips", return_value=(record.commit,)),
+              mock.patch.object(stranded_checkpoints, "refresh_main"),
+              mock.patch.object(stranded_checkpoints, "contains", return_value=False),
+              mock.patch.object(stall_watch, "start_checkpoint_pass", wraps=stall_watch.start_checkpoint_pass) as start):
+            result = self.tick(START + 180)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(pane_deadlines, [100])
+        start.assert_called_once()
+        self.assertGreater(cast(float, start.call_args.kwargs["inspection_deadline"]), elapsed)
+        self.assertLess(cast(float, start.call_args.kwargs["deadline"]), 120)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_checkpoint_ignores_an_unreadable_foreign_batch(self) -> None:
+        record = self.open_checkpoint()
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(foreign)], env=fixture_git_environment(self.root),
+                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        rows: list[dict[str, str | list[str]]] = [
+            {"destination": "foreign", "commits": [], "batch": str(self.root / "missing")},
+            {"destination": "showrunner", "commits": [], "batch": str(self.root / "also-missing")},
+        ]
+        _ = line.write_text(json.dumps(rows))
+
+        def production(name: str, **_options: object) -> object:
+            return mock.Mock(checkout=foreign if name == "foreign" else record.repository)
+
+        with mock.patch.object(stall_watch, "read_production", side_effect=production):
+            self.assertEqual(self.tick(START).returncode, 0)
+            result = self.tick(START + 60)
+            self.assertIn("also-missing: cannot read merge batch", result.stderr)
+            self.assertNotIn("/missing: cannot read merge batch", result.stderr)
+            self.assertEqual(self.sent(), [])
+            _ = line.write_text(json.dumps(rows[:1]))
+            result = self.tick(START + 120)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_checkpoint_checks_a_carrier_in_the_destination_clone(self) -> None:
+        record = self.open_checkpoint()
+        clone = self.root / "destination"
+        git_env = fixture_git_environment(self.root)
+        for command in (["git", "clone", "-q", "-b", "checkpoint", str(record.repository), str(clone)],
+                        ["git", "-C", str(record.repository), "remote", "set-url", "origin", str(record.repository)]):
+            _ = subprocess.run(command, env=git_env, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        carrier = commit_repository(clone, "Carrier in destination", allow_empty=True, env=git_env)
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([{"destination": "showrunner", "commits": [carrier]}]))
+        with mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=clone)):
+            self.assertEqual(self.tick(START).returncode, 0)
+            result = self.tick(START + 60)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(self.sent(), [])
+            self.checkpoint_main(record.repository, record.commit)
+            stranded_checkpoints.refresh_main(record.repository, time.monotonic() + TEST_HANG_GUARD_SECS)
+            self.assertTrue(checkpoint_store.save(self.state, record._replace(
+                phase="reported", event_id="reported", reported=START)))
+            _ = line.write_text("[]")
+            result = self.tick(START + 120)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(self.checkpoint_records(), [])
+            self.assertEqual(self.sent(), [])
+
+    def test_checkpoint_waits_for_an_active_bump_claim(self) -> None:
+        record = self.open_checkpoint()
+        claim = Path(self.environment["GATE_STATE_DIR"]) / "bump-claim.json"
+        _ = claim.write_text(json.dumps({"merged": False, "row": {
+            "destination": "showrunner", "commits": [record.commit], "batch": "",
+        }}))
+        with mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=record.repository)):
+            for at in (START, START + 60):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.sent(), [])
+        claim.unlink()
+        self.assertEqual(self.tick(START + 120).returncode, 0)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_checkpoint_retries_an_unconfirmed_reply_and_accepts_a_durable_handoff(self) -> None:
+        record = self.open_checkpoint()
+        self.assertEqual(self.tick(START).returncode, 0)
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = ""
+        self.assertEqual(self.tick(START + 60).returncode, 0)
+        self.assertIsNone(self.checkpoint_records()[0].reported)
+        self.assertEqual(len(self.sent()), 1)
+
+        held = record._replace(phase="held", event_id="held")
+        self.assertTrue(checkpoint_store.save(self.state, held))
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "KEPT: fixture kept"
+        for at in (START + 120, START + 180):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual({item.phase: item.reported for item in self.checkpoint_records()},
+                         {"delivery": START + 120, "held": START + 180})
+
+    def test_checkpoint_retries_every_group_member_after_send_times_out(self) -> None:
+        record = self.open_checkpoint()
+        second = record._replace(phase="second", event_id="second")
+        self.assertTrue(checkpoint_store.save(self.state, second))
+        identity = showrunner_relationship("showrunner").id
+        recipients = {identity: stall_watch.CheckpointRecipient(f"staff:{identity}", ZoneInfo("UTC"))}
+        self.checkpoint_send_settings()
+        with (mock.patch.dict(os.environ, {**self.environment, "CONF_DIR": str(self.root)}),
+              mock.patch.object(stall_watch, "STATE_DIR", self.state),
+              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("recipient lookup", 1)) as run,
+              redirect_stderr(io.StringIO()) as errors):
+            stall_watch.send_checkpoints([record, second], recipients, START,
+                                         deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+            self.assertIn("recipient lookup", errors.getvalue())
+            self.assertCountEqual(self.checkpoint_records(), [record, second])
+            run.side_effect = None
+            run.return_value = subprocess.CompletedProcess([], 0, "SKIPPED: the earlier copy has durable acceptance", "")
+            stall_watch.send_checkpoints([second, record], recipients, START + 60,
+                                         deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+            self.assertEqual(run.call_count, 2)
+            first, second_call = (cast(list[str], call.args[0]) for call in run.call_args_list)
+            self.assertEqual(first[first.index("--key") + 1], second_call[second_call.index("--key") + 1])
+        self.assertEqual([item.reported for item in self.checkpoint_records()], [START + 60, START + 60])
+
+    def test_checkpoint_verifies_each_group_member_before_send(self) -> None:
+        record = self.open_checkpoint()
+        second = record._replace(phase="second", event_id="second")
+        self.assertTrue(checkpoint_store.save(self.state, second))
+        self.assertEqual(self.tick(START).returncode, 0)
+        update = checkpoint_store.update
+
+        def partial(state: Path, expected: checkpoint_store.Checkpoint,
+                    replacement: checkpoint_store.Checkpoint | None) -> bool:
+            if expected.phase == second.phase and replacement == expected:
+                raise OSError("fixture report check failed")
+            return update(state, expected, replacement)
+
+        with mock.patch.object(checkpoint_store, "update", side_effect=partial):
+            self.assertIn("fixture report check failed", self.tick(START + 60).stderr)
+        self.assertTrue(all(item.reported is None for item in self.checkpoint_records()))
+        self.assertEqual(self.sent(), [])
+        result = self.tick(START + 120)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        notice, = self.sent()
+        self.assertIn("phase delivery", notice["text"])
+        self.assertIn("phase second", notice["text"])
+        self.assertTrue(all(item.reported == START + 120 for item in self.checkpoint_records()))
+
+    def test_checkpoint_rechecks_the_merge_line_and_main_after_a_send_refusal(self) -> None:
+        record = self.open_checkpoint()
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(record.repository), "checkout", "-qb", "queued", "main"],
+                           env=git_environment, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        later_commit = commit_repository(record.repository, "Queued checkpoint", allow_empty=True,
+                                         env=git_environment)
+        queued = record._replace(phase="queued", commit=later_commit, event_id="queued")
+        self.assertTrue(checkpoint_store.save(self.state, queued))
+        self.assertEqual(self.tick(START).returncode, 0)
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "FAILED: delivery did not start. fixture refused"
+        self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = "3"
+        self.assertIn("fixture refused", self.tick(START + 60).stderr)
+        self.assertTrue(all(item.reported is None for item in self.checkpoint_records()))
+
+        self.checkpoint_main(record.repository, record.commit)
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([{"destination": "showrunner", "commits": [later_commit]}]))
+        with mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=record.repository)):
+            result = self.tick(START + 120)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+        pending, = self.checkpoint_records()
+        self.assertEqual(pending.event_id, queued.event_id)
+        self.assertIsNone(pending.reported)
+
+    def test_checkpoint_names_the_first_member_and_clears_a_repeat_guard_hold(self) -> None:
+        record = self.open_checkpoint()
+        limit = 140
+        self.checkpoint_send_settings(batch_bytes=limit)
+        self.assertTrue(checkpoint_store.save(self.state, record._replace(phase="one", event_id="one")))
+        self.assertEqual(self.tick(START).returncode, 0)
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "HELD: repeat guard: copy 4 held; owner notice queued"
+        self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = "4"
+        self.assertIn("repeat guard", self.tick(START + 60).stderr)
+        original, = self.sent()
+        self.assertIn(record.commit, original["text"])
+        self.assertTrue(original["text"].endswith("1 more checkpoints."))
+        self.assertTrue(all(item.reported is None for item in self.checkpoint_records()))
+
+        for item in self.checkpoint_records():
+            self.assertTrue(checkpoint_store.update(self.state, item, None))
+        for phase in ("two", "three"):
+            self.assertTrue(checkpoint_store.save(self.state, record._replace(phase=phase, event_id=phase)))
+        del self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"]
+        del self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"]
+        for at in (START + 120, START + 180):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        newer = self.sent()[-1]["text"]
+        self.assertNotEqual(newer, original["text"])
+        self.assertIn(record.commit, newer)
+        self.assertTrue(newer.endswith("1 more checkpoints."))
+        self.assertLessEqual(len(newer.encode()), limit)
+        self.assertTrue(all(item.reported == START + 180 for item in self.checkpoint_records()))
+
+    def test_checkpoint_bounds_send_and_rotates_the_first_showrunner(self) -> None:
+        _ = self.unit("unit-two")
+        self.configure({"showrunner": ["unit-one"], "other": ["unit-two"]})
+        record = self.open_checkpoint()
+        other = record._replace(unit_id=unit_membership("other", "unit-two").id, event_id="other")
+        self.assertTrue(checkpoint_store.save(self.state, other))
+        identities = sorted(showrunner_relationship(name).id for name in ("showrunner", "other"))
+        recipients = {identity: stall_watch.CheckpointRecipient(f"staff:{identity}", ZoneInfo("UTC"))
+                      for identity in identities}
+        self.checkpoint_send_settings(timeout=4)
+        now = 0.0
+        calls: list[str] = []
+
+        def send(command: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal now
+            calls.append(command[command.index("--to") + 1])
+            self.assertEqual(timeout, 4)
+            if len(calls) == 1:
+                self.assertTrue(all(item.reported is None for item in self.checkpoint_records()))
+                now += timeout
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, "SENT: fixture", "")
+
+        with (mock.patch.dict(os.environ, {**self.environment, "CONF_DIR": str(self.root)}),
+              mock.patch.object(stall_watch, "STATE_DIR", self.state),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(subprocess, "run", side_effect=send),
+              redirect_stderr(io.StringIO())):
+            stall_watch.send_checkpoints([record, other], recipients, START, deadline=10)
+            self.assertEqual(calls, [f"staff:{identity}" for identity in identities])
+            self.assertCountEqual([item.reported for item in self.checkpoint_records()], [None, START])
+            fresh = [item._replace(phase="next", event_id=item.event_id + "-next") for item in (record, other)]
+            for item in fresh:
+                self.assertTrue(checkpoint_store.save(self.state, item))
+            stall_watch.send_checkpoints(fresh, recipients, START + 60, deadline=14)
+            self.assertEqual(calls[2:], [f"staff:{identity}" for identity in reversed(identities)])
+
+    def test_checkpoint_defers_a_queue_row_with_unknown_scope(self) -> None:
+        record = self.open_checkpoint()
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([
+            {"destination": [], "commits": ["f" * 40], "batch": ""},
+            {"destination": "showrunner", "commits": [], "batch": str(self.root / "missing")},
+        ]))
+        with mock.patch.dict(os.environ, self.environment):
+            rows = stranded_checkpoints.merge_rows().rows
+        assert rows is not None
+        self.assertIn("invalid destination", rows[0].problem)
+        self.assertIn("cannot read merge batch", rows[1].problem)
+        with mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=record.repository)):
+            self.assertEqual(self.tick(START).returncode, 0)
+            self.assertIn("invalid destination", self.tick(START + 60).stderr)
+        self.assertEqual(self.sent(), [])
+        _ = line.write_text("[]")
+        result = self.tick(START + 120)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_checkpoint_caches_a_destination_timeout_and_defers_every_record(self) -> None:
+        record = self.open_checkpoint()
+        foreign = self.root / "foreign"
+        main = subprocess.check_output(["git", "-C", str(record.repository), "rev-parse", "main"],
+                                       text=True, timeout=TEST_HANG_GUARD_SECS).strip()
+        reported = record._replace(phase="reported", commit=main, event_id="reported", reported=START)
+        self.assertTrue(checkpoint_store.save(self.state, reported))
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([{"destination": "foreign", "commits": ["f" * 40]}]))
+        self.assertEqual(self.tick(START).returncode, 0)
+        attempts: list[Path] = []
+
+        def timed_out(path: Path, deadline: float) -> stranded_checkpoints.Repository:
+            self.assertGreater(deadline, time.monotonic())
+            attempts.append(path)
+            raise subprocess.TimeoutExpired("foreign identity", 1)
+
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=foreign)),
+              mock.patch.object(stranded_checkpoints, "repository_identity", side_effect=timed_out),
+              mock.patch.object(stranded_checkpoints, "contains", wraps=stranded_checkpoints.contains) as contains):
+            result = self.tick(START + 60)
+        self.assertIn("foreign identity", result.stderr)
+        self.assertEqual(attempts, [foreign])
+        self.assertEqual(contains.call_count, 1)
+        self.assertEqual(self.sent(), [])
+        self.assertCountEqual([item.event_id for item in self.checkpoint_records()], [record.event_id, reported.event_id])
+
+    def test_checkpoint_defers_when_an_alternate_destination_document_is_unreadable(self) -> None:
+        record = self.open_checkpoint()
+        clone = self.root / "alternate"
+        git_env = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "clone", "-q", "-b", "checkpoint", str(record.repository), str(clone)],
+                           env=git_env, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        carrier = commit_repository(clone, "Carrier in alternate destination", allow_empty=True, env=git_env)
+        self.assertEqual(stranded_checkpoints.known_tips(record.repository, (carrier,),
+                                                         time.monotonic() + TEST_HANG_GUARD_SECS), ())
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([{"destination": "alternate", "commits": [carrier]}]))
+        self.assertEqual(self.tick(START).returncode, 0)
+        with mock.patch.object(stall_watch, "read_production", side_effect=OSError("fixture document unreadable")):
+            result = self.tick(START + 60)
+        self.assertIn("fixture document unreadable", result.stderr)
+        self.assertIsNone(self.checkpoint_records()[0].reported)
+        self.assertEqual(self.sent(), [])
+        _ = line.write_text("[]")
+        result = self.tick(START + 120)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_checkpoint_discards_a_voided_file_when_history_is_unreadable(self) -> None:
+        record = self.open_checkpoint()
+        event = {"phase_id": record.phase, "checkpoint_commit": record.commit, "event_id": record.event_id}
+
+        def unreadable() -> checkpoint_store.Checkpoint | None:
+            raise ValueError("fixture ledger unreadable")
+
+        with self.assertRaisesRegex(ValueError, "fixture ledger unreadable"):
+            checkpoint_store.replace_void(self.state, record.unit_id, event, unreadable)
+        self.assertEqual(self.checkpoint_records(), [])
+        for at in (START, START + 60):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.sent(), [])
+        replacement = record._replace(event_id="replacement", time=record.time + 1)
+        self.assertTrue(checkpoint_store.save(self.state, replacement))
+        self.assertEqual(self.checkpoint_records(), [replacement])
+        for at in (START + 120, START + 180):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_checkpoint_closes_a_reported_record_on_main_with_an_unreadable_batch(self) -> None:
+        record = self.open_checkpoint()
+        reported = record._replace(reported=START)
+        self.assertTrue(checkpoint_store.update(self.state, record, reported))
+        self.checkpoint_main(record.repository, record.commit)
+        stranded_checkpoints.refresh_main(record.repository, time.monotonic() + TEST_HANG_GUARD_SECS)
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([{"destination": "showrunner", "commits": [],
+                                         "batch": str(self.root / "missing")}]))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=record.repository)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched main")),
+              mock.patch.object(stranded_checkpoints, "known_tips", side_effect=AssertionError("checked queue ancestry"))):
+            result = self.tick(START + 60)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.checkpoint_records(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_checkpoint_defers_every_record_during_a_direct_land(self) -> None:
+        record = self.open_checkpoint()
+        main, = subprocess.check_output(
+            ["git", "-C", str(record.repository), "rev-parse", "main"],
+            text=True, timeout=TEST_HANG_GUARD_SECS).splitlines()
+        reported = record._replace(phase="reported", commit=main, event_id="reported", reported=START)
+        self.assertTrue(checkpoint_store.save(self.state, reported))
+        direct: land_runs.LandRecord = {"pid": 1, "start": "fixture", "commits": ["f" * 40]}
+        with (mock.patch.object(land_runs, "running_land_records", return_value=(direct,)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched during land"))):
+            for at in (START, START + 60):
+                result = self.tick(at)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.splitlines(), [
+                    "stall-watch: checkpoint: an active land has no verified destination",
+                ])
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.checkpoint_records()), 2)
+        result = self.tick(START + 120)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual([item.phase for item in self.checkpoint_records()], ["delivery"])
+
+    def test_direct_land_defers_only_its_repository(self) -> None:
+        record = self.open_checkpoint()
+        self.checkpoint_main(record.repository, record.commit)
+        stranded_checkpoints.refresh_main(record.repository, time.monotonic() + TEST_HANG_GUARD_SECS)
+        closing = record._replace(phase="closing", reported=START, event_id="closing")
+        self.assertTrue(checkpoint_store.save(self.state, closing))
+        other = self.root / "other-checkout"
+        env = fixture_git_environment(self.root)
+        for command in (["git", "init", "-qb", "main", str(other)],
+                        ["git", "-C", str(other), "remote", "add", "origin", "."]):
+            _ = subprocess.run(command, env=env, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        base = commit_repository(other, "Other main", allow_empty=True, env=env)
+        _ = subprocess.run(["git", "-C", str(other), "switch", "-qc", "checkpoint", base],
+                           env=env, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        unrelated = record._replace(repository=other, phase="other", event_id="other",
+                                     commit=commit_repository(other, "Other checkpoint", allow_empty=True, env=env))
+        self.assertTrue(checkpoint_store.save(self.state, unrelated))
+        with (mock.patch.dict(os.environ, self.environment), merge_lock(record.repository, "showrunner"),
+              land_runs.landing(["f" * 40])):
+            for at in (START, START + 60):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertCountEqual([(item.phase, item.reported) for item in self.checkpoint_records()],
+                                  [("closing", START), ("delivery", None), ("other", START + 60)])
+        notice, = self.sent()
+        self.assertIn("phase other", notice["text"])
+        self.assertEqual(self.tick(START + 120).returncode, 0)
+        self.assertEqual([item.phase for item in self.checkpoint_records()], ["other"])
+
+    def test_checkpoint_checks_exact_hashes_before_loading_any_destination(self) -> None:
+        record = self.open_checkpoint()
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([
+            {"destination": "showrunner", "commits": ["f" * 40]},
+            {"destination": "another-showrunner", "commits": [record.commit]},
+        ]))
+        with mock.patch.object(stall_watch, "read_production", side_effect=AssertionError("loaded a destination")):
+            for at in (START, START + 60):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.sent(), [])
+        self.assertIsNone(self.checkpoint_records()[0].reported)
+
+    def test_checkpoint_follows_the_move_journal_before_git(self) -> None:
+        record = self.open_checkpoint()
+        before = record.repository
+        after = self.root / "moved-checkout"
+        source = worktree_records.FolderIdentity.read(before)
+        _ = before.rename(after)
+        move = worktree_records.WorktreeMove(before, after, "fixture", "unit-one", "unit-one",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        journal = worktree_records.MoveJournal(move, source, worktree_records.FolderIdentity.read(after), "",
+                                               before / ".git", (), worktree_records.MoveStage.RELOCATED)
+        with mock.patch.object(worktree_records, "move_folder", return_value=self.root / "moves"):
+            worktree_records.write_move(journal)
+            self.checkpoint_main(after, record.commit)
+            for at in (START, START + 60):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.checkpoint_records(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_checkpoint_skips_fetch_while_the_merge_line_carries_it(self) -> None:
+        record = self.open_checkpoint()
+        line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = line.write_text(json.dumps([{"destination": "showrunner", "commits": [record.commit]}]))
+        self.assertEqual(self.tick(START).returncode, 0)
+        with mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched main")):
+            result = self.tick(START + 60)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.checkpoint_records()), 1)
+        self.checkpoint_main(record.repository, record.commit)
+        _ = line.write_text("[]")
+        self.assertEqual(self.tick(START + 120).returncode, 0)
+        self.assertEqual(self.checkpoint_records(), [])
 
     def moved_director_run(self, *, finished: bool = False) -> Path:
         """Keep stale staff and document paths while the held run uses another worktree."""
@@ -1891,6 +2890,22 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
 
+    def test_the_usage_limit_menu_is_no_permission_prompt(self) -> None:
+        """rca 261212-1: herdr reads the weekly limit menu as blocked; it got a prompt alert and an rca case."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        stamp = datetime.fromtimestamp(START - 60, ZoneInfo("UTC")).isoformat().replace("+00:00", "Z")
+        limit = "You've hit your weekly limit · resets Dec 15, 12am (America/New_York)"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 600) + tool_result() + json.dumps({
+            "type": "assistant", "uuid": "limit-entry", "timestamp": stamp, "isApiErrorMessage": True,
+            "error": "rate_limit", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": limit}]},
+            "apiErrorParams": {"rate_limit_info": {"rateLimitType": "seven_day"}}}) + "\n")
+        self.panes["unit-one"].update(agent_status="blocked", pane=(
+            f"{limit}\n\n What do you want to do?\n\n ❯ 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n"))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
+
     def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
         """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
         transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
@@ -1901,6 +2916,19 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
+
+    def test_a_call_from_before_the_live_process_started_is_not_a_prompt(self) -> None:
+        """rca 261211-1: a restart stopped queue at a Poll, and its resumed process sat idle at the composer."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Poll", {}, START - 300))
+        record_path = self.sessions / f"{self.unit_one_pid}.json"
+        record = cast(dict[str, object], json.loads(record_path.read_text()))
+        _ = record_path.write_text(json.dumps({**record, "startedAt": (START - 60) * 1000}))
+        self.panes["unit-one"].update(agent_status="idle", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
 
     def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
         """A helper in the background runs its tools while the session is idle."""
@@ -1917,6 +2945,311 @@ runpy.run_path(str(script), run_name='__main__')
 
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
+
+    def stage_priority_prompt(self, name: str = "unit-one", *, command: str = TOP_PRIORITY_COMMAND,
+                              at: float = START, tool: str = "toolu_priority", transcript: bool = True,
+                              auto: bool = False) -> Path:
+        _ = self.watch_settings(prompt_grace_seconds="120")
+        waiting = AUTO_DENY_NOTICE if auto else ""
+        shown = command.replace("\n", "\n   ")
+        pane = f" Bash command\n\n   {shown}\n\n{waiting} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        self.panes[name].update(pane=pane, agent_status="blocked", proved_input=1)
+        path = self.projects / "project" / f"{unit_session(name)}.jsonl"
+        _ = path.write_text(tool_call("Bash", {"command": command}, at, tool) if transcript else "{}\n")
+        return path
+
+    def priority_delay(self) -> float:
+        return stall_watch.prompt_alert_seconds() + stall_watch.prompt_grace_seconds()
+
+    def priority_escapes(self) -> list[list[str]]:
+        return [args for args in fake_unit_host.calls(self.environment) if args[-1:] == ["Escape"]]
+
+    def priority_messages(self) -> list[dict[str, str]]:
+        return [item for item in self.sent() if item["key"].startswith("stall-watch:top-priority:")]
+
+    def test_top_priority_prompt_waits_for_the_full_stall_time(self) -> None:
+        _ = self.stage_priority_prompt()
+        result = self.tick(START + self.priority_delay() - 1)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_top_priority_prompt_refuses_once_at_the_stall_time(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        name = "priority-owner"
+        _ = self.unit(name)
+        session = unit_session(name)
+        producer = fixture_member("producer", name=name, runtime_id=session)
+        priority = staff.set_producer_top_item(producer.id, staff.TopItem(2)).top_item
+        _ = self.stage_priority_prompt(name)
+        with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
+            result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
+        target.assert_called_once()
+        self.assertEqual(target.call_args.args, (session,))
+        self.assertEqual(target.call_args.kwargs["text"], "Do you want to proceed?")
+        caller, push = self.sent()
+        self.assertEqual((caller["to"], push["to"]), (f"session:{session}", "user"))
+        self.assertEqual(caller["key"], push["key"])
+        self.assertEqual((push["text-id"], push["need"]), ("stall_watch.top_priority_refused", "note"))
+        owner = staff.authority_snapshot().by_id(producer.id)
+        assert owner is not None
+        self.assertEqual(owner.top_item, priority)
+
+    def test_top_priority_prompt_sends_nothing_again_on_the_next_tick(self) -> None:
+        path = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        self.assertEqual(self.tick(at).returncode, 0)
+        original = self.sent()
+        self.assertEqual(len(original), 2)
+        self.assertEqual(self.tick(at + 60).returncode, 0)
+        self.assertEqual(self.sent(), original)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        with path.open("a") as transcript:
+            _ = transcript.write(tool_result("toolu_priority"))
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 61).returncode, 0)
+        self.assertEqual(self.priority_messages(), original)
+
+    def test_top_priority_prompt_reads_the_result_after_auto_deny(self) -> None:
+        delay = self.priority_delay()
+        for index, (denied, ran) in enumerate(((False, True), (True, True), (True, False))):
+            with self.subTest(denied=denied, ran=ran):
+                at = START + index * delay
+                tool = f"toolu_priority_{index}"
+                path = self.stage_priority_prompt(at=at, tool=tool, auto=True)
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.sent(), [])
+                block: dict[str, object] = {"type": "tool_result", "tool_use_id": tool,
+                                           "is_error": denied, "content": "L1 Priority item"}
+                result_entry = {"type": "user", "message": {"content": [block]},
+                                "toolDenialUnanswered": denied, "toolDenialAfterRun": denied and ran}
+                with path.open("a") as transcript:
+                    _ = transcript.write(json.dumps(result_entry) + "\n")
+                self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+                result = self.tick(at + 1)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(self.priority_messages()), 2 if denied and not ran else 0)
+                self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.tick(START + 2 * delay + 2).returncode, 0)
+        self.assertEqual(len(self.priority_messages()), 2)
+        self.assertEqual(self.sent(), self.priority_messages())
+
+    def test_producer_prompt_watch_checks_only_top_priority_changes(self) -> None:
+        self.states["unit-one"] = "run-finished"
+        for name in ("priority-producer", "other-producer"):
+            _ = self.unit(name)
+            _ = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        _ = self.stage_priority_prompt("priority-producer")
+        _ = self.stage_priority_prompt("other-producer", command="git push")
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [["--session", "agents", "pane", "send-keys", "w2:p1", "Escape"]])
+        self.assertEqual([item["to"] for item in self.sent()], [f"session:{unit_session('priority-producer')}", "user"])
+
+    def test_other_bash_prompt_keeps_its_normal_owner_notice_and_alert(self) -> None:
+        command = TOP_PRIORITY_COMMAND.split(" --id", 1)[0]
+        _ = self.stage_priority_prompt(command=command)
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.priority_messages(), [])
+        self.assertEqual(len(self.prompt_notices()), 1)
+        self.assertEqual([item["text-id"] for item in self.prompt_followups()], ["stall_watch.permission_prompt"])
+
+    def test_top_priority_words_on_the_screen_cannot_cause_a_deny(self) -> None:
+        _ = self.stage_priority_prompt(transcript=False)
+        self.assertEqual(self.tick(START).returncode, 0)
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.priority_messages(), [])
+        self.assertEqual([item["text-id"] for item in self.prompt_followups()], ["stall_watch.permission_prompt"])
+
+    def test_top_priority_refusal_rechecks_the_prompt_before_pressing_escape(self) -> None:
+        _ = self.stage_priority_prompt()
+        def read(place: unit_lookup.Place, lines: int, *, joined: bool, ansi: bool = False, deadline: float) -> str:
+            if lines == stall_watch.PROMPT_LINES:
+                return BASH_PROMPT
+            return read_place(place, lines, joined=joined, ansi=ansi, deadline=deadline)
+
+        with mock.patch.object(stall_watch, "read_place", side_effect=read):
+            result = self.tick(START + self.priority_delay())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the permission prompt changed before the key press", result.stderr)
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(self.sent(), [])
+
+    def test_top_priority_refusal_requires_the_displayed_command(self) -> None:
+        transcript = self.stage_priority_prompt()
+        description = "Set the top priority item"
+        _ = transcript.write_text(tool_call("Bash", {"command": TOP_PRIORITY_COMMAND, "description": description},
+                                           START, "toolu_priority"))
+        question = "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        at = START + self.priority_delay()
+        for unrelated in (f"   git status\n   Inspect before {TOP_PRIORITY_COMMAND}\n",
+                          f"   {TOP_PRIORITY_COMMAND.replace('--id L1', '--id L2')}\n   {description}\n"):
+            with self.subTest(unrelated=unrelated):
+                self.panes["unit-one"].update(pane=f" Bash command\n\n{unrelated}{question}")
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(self.sent(), [])
+        self.panes["unit-one"].update(
+            pane=f" Bash command\n\n   \x1b[2m{description}\x1b[22m\n   {TOP_PRIORITY_COMMAND}\n{question}")
+        self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_refusal_rejects_the_command_in_the_description(self) -> None:
+        transcript = self.stage_priority_prompt()
+        description = "git status"
+        _ = transcript.write_text(tool_call("Bash", {"command": TOP_PRIORITY_COMMAND, "description": description},
+                                           START, "toolu_priority"))
+        question = "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        at = START + self.priority_delay()
+        faint = f"\x1b[2m{TOP_PRIORITY_COMMAND}\x1b[22m"
+        for first, second in ((faint, description), (description, faint)):
+            with self.subTest(first=first):
+                self.panes["unit-one"].update(pane=f" Bash command\n\n   {first}\n   {second}\n{question}")
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.priority_escapes(), [])
+                self.assertEqual(self.priority_messages(), [])
+        self.panes["unit-one"].update(
+            pane=f" Bash command\n\n   \x1b[2m{description}\x1b[22m\n   {TOP_PRIORITY_COMMAND}\n{question}")
+        self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+
+    def test_top_priority_refusal_ignores_both_lines_of_the_auto_deny_banner(self) -> None:
+        _ = self.stage_priority_prompt(auto=True)
+        pane = self.panes["unit-one"]
+        pane["pane"] = str(pane["pane"]).replace("an unattended session.\n", "an\n   unattended session.\n")
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_refusal_checks_both_new_bash_prompt_layouts(self) -> None:
+        description = "Change the top priority item"
+        faint = f"\x1b[2m{description}\x1b[22m"
+        layouts = (
+            ("Do you want to proceed?", " Bash command (unsandboxed)\n\n   {command}\n\n"
+             + " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"),
+            ("Run command", f"╭──────────────────╮\n│ Run command      │\n│ {faint}          │\n"
+             + "│ {command}        │\n│ ❯ 1. Yes         │\n│   2. No          │\n╰──────────────────╯\n"),
+            ("Run command · unsandboxed", " Run command · unsandboxed\n\n   {command}\n\n ❯ 1. Yes\n   2. No\n"),
+        )
+        for index, (anchor, layout) in enumerate(layouts):
+            with self.subTest(anchor=anchor):
+                tool = f"toolu_priority_{index}"
+                transcript = self.stage_priority_prompt(tool=tool)
+                if anchor == "Run command":
+                    _ = transcript.write_text(tool_call(
+                        "Bash", {"command": TOP_PRIORITY_COMMAND, "description": description}, START, tool))
+                at = START + self.priority_delay() + index
+                wrong_command = TOP_PRIORITY_COMMAND.replace("--id L1", "--id L2")
+                self.panes["unit-one"].update(pane=layout.format(command=wrong_command), agent_status="working")
+                self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), index)
+                self.assertEqual(len(self.priority_messages()), 2 * index)
+
+                self.panes["unit-one"].update(pane=layout.format(command=TOP_PRIORITY_COMMAND))
+                with mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target:
+                    result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                target.assert_called_once()
+                self.assertEqual(target.call_args.args, (unit_session("unit-one"),))
+                self.assertEqual(target.call_args.kwargs["text"], anchor)
+                self.assertEqual(len(self.priority_escapes()), index + 1)
+                self.assertEqual(len(self.priority_messages()), 2 * (index + 1))
+
+    def test_top_priority_refusal_matches_a_continued_command_on_screen(self) -> None:
+        continued = TOP_PRIORITY_COMMAND.replace(" --id ", " \\\n  --id ")
+        _ = self.stage_priority_prompt(command=continued)
+        self.assertEqual(self.tick(START + self.priority_delay()).returncode, 0)
+        self.assertEqual(len(self.priority_escapes()), 1)
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_refusal_retries_from_the_record_saved_before_escape(self) -> None:
+        _ = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        session = unit_session("unit-one")
+        send_keys = herdr.Herdr._send_keys  # pyright: ignore[reportPrivateUsage]
+
+        def check_record(client: herdr.Herdr, pane: str, *keys: str) -> None:
+            record, = (self.state / "top-priority").glob("*.json")
+            saved = stall_watch.read_top_priority_attempt(record)
+            self.assertFalse(saved["refused"])
+            self.assertEqual((saved["session"], saved["tool"], saved["command"]),
+                             (session, "toolu_priority", TOP_PRIORITY_COMMAND))
+            send_keys(client, pane, *keys)
+
+        _ = self.fail_file.write_text(json.dumps([f"session:{session}", "user"]))
+        with mock.patch.object(herdr.Herdr, "_send_keys", autospec=True, side_effect=check_record):
+            self.assertEqual(self.tick(at).returncode, 0)
+        record, = (self.state / "top-priority").glob("*.json")
+        self.assertTrue(stall_watch.read_top_priority_attempt(record)["refused"])
+        original = self.priority_messages()
+        self.assertEqual(len(original), 2)
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        _ = self.fail_file.write_text("[]")
+        with mock.patch.object(stall_watch, "top_priority_result", side_effect=OSError("transcript unreadable")) as read:
+            self.assertEqual(self.tick(at + 60).returncode, 0)
+            read.assert_not_called()
+        self.assertEqual(self.priority_messages(), original + original)
+        self.assertEqual(len(self.priority_escapes()), 1)
+
+    def test_top_priority_attempt_needs_refusal_proof_after_a_crash(self) -> None:
+        transcript = self.stage_priority_prompt()
+        at = START + self.priority_delay()
+        with (mock.patch.object(herdr.Herdr, "_send_keys", side_effect=RuntimeError("watcher stopped")),
+              self.assertRaisesRegex(RuntimeError, "watcher stopped")):
+            _ = self.tick(at)
+        record, = (self.state / "top-priority").glob("*.json")
+        self.assertFalse(stall_watch.read_top_priority_attempt(record)["refused"])
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        self.assertEqual(self.tick(at + 1).returncode, 0)
+        self.assertEqual(self.priority_messages(), [])
+        result = {"type": "user", "toolDenialKind": "user-rejected", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_priority", "is_error": True}]}}
+        with transcript.open("a") as saved:
+            _ = saved.write(json.dumps(result) + "\n")
+        self.assertEqual(self.tick(at + 2).returncode, 0)
+        self.assertTrue(stall_watch.read_top_priority_attempt(record)["refused"])
+        self.assertEqual(self.priority_escapes(), [])
+        self.assertEqual(len(self.priority_messages()), 2)
+
+    def test_top_priority_escape_precedes_the_urgent_caller_delivery(self) -> None:
+        from scripts.message import send
+        from scripts.message.test_send import SendTests
+
+        _ = self.stage_priority_prompt()
+        arguments: list[str] = []
+
+        def after_escape(argv: list[str]) -> None:
+            self.assertEqual(len(self.priority_escapes()), 1)
+            arguments.extend(argv)
+
+        self.priority_delivery_hook = after_escape
+        result = self.tick(START + self.priority_delay())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        session = unit_session("unit-one")
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"session:{session}")
+        self.assertIn("--urgent", arguments)
+        expected = (f"stall-watch refused your top priority change ({TOP_PRIORITY_COMMAND}). "
+                    + "An agent can change a top priority item only while nate is present to answer the permission prompt. "
+                    + "Do not run it again by yourself. Run it again only on the order of nate, when he is present. "
+                    + "Go on with your other work.")
+        self.assertEqual(arguments[arguments.index("--text") + 1], expected)
+        fixture = SendTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.session(session, "unit-one", listen=True)
+        with redirect_stdout(io.StringIO()) as output:
+            code = send.main([*arguments, "--here"])
+        self.assertEqual(code, 0, output.getvalue())
+        next_prompt, = fixture.relayed
+        self.assertEqual(next_prompt.to, f"uds:{fixture.root / (session + '.sock')}")
+        self.assertTrue(next_prompt.urgent)
+        self.assertIn(expected, send.agent_text(next_prompt, via_relay=True))
 
     def showrunner_pane(self, name: str, *, parent: str = "") -> staff.StaffRow:
         """Use the existing pane fixture with a showrunner staff row."""
@@ -2131,8 +3464,8 @@ runpy.run_path(str(script), run_name='__main__')
     def test_a_stopped_owner_without_a_pane_retires_its_saved_prompt_alert(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         started = datetime.fromtimestamp(START - 180, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=started)
         _ = staff.set_hold(row.id, staff.Exited(started.isoformat(), prefix, "fixture stop"))

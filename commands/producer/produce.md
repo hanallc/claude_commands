@@ -123,7 +123,9 @@ Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Ad
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
 
-Set your top priority item with `/top_priority <n>`.
+When nate asks for a change, use `/top_priority <n>` or `/top_priority <n> --clear`.
+Pass nate's exact words to the List command with `--user-words`.
+Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
@@ -203,11 +205,8 @@ Write no present time; the tools add it. Write each past or future time, such as
 Ask the showrunner before you alert nate to a stall. A quiet log during a build queue wait is normal.
 When nate says that he does not understand yet, give only the account of what happened.
 Give no recommendation and no request until he says that it is clear.
-When a peer request or a pause stops a discussion with nate, name where it stood in one full sentence, in his words.
-Ask one question with one answer word, for example: Say "show it". Show it in full only after he says the word.
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
+When you wait for nate, let the List carry the result.
+When you have no text for nate, end the turn with `—` alone.
 
 ## Transfer
 

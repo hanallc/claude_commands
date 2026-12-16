@@ -12,8 +12,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.astra import astra_work
-from scripts.accounts import accounts
-from scripts.agents import member_launch
+from scripts.accounts import accounts, role_map
+from scripts.agents import member_launch, remote
 from scripts.direct import assign
 from scripts.herdr import herdr, turn_end, worker_panes
 from scripts.hooks import codex_hooks
@@ -31,7 +31,7 @@ from scripts.whoami.note_file import NumberedAccountLabel
 
 class DocumentJobCleanupTests(StaffTestCase):
     def test_one_nudge_and_timeout_save_the_reply_before_the_pane_closes(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "nudge", "reviewer", "",
                                         str(self.root), "Review the plan.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
@@ -71,7 +71,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             source.unlink()
             return True
 
-        with (patch.dict(os.environ, {astra_work.JOB_ENV: str(folder), "USAGE_STATE_DIR": str(self.root / "usage")}),
+        with (patch.dict(os.environ, {member_launch.DOCUMENT_JOB_ENV: str(folder), "USAGE_STATE_DIR": str(self.root / "usage")}),
               patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
               patch.object(herdr.Herdr, "pane_row", return_value=pane),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.AgentProcessPresent()),
@@ -100,7 +100,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(document_job.outcome_exit_code(result.outcome.status), 1)
 
     def test_ordinary_worker_launch_does_not_resume_a_test_document_job(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         name = f"i1716-{uuid4().hex[:8]}-reviewer"
         native = staff.native_id(fixture_runtime_id(name))
         _ = staff.publish_document_job(parent, native, name, staff.SessionHome(self.root),
@@ -111,7 +111,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             "An ordinary launch does not apply the saved document access rules."))
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
         checkout = self.root.resolve()
@@ -120,6 +120,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         brief = astra_work.DocumentBrief(parent.id, "startup-exit", "reviewer", "", str(checkout), "Review.", (), ())
         _ = staff.reserve_document_job_host(parent, job_id, brief.digest, "natedev")
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex2")
         pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": parent.current_session}
         failure = herdr.AgentNotStarted(str(herdr.AgentExited("fixture-herdr", "w1:p1")))
         selected = self.root / "account"
@@ -133,7 +134,8 @@ class DocumentJobCleanupTests(StaffTestCase):
 
         with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p0", "USAGE_STATE_DIR": str(self.root / "usage")}),
               patch.object(document_job, "document_job_profile", return_value=profile),
-              patch.object(accounts, "configured_launch_account", return_value=accounts.NamedAccount("claude1", selected)),
+              patch.object(role_map, "read_authoritative_role_map", return_value=routes) as read,
+              patch.object(accounts, "configured_launch_account", return_value=accounts.NamedAccount("claude9", selected)) as choose,
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json"),
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
@@ -144,10 +146,18 @@ class DocumentJobCleanupTests(StaffTestCase):
               patch.object(collect, "write_job_usage", wraps=collect.write_job_usage) as write_usage,
               patch.object(document_job, "_deliver_document_job_notice", return_value=True) as notice,
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p1", failure)) as launch):
-            first = document_job.open_document_job(folder, brief, parent)
+            with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "missing claude test account"):
+                _ = document_job.open_document_job(folder, brief, parent)
+            launch.assert_not_called()
+            choose.assert_not_called()
+            read.return_value = replace(routes, test=role_map.TestAccounts(claude="claude9"))
+            first = document_job.start_document_job(folder, parent)
+            self.assertEqual(first.profile.account, "claude9")
+            configured = cast(member_launch.ConfiguredLaunch, choose.call_args.args[0])
+            self.assertEqual(configured.account.label, "claude9")
             prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
             self.assertEqual(prepared.env["CLAUDE_CONFIG_DIR"], str(selected))
-            self.assertEqual(prepared.env[astra_work.JOB_ENV], str(folder))
+            self.assertEqual(prepared.env[member_launch.DOCUMENT_JOB_ENV], str(folder))
             self.assertFalse((folder / "native/.credentials.json").exists())
             assert isinstance(first.outcome, astra_work.DocumentJobOutcome)
             self.assertEqual(first.outcome.status, "interrupted")
@@ -166,8 +176,40 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertTrue(final.outcome.cleaned)
         self.assertFalse((folder / "native").exists())
 
+    def test_unproved_launch_on_a_live_account_cannot_submit_the_brief(self) -> None:
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        brief = astra_work.DocumentBrief(parent.id, "unproved-live", "designer", "",
+                                        str(self.root.resolve()), "Design.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("claude", "opus", "high", "", "claude2"))
+        live = self.root / ".claude2"
+        attempt = astra_work.JobLaunchUnproved("natedev", datetime.now(timezone.utc).isoformat(), "fixture-herdr", str(live))
+        astra_work.write_document_job(folder, replace(job, launch=attempt))
+        _ = (folder / "brief.md").write_text("Design.")
+        notes = self.root / "account-notes"
+        notes.mkdir()
+        _ = (notes / "claude9.md").write_text("---\nlogin: test@example.invalid\n---\n")
+        routes = role_map.RoleMap({"showrunners": "claude2"}, "", test=role_map.TestAccounts(claude="claude9"))
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "label": job.name,
+                                    "terminal_id": "fixture-terminal", "session_id": fixture_runtime_id(job.name)}
+        with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(role_map, "read_authoritative_role_map", return_value=routes),
+              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(herdr.Herdr, "panes", return_value=[pane]),
+              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "foreground_launch") as observe,
+              patch.object(staff, "publish_document_job") as publish,
+              patch.object(herdr.Herdr, "prompt") as prompt):
+            with self.assertRaisesRegex(ValueError, "does not match the claude test account claude9"):
+                _ = document_job.start_document_job(folder, parent)
+        observe.assert_not_called()
+        publish.assert_not_called()
+        prompt.assert_not_called()
+        self.assertEqual(astra_work.read_document_job(folder).launch, attempt)
+
     def test_unproved_closed_launch_records_an_interruption_and_keeps_the_account(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "unproved-closed", "designer", "",
                                         str(self.root.resolve()), "Design.", (), ())
         identity = astra_work.document_job_id(parent.id, brief.request_id)
@@ -187,7 +229,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         _ = (registry / "321.json").write_text(json.dumps(
             {"pid": 321, "sessionId": native, "name": job.name, "procStart": "fixture-start",
              "messagingSocketPath": "", "updatedAt": int(at.timestamp() * 1000)}))
-        environment = {astra_work.JOB_ENV: str(folder), "CLAUDE_CONFIG_DIR": str(home)}
+        environment = {member_launch.DOCUMENT_JOB_ENV: str(folder), "CLAUDE_CONFIG_DIR": str(home)}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
               patch.object(session_records, "process_start", return_value="fixture-start"),
               patch.object(session_records, "running_session", return_value=True),
@@ -206,7 +248,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(staff.document_job_reply(parent.id, job.id), staff.DocumentJobReply("interrupted", saved.reply))
 
     def test_closed_document_job_pane_without_a_transcript_interrupts_and_cleans(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "closed-pane", "reviewer", "",
                                         str(self.root.resolve()), "Review.", (), ())
         job_id = astra_work.document_job_id(brief.caller, brief.request_id)
@@ -241,7 +283,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertTrue(home.exists())
 
     def test_native_job_dispatch_retries_and_completes_on_both_families(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
         _ = write_registry(config / "models.conf", {'roles': {'designer': 'claude:opus:high', 'design_reviewer': 'codex:gpt-test:high'}})
@@ -376,7 +418,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                 saved = astra_work.read_document_job(folder)
                 assert isinstance(saved.launch, astra_work.JobLaunchProved)
                 self.assertEqual(saved.launch.session_store, str(store))
-                with (patch.dict(os.environ, {**environment, astra_work.JOB_ENV: str(folder)}),
+                with (patch.dict(os.environ, {**environment, member_launch.DOCUMENT_JOB_ENV: str(folder)}),
                       patch.object(assign, "require_live_director"),
                       patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
                       patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
@@ -405,9 +447,9 @@ class DocumentJobCleanupTests(StaffTestCase):
 
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-unit", parent=showrunner.id)
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-unit", parent=showrunner.id)
         checkout = self.root.resolve() / "checkout"
         checkout.mkdir()
         plan = checkout / "plan.md"
@@ -436,7 +478,7 @@ class DocumentJobCleanupTests(StaffTestCase):
 
         def launch(_session: str, destination: herdr.SplitPane, prepared: herdr.PreparedAgentEnvironment,
                    family: str, options: list[str], *_args: object, **_kwargs: object) -> herdr.AgentLaunched:
-            folder = Path(prepared.env[astra_work.JOB_ENV])
+            folder = Path(prepared.env[member_launch.DOCUMENT_JOB_ENV])
             current = astra_work.read_document_job(folder)
             self.assertIsInstance(current.launch, astra_work.JobLaunchUnproved)
             self.assertEqual(destination.label, current.name)
@@ -558,7 +600,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                             assert isinstance(job.launch, astra_work.JobLaunchProved)
                             store = Path(job.launch.session_store)
                             transcript, = list(store.glob("*.jsonl"))
-                            with (patch.dict(os.environ, {**environment, astra_work.JOB_ENV: str(launches[-1]),
+                            with (patch.dict(os.environ, {**environment, member_launch.DOCUMENT_JOB_ENV: str(launches[-1]),
                                                           "USAGE_STATE_DIR": str(self.root / "usage")}),
                                   patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
                                   patch.object(process_start, "process_start", return_value=process_start.Gone()),
@@ -579,7 +621,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=7\n")
         prefix = f"i1716-{uuid4().hex[:8]}"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         begun = datetime.fromisoformat("2026-10-10T21:34:57+00:00")
         parent = staff.publish_owner(parent, parent.current_session, "claude", "natedev", started_at=begun)
         checkout = self.root.resolve() / "checkout"
@@ -644,7 +686,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                         os.utime(source, (begun.timestamp(), begun.timestamp()))
                     self.assertFalse(document_job.save_document_job_outcome(folder, "stale-native", reply))
                     if outcome == "completed":
-                        with (patch.dict(os.environ, {astra_work.JOB_ENV: str(folder)}),
+                        with (patch.dict(os.environ, {member_launch.DOCUMENT_JOB_ENV: str(folder)}),
                               patch.object(document_job, "recover_document_job", return_value=job)):
                             self.assertEqual(turn_end.handle(turn_end.WorkerEvent("stale-native", reply=reply)),
                                              turn_end.TurnOutcome.IGNORED)
@@ -697,7 +739,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(unrelated.read_text(), "Ordinary worker session.\n")
 
     def test_completed_job_with_no_log_or_a_missing_turn_records_unmeasured_usage(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         for partial_log in (False, True):
             with self.subTest(partial_log=partial_log):
                 brief = astra_work.DocumentBrief(parent.id, f"usage-{partial_log}", "reviewer", "",

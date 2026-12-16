@@ -19,6 +19,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.aws_target import aws_target
 from scripts.lib import conf, conf_reads, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
@@ -220,6 +221,63 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual((self.checkout / relative).read_text(), SETTINGS)
         with waiting_rows.locked_journal(journal) as pending:
             self.assertEqual(pending.accepted["example"]["amount"], waiting_rows.AcceptedOrder(2))
+
+    def test_journal_read_renames_the_aws_refresh_keys(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({
+            "last_order": 109,
+            "register": {"aws_target": {"refresh_interval_s": {"order": 108},
+                                        "refresh_timeout_s": {"order": 109, "value": "45"}}},
+            "changes": [{"stem": "aws_target", "key": "refresh_timeout_s", "value": "45",
+                         "message": "Set the AWS refresh timeout", "save_order": 109}],
+        }))
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["aws_target"], {
+                "account_refresh_interval_seconds": waiting_rows.AcceptedOrder(108),
+                "account_refresh_timeout_seconds": waiting_rows.AcceptedSave(109, "45"),
+            })
+            self.assertEqual(pending.changes, [waiting_rows.WaitingChange(
+                "aws_target", "account_refresh_timeout_seconds", "45", "Set the AWS refresh timeout", save_order=109)])
+        saved = journal.read_text()
+        self.assertNotIn('"refresh_interval_s"', saved)
+        self.assertNotIn('"refresh_timeout_s"', saved)
+
+    def test_restore_renames_the_pending_aws_refresh_row_in_place(self) -> None:
+        relative = "config/aws_target.conf"
+        settings = self.checkout / relative
+        old = ("# Pause between refresh ticks.\n# whole: 1..\nrefresh_interval_s=60 # local note\n"
+               "\n# whole: 1..\nrefresh_timeout_s=45\n")
+        _ = settings.write_text(old)
+        self.run_git(self.checkout, "add", relative)
+        self.run_git(self.checkout, "commit", "-qm", "Add the old refresh settings")
+        self.run_git(self.checkout, "push", "-q", "origin", "main")
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({
+            "last_order": 109,
+            "register": {"aws_target": {"refresh_interval_s": {"order": 109, "value": "55"}}},
+            "changes": [{"stem": "aws_target", "key": "refresh_interval_s", "value": "55",
+                         "message": "tune(aws_target): Set the refresh interval", "save_order": 109}],
+        }))
+
+        expected = old.replace("refresh_interval_s=60", "account_refresh_interval_seconds=55")
+        for text in (old, old + "account_refresh_interval_seconds=55\n", expected):
+            _ = settings.write_text(text)
+            waiting_rows.restore_live(self.checkout)
+            self.assertEqual(settings.read_text(), expected)
+
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+        with mock.patch.object(aws_target, "refresh_switch_on", return_value=False):
+            self.assertEqual(aws_target.serve(settings, self.root / "aws-state", run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: "fixture"), 0)
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * 55)
+        with mock.patch.object(live_settings, "pull_mac", return_value="mac: pulled"):
+            self.assertEqual(live_settings.publish(self.checkout, wait=True), ["main: pushed", "mac: pulled"])
+        self.assertEqual(settings.read_text(), expected)
+        self.assertEqual(self.output("show", f"origin/main:{relative}"), expected)
 
     def test_a_newer_published_order_supersedes_an_old_save(self) -> None:
         _ = (self.peer / waiting_rows.ORDER_PATH).write_text(json.dumps({

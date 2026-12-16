@@ -21,6 +21,10 @@ from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.mac_test import mac_test
 
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
+
 
 GATE_BUCKET_DELETE_BATCH_SIZE = 500
 GATE_BUCKET_DELETE_RETRIES = 3
@@ -452,7 +456,7 @@ class TargetRemoval:
         stages = (('routing-off', self.routing), ('tailscale-device', self.devices), ('regional-gates', self.regional_gates), ('scaler-keys', self.scaler),
                   ('foundation', self.foundation), ('retained-resources', self.retained),
                   ('gate-image', self.gate_image), ('local-state', self.local_state))
-        with control_lock(self.directory / 'up'), ExitStack() as locks:
+        with ledger_writer(self.directory), control_lock(self.directory / 'up'), ExitStack() as locks:
             try:
                 if self.verify():
                     _ = self.regional_gates()
@@ -911,7 +915,7 @@ def record_gate_shared_cost(directory: Path, clock: Callable[[], float], monthly
                             pause: Callable[[float], None]) -> None:
     """Save the shared cost while the snapshot costs cannot change."""
     book = ledger.CostLedger(directory)
-    with exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
+    with ledger_writer(directory), exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
         inventories = book.read_snapshot().inventories
         previous = inventories[-1] if inventories else None
         resources = {item.name: item.usd_per_month for item in previous.resources} if previous is not None else {}
@@ -925,7 +929,7 @@ def record_cpu_snapshot_costs(directory: Path, clock: Callable[[], float], confi
     book = ledger.CostLedger(directory)
     if not book.path.exists():
         return
-    with exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
+    with ledger_writer(directory), exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
         inventories = book.read_snapshot().inventories
         if not inventories:
             return

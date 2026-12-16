@@ -30,7 +30,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, cloud_gate_run
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -240,7 +240,7 @@ if report_fault:
     for line in guest.stdout:
         if drop_report:
             continue
-        if line.startswith(b'mac-linux report "fixture second failure'):
+        if line.startswith(b'mac-linux report "  fixture second failure'):
             if report_fault == 'missing-frame':
                 continue
             if report_fault == 'discarded-frame':
@@ -679,7 +679,7 @@ if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted
 runner_root = Path(runner_path).parents[2]
 if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
     from scripts.production import gate as real_gate
-real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red')
+real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red', 'import-red')
 gate_root = Path(scripts.__path__[0]) if real_report else runner_root / 'scripts'
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
 if '--run-copy' in sys.argv:
@@ -3183,7 +3183,7 @@ fi
                               .replace('"test-affected"', '"other-affected"'))
         _ = self.git('commit', '-qam', 'Use suite mode values this code does not read')
         result = self.route()
-        self.assertEqual(result, 'mac-linux: ' + cloud_gate.old_candidate_reason(SuiteMode.GATE))
+        self.assertEqual(result, 'mac-linux: ' + cloud_gate_run.old_candidate_reason(SuiteMode.GATE))
         self.assertIn('Merge main first.', str(result))
         self.assert_guest_clean()
 
@@ -5368,7 +5368,32 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn(result.time_limit_report, output.getvalue().splitlines())
         self.assertIn(result.time_limit_report, errors.getvalue().splitlines())
         for job in result.jobs:
-            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n{job.output}', errors.getvalue())
+            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n  {result.time_limit_report}', errors.getvalue())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_import_failure_fails_the_gate(self) -> None:
+        self.use_real_gate_report()
+        path = 'scripts/fixture/broken.py'
+        _ = (self.repo / path).write_text('raise RuntimeError("fixture import failure")\n')
+        _ = self.git('add', '.')
+        _ = self.git('commit', '-qm', 'Add a broken import')
+        with (patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'import-red',
+                                     'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              redirect_stderr(io.StringIO()) as errors):
+            result = gate.run_gate_suites(self.repo, target=gate.MacLinuxAssignment(self.placed),
+                                          imports=(path,))
+        with tarfile.open(self.root / 'source.payload') as archive:
+            request = archive.extractfile('request.json')
+            assert request is not None
+            row = cast(mac_linux.GuestRequest, json.load(request))
+        self.assertEqual(row.get('imports'), [path])
+        self.assertIsInstance(result, mac_linux.MacLinuxGateRun)
+        self.assertFalse(result.passed)
+        job, = result.jobs
+        self.assertIs(job.kind, GateJobKind.IMPORT_CHECK)
+        self.assertEqual(job.returncode, 1)
+        self.assertIn(f'Python import failed: {path}', job.output)
+        self.assertIn('RuntimeError: fixture import failure', errors.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     @contextmanager
@@ -6899,7 +6924,7 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(attempts[0].output.strip(), 'fixture first failure')
         label = '--- fixture/test_first.py passed on rerun alone; first run exit=1 ---'
         self.assertEqual(output.getvalue().splitlines().count(label), 2)
-        self.assertIn('fixture first failure', output.getvalue())
+        self.assertEqual(output.getvalue().count(f'{label}\n  fixture first failure\n'), 2)
         self.assertIn('Mac Linux guest gate passed: 2 modules', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
@@ -6953,8 +6978,8 @@ with (patch.object(conf, 'read', read_config),
                     self.assertIn('Mac Linux guest gate passed: 2 modules', streamed)
                 else:
                     self.assertIn('Mac Linux guest gate failed', errors.getvalue())
-                    self.assertIn(f'{lines[0]}\nfixture first failure', errors.getvalue())
-                    self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                    self.assertIn(f'{lines[0]}\n  fixture first failure', errors.getvalue())
+                    self.assertIn('--- fixture/test_first.py exit=2 ---\n  fixture second failure', errors.getvalue())
 
     def use_real_gate_report(self) -> None:
         _ = write_config_fixture(self.repo / 'config/build_targets.conf')
@@ -6969,7 +6994,7 @@ with (patch.object(conf, 'read', read_config),
               redirect_stdout(io.StringIO()) as output,
               self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
             _ = self.route('rerun-red')
-        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
+        self.assertIn('--- fixture/test_first.py exit=1 ---\n  fixture first failure', output.getvalue())
         self.assertNotIn('Gate tests:', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
@@ -6984,7 +7009,7 @@ with (patch.object(conf, 'read', read_config),
                                           target=gate.MacLinuxAssignment(self.placed))
                 self.assertFalse(run.passed)
                 self.assertIn('Runner: 2 modules', output.getvalue())
-                self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                self.assertIn('--- fixture/test_first.py exit=2 ---\n  fixture second failure', errors.getvalue())
                 self.assertNotIn('fixture second failure', output.getvalue())
 
     def test_guest_refuses_when_the_type_check_tool_is_missing(self) -> None:
@@ -7049,7 +7074,7 @@ with (patch.object(conf, 'read', read_config),
             result = first_step.run_gate_with_placement(run, path, fixture.request, place)
         self.assertEqual(attempts, [('mac-linux', 79), ('natedev', 1)], result.stderr)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('basedpyright: RED\ntype-check venv missing:', output.getvalue())
+        self.assertIn('basedpyright: RED\n  type-check venv missing:', output.getvalue())
         self.assertIn(str(missing), output.getvalue())
         refusal = wire.parse_request(fixture.report_file.read_bytes())
         assert isinstance(refusal, wire.ClaimFailure), refusal

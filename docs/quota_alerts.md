@@ -148,7 +148,7 @@ Accepted limits for Mac stops
 
 ## Claude login reminders
 
-The notes timer checks stored Claude login end dates on natedev and the Mac.
+The notes timer checks stored Claude login end dates on natedev.
 `login_sitting_interval_days` sets the interval between sittings.
 Each sitting selects the account with the earliest unreported end.
 The push names that account and its unreported ends.
@@ -227,7 +227,7 @@ Zero quota, credits forecasts, Codex-to-Codex moves and unknown-account refusals
 The alert pass sends phone pushes and writes move journal rows.
 `/quota_refresh` sends the workers-back notice when it clears no-worker mode.
 Showrunners keep no held quota-alert list.
-`always` adds recipients to the running showrunners for Claude five-hour notices, Claude no-room notices, and blocked account move notices.
+`always` selects the `quota-notices` duty. The holder and the running showrunners get Claude five-hour notices, Claude no-room notices, and blocked account move notices.
 
 The Codex `5-hour limit:` notice from `five_hour.py` writes one log line per low spell, with its back-above line also logged. The Claude five-hour notice is unchanged: tell the user in one line and change nothing else. Escalation goes to the phone unless the user types in a terminal within 15 minutes.
 

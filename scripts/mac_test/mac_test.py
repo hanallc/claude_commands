@@ -967,7 +967,7 @@ def send_message(
         result = subprocess.run(
             session_send.send_argv("--to", target, "--from", "mac-test", "--summary", summary,
                                    "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
-                                   "--text", text, send_script=send_script),
+                                   "--text", text, send_script=send_script, urgent=False),
             capture_output=True,
             text=True,
             check=False,
@@ -3119,7 +3119,7 @@ def free_now(
                    for claim in claims)
     if held:
         return "busy"
-    if isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe):
+    if isinstance(eligibility.read_failed_probe(paths.directory, time.time()), eligibility.FailedProbe):
         return "bad"
     if guest:
         return "free"
@@ -3347,9 +3347,18 @@ def print_switch_without_block(config: MacTestConfig) -> None:
         print("CI's Mac switch: off (set elsewhere)")
 
 
-def command_status(paths: StatePaths, config: MacTestConfig) -> int:
+def idle_target_status(paths: StatePaths, now: float) -> str:
     from scripts.mac_test import eligibility
 
+    if isinstance(eligibility.read_failed_probe(paths.directory, now), eligibility.FailedProbe):
+        return "unreachable: failed probe"
+    if isinstance(eligibility.read_retry_window(eligibility.retry_deadline_path(paths.directory), now),
+                  eligibility.RetryWindow):
+        return "unreachable: retry backoff"
+    return "free"
+
+
+def command_status(paths: StatePaths, config: MacTestConfig) -> int:
     with locked(paths.control_lock):
         outcome = full_settle(paths, config)
         lift_failure = outcome.expired_block_lift_failure
@@ -3358,8 +3367,10 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
             if isinstance(lift_failure, ExpiredBlockLiftFailed)
             else outcome.ci_problem
         )
-        if not outcome.claims:
-            print("unreachable: failed probe" if isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe) else "free")
+        if paths.platform == "macos" and target_config.live_machine_switched_off(paths.target):
+            print("off")
+        elif not outcome.claims:
+            print(idle_target_status(paths, time.time()))
         for claim in outcome.claims:
             run = claim.record
             if run_is_kept(run):
@@ -3408,8 +3419,9 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
 
 def command_target_status(paths: StatePaths) -> int:
     """Show recorded target state without locks, probes or cleanup."""
-    from scripts.mac_test import eligibility
-
+    if paths.platform == "macos" and target_config.live_machine_switched_off(paths.target):
+        print("off")
+        return 0
     try:
         block = read_claim_block(paths)
         claims = tuple(claim for claim in read_claims(paths) if run_holds_work(claim.record))
@@ -3422,12 +3434,7 @@ def command_target_status(paths: StatePaths) -> int:
     for claim in claims:
         print(f"running: {claim.record['what']} ({claim.record['worktree']})")
     if isinstance(block, NoMacBlock) and not claims:
-        if isinstance(eligibility.read_failed_probe(paths.target), eligibility.FailedProbe):
-            print("unreachable: failed probe")
-        elif isinstance(eligibility.read_backoff(time.time(), paths.target), eligibility.ActiveBackoff):
-            print("unreachable: retry backoff")
-        else:
-            print("free")
+        print(idle_target_status(paths, time.time()))
     return 0
 
 

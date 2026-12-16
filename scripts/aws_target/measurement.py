@@ -16,6 +16,10 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib import conf
 from scripts.mac_test.claim_state import read_json_object
 
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
+
 
 @dataclass(frozen=True)
 class AwsStatusMeasurement:
@@ -37,18 +41,23 @@ class MeasurementInputs:
     settings: SpendingSettings | MeasurementUnavailable
 
 
-def read_inputs(settings_path: Path, directory: Path) -> MeasurementInputs:
-    book = ledger.CostLedger(directory)
-    try:
-        state = book.read_snapshot()
-    except ledger.LedgerUnavailable:
-        if book.path.exists():
-            raise
-        state = ledger.LedgerEvidence()
+def read_inputs(settings_path: Path, directory: Path, *, spend_at: int | None = None) -> MeasurementInputs:
     try:
         settings: SpendingSettings | MeasurementUnavailable = read_settings(settings_path)
     except (OSError, ValueError, ArithmeticError) as error:
         settings = MeasurementUnavailable(str(error))
+    book = ledger.CostLedger(directory)
+    try:
+        if spend_at is None:
+            state = book.read_snapshot()
+        elif isinstance(settings, MeasurementUnavailable):
+            state = book.read_account_evidence()
+        else:
+            state = book.read_spend_evidence(settings, spend_at)
+    except ledger.LedgerUnavailable:
+        if book.path.exists():
+            raise
+        state = ledger.LedgerEvidence()
     return MeasurementInputs(state, settings)
 
 
@@ -101,7 +110,8 @@ def charge_period_day(_settings: SpendingSettings, now: int) -> date:
 def read_charges(settings_path: Path, directory: Path, now: int,
                  fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
     """Read charges through the ledger's schedule and recovery lock."""
-    return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch)
+    with ledger_writer(directory):
+        return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch)
 
 
 def number(value: object) -> Decimal:

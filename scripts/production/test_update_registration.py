@@ -67,6 +67,7 @@ class ProducerQuestionTests(RegistrationFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_producers_file_reviewed_questions_without_a_production(self) -> None:
+        self.env["USER_ZONE"] = "Asia/Taipei"
         for name in ("dwight", "morty", "brain"):
             with self.subTest(name=name):
                 self.producer = fixture_member("producer", name=name)
@@ -80,6 +81,7 @@ class ProducerQuestionTests(RegistrationFixture):
                 self.assertEqual((question.owner, question.asker), (self.producer.id, self.producer.id))
                 self.assertEqual(question.path.parent, self.state / "showrunner" / self.producer.id / "questions")
                 self.assertEqual(question.item.get("reviewed"), name + "?")
+                self.assertTrue(question.item["since"].endswith("+00:00"))
                 self.assertFalse(list((self.root / "issues").glob("question-*.md")))
 
     def test_producer_questions_use_the_existing_review_and_caller_rules(self) -> None:
@@ -392,7 +394,11 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(staff.resolve_owner(staff.snapshot(), owner.id), staff.LegacyOwner(owner))
 
     def test_test_role_registration_uses_the_codex_thread_without_a_claude_session(self) -> None:
-        owner = staff.rename(self.owner_id, f"i1716-{uuid4().hex[:8]}-1-showrunner")
+        from scripts.production.staff_test_support import use_test_tree
+
+        row = staff.by_id(self.owner_id)
+        assert row is not None
+        owner = staff.rename(use_test_tree(row).id, f"fixture-{uuid4().hex[:8]}-showrunner")
         environment = {**self.env, "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": owner.current_session}
         result = self.run_command("register", env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -403,7 +409,7 @@ class RegistrationTests(RegistrationFixture):
         calls = self.notifier_calls()
         updates = next(call for call in calls if call[:2] == ["new", f"showrunner-{owner.id}"])
         self.assertEqual(updates[updates.index("--to") + 1], f"session:{owner.id}")
-        self.assertEqual(updates[updates.index("--test-role") + 1], owner.name)
+        self.assertEqual(updates[updates.index("--test-role") + 1], owner.kind)
         self.assertIn(["stop", f"showrunner-{owner.id}"], calls)
 
     def test_register_refuses_dirty_production_doc_without_side_effects(self) -> None:
@@ -439,6 +445,12 @@ class RegistrationTests(RegistrationFixture):
 
 
 @final
+class RefusalQuestionTitleTests(unittest.TestCase):
+    def test_refusal_title_allows_periods_before_the_question_mark(self) -> None:
+        title = "Can the U.S. build run?"
+        self.assertEqual(registration.check_refusal_question(title), title)
+
+
 class QuestionIdentityTests(RegistrationFixture):
     asker_id: staff.StaffId = staff.StaffId("")
     issues: Path = Path()

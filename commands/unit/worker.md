@@ -37,8 +37,8 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 Use `impl`, `test`, `fix`, `review`, `astra-designer`, or `astra-reviewer` as the explicit role.
 Selection uses the first idle or resumable worker in role-number order.
 The first standard assignment creates the default team.
-A rerun uses the same pass and transcript receipt without another submission.
-The prompt file remains unchanged.
+Each assign opens a new pass and submits its prompt, even with a prompt file that ran before.
+`worker.py restore` retries an open pass with no delivered prompt through `assign.sh --retry-pass`.
 `list` reads staff membership and pane states.
 `check` prints incomplete rows and returns 1 when one exists.
 A complete restore rerun prints `unchanged`.
@@ -48,9 +48,20 @@ When the stop budget is unusable, `worker.py end` prints the configuration refus
 The worker row stays.
 Correct the named configuration and run `end <name>` again.
 
-If only a finished run result blocks DONE, `end` saves the result in the reply file.
+When the last turn of a pass ended with no DONE, for any reason, `end` stops the pass.
+It saves what the turn left in the reply file: the reply text, the error line, or "The turn left no reply.", and any finished run results.
 It then cancels the pass, closes an idle pane and retires the worker.
 `end` keeps a worker in a turn or with a live run, and prints the reason.
+A Codex transcript with a `task_started` record and no later turn end is a live turn, also when the pane shows idle.
+A torn last transcript line is a write in progress and also refuses; another read error leaves the pane state to decide.
+A pass whose prompt is submitted and whose turn has not started can be ended.
+Codex runs no Stop hook for a turn that ends with an error.
+The agent notes job sends the director one notice for each such pass, with the reason.
+
+After a capacity stop, `end` can use a newer retained canceled pass for the same worker session.
+An unfinished saved completion on the interrupted pass blocks the switch.
+If the STOPPED notice remains pending, `end` keeps the worker.
+Run `end <name>` again after the completion or notice settles.
 
 For assignment, exit 0 means submitted or accepted for detached compaction.
 The pass and any held role stay active.
@@ -82,4 +93,4 @@ For an active pass, `answer` adds the saved DONE instruction and keeps the pass 
 The normal turn hook sends the completion notice after the matching DONE reply.
 A blocked Codex question receives only the supplied answer text.
 
-A repeated saved launcher reads the receipt and returns without another submission.
+A restore retry (`--retry-pass`) reads the receipt and returns without another submission when the prompt was delivered.

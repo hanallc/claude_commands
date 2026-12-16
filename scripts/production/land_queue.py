@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import shlex
+import signal
 import sys
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
@@ -19,15 +20,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
-from scripts.production import land_runs, staff, the_list, waits_on
+from scripts.production import land_runs, record_store, staff, the_list, waits_on
 from scripts.production.investigation import ListDestination as ListDestination
 from scripts.production.production_doc import Refusal as CheckpointRefusal
 
 if TYPE_CHECKING:
-    from scripts.production import merge_group_record
+    from scripts.production import merge_bisect, merge_group_record
 
 HASH = re.compile(r"[0-9a-f]{7,40}")
 _ITEM_NUMBER = re.compile(r"L?([1-9][0-9]*)")
@@ -57,7 +59,11 @@ class LineItem(TypedDict):
     bump: NotRequired[bool]
     approval: NotRequired[Approval | None]
     claimed_by: NotRequired[str]
+    # The time a return-member request asked the claiming group to return this row.
+    return_requested: NotRequired[str]
     request_id: NotRequired[str]
+    # The List items of the checkpoint, resolved once at add (List 2467 one source).
+    items: NotRequired[list[str]]
 
 
 class BlockingCause(StrEnum):
@@ -93,6 +99,7 @@ class BatchEntry(NamedTuple):
     row: BatchCommit
     invocation: str
     item: str
+    review_trial_refusal: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,8 @@ class Claim:
     group_id: str
     batch: Path
     destination: str
+    # Why each requested row stays out of the group. The other requested rows continue.
+    refused: tuple[str, ...] = ()
 
 
 class BumpClaim(TypedDict):
@@ -338,6 +347,13 @@ def _item_destination(reference: str) -> ListDestination | None:
     return ListDestination(staff.StaffId(match[1]), int(match[2]))
 
 
+def _item_number(reference: str) -> str:
+    """The List item ID of a queue --item, as the trailers and the phase IDs name it: L123."""
+    if (match := _ITEM_NUMBER.fullmatch(reference)) is not None:
+        return f"L{match[1]}"
+    return f"L{destination.number}" if (destination := _item_destination(reference)) is not None else ""
+
+
 def _item_reference(destination: ListDestination) -> str:
     reference = f"{destination.keeper}/L{destination.number}"
     if _item_destination(reference) is None:
@@ -354,16 +370,27 @@ def _load_list_item(destination: ListDestination) -> the_list.ListItem | None:
 
 def _find_list_item(reference: str) -> the_list.ScannedListRow | None:
     if (destination := _item_destination(reference)) is not None:
-        item = _load_list_item(destination)
-        return the_list.ScannedListRow(destination.keeper, item) if item is not None else None
+        identity = f"L{destination.number}"
+        if not record_store.saved_path_exists(the_list.folder(destination.keeper) / f"{identity}.md"):
+            return None
+        try:
+            return the_list.ScannedListRow(destination.keeper, the_list.load(destination.keeper, identity))
+        except RecursionError as error:
+            raise the_list.IncompleteListScan(f"{reference}: {error}") from error
     if (number := _ITEM_NUMBER.fullmatch(reference)) is None:
         return None
-    matches = the_list.display_list_records(include_closed=True, only_items=frozenset({f"L{number[1]}"}))
+    matches = the_list.scan_list_records(only_items=frozenset({f"L{number[1]}"}))
     return matches[0] if len(matches) == 1 else None
 
 
 def _open_blocking(row: the_list.ScannedListRow | None) -> bool:
     return row is not None and row.item.state != the_list.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
+
+
+def _red_fix(row: LineItem) -> bool:
+    """A row whose List item is an open merge blocking item fixes a red main."""
+    item: str = row.get("item", "")
+    return bool(item) and _open_blocking(_find_list_item(item))
 
 
 @lru_cache(maxsize=256)
@@ -388,7 +415,20 @@ def _invocation_entry(invocation: str, *, bump: bool) -> BatchEntry:
     if values["bump"] and not bump:
         raise Refusal("Set --bump on the queue row for a bump invocation.")
     item = values["list_item"]
-    return BatchEntry(BatchCommit(unit, phase, commit), shlex.join(words), item if isinstance(item, str) else "")
+    refusal = ""
+    if isinstance(trial := values["review_trial"], str):
+        try:
+            _ = merge_checkpoint.review_numbers(trial)
+        except CheckpointRefusal as error:
+            refusal = str(error)
+    return BatchEntry(BatchCommit(unit, phase, commit), shlex.join(words), item if isinstance(item, str) else "", refusal)
+
+
+def _new_invocation_entry(invocation: str, *, bump: bool) -> BatchEntry:
+    entry = _invocation_entry(invocation, bump=bump)
+    if entry.review_trial_refusal:
+        raise Refusal(entry.review_trial_refusal)
+    return entry
 
 
 def _request_entry(row: LineItem) -> BatchEntry | None:
@@ -422,8 +462,14 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
     check_label(label)
     commits = [] if commits is None else commits
     request = None
+    row_items: tuple[str, ...] = ()
+    if item:
+        if (match := _ITEM_NUMBER.fullmatch(item)) is not None:
+            item = f"L{match[1]}"
+        elif _item_destination(item) is None:
+            raise Refusal("Use a List item reference such as L123 or keeper/L123.")
     if invocation:
-        entry = _invocation_entry(invocation, bump=bump)
+        entry = _new_invocation_entry(invocation, bump=bump)
         request = entry.row
         if not all(value.strip() for value in (destination, branch, policy)) or batch:
             raise Refusal("Give destination, branch, and policy with an invocation. Use one checkpoint per row.")
@@ -431,6 +477,8 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
             raise Refusal("The row commit must match the invocation.")
         commits = [request.commit]
         invocation = entry.invocation
+        if not bump:
+            row_items = _resolve_row_items(destination, branch, entry, item)
     elif destination or branch or policy or bump or replace:
         raise Refusal("Give --invocation for a checkpoint request.")
     check_batch_path(batch)
@@ -447,13 +495,10 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
                      "added": datetime.now(timezone.utc).isoformat(timespec="seconds"), "item": "",
                      "invocation": invocation, "destination": destination, "branch": branch, "policy": policy,
                      "bump": bump, "approval": None, "claimed_by": ""}
+    if row_items:
+        row["items"] = list(row_items)
     if approved_by is not None:
         _store_approval(row, approved_by)
-    if item:
-        if (match := _ITEM_NUMBER.fullmatch(item)) is not None:
-            item = f"L{match[1]}"
-        elif _item_destination(item) is None:
-            raise Refusal("Use a List item reference such as L123 or keeper/L123.")
     with _reconciled() as (items, _groups):
         pending = _pending_bump()
         _check_bump_owner(pending, destination, branch, request)
@@ -509,6 +554,24 @@ def withdraw(label: str) -> None:
 
 def remove(label: str) -> None:
     withdraw(label)
+
+
+def return_member(label: str) -> str:
+    """Ask the group that claims the row to return it at its next step, and give the group ID (group 8, Dec 12)."""
+    with _reconciled() as (items, _groups):
+        row = items[position(items, label)]
+        if not (group_id := row.get("claimed_by")):
+            raise Refusal(f"No group claims {label}. Use withdraw.")
+        row["return_requested"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return group_id
+
+
+def return_requests(group: merge_group_record.GroupRecord) -> frozenset[BatchCommit]:
+    """The members of the group that the line asks it to return."""
+    items = read_items()
+    if isinstance(items, NoLine):
+        return frozenset()
+    return frozenset(member for member, row in _group_line_rows(items, group).items() if row.get("return_requested"))
 
 
 def _row_commits(row: LineItem, *, require_all: bool = True) -> set[str]:
@@ -594,13 +657,13 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
                 if production.merge_branch != branch:
                     raise Refusal(f"The destination branch is {production.merge_branch}.")
                 checkout = production.checkout
-            entries = tuple(_invocation_entry(
+            entries = tuple(_new_invocation_entry(
                 _expand_checkpoint(entry, checkout) if checkout is not None and len(entry.row.commit) < 40
                 else entry.invocation.strip(), bump=False) for entry in batch)
         else:
             if not invocation or len(set(row["commits"])) != 1:
                 raise Refusal("Supply --invocation for a legacy row with one commit.")
-            entries = (_invocation_entry(invocation, bump=False),)
+            entries = (_new_invocation_entry(invocation, bump=False),)
         commits = {entry.row.commit for entry in entries}
         if len(commits) != len(entries):
             raise Refusal("The old batch must contain one invocation per commit.")
@@ -633,13 +696,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
 def _groups() -> dict[str, merge_group_record.GroupRecord]:
     from scripts.production import merge_group_record
 
-    groups: dict[str, merge_group_record.GroupRecord] = {}
-    for path in sorted((land_runs.state_dir() / "groups").glob("g-*.json")):
-        try:
-            groups[path.stem] = merge_group_record.load(path.stem)
-        except FileNotFoundError:
-            continue
-    return groups
+    return merge_group_record.active()
 
 
 def _remove_request(items: list[LineItem], row: LineItem, action: str, replacement: tuple[LineItem, ...] = ()) -> None:
@@ -766,6 +823,11 @@ def _approved(row: LineItem) -> bool:
             and _row_commits(row) == {approval["commit"]})
 
 
+def _ready(row: LineItem) -> bool:
+    """nate, Dec 11 (List 2467): no row waits for a producer go before its claim and test run."""
+    return not row.get("claimed_by")
+
+
 def _claim_request(row: LineItem) -> BatchEntry | None:
     entry = _request_entry(row)
     if (entry is not None and not row["batch"] and row["commits"] == [entry.row.commit]
@@ -774,19 +836,56 @@ def _claim_request(row: LineItem) -> BatchEntry | None:
     return None
 
 
-def _checked_claim_request(row: LineItem) -> BatchEntry | str:
-    from scripts.production.merge_checkpoint import validate_queued_checkpoint
+class _ClaimEntry(NamedTuple):
+    entry: BatchEntry
+    # The saved List items of the row. A row from before List 2467 one source gets them here once.
+    items: tuple[str, ...]
+
+
+def _checked_claim_request(row: LineItem) -> _ClaimEntry | str:
+    """The claim entry of a row, or why the row stays out of every group."""
+    from scripts.production.merge_checkpoint import check_queued_checkpoint, validate_queued_checkpoint
 
     entry = _claim_request(row)
     if entry is None:
         return "invalid checkpoint request or missing destination, branch, or policy"
-    if not row.get("bump"):
-        destination, branch, _ = _target(row)
-        try:
-            validate_queued_checkpoint(entry.row.unit, destination, branch)
-        except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
-            return f"{entry.row.unit}: {error}"
-    return entry
+    if entry.review_trial_refusal:
+        return entry.review_trial_refusal
+    if row.get("bump"):
+        return _ClaimEntry(entry, ())
+    destination, branch, _ = _target(row)
+    try:
+        if saved := tuple(row.get("items", ())):
+            _ = check_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation)
+            return _ClaimEntry(entry, saved)
+        return _ClaimEntry(entry, validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation,
+                                                             list_item=_item_number(row.get("item", ""))))
+    except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
+        return f"{entry.row.unit}: {error}"
+
+
+def _resolve_row_items(destination: str, branch: str, entry: BatchEntry, item: str) -> tuple[str, ...]:
+    """Fetch the commit of a new row and resolve its List items once, with the queue --item.
+
+    Raise Refusal when they are not clear.
+    """
+    from scripts.production.merge_checkpoint import fetch_queued_commit, validate_queued_checkpoint
+
+    _ = fetch_queued_commit(destination, entry.invocation)
+    try:
+        return validate_queued_checkpoint(entry.row.unit, destination, branch, entry.invocation,
+                                          list_item=_item_number(item))
+    except (CheckpointRefusal, OSError, ValueError, staff.StaffRefused) as error:
+        raise Refusal(f"{entry.row.unit}: {error}") from error
+
+
+def _return_bad_review_trial(items: list[LineItem], row: LineItem, entry: BatchEntry) -> None:
+    unit, phase, commit = entry.row
+    reason = entry.review_trial_refusal
+    land_runs.record_result(commit=commit, production=_target(row)[0], unit=unit, phase=phase,
+                            landed=False, step="input", state="returned", detail=reason)
+    _remove_request(items, row, "withdraw")
+    print(f"send {unit}: phase {phase} ({commit[:12]}): {reason}", file=sys.stderr, flush=True)
 
 
 def _claim_file(destination: str, branch: str, lines: str) -> Path:
@@ -808,34 +907,89 @@ def _saved_claim(group: merge_group_record.GroupRecord) -> Claim:
     return Claim(group.group_id, path, group.pinned.production)
 
 
+def _fetch_queued_commits() -> None:
+    """Fetch the missing unit commits of ready rows before the claim takes the queue lock.
+
+    A failed fetch changes nothing here: the row check under the lock then refuses that row alone.
+    """
+    from scripts.production.merge_checkpoint import fetch_queued_commit
+
+    read = read_items()
+    if isinstance(read, NoLine):
+        return
+    for row in read:
+        if _ready(row) and not row.get("bump") and (entry := _claim_request(row)) is not None:
+            _ = fetch_queued_commit(_target(row)[0], entry.invocation)
+
+
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
-    """Claim the approved compatible rows in line order."""
+    """Claim the ready compatible rows in line order.
+
+    With a destination, the claim reads only the rows of that destination and branch.
+    """
     from scripts.production import merge_group_record
 
+    _fetch_queued_commits()
     with _reconciled() as (items, groups):
-        _release_item_holds(items, groups, retry_filing=retry_filing)
+        _release_finished_groups(items, groups, retry_filing=retry_filing)
+        # A group stopped by a remote with no connection runs again at the next line pass, with no hand step (List 2831).
+        if destination is None and not requested and (rerun := _rerun_group(groups)) is not None:
+            return _saved_claim(rerun)
         pending = _pending_bump()
+        eligible: list[tuple[LineItem, _ClaimEntry]] = []
+        refusals: dict[BatchCommit, str] = {}
+        returned: set[BatchCommit] = set()
         with _check_holds(items, retry_filing) as held:
-            eligible = [(row, entry) for row in items if _approved(row) and not held(row)
-                        and not row.get("bump", False) and isinstance(entry := _checked_claim_request(row), BatchEntry)
-                        and not _bump_owns(pending, *_target(row)[:2], entry.row)]
-        target = _target(eligible[0][0]) if eligible else ("", "", "")
-        rows = [(row, entry) for row, entry in eligible if _target(row) == target]
-        selected: set[BatchCommit] = {entry.row for _, entry in rows} if destination == target[:2] else set()
-        if missing := [request.commit for request in requested if request not in selected]:
-            raise Refusal(f"Unapproved checkpoints or checkpoints outside the next group: {', '.join(missing)}.")
-        if not rows:
+            for row in tuple(items):
+                if not _ready(row) or held(row) or row.get("bump", False):
+                    continue
+                entry = _claim_request(row)
+                if entry is not None and entry.review_trial_refusal:
+                    if not _bump_owns(pending, *_target(row)[:2], entry.row):
+                        _return_bad_review_trial(items, row, entry)
+                        if destination == _target(row)[:2]:
+                            returned.add(entry.row)
+                    continue
+                claim = _checked_claim_request(row)
+                if isinstance(claim, str):
+                    if entry is not None:
+                        refusals[entry.row] = claim
+                elif not _bump_owns(pending, *_target(row)[:2], claim.entry.row):
+                    eligible.append((row, claim))
+        # Each destination claims its own first eligible rows; a row of another destination holds none of them.
+        candidates = [(row, claim) for row, claim in eligible if destination is None or _target(row)[:2] == destination]
+        if destination is None:
+            # A destination with an open group holds only its own rows; the claim takes the next destination (group 52, Dec 14).
+            blocked = {place for place in {_target(row)[:2] for row, _ in candidates}
+                       if _recoverable_group(groups, place) is not None}
+            candidates = [(row, claim) for row, claim in candidates if _target(row)[:2] not in blocked] or candidates
+        target = _target(candidates[0][0]) if candidates else ("", "", "")
+        rows = [(row, claim) for row, claim in candidates if _target(row) == target]
+        selected: set[BatchCommit] = {claim.entry.row for _, claim in rows} if destination == target[:2] else set()
+        # A requested row that fails its own check stays in the line with its reason. It holds no other row.
+        refused = tuple(refusals[request] for request in requested if request not in selected and request in refusals)
+        if missing := [request.commit for request in requested
+                       if request not in selected and request not in refusals and request not in returned]:
+            raise Refusal(f"Checkpoints outside the next group: {', '.join(missing)}.")
+        if not rows or (requested and destination != target[:2]):
+            if refused:
+                raise Refusal("; ".join(refused))
             return None
-        if recovery := _recoverable_group(groups):
+        # A group of another destination does not hold this claim (List 2467).
+        if recovery := _recoverable_group(groups, target[:2]):
             raise Refusal(f"Run group {recovery.group_id} before claiming another group.")
         members: list[merge_group_record.Member] = []
-        for row, entry in rows:
-            approval = row.get("approval")
-            assert approval is not None
+        for row, claim in rows:
+            approval = row.get("approval") if _approved(row) else None
+            by, commit = (approval["by"], approval["commit"]) if approval is not None else ("", "")
+            # A row from before List 2467 one source keeps the items that the claim resolved for it.
+            if claim.items and not row.get("items"):
+                row["items"] = list(claim.items)
+            entry = claim.entry
             item = entry.item or row.get("item", "")
             members.append(merge_group_record.Member(entry.row, entry.invocation, item, row["label"],
-                                                     approval["by"], approval["commit"], request_id=_request_id(row)))
+                                                     by, commit, request_id=_request_id(row), items=claim.items))
         lines = "".join(f"{member.line}\n" for member in members)
         production, branch, policy = target
         batch = _claim_file(production, branch, lines)
@@ -844,7 +998,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         group = merge_group_record.create(members, pinned)
         groups[group.group_id] = group
         _reconcile(items, groups)
-        return Claim(group.group_id, batch, production)
+        return Claim(group.group_id, batch, production, refused)
 
 
 def _bump_path() -> Path:
@@ -929,11 +1083,49 @@ class BumpExecution:
                 _save_bump({**claim, "merged": True})
                 return
             row = claim["row"]
-            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None}
+            # A refused bump waits in the line as an ordinary row, so take-bump does not run it again at once.
+            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None, "bump": False}
             if any(item["label"] == row["label"] for item in items):
                 returned["label"] = f"{row['label']}-{self.claim_id}"
             _save_bump({**claim, "returned": returned})
             _reconcile_bump(items)
+
+
+def _red_fix_path() -> Path:
+    return land_runs.state_dir() / "red-fix-gates.json"
+
+
+def _read_red_fixes() -> dict[str, str]:
+    try:
+        return cast(dict[str, str], json.loads(_red_fix_path().read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+
+
+def _open_red_fixes() -> dict[str, str]:
+    """Read prior red fixes and keep those that still block merges."""
+    return {commit: reference for commit, reference in _read_red_fixes().items()
+            if _open_blocking(_find_list_item(reference))}
+
+
+def release_red_fix_holds(commit: str) -> str:
+    """Release the holds on the List item of a red fix after its green bump gate. Return the item, or "".
+
+    linus, Dec 13 (List 2467): rows held on a main-red item waited until a producer closed the item,
+    after the fix had merged and its gate was green. The item stays open for its producer.
+    """
+    if commit not in _read_red_fixes():
+        return ""
+    with edited(skip_unchanged=True) as items:
+        fixes = _read_red_fixes()
+        if not (item := fixes.pop(commit, "")):
+            return ""
+        number = _item_number(item)
+        for row in items:
+            if holds := row.get("held_on"):
+                row["held_on"] = [hold for hold in holds if not number or _item_number(hold) != number]
+        write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
+    return item
 
 
 def _bump_execution_lock() -> Path:
@@ -955,7 +1147,7 @@ def run_bump_claim(claim_id: str, arguments: list[str]) -> Generator[BumpExecuti
 
 
 def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
-    """Recover a pending bump or save the next approved single command."""
+    """Recover a pending bump or save the next ready single command."""
     from scripts.production import merge_bisect, merge_group_record
 
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
@@ -969,11 +1161,17 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for group in groups.values() if group.step is not merge_group_record.Step.DONE
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
-        for index, row in enumerate(items):
-            if (row.get("bump", False) and _approved(row) and (entry := _claim_request(row)) is not None
+        # nate, Dec 11: natemerge takes a fix for a red main first, with no bump add and no stop order.
+        ordered = sorted(((_red_fix(row), index, row) for index, row in enumerate(items)), key=lambda entry: not entry[0])
+        for red_fix, index, row in ordered:
+            if ((row.get("bump", False) or red_fix) and _ready(row) and (entry := _claim_request(row)) is not None
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
+                fixes = _open_red_fixes() if red_fix else {}
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
+                if red_fix:
+                    fixes[entry.row.commit] = row.get("item", "")
+                    write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
                 return shlex.join(_bump_words(claim))
     return ""
@@ -1011,15 +1209,42 @@ def _file_final_receipts(group: merge_group_record.GroupRecord,
     return group
 
 
-def _release_item_holds(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord], *,
-                        retry_filing: RetryFiling | None = None) -> None:
-    from scripts.production import merge_group_record
+def _plan_after_deferred_review(group: merge_group_record.GroupRecord) -> merge_bisect.Plan | None:
+    """Find an older group that saved its completion receipts before the review scan."""
+    from scripts.production import merge_bisect, merge_group_record
+
+    plan = group.plan
+    if (group.step is not merge_group_record.Step.COMPLETING or group.counts.pending or group.hold is not None
+            or plan is None or not isinstance(action := merge_bisect.next_action(plan), merge_bisect.Publish)):
+        return None
+    members = group.members_for_run_rows(action.rows)
+    if not members or any(member.outcome is not merge_bisect.Outcome.MERGED or member.published_tip != group.tip
+                          or not member.completion_receipt for member in members):
+        return None
+    finished = merge_bisect.published(plan, action, group.tip)
+    if finished.stop is merge_bisect.Hold.DONE and not replace_record(group, plan=finished).missing_final_failure_items:
+        return finished
+    return None
+
+
+def _release_finished_groups(items: list[LineItem], groups: dict[str, merge_group_record.GroupRecord], *,
+                             retry_filing: RetryFiling | None = None) -> None:
+    from scripts.production import merge_bisect, merge_group_record
 
     running = land_runs.running_lands()
     for group_id, group in groups.items():
+        if group.step is merge_group_record.Step.DONE or _running(group, running):
+            continue
         hold = group.hold
-        if (group.step is merge_group_record.Step.DONE or hold is None or not hold.items
-                or hold.release is not merge_group_record.Release.ITEMS_CLOSED or _running(group, running)):
+        if (plan := _plan_after_deferred_review(group)) is not None and _retain_group_rows(items, group):
+            if any(member.outcome is merge_bisect.Outcome.HELD_WITH_ANCESTOR for member in group.members):
+                write_text_atomic(line_path(), json.dumps(items, indent=1) + "\n")
+            group = group.begin(merge_group_record.Step.DONE, plan=plan, upstream_commit=group.tip)
+            groups[group_id] = group.close()
+            print(f"change review: deferred — Group {group_id}. The next scan for this branch adds the remaining rows.",
+                  file=sys.stderr)
+            continue
+        if hold is None or not hold.items or hold.release is not merge_group_record.Release.ITEMS_CLOSED:
             continue
         group = groups[group_id] = _file_final_receipts(group, retry_filing)
         if group.missing_final_failure_items or not _retain_group_rows(items, group):
@@ -1042,7 +1267,96 @@ def release_group(group_id: str, *, refused: bool = False) -> None:
                 and group.counts.pending == group.counts.changes and _retain_group_rows(items, group)):
             group = group.close()
         groups[group_id] = group
-        _release_item_holds(items, groups)
+        _release_finished_groups(items, groups)
+        ended = groups[group_id].step is merge_group_record.Step.DONE
+        waiting = {_target(row)[0] for row in items if _ready(row)}
+    if ended:
+        # The run of this group tells its own merge unit; the other merge units hear only from this notice.
+        wake_merge_units(waiting, f"group {group_id} ended", skip=group.pinned.production)
+
+
+def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = "") -> None:
+    """Tell each merge unit that serves a destination with waiting rows to claim them.
+
+    Without this notice, a row added during another group, or rows freed at the end of another unit's group,
+    wait until someone messages the merge unit (sdlc, Dec 13). The merge unit of skip, and a merge unit that
+    makes the change itself, get no notice.
+    """
+    for member, waiting in _merge_units_to_wake(destinations, skip=skip).items():
+        send_merge_wake(member, f"merge line: {reason}. Rows wait for {', '.join(waiting)}. "
+                        + "If no group of yours runs, run take-bump, then claim-group.")
+
+
+def wake_published(production: str, branch: str, group_id: str, tip: str) -> None:
+    """Tell the merge unit of a production that a group published to its branch.
+
+    A group that another merge unit claimed published to cargo-liner-merges-integration, and the CI and land of
+    that branch started 54 minutes late (List 2467, Dec 14). A merge unit that publishes itself gets no notice.
+    """
+    for member in _merge_units_to_wake((production,)):
+        send_merge_wake(member, f"merge line: group {group_id} published {tip[:10]} to {branch} of {production}. "
+                        + "Run the CI and land of that branch.", key=f"merge-published-{member}")
+
+
+def _merge_units_to_wake(destinations: Collection[str], *, skip: str = "") -> dict[staff.StaffId, list[str]]:
+    """The merge units of the destinations, each with its destinations, less the unit of skip and the caller.
+
+    With no staff record there is no merge unit to tell. A failure prints one line and never stops the queue change.
+    """
+    unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
+    try:
+        record = staff.snapshot()
+    except staff.StaffAbsent:
+        return {}
+    except unreadable as error:
+        print(f"land_queue: no merge wake: {error}", file=sys.stderr)
+        return {}
+
+    served: dict[staff.StaffId, list[str]] = {}
+    identity = staff.caller_identity()
+    caller = record.by_current_session(identity) if identity else None
+    with staff.supplied_snapshot(record):
+        try:
+            skipped = merge_unit_of(skip, record) if skip else None
+        except unreadable:
+            skipped = None
+        for destination in sorted(name for name in destinations if name and name != skip):
+            try:
+                unit = merge_unit_of(destination, record)
+            except unreadable as error:
+                print(f"land_queue: no merge wake for {destination}: {error}", file=sys.stderr)
+                continue
+            if unit is not None and unit.id not in {skipped.id if skipped else None, caller.id if caller else None}:
+                served.setdefault(unit.id, []).append(destination)
+    return served
+
+
+def merge_unit_of(destination: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find the merge unit that serves the production of a destination."""
+    from scripts.production.production_doc import read_production
+
+    return staff.serving_merge_unit(read_production(destination, record).owner.id)
+
+
+def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> None:
+    """Send one urgent merge wake to the fixed staff id. Print a failure and continue.
+
+    The key collapses an unread earlier wake of the same kind to the same unit, so repeats do not pile up.
+    """
+    import subprocess
+
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import session_send
+
+    try:
+        command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
+                   "--key", key or f"merge-line-{member}"]
+        result = subprocess.run(command, input=text, capture_output=True, text=True, check=False)
+    except OSError as error:
+        print(f"land_queue: merge wake for {member} failed: {error}", file=sys.stderr)
+        return
+    if result.returncode:
+        print(f"land_queue: merge wake for {member} failed: {failure_detail(result)}", file=sys.stderr)
 
 
 def hold_group_descendant(group: merge_group_record.GroupRecord, member: BatchCommit, ancestor: str) -> None:
@@ -1074,6 +1388,38 @@ def close_group(group: merge_group_record.GroupRecord) -> merge_group_record.Gro
         return group.close()
 
 
+def _rerun_path(group_id: str) -> Path:
+    return land_runs.state_dir() / "groups" / "rerun" / group_id
+
+
+def request_rerun(group_id: str) -> None:
+    """Make the next claim-group return this open group: its last run opened no connection to the remote (List 2831)."""
+    path = _rerun_path(group_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, "")
+
+
+def clear_rerun(group_id: str) -> None:
+    """The group runs again now, so the next claim needs no rerun of it."""
+    _rerun_path(group_id).unlink(missing_ok=True)
+
+
+def _rerun_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+    """The first open group with a rerun request that the caller serves and no run holds."""
+    from scripts.production import merge_group_record
+
+    running = land_runs.running_lands()
+    serves = _caller_serves()
+    for group in groups.values():
+        if not _rerun_path(group.group_id).exists():
+            continue
+        if group.step is merge_group_record.Step.DONE:
+            clear_rerun(group.group_id)
+        elif not _running(group, running) and serves(group.pinned.production):
+            return group
+    return None
+
+
 def _resume_path(group: merge_group_record.GroupRecord) -> Path:
     return land_runs.state_dir() / "groups" / "resume" / group.group_id
 
@@ -1101,15 +1447,27 @@ def resume_group(group_id: str) -> None:
         write_text_atomic(_resume_path(group), _resume_token(group))
 
 
-def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
+                       destination: tuple[str, str] | None = None,
+                       serves: Callable[[str], bool] = lambda _production: True,
+                       ) -> merge_group_record.GroupRecord | None:
+    """The first group to run again; with a destination, only a group of that destination and branch.
+
+    serves keeps only the groups of the productions that it accepts.
+    """
     from scripts.production import merge_group_record
 
     running = land_runs.running_lands()
     for group in groups.values():
         if group.step is merge_group_record.Step.DONE or _running(group, running):
             continue
+        if destination is not None and (group.pinned.production, group.pinned.merge_branch) != destination:
+            continue
+        if not serves(group.pinned.production):
+            continue
         hold = group.hold
         if (hold is None or hold.reason is merge_group_record.HoldReason.FILING_FAILED
+                or group.held_input_refusal() is not None
                 or hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT and _resume_requested(group)
                 or hold.release is merge_group_record.Release.ITEMS_CLOSED and hold.items
                 and all(_closed_item(reference) for reference in hold.items)):
@@ -1120,9 +1478,36 @@ def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord]) -> mer
 def recover_group(*, retry_filing: RetryFiling | None = None) -> Claim | None:
     """Find interrupted work or a requested resume before the next claim."""
     with _reconciled() as (items, groups):
-        _release_item_holds(items, groups, retry_filing=retry_filing)
-        group = _recoverable_group(groups)
+        _release_finished_groups(items, groups, retry_filing=retry_filing)
+        group = _recoverable_group(groups, serves=_caller_serves())
         return _saved_claim(group) if group is not None else None
+
+
+def _caller_serves() -> Callable[[str], bool]:
+    """Accept the productions that the calling merge unit serves (linus, Dec 14).
+
+    Recovery offered a group of another merge unit to every merge unit. A caller that is no merge unit, or no
+    staff record, accepts every production. A production that no merge unit serves is accepted too.
+    """
+    unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
+    try:
+        record = staff.snapshot()
+        identity = staff.caller_identity()
+    except unreadable:
+        return lambda _production: True
+    caller = record.by_current_session(identity) if identity else None
+    if caller is None or caller.unit_type != staff.UnitDetails("merge"):
+        return lambda _production: True
+
+    def serves(production: str) -> bool:
+        with staff.supplied_snapshot(record):
+            try:
+                unit = merge_unit_of(production, record)
+            except unreadable:
+                return True
+        return unit is None or unit.id == caller.id
+
+    return serves
 
 
 def reconcile_group(group_id: str) -> merge_group_record.GroupRecord:
@@ -1221,32 +1606,59 @@ def take_next(*, retry_filing: RetryFiling | None = None) -> str:
     return claim.group_id if claim is not None else ""
 
 
-def _run_claim(group_id: str) -> int:
+def approve_daily_limit_use(group_id: str, words: str, approved_by: str) -> None:
+    """Check and record one approved run of a group outside the AWS daily limit (List 2683).
+
+    Only a production in outside_daily_limit_productions of merge_checkpoint.conf can use the words, and the showrunner
+    of the group's production approves each use. The monthly limit still counts the run.
+    """
+    from scripts.lib import conf
+    from scripts.production import merge_group_record
+
+    group = merge_group_record.load(group_id)
+    production = group.pinned.production
+    # With no key, no production can use the words.
+    allowed: tuple[str, ...] = conf.read("merge_checkpoint").value("outside_daily_limit_productions",
+                                                                   lambda value: tuple(value.split()), default=())
+    if production not in allowed:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} applies only to a merge group of {' or '.join(allowed) or 'no production'}; "
+                      + f"group {group_id} merges into {production}.")
+    if approved_by != production:
+        raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs --approved-by {production}: the showrunner of {production} "
+                      + "approves each use.")
+    _ = group.record_daily_limit_use(" ".join(words.split()), approved_by)
+
+
+def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_limit_words: str = "") -> int:
+    """Run the saved group, including after the runner reloads its code."""
     from scripts.production import checkpoint_gate, merge_checkpoint, merge_group_record
 
     group = None
     requests: tuple[merge_checkpoint.MergeRequest, ...] = ()
     refused = False
     try:
-        with _reconciled():
-            group = merge_group_record.load(group_id)
-            claim = _saved_claim(group)
-        requests = merge_checkpoint.batch_requests(claim.batch, claim.destination, "")
-        requests = tuple(request if request.commit == member.row.commit else request._replace(commit=member.row.commit)
-                         for request, member in zip(requests, group.members, strict=True))
-        production = requests[0].production
-        if (production.name, production.merge_branch) != (group.pinned.production, group.pinned.merge_branch):
-            raise Refusal(f"The destination branch of {group_id} changed.")
-        with (merge_checkpoint.checkpoint_stop_signal(), merge_lock(production.checkout, production.name),
-              land_runs.landing([request.commit for request in requests],
-                                [f"{request.unit.name} {request.phase}" for request in requests], group_id=group_id)):
-            group = merge_group_record.load(group_id)
-            if group.hold is not None and group.hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT:
-                if not _resume_requested(group):
+        with merge_checkpoint.checkpoint_stop_signal():
+            if inherited_merge_fd is not None:
+                _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            with _reconciled():
+                group = merge_group_record.load(group_id)
+                claim = _saved_claim(group)
+            requests = merge_checkpoint.batch_requests(claim.batch, claim.destination, daily_limit_words)
+            requests = tuple(request if request.commit == member.row.commit else request._replace(commit=member.row.commit)
+                             for request, member in zip(requests, group.members, strict=True))
+            production = requests[0].production
+            if (production.name, production.merge_branch) != (group.pinned.production, group.pinned.merge_branch):
+                raise Refusal(f"The destination branch of {group_id} changed.")
+            with (merge_lock(production.checkout, production.name, inherited_fd=inherited_merge_fd),
+                  land_runs.landing([request.commit for request in requests],
+                                    [f"{request.unit.name} {request.phase}" for request in requests], group_id=group_id)):
+                group = merge_group_record.load(group_id)
+                if (group.hold is not None and group.hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT
+                        and not _resume_requested(group)):
                     raise Refusal(f"Request resume-group {group_id} before you run the group again.")
-            if group.step is merge_group_record.Step.DONE:
-                return int(bool(group.counts.sent_back or group.counts.pending))
-            return merge_checkpoint.run_batch(requests, group_id=group_id)
+                if group.step is merge_group_record.Step.DONE:
+                    return int(bool(group.counts.sent_back or group.counts.pending))
+                return merge_checkpoint.run_batch(requests, group_id=group_id)
     except merge_checkpoint.BatchStopped:
         return merge_checkpoint.finish_stopped_batch(requests, group_id=group_id)
     except (Refusal, CheckpointRefusal, ValueError, staff.StaffRefused, staff.StaffUnreadable) as error:
@@ -1265,22 +1677,13 @@ def listing() -> str:
         return "the land line is empty"
     groups = _groups()
     preview_groups(items, groups)
-    recovery = _recoverable_group(groups)
+    # A row waits only for a group of its own destination and branch (linus, Dec 14).
+    recoveries: dict[tuple[str, str], merge_group_record.GroupRecord | None] = {}
 
-    @cache
-    def staff_names() -> staff.StaffSnapshot | None:
-        try:
-            return staff.snapshot()
-        except OSError:
-            return None
-
-    @cache
-    def approval_wait(reference: str) -> str:
-        linked = _find_list_item(reference)
-        if linked is not None and linked.item.producer and (names := staff_names()) is not None:
-            if name := names.page_name(linked.item.producer, unavailable=""):
-                return f"waits for approve by {name}"
-        return "waits for approve"
+    def recovery_of(place: tuple[str, str]) -> merge_group_record.GroupRecord | None:
+        if place not in recoveries:
+            recoveries[place] = _recoverable_group(groups, place)
+        return recoveries[place]
 
     rows: list[str] = []
     with _check_holds(items, None) as held:
@@ -1290,6 +1693,8 @@ def listing() -> str:
             reason = ""
             if group_id := item.get("claimed_by"):
                 reason = f"claimed by group {group_id}"
+                if item.get("return_requested"):
+                    reason += ", return requested"
             elif not item.get("invocation"):
                 reason = "old row: no invocation, run migrate"
             elif isinstance(problem := _checked_claim_request(item), str):
@@ -1297,11 +1702,11 @@ def listing() -> str:
             elif blockers := held(item):
                 names = ["a failure receipt" if hold.startswith(_FILING_FAILED) else hold for hold in blockers]
                 reason = f"held on {', '.join(names)}"
-            elif not _approved(item):
-                reason = approval_wait(item.get("item", ""))
             elif item.get("bump"):
                 reason = "ready for take-bump"
-            elif recovery is not None:
+            elif _red_fix(item):
+                reason = "red fix: next for take-bump"
+            elif (recovery := recovery_of(_target(item)[:2])) is not None:
                 reason = f"waits for recovery of group {recovery.group_id}"
             suffix = f" ({reason})" if reason else ""
             rows.append(f"{number}. {item['label']}: {', '.join(named) or 'no commit'}{suffix}")
@@ -1339,12 +1744,19 @@ def parser() -> argparse.ArgumentParser:
         _ = where.add_argument("--before")
     removed = commands.add_parser("withdraw", aliases=["remove"], help="withdraw a free row")
     _ = removed.add_argument("label")
+    returned = commands.add_parser("return-member", help="return one claimed row at its group's next step")
+    _ = returned.add_argument("label")
     _ = commands.add_parser("take-bump", help="claim or recover a bump and print its merge arguments")
     _ = commands.add_parser("recover-group", help="print the ID of a group to resume")
     _ = commands.add_parser("claim-group", aliases=["next"], help="claim approved rows and print the group ID")
     for name, help_text in (("run-group", "run the saved group"), ("resume-group", "request a search limit resume")):
         subcommand = commands.add_parser(name, help=help_text)
         _ = subcommand.add_argument("group_id")
+        if name == "run-group":
+            _ = subcommand.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
+                                        help="nate's words that put the merge tests of the group outside the daily limit")
+            _ = subcommand.add_argument("--approved-by", default="",
+                                        help="the showrunner of the group's production, who approves this use")
     _ = commands.add_parser("list", help="print the line")
     return root
 
@@ -1364,6 +1776,7 @@ class Arguments(argparse.Namespace):
     approved_by: str | None = None
     by: str = ""
     group_id: str = ""
+    daily_limit_words: str = ""
     first: bool = False
     before: str | None = None
 
@@ -1376,6 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
                 add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before,
                     item=args.item, invocation=args.invocation, destination=args.destination, branch=args.branch,
                     policy=args.policy, bump=args.bump, replace=args.replace, approved_by=args.approved_by)
+                wake_merge_units({args.destination}, f"row {args.label} added")
             case "approve":
                 if args.commit is None or len(args.commit) != 1:
                     raise Refusal("Give one commit to approve.")
@@ -1387,6 +1801,8 @@ def main(argv: list[str] | None = None) -> int:
                 move(args.label, first=args.first, before=args.before)
             case "withdraw" | "remove":
                 withdraw(args.label)
+            case "return-member":
+                print(f"Group {return_member(args.label)} returns {args.label} at its next step.")
             case "take-bump":
                 if output := take_bump():
                     print(output)
@@ -1397,7 +1813,9 @@ def main(argv: list[str] | None = None) -> int:
             case "resume-group":
                 resume_group(args.group_id)
             case "run-group":
-                return _run_claim(args.group_id)
+                if args.daily_limit_words.strip():
+                    approve_daily_limit_use(args.group_id, args.daily_limit_words, args.approved_by or "")
+                return run_claim(args.group_id, daily_limit_words=args.daily_limit_words)
             case _:
                 print(listing())
     except (Refusal, CheckpointRefusal, OSError, ValueError, KeyError, TypeError) as error:

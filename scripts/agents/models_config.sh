@@ -70,6 +70,7 @@ _models_registry_scope() {
     shift
     local _models_table_file MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_BASE MODELS_REGISTRY_PATH
     local _models_frozen_catalog=0
+    local _models_message_review_task=""
     local -a _models_table_sections=() _models_table_keys=() _models_table_values=()
     local -a _models_launch_tasks=() _models_role_keys=() _models_invalid_role_tasks=()
     if [[ "$mode" == --profile-launch ]]; then
@@ -226,6 +227,14 @@ _agents_role_key_from_table() {
             return 0
         fi
     done
+}
+
+_agents_read_role_key_from_table() {
+    if [[ -n "${_models_message_review_task:-}" && "$1" == "$_models_message_review_task" ]]; then
+        printf '%s.model' "$1"
+    else
+        _agents_role_key_from_table "$1"
+    fi
 }
 
 agents_resolve_profile() {
@@ -692,7 +701,7 @@ _agents_resolve_task_from_table() {
     if [[ "$mode" == --launch ]]; then
         _models_registry_parse --launch "${arguments[@]}" || return 1
     elif [[ "${local_role_profile_checked:-0}" != 1 ]] &&
-        [[ -n "$key" || -n "$(_agents_role_key_from_table "$task")" ]]; then
+        [[ -n "$key" || -n "$(_agents_read_role_key_from_table "$task")" ]]; then
         _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" "${arguments[@]}" || return 1
     fi
     if [[ -n "$_role_profile_task" ]]; then
@@ -741,6 +750,7 @@ _agents_resolve_in_family() {
 _agents_resolve_in_family_from_table() {
     local task="$1" family="$2" function subtask pair
 
+    [[ "$task" != message_review.reviewer ]] || return 1
     function="${task%%.*}"
     subtask="${task#*.}"
     if [[ "$function" == cli ]]; then
@@ -809,7 +819,7 @@ _agents_stored_service_tier_from_table() {
         printf '%s' "$local_role_service_tier"
         return 0
     fi
-    default_key="$(_agents_role_key_from_table "$function.$subtask")"
+    default_key="$(_agents_read_role_key_from_table "$function.$subtask")"
     if [[ -n "$key" || -n "$default_key" ]]; then
         [[ -z "$key" ]] || role_args=(--role-key "$key")
         _models_registry_command role-profile --task "$function.$subtask" --registry "$MODELS_REGISTRY_PATH" \
@@ -967,7 +977,7 @@ _agents_list_role_rows() {
     local task tasks=" " families=""
     local _role_profile_task _role_profile_family _role_profile_active_family _role_profile_pair
     local _role_profile_key _role_profile_tier local_role_service_tier
-    for task in "${_models_launch_tasks[@]}"; do
+    for task in "${_models_launch_tasks[@]}" ${_models_message_review_task:+"$_models_message_review_task"}; do
         [[ -z "$filter" || "$filter" == "${task%%.*}" || "$filter" == "$task" ]] || continue
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
         [[ -n "$_role_profile_family" ]] || continue

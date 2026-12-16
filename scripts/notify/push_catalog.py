@@ -321,14 +321,15 @@ NEEDS_GO_TEXT = "session.needs_go"
 NEEDS_GO_ASK = ('~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask "L{item}"'
                 + ' --kind go --target "<staff id>" --what "<change>" --why "<reason>"')
 ENTRIES = (
-    PushText("accounts.login_sitting", "accounts", "note", "Claude logins will expire", NoActionNeeded(),
-        "You asked for early login reminders.\nWithout renewal, Claude work stops at these login end dates:\n{accounts}\nFor each account:\n"
+    PushText("accounts.login_sitting", "accounts", "note", "Your Claude work stops if logins expire", NoActionNeeded(),
+        "You asked for early login reminders. Renew these logins to keep your Claude work running on natedev.\n\n"
+        + "Claude login end dates in your time zone\n{accounts}\n\n"
+        + "For each account, use the browser that opens the login link for steps 1 and 2.\n"
         + "1. Sign out of claude.ai in the browser.\n2. Sign in as that account.\n"
-        + "3. On each named machine, run /login in a Claude session on that account.",
-        (PushExample("weekly", {"accounts": "claude1: Mac Sat 11-28, natedev Fri 12-11\n"
-            + "claude2: Mac Sun 11-29, natedev Sat 12-12\nclaude3: Mac Mon 11-30, natedev Sun 12-13\n"
-            + "claude4: Mac Tue 12-01, natedev Mon 12-14\nclaude5: Mac Wed 12-02, natedev Tue 12-15"}),
-         PushExample("safety", {"accounts": "claude4: Mac Sat 11-28"})),
+        + "3. On natedev, run /login in a Claude session on that account.",
+        (PushExample("weekly", {"accounts": "claude1: Fri 12-25\nclaude2: Sat 12-26\nclaude3: Sun 12-27\n"
+            + "claude4: Mon 12-28\nclaude5: Tue 12-29"}),
+         PushExample("safety", {"accounts": "claude4: Fri 12-18"})),
         purpose="The weekly sitting or safety margin requires a preventive Claude login.", header=False),
     PushText("aws.snapshot_failed", "buildlog", "note", "AWS refused {read_summary}",
         ActionTemplate("Do the step under For you on the console."),
@@ -342,16 +343,13 @@ ENTRIES = (
             "for_you_url": "http://console.example:8765/console/?page=for-you"})),
         purpose="AWS denied a regional read that the gate deployment can repair.",
         expand_values=snapshot_failure_values),
-    PushText("nightly.assigned", "sdlc", "note", "Nightly check {outcome}", NoActionNeeded(),
-        "Fix assigned to: {unit}.",
-        (PushExample("tests_failed", {"branch": "main", "time": "03:00 EST", "outcome": "failed",
-            "types": "passed", "tests": "failed in production/test_staff.py", "received": "03:00 EST",
-            "unit": "staff", "assigned": "03:05 EST"}),
-         PushExample("types_failed", {"branch": "main", "time": "03:00 EST", "outcome": "failed",
-            "types": "failed with 3 errors, 0 warnings, 0 notes", "tests": "passed", "received": "03:00 EST",
-            "unit": "types", "assigned": "03:05 EST"})),
-        purpose="sdlc assigned the failed nightly check to a unit director.", header=False,
-        expand_values=partial(hide_sender_values, hidden=("branch", "time", "types", "tests", "received", "assigned"))),
+    PushText("nightly.unassigned", "nightly", "note", "Nightly check failed: no fix assigned", NoActionNeeded(),
+        "No unit took the fix in {minutes} minutes.\nType check: {types}.\nTests: {tests}.",
+        (PushExample("types_failed", {"minutes": "30", "types": "failed with 3 errors, 0 warnings, 0 notes",
+                                      "tests": "passed"}),
+         PushExample("tests_failed", {"minutes": "30", "types": "passed", "tests": "failed in production/test_staff.py"})),
+        purpose="A failed nightly check has no assigned fix after the window.", header=False),
+    # Silence uses this template to deliver pushes saved before the upgrade.
     PushText("nightly.result", "nightly", "note", "Nightly check {outcome}", NoActionNeeded(),
         "",
         (PushExample("passed", {"branch": "main", "time": "03:53 EST", "outcome": "passed",
@@ -420,6 +418,12 @@ ENTRIES = (
             "request": "edit send.py"})),
         purpose="A session waits for you to answer its permission prompt.",
         session=SessionTemplate("{unit}"), expand_values=permission_prompt_values),
+    PushText("stall_watch.top_priority_refused", "stall-watch", "note", "{agent}: top priority change refused",
+        NoActionNeeded(),
+        "{agent} tried to change its top priority item while you were away. The change was refused. "
+        + "{agent} is not stuck at the permission prompt. It continues to work.",
+        (PushExample("typical", {"agent": "bob"}),),
+        purpose="An unattended permission prompt refused a top priority change."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
         "",
