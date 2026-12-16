@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import TypedDict, cast
 from uuid import uuid4
 
-from scripts.alerts import registry, switch
+from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production import duty_alert, record_store, staff, unrouted_alert
 
-ALERT = registry.SAVE_FAILED
+SAVE_FAULT_ALERT = 79
 MISSING = "No one holds the save-faults duty."
 MISSING_SENT = "No one holds the save-faults duty. The console owner received the alert."
 UNAVAILABLE = "The save-faults duty holder is unavailable."
@@ -154,7 +154,7 @@ def _safe_reason(reason: str) -> str:
 
 def _send(message: str) -> str:
     try:
-        if not switch.allowed(ALERT):
+        if not switch.allowed(SAVE_FAULT_ALERT):
             return DISABLED
         members = staff.snapshot()
         recipient = duty_alert.recipient(staff.Duty.SAVE_FAULTS, members)

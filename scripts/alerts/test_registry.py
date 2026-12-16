@@ -128,7 +128,7 @@ class RegistryTests(unittest.TestCase):
         self.assertIs(alert.switch, registry.Switch.ON)
 
     def test_save_fault_has_no_hold_and_uses_the_accounts_repeat(self) -> None:
-        alert, = (row for row in registry.alerts() if row.number == registry.SAVE_FAILED)
+        alert, = (row for row in registry.alerts() if row.number == 79)
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "fault_bug.repeat_minutes=45\n")
         self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
         self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")

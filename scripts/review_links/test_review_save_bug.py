@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import ANY, Mock, patch
 
-from scripts.alerts import registry, switch
+from scripts.alerts import switch
 from scripts.lib import conf, file_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import duty_alert, record_store, staff, unrouted_alert
@@ -138,7 +138,7 @@ class SaveFaultTests(unittest.TestCase):
             _ = self.report_failure("The Studio save failed.", "studio", page=faults.SavePage.STUDIO)
             faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
         self.assertIsInstance(allowed, Mock)
-        allowed.assert_called_with(registry.SAVE_FAILED)
+        allowed.assert_called_with(faults.SAVE_FAULT_ALERT)
         self.sender.assert_called_once()
 
     def test_failed_send_and_repeat_obey_the_interval_outside_the_lock(self) -> None:
