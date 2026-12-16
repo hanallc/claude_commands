@@ -22,11 +22,12 @@ from types import MappingProxyType
 from typing import IO, Literal, cast, override
 from unittest import mock
 
+from scripts.build_queue import admission_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
 from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA, fixture_hold_main, fixture_hold_words
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
-from scripts.build_queue import admission_protocol, admission_service, admission_records, execution_identity, placement
+from scripts.build_queue import admission_protocol, admission_records, execution_identity, placement
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_record, detached_runs
 from scripts.buildlog import store
@@ -376,18 +377,18 @@ class HoldEnforcerTests(unittest.TestCase):
 
     def local_reservation(self, pid: int, run: admission_protocol.RunIdentity | admission_protocol.NoRun, *,
                           place: admission_protocol.LocalPlace | admission_protocol.CloudPlace = LOCAL_PLACE
-                          ) -> admission_service.ReservationRecord:
-        return admission_service.ReservationRecord(
+                          ) -> admission_state.ReservationRecord:
+        return admission_state.ReservationRecord(
             f"episode-{pid}", "", admission_protocol.Owner(pid, "11000"), 1, "fixture", "test", str(self.root), "", "",
             admission_records.NoTestWidth(), admission_records.NoCallRecord(), f"reservation-{pid}",
             {"pid": pid, "start_time": "11000", "need": 1, "since": 100.0}, run=run, place=place)
 
     def run_state(self, *, slot_owner: int = 0, slot_start: str = "11000",
-                  reservations: tuple[admission_service.ReservationRecord, ...] = ()) -> admission_service.ServiceState:
-        state = admission_service.ServiceState({record.episode: record for record in reservations}, {}, {},
+                  reservations: tuple[admission_state.ReservationRecord, ...] = ()) -> admission_state.ServiceState:
+        state = admission_state.ServiceState({record.episode: record for record in reservations}, {}, {},
                                                admission_records.ReadyToStart())
         if slot_owner:
-            slot = admission_service.VerifyRunSlot("fixture", admission_protocol.Owner(slot_owner, slot_start))
+            slot = admission_state.VerifyRunSlot("fixture", admission_protocol.Owner(slot_owner, slot_start))
             state.verify_run_slots[slot.key] = slot
         return state
 
@@ -397,8 +398,8 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(101, "bash", parent=100, argv=("bash", "verify.sh", "test"), environment=step_environment)
         _ = self.process(102, "cargo", parent=101, argv=("cargo", "test"))
 
-    def drain_keep(self, state: admission_service.ServiceState) -> tuple[build_hold.ProcessIdentity, ...]:
-        with mock.patch.object(admission_service, "read_state", return_value=state):
+    def drain_keep(self, state: admission_state.ServiceState) -> tuple[build_hold.ProcessIdentity, ...]:
+        with mock.patch.object(admission_state, "read_state", return_value=state):
             return hold_enforcer.drain_identities(self.proc, build_hold.HolderIdentity("holder", "holder"))
 
     def assert_kept(self, keep: tuple[build_hold.ProcessIdentity, ...], *pids: int) -> None:
@@ -467,7 +468,7 @@ class HoldEnforcerTests(unittest.TestCase):
                          environment={"BUILDLOG_RUN": "110:99999"})
         _ = self.process(112, "cargo", parent=111, argv=("cargo", "test"))
         errors = io.StringIO()
-        with mock.patch.object(admission_service, "read_state", side_effect=ValueError("damaged")), \
+        with mock.patch.object(admission_state, "read_state", side_effect=ValueError("damaged")), \
              redirect_stderr(errors):
             keep = hold_enforcer.drain_identities(self.proc, build_hold.HolderIdentity("holder", "holder"))
         self.assert_kept(keep, 100, 101, 111)
@@ -519,7 +520,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 self.assertIn(f"unknown hold target {target}; valid targets: ", output.getvalue())
                 start.assert_not_called()
 
-    def remote_step(self, state: admission_service.ServiceState, run: int, runner: int, target: str, *,
+    def remote_step(self, state: admission_state.ServiceState, run: int, runner: int, target: str, *,
                     started: bool) -> None:
         """Save one step of the run on the target; a started step names its local runner as the holder."""
         episode = f"episode-{runner}"
@@ -532,7 +533,7 @@ class HoldEnforcerTests(unittest.TestCase):
             holder=placement.ClaimHolderIdentity(owner.host, runner, "11000"))
         state.current_assignments[episode] = episode
 
-    def two_machine_run(self) -> admission_service.ServiceState:
+    def two_machine_run(self) -> admission_state.ServiceState:
         """Write the real shape of run 4 (copies.py run, BUILDLOG_RUN 4:11000) with two verify.sh calls.
 
         verify.sh 5 has a started mac step (offload.py runner 10) and a queued mac step.
@@ -560,7 +561,7 @@ class HoldEnforcerTests(unittest.TestCase):
 
     def test_named_clear_stops_only_the_step_on_the_held_target(self) -> None:
         state = self.two_machine_run()
-        with (ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state),
+        with (ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state),
                 mock.patch.object(hold_enforcer, "read_clear_cutoff", return_value=12000),
                 mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO())):
             _ = self.start_target_hold()
@@ -584,7 +585,7 @@ class HoldEnforcerTests(unittest.TestCase):
             shutil.rmtree(self.proc / str(pid))
 
         send_term = mock.Mock(side_effect=end_runner)
-        with ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state):
+        with ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state):
             _ = self.start_target_hold()
             holder, = build_hold.home_holds(build_hold.holder_directory()).in_force
             table = self.table()
@@ -598,7 +599,7 @@ class HoldEnforcerTests(unittest.TestCase):
     def test_named_clear_on_mac_linux_stops_the_whole_gate(self) -> None:
         state = self.two_machine_run()
         signals: list[tuple[int, int]] = []
-        with ssh_hold_target("mac-linux"), mock.patch.object(admission_service, "read_state", return_value=state):
+        with ssh_hold_target("mac-linux"), mock.patch.object(admission_state, "read_state", return_value=state):
             _ = self.start_target_hold()
             holder, = build_hold.home_holds(build_hold.holder_directory()).in_force
             table = self.table()
@@ -658,7 +659,7 @@ class HoldEnforcerTests(unittest.TestCase):
         from scripts.build_targets import build_targets
 
         state = self.two_machine_run()
-        with (ssh_hold_target("mac"), mock.patch.object(admission_service, "read_state", return_value=state),
+        with (ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state),
                 redirect_stdout(io.StringIO())):
             keep = hold_enforcer.drain_identities(self.proc, self.start_target_hold())
         self.assert_kept(keep, 4)

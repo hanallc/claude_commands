@@ -239,7 +239,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     *kept_sites("scripts/copies/test_live_roots_guard.py", Access.TEMPORARY, Effect.READ,
                 "Reads the caller’s temporary root so the assertion can exclude it.", (
         ("test_copy_operations_and_cleanup_use_only_private_roots",
-         'build_folders.inherited_temporary_parent(), copies.remote_registry(),'),
+         'build_folders.inherited_temporary_parent(), remote_copy_records.remote_registry(),'),
     )),
     *kept_sites("scripts/direct/test_end_session.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (

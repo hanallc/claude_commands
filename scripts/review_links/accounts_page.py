@@ -19,6 +19,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+from scripts.accounts import account_colors
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
@@ -257,7 +258,7 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         colors = conf.read("statusline").values()
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
-    configured = key in colors and (key.startswith(("account.", "model.")) or key in accounts.ROLE_COLOR_KEYS.values())
+    configured = key in colors and (key.startswith(("account.", "model.")) or key in account_colors.ROLE_COLOR_KEYS.values())
     if not configured and not waiting_rows.model_color_key("statusline", key):
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
@@ -481,8 +482,8 @@ def page_url() -> str:
 def _spans(spans: list[accounts.BoardSpan], *, attributes: str = "") -> str:
     parts: list[str] = []
     for span in spans:
-        color = accounts.account_color(span.get("color", ""))
-        style = f' style="color:{color.css}"' if isinstance(color, accounts.AccountColor) else ""
+        color = account_colors.account_color(span.get("color", ""))
+        style = f' style="color:{color.css}"' if isinstance(color, account_colors.AccountColor) else ""
         if "color_key" in span:
             style += f' data-color-text="{html.escape(span["color_key"], quote=True)}"'
         parts.append(f'<span{attributes} class="{span["tone"]}{" bold" if span["kind"] == "bold" else ""}"{style}>{html.escape(span["text"])}</span>')
@@ -582,8 +583,8 @@ def _swatch(spans: list[accounts.BoardSpan]) -> str:
     if not spans or "color_key" not in spans[0]:
         return ""
     name = html.escape(spans[0]["text"], quote=True)
-    color = accounts.account_color(spans[0].get("color", ""))
-    css = color.css.lower() if isinstance(color, accounts.AccountColor) else ""
+    color = account_colors.account_color(spans[0].get("color", ""))
+    css = color.css.lower() if isinstance(color, account_colors.AccountColor) else ""
     background = f' style="background:{css}"' if css else ""
     key = html.escape(spans[0]["color_key"], quote=True)
     return (f'<button type="button" class="color-swatch" data-color-key="{key}" '
@@ -795,8 +796,8 @@ def _tip_target(target_id: str, css: str, attributes: str, content: str, text: s
 
 
 def _pair_tint(colors: Mapping[str, str]) -> str:
-    color = accounts.account_color(colors.get(PAIR_TINT_KEY, ""))
-    if not isinstance(color, accounts.AccountColor):
+    color = account_colors.account_color(colors.get(PAIR_TINT_KEY, ""))
+    if not isinstance(color, account_colors.AccountColor):
         return ""
     return f' style="background:color-mix(in srgb,{color.css} {PAIR_TINT_PERCENT}%,transparent)"'
 
@@ -1167,10 +1168,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
         scheduled_target = pilot_enabled and (workers_target or accounts.has_move_target(label, row.tool))
         if row.tool == "claude" or workers_target or scheduled_target:
-            color = accounts.account_color(labels[label].get("color", ""))
+            color = account_colors.account_color(labels[label].get("color", ""))
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             target: MoveTarget = (label, weekly_text,
-                                  color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
+                                  color.css if isinstance(color, account_colors.AccountColor) else "", left_tone,
                                   fable_left if row.tool == "claude" else "", fable_tone,
                                   weekly_reset.isoformat() if weekly_reset else "",
                                   _reset_text(weekly_reset, reading.zone) if weekly_reset else "")
@@ -1482,11 +1483,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                            **{key: 0 for key in ROLE_COUNT_COLUMNS}})
             placements.append([accounts.AccountRowPlacement(index=len(rows), details=True)])
             role_span = [accounts.board_role_span(role, colors)]
-            color = accounts.account_color(role_span[0].get("color", ""))
+            color = account_colors.account_color(role_span[0].get("color", ""))
             zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
                                  "right") for key in ROLE_COUNT_COLUMNS)
             rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
-                        + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
+                        + _cell(_busy_line(role, color.css if isinstance(color, account_colors.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
                         + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
                         + zero + "</tr>")
@@ -1529,8 +1530,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                        "next": _next_sort_value(move),
                        **{key: _role_count_total(assignments, key) for key in ROLE_ACTIVITY_COLUMNS},
                        CODE_MODE_COLUMN: len(code_mode)})
-        color = accounts.account_color(role_span[0].get("color", ""))
-        line_color = color.css if isinstance(color, accounts.AccountColor) else ""
+        color = account_colors.account_color(role_span[0].get("color", ""))
+        line_color = color.css if isinstance(color, account_colors.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
@@ -1705,7 +1706,7 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
     if page_settings is None:
         page_settings = conf.read("review_links")
     if colors is None:
-        colors = accounts.role_colors()
+        colors = account_colors.role_colors()
     thresholds = accounts.quota_tone_thresholds(page_settings)
     lines = accounts.status_board(reading, account_config=account_settings, include_empty_total=True, colors=colors,
                                   thresholds=thresholds)["rows"]
@@ -1742,7 +1743,7 @@ def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> s
 
 def models_board(reading: accounts.StatusReading, *, colors: dict[str, str] | None = None) -> str:
     if colors is None:
-        colors = accounts.role_colors()
+        colors = account_colors.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
     columns = (*accounts.MODEL_COLUMNS[:-1],
@@ -2323,7 +2324,7 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
     if colors is None:
-        colors = accounts.role_colors()
+        colors = account_colors.role_colors()
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
@@ -2453,7 +2454,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
     account_settings = conf.read("accounts")
     settings = conf.read("review_links")
-    colors = accounts.role_colors()
+    colors = account_colors.role_colors()
     with snapshot.share():
         configured = os.environ.get("CLAUDE_CONFIG_DIR")
         home = (agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
@@ -15315,16 +15316,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         return ["--to", "user", "--text-id", "session.needs_go",
                 *(item for key, value in values.items() for item in ("--value", f"{key}={value}")), *extra]
 
-    def needs_go_item(self) -> the_list.ListItem:
+    def needs_go_item(self) -> list_records.ListItem:
         keeper = staff.StaffId("morty-fixed")
         self.staff_rows[keeper] = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "showrunner")})))
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
-        return the_list.add(keeper, "Check the phase files", owner=the_list.UnassignedOwner.NATE, source="morty",
+        return the_list.add(keeper, "Check the phase files", owner=list_records.UnassignedOwner.NATE, source="morty",
                             changes={}, number=412)
 
-    def add_needs_go_ask(self, item: the_list.ListItem, *, what: str = "remove arrange_jacks/ from phases/130/files; 140 owns it",
-                         kind: the_list.AskKind = the_list.AskKind.GO, target: str = "recipient") -> the_list.Ask:
+    def add_needs_go_ask(self, item: list_records.ListItem, *, what: str = "remove arrange_jacks/ from phases/130/files; 140 owns it",
+                         kind: list_records.AskKind = list_records.AskKind.GO, target: str = "recipient") -> list_records.Ask:
         return the_list.add_ask(item.producer, item.id, kind=kind, target=staff.StaffId(target), what=what,
                                 why="The phases share a folder.", config=False, requester=item.producer, source="morty")
 
@@ -15347,7 +15348,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(options.text, "Session: trunk\n")
         item = self.needs_go_item()
         post = mock.Mock(side_effect=AssertionError("posted"))
-        item_path = the_list.folder(item.producer) / f"{item.id}.md"
+        item_path = list_records.folder(item.producer) / f"{item.id}.md"
         for case, expected, recovery in (
             ("no ask", "List item 412 has no open Go ask that shows a box", True),
             ("approval", "List item 412 has no open Go ask that shows a box", True),
@@ -15355,11 +15356,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ("read failed", f"Cannot read List record {item_path}: access denied", False),
         ):
             if case == "approval":
-                _ = self.add_needs_go_ask(item, kind=the_list.AskKind.APPROVAL)
+                _ = self.add_needs_go_ask(item, kind=list_records.AskKind.APPROVAL)
             elif case == "target missing":
                 _ = self.add_needs_go_ask(item, target="removed-target")
             with (self.subTest(case=case), mock.patch.object(send, "run", side_effect=self.go_channel(post)),
-                  mock.patch.object(the_list, "load", wraps=the_list.load) as read,
+                  mock.patch.object(list_records, "load", wraps=list_records.load) as read,
                   redirect_stdout(io.StringIO()) as output):
                 if case == "read failed":
                     read.side_effect = PermissionError("access denied")

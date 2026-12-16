@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import BinaryIO, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
+from scripts.production import list_records
+from scripts.review_links import console_paths
 from scripts.agents.remote import local_machine
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -45,12 +47,12 @@ class ListPageFirefoxTests(ListPageFixture):
         before = self.add("Complete the first item", number=1)
         blocked = self.add("Wait for the first item", number=2, next_check=NOW - timedelta(hours=1))
         _ = the_list.update(MORTY.id, blocked.id, {
-            "marks": frozenset({the_list.ItemMark.BLOCKED, the_list.ItemMark.NEEDS_ME}),
-            "blocked_by": (the_list.ItemDependency(before.number, the_list.AFTER_CONDITION),),
+            "marks": frozenset({list_records.ItemMark.BLOCKED, list_records.ItemMark.NEEDS_ME}),
+            "blocked_by": (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),),
             "needs_me_sentence": "Confirm the result.",
         }, source="morty")
-        _ = self.add("Pause the new item", the_list.ItemState.NEW, number=3,
-                     marks=frozenset({the_list.ItemMark.PAUSED}))
+        _ = self.add("Pause the new item", list_records.ItemState.NEW, number=3,
+                     marks=frozenset({list_records.ItemMark.PAUSED}))
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
@@ -399,10 +401,10 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  await wait(()=>pills(state())==='Working' && pills(sourceBox())==='Working');
  check(!state().querySelector('[data-list-waits]'),'Removing the last wait clears the wait line.');
 ''', open_number=source.number)
-        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, closed.id)), ())
-        saved = the_list.load(MORTY.id, source.id)
+        self.assertEqual(the_list.after_numbers(list_records.load(MORTY.id, closed.id)), ())
+        saved = list_records.load(MORTY.id, source.id)
         self.assertEqual(the_list.after_numbers(saved), ())
-        self.assertNotIn(the_list.ItemMark.BLOCKED, saved.marks)
+        self.assertNotIn(list_records.ItemMark.BLOCKED, saved.marks)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_linked_overlay_refreshes_the_sequence_and_shows_a_held_refusal(self) -> None:
@@ -414,7 +416,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         _ = the_list.update(MORTY.id, first.id, {"related_to": (last.number,)}, source="morty")
         _ = the_list.update(MORTY.id, second.id, {"related_to": (peer.number,)}, source="morty")
         reason = "The Sequence changed. Open the item again."
-        with patch.object(the_list, "save_sequence_unlink", side_effect=the_list.ListError(reason)):
+        with patch.object(the_list, "save_sequence_unlink", side_effect=list_records.ListError(reason)):
             self.check_list_browser_actions(r'''
  const source=recordDetails(row()).querySelector('[data-sequence]');
  source.querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
@@ -481,7 +483,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
     def test_list_tag_editor_adds_suggestions_and_displays_validation_errors(self) -> None:
         item = self.add("Edit tags", number=1)
         other = self.add("Existing tags", number=2)
-        _ = the_list.add_tag(MORTY.id, other.id, the_list.Tag("review flow"), source="morty")
+        _ = the_list.add_tag(MORTY.id, other.id, list_records.Tag("review flow"), source="morty")
         self.check_open_list_tag_editor(r'''
  let original=summary();
  enter('  Phone   Layout  ');
@@ -506,13 +508,13 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         'The Tag error preserves the text and saved tags.');
  }
 ''')
-        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("phone layout"), the_list.Tag("review flow")))
+        self.assertEqual(list_records.load(MORTY.id, item.id).tags, (list_records.Tag("phone layout"), list_records.Tag("review flow")))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_editor_removes_with_cross_and_backspace_and_can_undo(self) -> None:
         item = self.add("Edit tags", number=1)
         for text in ("review flow", "keyboard"):
-            _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(text), source="morty")
+            _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag(text), source="morty")
         self.check_open_list_tag_editor(r'''
  const notice=()=>document.querySelector('.list-tag-notice');
  const undo=()=>notice()?.querySelector('button');
@@ -532,12 +534,12 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  check(undo().getAttribute('aria-label')==='Undo removal of keyboard' && document.activeElement===input(),
        'Backspace removes the last tag and keeps focus.');
 ''')
-        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("review flow"),))
+        self.assertEqual(list_records.load(MORTY.id, item.id).tags, (list_records.Tag("review flow"),))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_removal_elsewhere_clears_the_chip_without_undo(self) -> None:
         item = self.add("Read the current tags", number=1)
-        tag = the_list.Tag("review flow")
+        tag = list_records.Tag("review flow")
         _ = the_list.add_tag(MORTY.id, item.id, tag, source="morty")
         self.check_collapsed_row_tags(r"""
  const [keeper,id]=row().dataset.key.split('/');
@@ -555,10 +557,10 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  check(!document.querySelector('[aria-label="Undo removal of review flow"]'),
        'A removal that saves nothing has no Undo.');
 """)
-        saved = the_list.load(MORTY.id, item.id)
+        saved = list_records.load(MORTY.id, item.id)
         self.assertEqual(saved.tags, ())
-        self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)],
-                         [the_list.TagsChanged((tag,)), the_list.TagsChanged(())])
+        self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, list_records.TagsChanged)],
+                         [list_records.TagsChanged((tag,)), list_records.TagsChanged(())])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_edits_wait_for_each_save_in_order(self) -> None:
@@ -586,16 +588,16 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  check(sent.join()==='first tag,second tag' && !input().value && document.activeElement===input(),
        'Both edits finish in order and the field stays ready.');
 """)
-        saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)][-2:], [
-            the_list.TagsChanged((the_list.Tag("first tag"),)),
-            the_list.TagsChanged((the_list.Tag("first tag"), the_list.Tag("second tag")))])
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, list_records.TagsChanged)][-2:], [
+            list_records.TagsChanged((list_records.Tag("first tag"),)),
+            list_records.TagsChanged((list_records.Tag("first tag"), list_records.Tag("second tag")))])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_backspace_uses_pending_removals(self) -> None:
         item = self.add("Remove two tags", number=1)
         for text in ("alpha", "beta"):
-            _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(text), source="morty")
+            _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag(text), source="morty")
         self.check_open_list_tag_editor(r"""
  const removed=[],fetchPage=window.fetch;
  let release;
@@ -617,7 +619,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  check(undo.map(button=>button.getAttribute('aria-label')).join()==='Undo removal of beta,Undo removal of alpha',
        'Each removed tag has one Undo notice.');
 """)
-        self.assertEqual(the_list.load(MORTY.id, item.id).tags, ())
+        self.assertEqual(list_records.load(MORTY.id, item.id).tags, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_log_folds_and_the_sequence_adds_matching_items(self) -> None:
@@ -662,9 +664,9 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  check([...detail().querySelectorAll('.sequence-step')].every(column=>getComputedStyle(column).borderLeftWidth==='2px'),
   'Each column has the same line.');
 ''', open_number=2)
-        self.assertEqual(the_list.after_numbers(the_list.load(MORTY.id, "L3")), (1, 2))
-        self.assertEqual(the_list.load(MORTY.id, "L3").related_to, (4,))
-        self.assertEqual(the_list.load(MORTY.id, "L4").related_to, ())
+        self.assertEqual(the_list.after_numbers(list_records.load(MORTY.id, "L3")), (1, 2))
+        self.assertEqual(list_records.load(MORTY.id, "L3").related_to, (4,))
+        self.assertEqual(list_records.load(MORTY.id, "L4").related_to, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_picture_delete_waits_for_undo_and_restores_a_refusal(self) -> None:
@@ -861,12 +863,12 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  const error=editor().querySelector('[data-tag-error]');
  check(error.hidden && !error.textContent,'Only the latest edit can show an error.');
 """)
-        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("valid"),))
+        self.assertEqual(list_records.load(MORTY.id, item.id).tags, (list_records.Tag("valid"),))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_tag_removal_reads_the_record_after_a_lost_response(self) -> None:
         item = self.add("Read the tag after a lost response", number=1)
-        _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("review flow"), source="morty")
+        _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("review flow"), source="morty")
         self.check_collapsed_row_tags(r"""
  const calls=[],fetchPage=window.fetch;
  window.fetch=async (url,options)=>{
@@ -894,7 +896,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
        document.querySelector('[aria-label="Undo removal of review flow"]'),
        'The browser shows the error and offers Undo for the removal.');
 """)
-        self.assertEqual(the_list.load(MORTY.id, item.id).tags, ())
+        self.assertEqual(list_records.load(MORTY.id, item.id).tags, ())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_remove_clears_the_top_band_after_refresh(self) -> None:
@@ -957,10 +959,10 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.check_last_run_remove_readback(lost_reply=False)
 
     def check_last_run_remove_readback(self, *, lost_reply: bool) -> None:
-        start = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
-        series = the_list.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY;COUNT=1"), the_list.series_run_limit())
+        start = list_records.ScheduledRun(NOW + timedelta(days=1), "Check the figures.")
+        series = list_records.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY;COUNT=1"), list_records.series_run_limit())
         item = the_list.add(MORTY.id, "Check the figures", owner=OWNER.id, source="nate",
-                            changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
+                            changes={"state": list_records.ItemState.SCHEDULED, "schedule": series})
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r'''<script>
@@ -1187,16 +1189,16 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_waiting_item_shows_the_full_panel(self) -> None:
         blocker = self.add("Wait for the guard tests", number=256)
-        item = self.add("Check design changes", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=262)
+        item = self.add("Check design changes", marks=frozenset({list_records.ItemMark.NEEDS_ME}), number=262)
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = the_list.update(MORTY.id, item.id, {
-            "blocked_by": (the_list.ItemDependency(blocker.number, "The guard tests pass."),),
+            "blocked_by": (list_records.ItemDependency(blocker.number, "The guard tests pass."),),
         }, source="morty")
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             list_page.deliver(list_page.submit(root, urlencode(
                 self.fields(item, "question", words="What does item 548 have to do with this one?")), status))
-        waiting = replace(the_list.load(MORTY.id, item.id), related_to=(548,), unread_since=NOW)
+        waiting = replace(list_records.load(MORTY.id, item.id), related_to=(548,), unread_since=NOW)
         waiting = replace(waiting, questions=tuple(replace(question, question_id="Q6", asked_at=NOW.isoformat())
                                                    for question in waiting.questions))
         with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
@@ -1233,7 +1235,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             delivery = list_page.submit(root, urlencode(self.fields(item, "question", words="What changed?")))
             list_page.deliver(delivery)
-        waiting = the_list.load(MORTY.id, item.id)
+        waiting = list_records.load(MORTY.id, item.id)
         # An item with no active producer has no Make top priority action.
         entries = [list_page.ListRecord(MORTY.id, replace(waiting, number=number, producer=staff.StaffId("missing")))
                    for number in range(1, 321)]
@@ -1253,7 +1255,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
   new URL(entry.name).searchParams.has('tag-fields'));
  check(requests.length===0,'The tag editor reuses the signed fields from the shared form.');
 """)
-        self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("waiting tag"),))
+        self.assertEqual(list_records.load(MORTY.id, item.id).tags, (list_records.Tag("waiting tag"),))
 
     @closes_idle_chrome
     def test_new_item_opens_above_the_review_box_and_its_screenshot_shows_the_box(self) -> None:
@@ -1579,7 +1581,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         shell = console.render(pages, console.UnavailablePage()).decode()
         list_place = studio_page.PAGE_PATH + '#' + urlencode({"show": "working", "item": f"{MORTY.id}/{item.id}"})
         review_place = review_page.PAGE_PATH + '#' + urlencode({"show": "Done", "type": "question", "q": "keep"})
-        destination = "/proof" + console.place_query("studio", list_place) + "&" + urlencode({"at.review": review_place})
+        destination = "/proof" + console_paths.console_place_query("studio", list_place) + "&" + urlencode({"at.review": review_place})
         probe = r'''<script>
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const params=new URLSearchParams(location.search);
@@ -2166,14 +2168,14 @@ document.addEventListener('DOMContentLoaded',async()=>{
         other_producer = self.add("Linked item from another producer", number=31)
         _ = the_list.update(MORTY.id, other_producer.id, {"producer": DWIGHT.id}, source="morty")
         _ = the_list.update(MORTY.id, source.id, {"blocked_by": (
-            the_list.ItemDependency(30, "The blocker is complete."),)}, source="morty")
+            list_records.ItemDependency(30, "The blocker is complete."),)}, source="morty")
         records = list_page.records(include_closed=True)
         for index, entry in enumerate(records):
             if entry.item.id == source.id:
-                dependencies = (*entry.item.blocked_by, the_list.ItemDependency(29, "Check the closed blocker."),
-                                the_list.ItemDependency(99, "Check the missing blocker."),
-                                the_list.ItemDependency(2, "Check item 2."),
-                                the_list.ItemDependency(31, "Check item 31."))
+                dependencies = (*entry.item.blocked_by, list_records.ItemDependency(29, "Check the closed blocker."),
+                                list_records.ItemDependency(99, "Check the missing blocker."),
+                                list_records.ItemDependency(2, "Check item 2."),
+                                list_records.ItemDependency(31, "Check item 31."))
                 records[index] = list_page.ListRecord(entry.keeper, replace(
                     entry.item, blocked_by=dependencies, unread_since=NOW))
             elif entry.item.id == "L30":
@@ -2503,9 +2505,9 @@ frame.addEventListener('load',async()=>{
                         place = studio_page.PAGE_PATH + "?show=working#" + urlencode(filters)
                         if case == "open":
                             old_place = list_page.PAGE_PATH + place.removeprefix(studio_page.PAGE_PATH)
-                            url = "/console/" + console.place_query("list", old_place)
+                            url = "/console/" + console_paths.console_place_query("list", old_place)
                         else:
-                            url = "/console/" + console.place_query("studio", place)
+                            url = "/console/" + console_paths.console_place_query("studio", place)
                         destination = f'http://127.0.0.1:{server.server_port}{url}&number={number}&case={case}'
                         if case == "proof" and proof:
                             result = self.firefox_view(destination, Path(proof), 1440, 1100, complete, dark=True)
@@ -2526,7 +2528,7 @@ frame.addEventListener('load',async()=>{
                 (3, OWNER.id, ("keyboard", "efficiency"))):
             item = self.add(f"Item {number}", number=number, owner=owner)
             for tag in tags:
-                _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(tag), source="morty")
+                _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag(tag), source="morty")
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = r"""<script>
 const failures=[];
@@ -2573,9 +2575,9 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 (3, upper, OTHER.id, ("beta", "shared")), (4, upper, OWNER.id, ("a\ufffdb",))):
             item = self.add(f"Check \0 {character}", owner=owner, number=number)
             for tag in tags:
-                _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(tag), source="morty")
+                _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag(tag), source="morty")
             if number != 4:
-                _ = the_list.park(MORTY.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
+                _ = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
             if number == 3:
                 _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         query = urlencode({"show": "parked", "owner": OWNER.id, "q": f"CHECK \0 {upper}"})
@@ -2684,14 +2686,14 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
         keeper = staff.StaffId("k\r1")
         item = the_list.add(MORTY.id, "Check the linked item", owner=OTHER.id, number=4,
-                            source="nate", changes={"state": the_list.ItemState.WORKING})
-        record = (the_list.folder(MORTY.id) / f"{item.id}.md").read_bytes()
+                            source="nate", changes={"state": list_records.ItemState.WORKING})
+        record = (list_records.folder(MORTY.id) / f"{item.id}.md").read_bytes()
         # Only morty's folder allocates numbers, so give each legacy keeper its own copy of L4.
         for keeper_id in (keeper, staff.StaffId("k%0D1")):
-            folder = the_list.folder(keeper_id)
+            folder = list_records.folder(keeper_id)
             folder.mkdir(parents=True, exist_ok=True)
             _ = (folder / f"{item.id}.md").write_bytes(record)
-        (the_list.folder(MORTY.id) / f"{item.id}.md").unlink()
+        (list_records.folder(MORTY.id) / f"{item.id}.md").unlink()
         key = f"{keeper}/L4"
         after = r'''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -2804,7 +2806,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_undo_unpark_restores_the_parked_row(self) -> None:
-        item = self.add("Keep the parking time", number=1, item_type=the_list.ItemType.QUESTION)
+        item = self.add("Keep the parking time", number=1, item_type=list_records.ItemType.QUESTION)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -2863,9 +2865,9 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
     def test_browser_refresh_keeps_a_linked_delivered_item_after_its_answer(self) -> None:
         root = self.root / "reviews"
         source = self.add("Follow the delivered item", number=1)
-        target = self.add("Check the delivered item", the_list.ItemState.DELIVERED, number=2)
+        target = self.add("Check the delivered item", list_records.ItemState.DELIVERED, number=2)
         _ = the_list.update(MORTY.id, source.id, {
-            "blocked_by": (the_list.ItemDependency(2, "The check passes."),)}, source="morty")
+            "blocked_by": (list_records.ItemDependency(2, "The check passes."),)}, source="morty")
         _ = the_list.update(MORTY.id, target.id, {
             "latest_status": "\n\n".join(f"Check {n} passed." for n in range(55))}, source="morty")
         with patch.object(change_page, "send_question", return_value=question_outcome()):
@@ -3239,8 +3241,8 @@ const change=async path=>{
                     if result:
                         self.json_response(500, {})
                         return
-                    logged_at = next(entry.time for entry in the_list.load(MORTY.id, item.id).log
-                                     if entry.what == the_list.QuestionAnswered(question_id))
+                    logged_at = next(entry.time for entry in list_records.load(MORTY.id, item.id).log
+                                     if entry.what == list_records.QuestionAnswered(question_id))
                     self.json_response(200, {"loggedAt": logged_at.isoformat()})
                 elif self.path == '/results':
                     results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
@@ -3269,9 +3271,9 @@ const change=async path=>{
                 thread.join()
 
     def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
-        added = self.add("Merge the needsme unit", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=1)
+        added = self.add("Merge the needsme unit", marks=frozenset({list_records.ItemMark.NEEDS_ME}), number=1)
         item = the_list.mark_read(MORTY.id, added.id, source="nate")
-        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         results: list[list[str]] = []
@@ -3382,9 +3384,9 @@ const settle=async (done,message)=>{
                 complete.set()
                 server.shutdown()
                 thread.join()
-        saved = the_list.load(MORTY.id, item.id)
-        self.assertEqual((the_list.open_asks(saved), saved.state), ((), the_list.ItemState.WORKING))
-        self.assertIn(the_list.GoGiven(saved.asks[0]), [change.what for change in saved.log])
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual((the_list.open_asks(saved), saved.state), ((), list_records.ItemState.WORKING))
+        self.assertIn(list_records.GoGiven(saved.asks[0]), [change.what for change in saved.log])
         self.assertEqual(sorted(cast(str, sent.args[0]) for sent in delivery.call_args_list),
                          sorted([OWNER.id] * 4 + [MORTY.id]))
         target_calls = [sent for sent in delivery.call_args_list if sent.args[0] == OWNER.id]
@@ -3395,7 +3397,7 @@ const settle=async (done,message)=>{
         parked = self.add("Park the item", number=1)
         asked = self.add("Approve the check", number=2)
         for what in ("Run the first check.", "Run the second check."):
-            _ = the_list.add_ask(MORTY.id, asked.id, kind=the_list.AskKind.GO, target=OWNER.id, what=what,
+            _ = the_list.add_ask(MORTY.id, asked.id, kind=list_records.AskKind.GO, target=OWNER.id, what=what,
                                  why="The check needs approval.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         results: list[list[str]] = []
@@ -3552,11 +3554,11 @@ const park=preset=>card=>{
         self.assertNotEqual(first_go[0].kwargs["key"], second_go[0].kwargs["key"])
         self.assertEqual(sender.call_args_list[-2:], [second_go[-1], first_go[-1]])
         self.assertEqual(len(sender.call_args_list), tries + 10)
-        park_log = the_list.load(MORTY.id, parked.id).log
-        go_log = the_list.load(MORTY.id, asked.id).log
-        self.assertEqual(sum(isinstance(change.what, the_list.FieldChange) and change.what.action == "Parked"
+        park_log = list_records.load(MORTY.id, parked.id).log
+        go_log = list_records.load(MORTY.id, asked.id).log
+        self.assertEqual(sum(isinstance(change.what, list_records.FieldChange) and change.what.action == "Parked"
                              for change in park_log), 2)
-        self.assertEqual(sum(isinstance(change.what, the_list.GoGiven) for change in go_log), 2)
+        self.assertEqual(sum(isinstance(change.what, list_records.GoGiven) for change in go_log), 2)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_keeps_priority_words_when_both_responses_are_lost(self) -> None:
@@ -3605,7 +3607,7 @@ const park=preset=>card=>{
             self._chrome.close()
         _ = self.fixture_items()
         # Item 941: All counts a closed item, and this probe expects none, so item 54 leaves as a deleted record.
-        (the_list.folder(MORTY.id) / "L54.md").unlink()
+        (list_records.folder(MORTY.id) / "L54.md").unlink()
         self.browser(self.render_card_fixture(self.root / "reviews").decode())
 
 
