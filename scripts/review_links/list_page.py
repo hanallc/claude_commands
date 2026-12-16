@@ -3574,7 +3574,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
     state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
-    if reply.chip is ListChip.ANSWERED:
+    if reply.chip is ListChip.ANSWERED or (item.conversation is not None and replies.list_ids):
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
@@ -6917,9 +6917,8 @@ function listRowChip(data){
 }
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
- if(data.conversationChip) return [data.conversationChip];
  const chip=listRowChip(data);
- if(data.state==='Closed') return [chip];
+ if(data.conversationChip || data.state==='Closed') return [chip];
  const chips=[chip],parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.agentQuestion==='true'){
   if(chip==='answered' && data.openAsk==='true') chips.push('needs-me','question');
@@ -7558,7 +7557,7 @@ function syncSuggestedAction(item,form){
 function syncNewAnswer(item){
  const state=item.querySelector('.list-row [data-label="State"]');
  const answerMark=state.querySelector('[data-new-answer]');
- if(listRowChip(item.dataset)==='answered'){
+ if(listRowChip(item.dataset)==='answered' || (item.dataset.conversationChip && item.dataset.unreadAnswer==='true')){
   if(!answerMark){
    const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
    after.insertAdjacentHTML('afterend',newAnswerMarkup);
@@ -8747,7 +8746,7 @@ function bindFeedbackForm(form,view=tableView){
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
   const confirmation=()=>({state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
-   replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
+   conversationChip:item.dataset.conversationChip,replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
    unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
    unreadSort:JSON.parse(item.dataset.sortValues)[7]});
   let confirmed=confirmation();
@@ -8755,6 +8754,7 @@ function bindFeedbackForm(form,view=tableView){
    item.dataset.state=confirmed.state;
    if(confirmed.marks!==undefined) item.dataset.marks=confirmed.marks;
    item.dataset.parked=confirmed.parked;
+   if(confirmed.conversationChip!==undefined) item.dataset.conversationChip=confirmed.conversationChip;
    if(confirmed.replyChip!==undefined) item.dataset.replyChip=confirmed.replyChip;
    if(confirmed.replyPill!==undefined) item.dataset.replyPill=confirmed.replyPill;
    if(confirmed.askedAfterPark!==undefined) item.dataset.askedAfterPark=confirmed.askedAfterPark;
@@ -8790,6 +8790,7 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.unread=unread;
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
    }
+   if(typeof result.conversation_chip==='string') confirmed.conversationChip=result.conversation_chip;
    if(typeof result.reply_chip==='string') confirmed.replyChip=result.reply_chip;
    if(typeof result.reply_pill==='string') confirmed.replyPill=result.reply_pill;
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;

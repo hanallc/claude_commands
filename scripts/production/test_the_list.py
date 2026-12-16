@@ -6493,13 +6493,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         assert isinstance(answer, question_record.Answer)
         self.assertEqual(answer.text, words)
         self.assertEqual(saved.questions, (replace(closed.questions[0], answer=answer),))
-        exchange, = saved.filed_exchanges
-        self.assertIs(exchange.source, list_exchange.Source.LIST)
-        self.assertEqual(exchange.question, closed.questions[0].words)
-        self.assertEqual(exchange.answer, list_exchange.ExchangeAnswer(
-            words, datetime.fromisoformat(answer.answered_at), list_exchange.AnswerRead.UNREAD))
+        assert saved.conversation is not None
+        question, reply = saved.conversation.messages
+        self.assertEqual((question.local_question, question.words), ("Q1", closed.questions[0].words))
+        self.assertEqual((reply.reply_to, reply.words, reply.time),
+                         (question.id, words, datetime.fromisoformat(answer.answered_at)))
+        self.assertEqual(the_list.unread_answer_ids(saved), {"Q1"})
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
-                                 log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
+                                 log=closed.log, questions=closed.questions, conversation=None), closed)
 
         for read, key, keys, unread in (
             (False, "runner/C11", ("runner/C11",), answered_at),
