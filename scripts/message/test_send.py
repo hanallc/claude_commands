@@ -41,7 +41,7 @@ from functools import partial
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, TextIO, cast, final, override
+from typing import BinaryIO, Literal, TextIO, TypedDict, Unpack, cast, final, override
 from unittest import mock
 from uuid import uuid4
 
@@ -245,6 +245,11 @@ def relay_mismatches(state: Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
     return [send.as_dict(send.loads(line)) for line in path.read_text().splitlines()]
+
+
+class PauseLockOptions(TypedDict, total=False):
+    timeout: float
+    releasing: Path | None
 
 
 class RelayAccountTests(unittest.TestCase):
@@ -1763,7 +1768,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         pause_lock = review_hold.pause_lock
         conversation = staff.StaffId(review_hold.BatchRecipientKey.director(row.current_session).value)
 
-        def checked_pause_lock(member: staff.StaffId, **options: float) -> AbstractContextManager[None]:
+        def checked_pause_lock(member: staff.StaffId, **options: Unpack[PauseLockOptions]) -> AbstractContextManager[None]:
             self.assertIn(member, (row.id, conversation))
             with send.delivery_turn(identity, once=True) as can_send:
                 self.assertFalse(can_send)
@@ -7072,7 +7077,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             body = f"Report after input during the pause lock wait {index}."
 
             @contextmanager
-            def type_during_lock(identity: staff.StaffId, **options: float) -> Generator[None]:
+            def type_during_lock(identity: staff.StaffId, **options: Unpack[PauseLockOptions]) -> Generator[None]:
                 self.assertEqual(identity, row.id)
                 review_hold.record_user_prompt(key, typed.timestamp())
                 clock.return_value = typed
