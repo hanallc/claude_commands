@@ -307,7 +307,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         local = SimpleNamespace(destination=SimpleNamespace(target="natedev"),
             eligibility=placement.AllowedHost() if backup_ready else placement.TemporaryExclusion("off"))
         candidates = (local,) if local_only else (candidate, local)
-        gate_targets = placement.GateTargets(("natedev",), (), caller_supplied=True) if local_only else None
+        gate_targets = placement.GateTargets(("natedev",), ()) if local_only else None
         view = SimpleNamespace(
             waiting=tuple(SimpleNamespace(since=since, placement_candidates=candidates, gate_targets=gate_targets)
                           for since in waiting),

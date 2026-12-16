@@ -171,7 +171,7 @@ def write_send_config(path: Path, values: str) -> int:
     """Write the settings that the send fixture uses."""
     write_session_retries_fixture(path.parent)
     for name in ("postmaster", "codex_daemon", "send_repeat_guard", "rca", "machines", "production", "notify",
-                 "user_zone"):
+                 "user_zone", "review_links", "detached_runs"):
         _ = write_config_fixture(path.parent / f"{name}.conf")
     write_configs(path.parent)
     return write_config_fixture(path, values)
@@ -10402,6 +10402,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertIn("FAILED: postmaster delivery is unconfirmed", ordinary.getvalue())
         self.assertEqual(len(self.relayed), 1)
 
+    def test_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
+        self.session("recipient", "Recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
+        _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=2\n")
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=2\n")
+        for key, options, limit in (("review:limit", ["--review-delivery"], 2), ("notice", [], 3)):
+            args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", key,
+                    "--key", key, "--recipient-key", "stable-recipient", "--repeat-minutes", "60", *options]
+            with mock.patch.object(send, "_owner_released", return_value=True):
+                for attempt in range(1, limit + 3):
+                    with redirect_stdout(io.StringIO()) as output:
+                        code = send.main(args)
+                    self.assertEqual(code, 5 if options and attempt < limit else 3)
+                    self.assertEqual(send.RELAY_FAILED in output.getvalue(), attempt >= limit, output.getvalue())
+        self.assertEqual(len(self.relayed), 2)
+
     def test_review_key_keeps_an_abandoned_postmaster_send_on_repeat(self) -> None:
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
@@ -17756,13 +17772,15 @@ class PaneWorkerMessageTests(unittest.TestCase):
         worker, pane, _ = self.live_codex_worker()
         world = self.fixture.world
         # The screen can show a private draft, so the reason gives no screen text (List 2840).
-        for screen, detail in (("private draft\n\n  Update available\n", "the Codex input box is not shown"),
-                               ("› private draft\n", "the Codex input box holds other text")):
+        for screen, detail, kind in (
+                ("private draft\n\n  Update available\n", "the Codex input box is not shown", send.WorkerInputBoxNotReady),
+                ("› private draft\n", "the Codex input box holds other text", send.WorkerInputDraft)):
             with self.subTest(detail=detail[:40]):
                 world.screens[pane] = screen
                 result = send.deliver_worker_text(worker, staff.snapshot(), "Detached run: codex-run\nResult: PASS",
                                                   sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
                 assert isinstance(result, send.Result)
+                self.assertIs(type(result), kind)
                 self.assertEqual((result.outcome, result.detail), ("retry", detail))
                 self.assertEqual([command for command in world.commands if command[:2] == ("agent", "prompt")], [])
 
