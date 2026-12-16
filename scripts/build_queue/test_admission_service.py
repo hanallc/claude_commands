@@ -1,6 +1,7 @@
 """In-process service decisions, persistence and owner events."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_alerts
 from scripts.build_queue import execution_identity
 from scripts.lib import test_phase
 
@@ -8318,7 +8319,7 @@ class ReadingAlertTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, "", "")
                 raise AssertionError(f"unexpected subprocess during alert delivery: {command}")
 
-            with mock.patch.object(service, "run_admission_sender", side_effect=send):
+            with mock.patch.object(admission_alerts, "run_admission_sender", side_effect=send):
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
                 fixture.clock.advance(9)
                 _ = fixture.run_pass()
@@ -8371,7 +8372,7 @@ class ReadingAlertTests(unittest.TestCase):
                 closed.set()
 
             with (mock.patch.object(session_send, "session_send_argv", return_value=command),
-                  mock.patch.object(service, "run_admission_sender", real_run_admission_sender)):
+                  mock.patch.object(admission_alerts, "run_admission_sender", real_run_admission_sender)):
                 _ = fixture.run_pass()
                 connection = listener.accept()[0]
                 with connection, connection.makefile("rb") as output:
@@ -8416,7 +8417,7 @@ class ReadingAlertTests(unittest.TestCase):
                         update.set()
                     flock(file, operation)
 
-                with mock.patch.object(service, "run_admission_sender", side_effect=send):
+                with mock.patch.object(admission_alerts, "run_admission_sender", side_effect=send):
                     try:
                         _ = fixture.run_pass()
                         self.assertTrue(sent.wait(guard))
@@ -8454,7 +8455,7 @@ class ReadingAlertTests(unittest.TestCase):
                             "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(started)]
 
             with (mock.patch.object(session_send, "session_send_argv", side_effect=command),
-                  mock.patch.object(service, "run_admission_sender", real_run_admission_sender)):
+                  mock.patch.object(admission_alerts, "run_admission_sender", real_run_admission_sender)):
                 try:
                     with external_lock(late):
                         _ = fixture.run_pass()
@@ -8484,7 +8485,7 @@ class ReadingAlertTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 2 if len(attempts) == 1 else 0, "", "stub failure")
                 raise AssertionError(f"unexpected subprocess during alert delivery: {command}")
 
-            with mock.patch.object(service, "run_admission_sender", side_effect=send):
+            with mock.patch.object(admission_alerts, "run_admission_sender", side_effect=send):
                 _ = fixture.run_pass()
                 self.finish_delivery(fixture)
                 self.assertEqual(len(attempts), 1)
@@ -8515,7 +8516,7 @@ class ReadingAlertTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, "", "")
                 raise AssertionError(f"unexpected subprocess during alert delivery: {command}")
 
-            with mock.patch.object(service, "run_admission_sender", side_effect=send):
+            with mock.patch.object(admission_alerts, "run_admission_sender", side_effect=send):
                 try:
                     result = fixture.run_pass()
                     self.assertTrue(entered.wait(timeout=2))
@@ -8541,7 +8542,7 @@ class ReadingAlertTests(unittest.TestCase):
                         self.assertEqual(fixture.server.handle_request(wire.TokenWaitRequest("token", grant.reservation)), [wire.Ok()])
                     else:
                         self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release", grant.reservation, 0)), [wire.Ok()])
-                _ = fixture.enter_context(mock.patch.object(service, "run_admission_sender",
+                _ = fixture.enter_context(mock.patch.object(admission_alerts, "run_admission_sender",
                     return_value=subprocess.CompletedProcess(["stub"], 0, "", "")))
                 (fixture.root / "pressure").unlink()
                 if state == "slot":

@@ -28,6 +28,7 @@ from unittest import mock
 
 
 from scripts.alerts import switch
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
@@ -4647,7 +4648,7 @@ sys.exit(7)
         execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
         subject = deploy.Deployment(self.settings, self.state, self.bundle, execute=execute)
         with (mock.patch.dict(os.environ),
-              mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.root),
+              mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.root),
               mock.patch.object(gpu_size_trial, 'validate_prepared', return_value=manifest)):
             _ = os.environ.pop('XDG_RUNTIME_DIR', None)
             self.assertTrue(subject.gpu_size_trial(folder, approve_resources=True))

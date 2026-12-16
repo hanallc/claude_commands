@@ -41,6 +41,7 @@ from scripts.build_hold.build_hold_test_support import (
     FIXTURE_HOLD_CLI, fixture_hold_words, fixture_words_patch, hold_cli_arguments,
 )
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lib import conf
@@ -3342,7 +3343,6 @@ class ClaimWatchTests(NotificationGuardedTestCase):
     def watch_mirror(self, activity: mac_test.MacActivity,
                      remote: Callable[..., subprocess.CompletedProcess[str]] | None = None,
                      ) -> Generator[mock.Mock]:
-        from scripts.copies import copies
         from scripts.mac_test.offload_test_commands import write_shell
 
         write_shell(self.root / "pgrep", '[[ $* == *"/hana("* ]] || exit 2\nexit 1\n')
@@ -3396,7 +3396,7 @@ fi
                         return self.run_private_shell(command, self.root)
             return self.run_private_shell(command, self.root)
 
-        with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
              mock.patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}"}), \
              mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
              mock.patch.object(mac_test, "check_mac_activity", return_value=activity), \
@@ -4277,7 +4277,7 @@ fi
         pending.parent.mkdir(parents=True, exist_ok=True)
         _ = pending.write_text("pending")
         before = path.read_bytes()
-        with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
              copies.remote_host_lease("claim-mac", exclusive=True), \
              mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
              mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()) as activity, \
@@ -4290,7 +4290,6 @@ fi
         send.assert_not_called()
 
     def test_idle_watcher_reads_the_claim_again_under_the_lease(self) -> None:
-        from scripts.copies import copies
         from scripts.mac_test import offload
 
         record = self.write_claim(idle_since=mac_test.timestamp(self.now - timedelta(minutes=15)))
@@ -4305,7 +4304,7 @@ fi
                 _ = self.paths.run.write_text(json.dumps(changed))
                 yield
 
-        with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
              mock.patch.object(offload, "mac_cleanup_lease", side_effect=changed_host) as lease, \
              mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
              mock.patch.object(mac_test, "command_release") as release:
@@ -4327,7 +4326,7 @@ fi
         registry = self.root / "mirror-registry"
         lease = registry / (copies.remote_key("blocked-mac", "") + ".host-lease")
         lease.mkdir(parents=True)
-        with mock.patch.object(copies, "remote_registry", return_value=registry), \
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=registry), \
              mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
              mock.patch.object(mac_test, "send_message") as send:
             output = self.watch_once()
@@ -4340,7 +4339,6 @@ fi
         self.assertIn('Your Mac claim "hana tests"', cast(str, send.call_args.args[4]))
 
     def test_idle_watcher_skips_a_claim_with_an_invalid_mirror_root(self) -> None:
-        from scripts.copies import copies
 
         _ = write_config_fixture(self.root / "mac_test.conf", "mirror_root=/invalid\n")
         expired = mac_test.timestamp(self.now - timedelta(minutes=20))
@@ -4353,7 +4351,7 @@ fi
                                          "mac_repository": saved.record()}))
         before = oldest.read_bytes()
         with mock.patch.object(conf, "_committed_files", return_value=()), \
-             mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+             mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
              mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
              mock.patch.object(mac_test, "send_message") as send:
             output = self.watch_once()
@@ -4367,7 +4365,6 @@ fi
         self.assertIn('Your Mac claim "hana tests"', cast(str, send.call_args.args[4]))
 
     def test_release_reports_the_processes_that_hold_the_start_fence(self) -> None:
-        from scripts.copies import copies
         from scripts.mac_test import offload
         from scripts.mac_test.offload_test_commands import write_shell
 
@@ -4428,7 +4425,7 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
             ):
                 with self.subTest(watcher=case), mock.patch.dict(os.environ, {"FENCE_CHECK": case}):
                     stderr = io.StringIO()
-                    with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+                    with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
                          mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
                          mock.patch.object(mac_test, "send_message") as send, \
                          mock.patch.object(subprocess, "run", side_effect=remote), redirect_stderr(stderr):
@@ -4486,7 +4483,6 @@ printf 'p%s\0csettler\0\np2345\0ccargo helper\0\np3456\0crustc\0\n' "$PPID"
                                   group_reused: bool = False, unreadable_pids: tuple[int, ...] = (),
                                   separate_holder: bool = False,
                                   failure: FenceGroupFailure = FenceGroupFailure.NONE) -> None:
-        from scripts.copies import copies
         from scripts.mac_test import eligibility, offload
         from scripts.mac_test.offload_test_commands import write_shell
 
@@ -4645,7 +4641,7 @@ exec(program)
 
         with mock.patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}", "FENCE_FILE": str(lock)}), \
              mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
-             mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+             mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
              mock.patch.object(subprocess, "run", side_effect=remote):
             stopped = mac_test.EndStoppedWork(eligibility.KnownRepository("alpha"))
             answer = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "",
@@ -4689,7 +4685,7 @@ exec(program)
         from scripts.mac_test import eligibility, offload, claim_state
         from scripts.mac_test.mirror_root import MacMirrorRoot
 
-        _ = self.enterContext(mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"))
+        _ = self.enterContext(mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"))
         # A copy stopped before its final status leaves remote work and a held start fence.
         for leftovers, held in ((0, False), (1, False), (0, True)):
             with self.subTest(leftovers=leftovers, held=held):
@@ -4759,7 +4755,6 @@ exec(program)
                     self.paths.run.unlink()
 
     def test_stopped_legacy_claim_counts_all_mirrors_without_a_pending_fence(self) -> None:
-        from scripts.copies import copies
         from scripts.mac_test import eligibility, offload, claim_state
 
         record = self.write_claim()
@@ -4767,7 +4762,7 @@ exec(program)
                                              cast(str, record["attempt"]))
         stopped = mac_test.EndStoppedWork(eligibility.KnownRepository("alpha"))
         observation = offload.LeftoverObservation(offload.LeftoversRemain(1), "leftovers=1\nrc=0\n")
-        with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
                 mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
                 mock.patch.object(offload, "read_leftovers", return_value=observation), \
                 mock.patch.object(offload, "leftover_check_script", return_value="count all mirrors") as check:

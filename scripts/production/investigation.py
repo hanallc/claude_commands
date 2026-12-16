@@ -26,16 +26,13 @@ from scripts.notify import review
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, new_item_answer, record_store, staff
+from scripts.production.list_destination import InvestigationError as InvestigationError, ListDestination as ListDestination
 from scripts.production.issues import Issue, header_fields, located_numbered_note
 from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import ReviewLog
 from scripts.production.record_store import state_root as state_root
 
 ANSWER_SECTION = record_store.section("Answer")
-
-
-class InvestigationError(ValueError):
-    """An investigation cannot accept the requested operation."""
 
 
 class InvestigationState(StrEnum):
@@ -75,27 +72,6 @@ def file_for_list(purpose: InvestigationPurpose) -> Generator[None]:
         yield
     finally:
         _filing_purpose.reset(token)
-
-
-@dataclass(frozen=True)
-class ListDestination:
-    """The List row that owns the report workflow."""
-
-    keeper: staff.StaffId
-    number: int
-
-    def encode(self) -> str:
-        return json.dumps((self.keeper, self.number))
-
-    @staticmethod
-    def decode(raw: str) -> ListDestination:
-        match cast(object, json.loads(raw)):
-            case [str(keeper), int(number)] if (keeper and Path(keeper).name == keeper
-                                                and keeper not in (".", "..")
-                                                and type(number) is int and number > 0):
-                return ListDestination(staff.StaffId(keeper), number)
-            case _:
-                raise InvestigationError("invalid List destination")
 
 
 class NoListDestination(Enum):

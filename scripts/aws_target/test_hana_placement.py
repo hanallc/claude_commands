@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import execution_identity
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import hana_placement as hana, hana_placement_adapter as adapter, ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.gate_pin import NO_PIN, GatePin, Pinned, gate_pin
@@ -255,7 +256,7 @@ class HanaGpuPlacementTests(CostFixture):
         with (mock.patch.object(treekey, 'tree_key', return_value='source'),
                 mock.patch.object(copies, 'capture_source', return_value='captured'),
                 mock.patch.object(gpu_size_trial, 'run_nextest', new=run),
-                mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
+                mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials),
                 mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(
                     self.assignment, reference, str(sidecar))),
                 mock.patch.object(admission_client, 'report_execution', new=report),
@@ -277,7 +278,7 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual((status, stdout, stderr), (code, 'output\n', 'diagnostics\n'))
                 self.assertEqual(report.outcome, placement.AttemptCompleted(code))
                 self.assertEqual(report.path, placement.DispatchPathSettled())
-                with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
+                with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials):
                     folder = self.trials / execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
                     receipt = gpu_size_trial.cleanup_receipt(folder)
                     receipt.unlink()
@@ -345,7 +346,7 @@ class HanaGpuPlacementTests(CostFixture):
                     'g4dn.2xlarge': Decimal('0.24'), 'g6.2xlarge': Decimal('0.25')}
                 self.assertEqual(gpu_size_trial.hana_nextest_limits(request).spot_max_usd_per_hour, caps)
                 claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
-                with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
+                with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials):
                     receipt = gpu_size_trial.cleanup_receipt(self.trials / claim)
                     receipt.unlink()
                     receipt.parent.rmdir()
@@ -384,7 +385,7 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual(cargo_requests, [
                     gpu_size_trial.HanaGpuRequest(arguments, ('c7a.4xlarge',), step=gpu_size_trial.CargoStep(verb))])
                 claim_id = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
-                with mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials):
+                with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials):
                     receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
                     receipt.unlink()
                     receipt.parent.rmdir()
@@ -463,7 +464,7 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(report.path, placement.DispatchPathPending('The GPU service ended'))
 
     def test_reconciled_termination_releases_the_retained_slot(self) -> None:
-        from scripts.aws_target import cloud_gate, gpu_size_trial
+        from scripts.aws_target import cloud_gate
         from scripts.aws_target.controller_lock import control_lock
 
         self.configure_gate('# range: 1..600\ntermination_timeout_s=120\n'
@@ -535,7 +536,7 @@ class HanaGpuPlacementTests(CostFixture):
         orphan_cases = ('another trial closed', 'another trial open')
         with control_lock(worker_lock):
             pass
-        with (mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
+        with (mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials),
                 mock.patch.object(cloud_gate, 'start_reconcile_service', new=start)):
             for case, rows, start_count in cases:
                 starts.clear()

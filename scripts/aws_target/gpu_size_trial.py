@@ -9,7 +9,6 @@ import argparse
 import ast
 import base64
 from importlib import import_module
-from inspect import currentframe
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import CancelledError, FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
@@ -46,12 +45,33 @@ from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from scripts.aws_target import cloud_gate, cloud_gate_run, ledger, machines, run_cost, s3_presign
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
+from scripts.aws_target.gpu_trial_records import (
+    assigned_gpu_controller_lock, idle_gpu_worker, imported_module_code, open_regular_input,
+    read_assigned_gpu_bookings,
+)
+from scripts.aws_target.gpu_trial_records import assigned_gpu_cleanup_confirmed as assigned_gpu_cleanup_confirmed
+from scripts.aws_target.gpu_trial_records import cleanup_receipt as cleanup_receipt
+from scripts.aws_target.gpu_trial_records import gpu_attempt_id as gpu_attempt_id
+from scripts.aws_target.gpu_trial_records import gpu_box as gpu_box
+from scripts.aws_target.gpu_trial_records import gpu_claim_owner_ended as gpu_claim_owner_ended
+from scripts.aws_target.gpu_trial_records import gpu_claim_paths as gpu_claim_paths
+from scripts.aws_target.gpu_trial_records import gpu_execution_lock as gpu_execution_lock
+from scripts.aws_target.gpu_trial_records import host_trial_folder as host_trial_folder
+from scripts.aws_target.gpu_trial_records import live_gpu_claims as live_gpu_claims
+from scripts.aws_target.gpu_trial_records import mapping as mapping
+from scripts.aws_target.gpu_trial_records import online_gpu_attempt_id as online_gpu_attempt_id
+from scripts.aws_target.gpu_trial_records import read_json as read_json
+from scripts.aws_target.gpu_trial_records import read_live_gpu_claims as read_live_gpu_claims
+from scripts.aws_target.gpu_trial_records import settled_gpu_attempt_never_booked as settled_gpu_attempt_never_booked
+from scripts.aws_target.gpu_trial_records import string_list as string_list
+from scripts.aws_target.gpu_trial_records import trial_lock_directory as trial_lock_directory
+from scripts.aws_target.gpu_trial_records import CLOSURE_CACHE as CLOSURE_CACHE
 from scripts.aws_target.gate_box import BOX_CURL_RETRY, MEMORY_USED_AWK
 from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
@@ -88,17 +108,9 @@ def _read_guest_source(filename: str) -> str | _GuestSourceUnavailable:
     return _GuestSourceUnavailable()
 
 
-def _imported_gpu_code() -> CodeType:
-    frame = currentframe()
-    try:
-        assert frame is not None and frame.f_back is not None
-        return frame.f_back.f_code
-    finally:
-        del frame
-
-
-_IMPORTED_GPU_CODE = _imported_gpu_code()
+_IMPORTED_GPU_CODE = imported_module_code()
 _GPU_SOURCE = _read_guest_source(_IMPORTED_GPU_CODE.co_filename)
+_RECORD_SOURCE = _read_guest_source(gpu_trial_records.IMPORTED_RECORD_CODE.co_filename)
 _SIGNAL_SOURCE = _read_guest_source(check_process_group.__code__.co_filename)
 
 
@@ -161,7 +173,6 @@ PREPARED_INPUT_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'sourc
 PREPARED_NAMES = PREPARED_INPUT_NAMES | {'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json',
     'manifest.json', 'inventory.json', 'gpu_trial_wrapper.py', 'machines', 'prepare.log'}
 RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payload.tar', 'cargo-home')
-CLOSURE_CACHE = '.closure-cache'
 PUBLIC_NIX_CACHE = 'https://cache.nixos.org'
 PUBLIC_NIX_KEY = 'cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
 NARINFO_CACHE = 'verified-narinfo.json'
@@ -400,19 +411,6 @@ class HanaArchiveRunResult(HanaGpuNextestResult):
     storage_cost_usd: float
 
 
-def mapping(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError('Expected an object with text keys')
-    if any(not isinstance(key, str) for key in cast(dict[object, object], value)):
-        raise ValueError('Expected an object with text keys')
-    return cast(dict[str, object], value)
-
-
-def read_json(path: Path) -> dict[str, object]:
-    with open_regular_input(path) as descriptor, os.fdopen(descriptor, encoding='utf-8', closefd=False) as record:
-        return mapping(cast(object, json.load(record)))
-
-
 def write_json(path: Path, value: object) -> None:
     _ = path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
 
@@ -460,12 +458,6 @@ def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
         raise ValueError(missing + ', '.join(request.instance_types))
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
                        source.whole('hana_gpu_lifetime_minutes'), maximums)
-
-
-def string_list(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in cast(list[object], value)):
-        raise ValueError('The Hana GPU request needs a list of strings')
-    return tuple(cast(list[str], value))
 
 
 def read_test_environment(value: object) -> dict[str, str]:
@@ -666,23 +658,6 @@ def comparison_vcpus(limits: TrialLimits) -> dict[str, int]:
     return counts
 
 
-@contextmanager
-def open_regular_input(path: Path) -> Generator[int]:
-    from stat import S_ISREG
-
-    before = path.lstat()
-    if not S_ISREG(before.st_mode):
-        raise ValueError(f'{path}: expected a regular file without links')
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        after = os.fstat(descriptor)
-        if not S_ISREG(after.st_mode) or not os.path.samestat(before, after):
-            raise ValueError(f'{path}: input changed before it could be read')
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
 def digest(path: Path) -> str:
     with open_regular_input(path) as descriptor, os.fdopen(descriptor, 'rb', closefd=False) as content:
         return hashlib.file_digest(content, 'sha256').hexdigest()
@@ -785,19 +760,7 @@ def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool 
 
 
 def trial_root() -> Path:
-    return step_estimator.gpu_trial_root()
-
-
-def host_trial_folder(folder: Path) -> Path:
-    """Require a canonical direct child of the host trial root."""
-    root = trial_root().absolute()
-    if any(part.is_symlink() for part in (root, *root.parents)) or root.resolve() != root:
-        raise ValueError('The GPU trial root must be canonical and contain no directory links')
-    path = folder.expanduser().absolute()
-    resolved = path.resolve()
-    if path != resolved or resolved.parent != root or resolved.name in ('.locks', CLOSURE_CACHE):
-        raise ValueError('The host trial folder must be a canonical direct child of the trial root without directory links')
-    return resolved
+    return gpu_trial_records.gpu_trial_root()
 
 
 def _trial_entry(folder: Path, path: Path) -> Path:
@@ -842,17 +805,6 @@ def remove_trial_folder(folder: Path, path: Path) -> None:
     shutil.rmtree(path)
 
 
-def trial_lock_directory(folder: Path) -> Path:
-    folder = host_trial_folder(folder)
-    key = hashlib.sha256(str(folder).encode()).hexdigest()
-    return folder.parent / '.locks' / key
-
-
-def cleanup_receipt(folder: Path) -> Path:
-    """Keep cleanup evidence when the prepared trial is pruned."""
-    return trial_lock_directory(folder) / 'cleanup-confirmed.json'
-
-
 @contextmanager
 def trial_lock(folder: Path, *, exclusive: bool = False) -> Generator[None]:
     directory = trial_lock_directory(folder)
@@ -887,7 +839,7 @@ def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = U
                 raise FileExistsError('The new trial folder already exists: ' + str(folder))
             if isinstance(region, Pinned) or prune_previous:
                 claims = tuple(held for held in claim_state.read_claims(gpu_claim_paths())
-                               if held.record.get('cleanup_pending') or not gpu_claim_owner_ended(held.record))
+                               if held.record.get('cleanup_pending') or not gpu_trial_records.gpu_claim_owner_ended(held.record))
                 if isinstance(region, Pinned) and region.value in full_gpu_regions(claims, folder.name):
                     raise ValueError(f'The Hana GPU region {region.value} is busy')
             else:
@@ -1911,49 +1863,9 @@ def full_gpu_regions(claims: Sequence[claim_state.HeldClaim], trial: str,
     return {region for region, runs in holders.items() if len(runs) >= limit}
 
 
-def gpu_claim_paths() -> claim_state.StatePaths:
-    return claim_state.StatePaths(target_config.ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
-
-
-def gpu_claim_owner_ended(record: claim_state.RunRecord) -> bool:
-    running = process_start.process_start(record['pid'])
-    return not isinstance(running, process_start.Unreadable) and running != process_start.Started(record['proc_start'])
-
-
-def _gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
-    """Keep the slot until the owner ends and any pending cleanup has proof."""
-    return (not gpu_claim_owner_ended(record) or (bool(record.get('cleanup_pending'))
-            and not assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)))
-
-
-def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True) -> tuple[claim_state.HeldClaim, ...]:
-    """Read claims that hold slots. Hold the claim lock during this check."""
-    live: list[claim_state.HeldClaim] = []
-    for held in claim_state.read_claims(paths):
-        if _gpu_claim_needs_slot(held.record):
-            live.append(held)
-        elif remove_ended:
-            held.path.unlink()
-    return tuple(live)
-
-
-def read_live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
-    """Read GPU claims without creating or changing provider state."""
-    try:
-        _ = paths.directory.stat()
-    except FileNotFoundError:
-        return ()
-    with claim_state.shared_lock(paths.lock):
-        return live_gpu_claims(paths, remove_ended=False)
-
-
 def uses_regional_gpu_claim(trial: str) -> bool:
     return any(held.record['claim_id'] == trial and 'gpu_region' in held.record
                for held in claim_state.read_claims(gpu_claim_paths()))
-
-
-def gpu_execution_lock(directory: Path, trial: str) -> Path:
-    return trial_lock_directory(trial_root() / trial) / 'execution' if re.fullmatch(r'[0-9a-f]{32}', trial) else directory
 
 
 @contextmanager
@@ -1992,77 +1904,12 @@ def assigned_gpu_cleanup_pending(trial: str) -> bool:
                    for held in claim_state.read_claims(paths))
 
 
-def _assigned_gpu_controller_lock(directory: Path, trial: str) -> Path:
-    controller = directory / 'gpu-size-trial'
-    path = gpu_execution_lock(controller, trial) / 'controller.lock'
-    return path if path.is_file() else controller / 'controller.lock'
-
-
-@contextmanager
-def _idle_gpu_worker(lock_path: Path) -> Generator[None]:
-    with ExitStack() as worker:
-        try:
-            lock = worker.enter_context(lock_path.open('rb'))
-        except FileNotFoundError:
-            pass
-        else:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        yield
-
-
-def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
-    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                 if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
-
-
-def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
-                                  require_cleanup_record: bool = False) -> bool:
-    """Read the exact trial's cleanup evidence without waiting for the worker."""
-    if not re.fullmatch(r'[0-9a-f]{32}', trial):
-        return False
-    directory = target_config.ssh_target_state_directory('aws')
-    try:
-        lock_path = _assigned_gpu_controller_lock(directory, trial)
-        with _idle_gpu_worker(lock_path):
-            try:
-                if read_json(cleanup_receipt(trial_root() / trial)) == {'trial': trial}:
-                    return True
-            except (OSError, ValueError):
-                pass
-            rows = _read_assigned_gpu_bookings(directory, trial)
-            # The worker marks cleanup pending under its execution lock before it books a box.
-            regional = lock_path.parent != directory / 'gpu-size-trial'
-            has_evidence = bool(rows) or (not require_cleanup_record and (holder_ended or regional))
-            return has_evidence and all(not ledger.gate_is_open(row) for row in rows)
-    except (OSError, ValueError):
-        return False
-
-
-def settled_gpu_attempt_never_booked(trial: str) -> bool:
-    """Check the provider records after the queue confirms the exact attempt closed."""
-    paths = gpu_claim_paths()
-    directory = target_config.ssh_target_state_directory('aws')
-    with claim_state.shared_lock(paths.lock):
-        # The worker must mark the claim under this lock before it can book a box.
-        if any(held.record['claim_id'] == trial for held in claim_state.read_claims(paths)):
-            return False
-        try:
-            return not _read_assigned_gpu_bookings(directory, trial)
-        except ledger.LedgerUnavailable:
-            # A closed attempt can precede the first booking in the ledger.
-            try:
-                _ = ledger.CostLedger(directory).path.lstat()
-            except FileNotFoundError:
-                return True
-            return False
-
-
 def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:
         directory = target_config.ssh_target_state_directory('aws')
-        with _idle_gpu_worker(_assigned_gpu_controller_lock(directory, trial)):
-            rows = _read_assigned_gpu_bookings(directory, trial)
+        with idle_gpu_worker(assigned_gpu_controller_lock(directory, trial)):
+            rows = read_assigned_gpu_bookings(directory, trial)
         now = int(time.time())
         if not any(cloud_gate.cleanup_due(row, now) for row in rows):
             return
@@ -2723,6 +2570,12 @@ def _verified_guest_definitions() -> str:
         raise _guest_source_error(filename)
     assert isinstance(_GPU_SOURCE, str)
     gpu = _guest_definitions(_GPU_SOURCE, tree)
+    record_code = gpu_trial_records.IMPORTED_RECORD_CODE
+    record_tree, compiled = _compile_guest_source(_RECORD_SOURCE, record_code.co_filename)
+    if not _same_guest_code(compiled, record_code):
+        raise _guest_source_error(record_code.co_filename)
+    assert isinstance(_RECORD_SOURCE, str)
+    records = _guest_definitions(_RECORD_SOURCE, record_tree)
     signal_file = check_process_group.__code__.co_filename
     tree, compiled = _compile_guest_source(_SIGNAL_SOURCE, signal_file)
     functions = (check_process_group, _send_checked_group, send_process_group)
@@ -2730,15 +2583,17 @@ def _verified_guest_definitions() -> str:
         _check_signal_source(tree, compiled, function)
     assert isinstance(_SIGNAL_SOURCE, str)
     signals = _guest_definitions(_SIGNAL_SOURCE, tree)
-    names = ('mapping', 'read_json', 'write_json', 'open_regular_input', 'digest', 'checked', 'hardware_vulkan',
+    record_names = ('mapping', 'read_json', 'open_regular_input', 'string_list')
+    names = ('write_json', 'digest', 'checked', 'hardware_vulkan',
              'trial_environment', '_trial_entry', 'remove_trial_folder', 'archive_arguments', 'junit_config',
-             'no_publish', 'gpu_output_sizes', 'measure_machine', 'string_list', 'verify_hana_nextest',
+             'no_publish', 'gpu_output_sizes', 'measure_machine', 'verify_hana_nextest',
              'gpu_memory_sample', '_record_gpu_progress_sent', 'upload_gpu_progress', 'gpu_test_counts',
              'GpuCargoProgress', 'upload_final_gpu_progress',
              'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
              'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
              'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
-    return '\n'.join([*(gpu[name] for name in names), *(signals[function.__name__] for function in functions)])
+    return '\n'.join([*(records[name] for name in record_names), *(gpu[name] for name in names),
+                      *(signals[function.__name__] for function in functions)])
 
 
 def guest_program(*, require_hardware_vulkan: bool = True) -> str:
@@ -3420,13 +3275,6 @@ def s3_expiration(metadata: dict[str, object]) -> datetime:
     return expiration
 
 
-def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
-    parts = (trial_id, size, region) if region else (trial_id, size)
-    if zone:
-        parts += (zone,)
-    return hashlib.sha256(':'.join(parts).encode()).hexdigest()
-
-
 def aws_timestamp(aws_time: object) -> float | Literal['unreported']:
     if isinstance(aws_time, str):
         try:
@@ -3500,23 +3348,6 @@ class GpuLaunchTimeRecorder:
                                 cloud_gate.save(pending.path, pending.report)
                                 self.pending = replace(pending, report_saved=True)
                     return
-
-
-def online_gpu_attempt_id(online: dict[str, object], size: str) -> str:
-    if 'selected_attempt' in online:
-        return ledger.text(online, 'selected_attempt')
-    # Older quota retries use the region alone in the attempt ID.
-    region = ledger.text(online, 'region') if online.get('quota_refused_regions') else ''
-    return gpu_attempt_id(ledger.text(online, 'trial'), size, region)
-
-
-def gpu_box(folder: Path, trial_id: str, size: str, attempt: str) -> Path:
-    box = folder / 'boxes' / size
-    if attempt == gpu_attempt_id(trial_id, size):
-        return box
-    if not re.fullmatch(r'[a-f0-9]{64}', attempt):
-        raise ValueError('The GPU attempt ID is invalid')
-    return box / attempt
 
 
 def comparison_has_all_outcomes(folder: Path, online: dict[str, object]) -> bool:
@@ -3772,7 +3603,7 @@ class GpuTrialWorker:
         return tuple(row for row in self.gates.book.read_snapshot().gate_reservations
                      if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != trial_id
                      and ledger.gate_is_open(row)
-                     and (not legacy_only or _assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
+                     and (not legacy_only or assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
                           == directory / 'gpu-size-trial'))
 
     def earlier_gpu_trial_open(self, trial_id: str) -> bool:

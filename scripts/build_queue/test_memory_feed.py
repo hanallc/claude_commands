@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, chrome_page_dom, shared_chrome
+from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
 from scripts.build_queue import snapshot_codec as codec
@@ -41,6 +42,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, gpu_size_trial, ledger
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
@@ -1379,8 +1381,8 @@ class MemoryFeedTests(unittest.TestCase):
 
         with (staff.supplied_snapshot(staff.StaffSnapshot((alert_holder,))),
               mock.patch("scripts.accounts.outage_alerts._path", return_value=self.root / "alert-ledger.json"),
-              mock.patch.object(admission_service, "threading", mock.Mock(Thread=inline_thread)),
-              mock.patch.object(admission_service, "send_admission_alert", return_value=True) as send):
+              mock.patch.object(admission_alerts, "threading", mock.Mock(Thread=inline_thread)),
+              mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send):
             memory_feed.notify_mac_script_sources(reading)
             memory_feed.notify_mac_script_sources(replace(reading, read_at=300))
             self.assertEqual(send.call_count, 2)
@@ -2793,7 +2795,7 @@ document.getElementById("result").textContent =
             self.assertNotEqual(path, self.root / "proc" / str(holder.pid) / "cmdline")
             return read_proc_text(path)
 
-        with (mock.patch.object(gpu_size_trial, "read_json", side_effect=read_selection),
+        with (mock.patch.object(gpu_trial_records, "read_json", side_effect=read_selection),
               mock.patch.object(memory_feed, "read_proc_text", side_effect=read_other_processes),
               mock.patch.object(memory_feed, "live_process_arguments", wraps=live_process_arguments) as arguments):
             for launched in (False, True):
@@ -4408,7 +4410,7 @@ process.stdout.write(JSON.stringify({
         self.assertNotEqual(memory_feed.feed_step_labels(impostor, {}, frozenset({"hana-linux-1"})).owner_text, "hana CI")
 
     def test_mac_unit_requires_a_claim_and_uses_its_staff_record(self) -> None:
-        from scripts.copies import copies
+        from scripts.copies import remote_copy_records
         from scripts.mac_test import claim_state, floor_claims
 
         build = queue_view.MacBuild(100, "/Users/nate/rust/hana", 200_000,
@@ -4420,13 +4422,13 @@ process.stdout.write(JSON.stringify({
         lease = floor_claims.HeldMirror(floor_claims.MirrorIdentity("mac", build.folder), "owner")
         identity = unit_labels.UnitLabels("worker", "hana", "trunk")
         for claims, leases in (((claim,), ()), ((), (lease,)), ((), ())):
-            with (mock.patch.object(copies, "held_remote_mirrors", return_value=leases),
+            with (mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=leases),
                   mock.patch.object(unit_labels, "unit_labels_for", return_value={"owner": identity})):
                 result = memory_feed.mac_build_units((build,), claims)
             self.assertEqual(result.get(100, unit_labels.UnitLabels("")).unit, "trunk" if claims else "—")
 
     def test_mac_remote_claim_matches_its_session_and_repository(self) -> None:
-        from scripts.copies import copies
+        from scripts.copies import remote_copy_records
         from scripts.mac_test import claim_state
 
         build = queue_view.MacBuild(100, "/Users/nate/.local/state/mac-test/mirror/hana", 200_000,
@@ -4437,7 +4439,7 @@ process.stdout.write(JSON.stringify({
         claim = claim_state.HeldClaim(claim_state.RepositoryScope("hana"), self.root / "claim.json", record)
         identity = unit_labels.UnitLabels("worker", "hana", "trunk")
         with (mock.patch.object(claim_state, "read_claims", side_effect=AssertionError("claims come from the page reading")),
-              mock.patch.object(copies, "held_remote_mirrors", return_value=()),
+              mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=()),
               mock.patch.object(unit_labels, "unit_labels_for", return_value={"claim-session": identity})):
             self.assertEqual(memory_feed.mac_build_units((build,), (claim,))[100], identity)
             self.assertEqual(memory_feed.mac_build_units((replace(build, repository="cargo-liner"),), (claim,)), {})
@@ -4468,7 +4470,7 @@ process.stdout.write(JSON.stringify({
     def mac_clone_units(self, build: queue_view.MacBuild, *, host: str = "mac", count: int = 1,
                         mirror: bool = False) -> dict[int, unit_labels.UnitLabels]:
         """Resolve a manual clone against private claims and mirror records."""
-        from scripts.copies import copies
+        from scripts.copies import remote_copy_records
         from scripts.mac_test import claim_state, floor_claims
 
         claims: list[claim_state.HeldClaim] = []
@@ -4484,7 +4486,7 @@ process.stdout.write(JSON.stringify({
             labels[session] = unit_labels.UnitLabels("worker", "hana", "research" if index == 0 else "builds")
         leases = ((floor_claims.HeldMirror(floor_claims.MirrorIdentity(host, build.folder),
                    "claim-session-0"),) if mirror else ())
-        with (mock.patch.object(copies, "held_remote_mirrors", return_value=leases),
+        with (mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=leases),
               mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
             return dict(memory_feed.mac_build_units((build,), tuple(claims)))
 
@@ -5779,6 +5781,32 @@ const refresh = createPageRefresh(tick);
         self.assertIn("history_days", text)
         self.assertIn("top_cost_recent_days", text)
         self.assertTrue(page["walk"])
+
+    def test_feed_import_keeps_command_modules_out_of_the_process(self) -> None:
+        probe = textwrap.dedent("""
+            import json
+            import sys
+            from scripts.build_queue import memory_feed, queue_view
+
+            build = queue_view.MacBuild(710001, "/fixture/mac/worktree", 200000)
+            memory_feed.mac_build_units((build,), ())
+            print(json.dumps(sorted(sys.modules)))
+        """)
+        source_root = Path(memory_feed.__file__).resolve().parents[2]
+        result = subprocess.run([sys.executable, "-c", probe], cwd=source_root,
+                                capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+                                check=True)
+        loaded = cast(list[str], json.loads(result.stdout))
+        command_modules = {
+            "scripts.accounts.accounts",
+            "scripts.aws_target.gpu_size_trial",
+            "scripts.build_queue.admission_service",
+            "scripts.build_targets.mac_linux",
+            "scripts.copies.copies",
+            "scripts.production.the_list",
+            "scripts.review_links.console",
+        }
+        self.assertEqual(command_modules.intersection(loaded), set())
 
     def test_installed_feed_sources_and_startup_files_change_the_fixed_version(self) -> None:
         installed = self.root / "installed"
@@ -10826,7 +10854,7 @@ def write_browser_fixture(folder: Path) -> None:
                 (42846, "/Users/nate/.local/state/mac-test/mirror/cargo-liner", "cargo nextest run --jobs=6", "cargo-liner", 0.3, 983, "handler"))))
         mac_reading = queue_view.MacBuildReading(base.explanation.now - 5, mac_builds)
         from scripts.mac_test import claim_state
-        from scripts.copies import copies
+        from scripts.copies import remote_copy_records
         mac_claim: claim_state.RemoteJobClaim = {"claim_id": "fixture", "episode": "fixture", "attempt": "fixture",
             "submitting_session": "claim-owner", "pid": 900, "proc_start": "start", "what": "nextest hana",
             "worktree": mac_builds[1].folder, "since": "2026-11-12T18:00:00+00:00", "remote_host": "mac", "repo_name": "hana"}
@@ -10834,7 +10862,7 @@ def write_browser_fixture(folder: Path) -> None:
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(base)),
               mock.patch.object(queue_view, "read_mac_builds", return_value=mac_reading),
               mock.patch.object(target_availability, "mac_claims", return_value=(claim,)),
-              mock.patch.object(copies, "held_remote_mirrors", return_value=()),
+              mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=()),
               mock.patch.object(unit_labels, "unit_labels_for", return_value={"claim-owner": unit_labels.UnitLabels("worker", "hana", "trunk")})):
             pages["mac_three"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
         for name, read_at in (("mac_failed", base.explanation.now - 540), ("mac_not_read", 0)):

@@ -37,6 +37,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines, run_cost
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
@@ -1440,7 +1441,7 @@ hashlib.file_digest = slow_archive_checksum
         ancestor_link = self.root / 'ancestor-link'
         ancestor_link.symlink_to(self.root, target_is_directory=True)
         for root in (root_link, ancestor_link / destination.name):
-            with (self.subTest(root=root), mock.patch.object(trial, 'trial_root', return_value=root),
+            with (self.subTest(root=root), mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=root),
                   self.assertRaisesRegex(ValueError, 'GPU trial root must be canonical')):
                 _ = trial.host_trial_folder(folder)
             self.assertEqual(artifact.read_bytes(), b'fixture payload')
@@ -3778,7 +3779,7 @@ print('\n200', end='')
         self.assertFalse(trial.assigned_gpu_cleanup_confirmed(claim))
 
         paths = claim_state.state_paths('hana-gpu')
-        with mock.patch.object(trial, 'gpu_claim_owner_ended', return_value=True), claim_state.locked(paths.lock):
+        with mock.patch.object(gpu_trial_records, 'gpu_claim_owner_ended', return_value=True), claim_state.locked(paths.lock):
             retained, = trial.live_gpu_claims(paths)
             self.assertEqual(retained.record.get('gpu_region'), self.fake.region)
 
@@ -3789,7 +3790,7 @@ print('\n200', end='')
         self.assertTrue(trial.assigned_gpu_cleanup_confirmed(claim))
         settled, = book.read_snapshot().gate_reservations
         self.assertFalse(ledger.gate_is_open(settled))
-        with mock.patch.object(trial, 'gpu_claim_owner_ended', return_value=True), claim_state.locked(paths.lock):
+        with mock.patch.object(gpu_trial_records, 'gpu_claim_owner_ended', return_value=True), claim_state.locked(paths.lock):
             self.assertEqual(trial.live_gpu_claims(paths), ())
 
     def test_cleanup_uses_the_attempt_tag_when_the_launch_record_is_unreadable(self) -> None:
@@ -3927,7 +3928,7 @@ print('\n200', end='')
             with trial.regional_gpu_controller(controller, claim):
                 self.assertEqual(held_ids(), {claim, booked})
             self.assertEqual(held_ids(), {claim, booked})
-            with mock.patch.object(trial, 'gpu_claim_owner_ended', return_value=True):
+            with mock.patch.object(gpu_trial_records, 'gpu_claim_owner_ended', return_value=True):
                 with trial.regional_gpu_controller(controller, claim):
                     self.assertEqual(held_ids(), {claim, booked})
                 self.assertFalse(trial.cleanup_receipt(self.folder).exists())

@@ -5,6 +5,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
 
+from scripts.build_queue import admission_alerts
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.production.staff_test_support import duty_holder_fixture
 
@@ -507,7 +508,7 @@ class AdmissionFixture(ExitStack):
             _ = self.enter_context(mock.patch.object(duty_alert, "recipient", side_effect=_fixture_alert_recipient))
             # The server sends alerts from a background thread, so an alert can come after a test's own sender
             # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
-            _ = self.enter_context(mock.patch.object(service, "run_admission_sender", side_effect=refuse_real_sender))
+            _ = self.enter_context(mock.patch.object(admission_alerts, "run_admission_sender", side_effect=refuse_real_sender))
             # The reading alert goes to the duty holder; the fixture reads no live staff record.
             _ = self.enter_context(mock.patch.object(service, "reading_alert_recipient", return_value=READING_ALERT_HOLDER))
             self.temporary: Path = self.root / "tmp"

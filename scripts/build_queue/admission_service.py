@@ -30,7 +30,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -50,6 +49,67 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
 from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
+from scripts.build_queue.admission_alerts import (
+    ALERT_SEND as ALERT_SEND,
+    SOURCE_ALERT as SOURCE_ALERT,
+    SourceLocation as SourceLocation,
+    deliver_source_refusal as deliver_source_refusal,
+    run_admission_sender as run_admission_sender,
+    send_admission_alert as send_admission_alert,
+    source_alert_prefix as source_alert_prefix,
+    source_command_text as source_command_text,
+    source_observed_program as source_observed_program,
+    source_program as source_program,
+    source_refusal_delivery_message as source_refusal_delivery_message,
+    source_refusal_message as source_refusal_message,
+    start_source_refusal_alert as start_source_refusal_alert,
+)
+from scripts.build_queue.admission_state import (
+    AdmissionFit as AdmissionFit,
+    CLOUD_SLOTS_FULL as CLOUD_SLOTS_FULL,
+    CallerRelease as CallerRelease,
+    ClientReplayEntry as ClientReplayEntry,
+    FirstStepHandOff as FirstStepHandOff,
+    GUEST_CLEANUP_UNCONFIRMED as GUEST_CLEANUP_UNCONFIRMED,
+    GUEST_SETTLEMENT_REQUESTED as GUEST_SETTLEMENT_REQUESTED,
+    LiveGrant as LiveGrant,
+    LocalGrantReturned as LocalGrantReturned,
+    MacOutageFence as MacOutageFence,
+    NoFinalizationIntent as NoFinalizationIntent,
+    NoLostLaunch as NoLostLaunch,
+    NoQueueUndoAnchor as NoQueueUndoAnchor,
+    NoVerifySlot as NoVerifySlot,
+    NotEnding as NotEnding,
+    OrderNotStarted as OrderNotStarted,
+    OwnerExited as OwnerExited,
+    PendingAdmission as PendingAdmission,
+    PendingCloudGroup as PendingCloudGroup,
+    PendingLeft as PendingLeft,
+    PendingVerifyGrants as PendingVerifyGrants,
+    QueueAnchor as QueueAnchor,
+    QueueHeadAnchor as QueueHeadAnchor,
+    QueuePin as QueuePin,
+    QueuePins as QueuePins,
+    QueueRowAnchor as QueueRowAnchor,
+    ReleaseStatus as ReleaseStatus,
+    RemoteVerifyLineage as RemoteVerifyLineage,
+    ReplayEntry as ReplayEntry,
+    ReservationEnding as ReservationEnding,
+    ReservationRecord as ReservationRecord,
+    ServiceState as ServiceState,
+    SourceAlert as SourceAlert,
+    SourceAlertClear as SourceAlertClear,
+    TokenNotLeft as TokenNotLeft,
+    TokenWaiting as TokenWaiting,
+    UsedVerifySlot as UsedVerifySlot,
+    VerifyRunSlot as VerifyRunSlot,
+    VerifySlotGrant as VerifySlotGrant,
+    VerifySlotNotRecorded as VerifySlotNotRecorded,
+    WaiterPlace as WaiterPlace,
+    is_mac_linux_guest as is_mac_linux_guest,
+    parse_service_state as parse_service_state,
+    read_state as read_state,
+)
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
@@ -68,6 +128,7 @@ from scripts.build_targets.execution_transport import ExecutionTransport, HanaGp
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
+from scripts.lint.memory_admit import numbered_waiting_view as numbered_waiting_view
 from scripts.message.address import SESSION_PREFIX, STAFF_PREFIX
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
@@ -479,22 +540,6 @@ class ReadingAlertDelivery:
     thread: threading.Thread
 
 
-@dataclass(frozen=True)
-class SourceAlert:
-    key: str
-    message: str
-
-    @property
-    def prefix(self) -> str:
-        return self.key.rpartition(":")[0] + ":"
-
-
-@dataclass(frozen=True)
-class SourceAlertClear:
-    prefix: str
-    observed_at: float
-
-
 @dataclass
 class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
@@ -510,7 +555,7 @@ class AdmissionAlertSend:
         self.urgent: bool = urgent
 
     def send(self, recipient: str, message: str, once_key: str = "") -> bool:
-        token = _ALERT_SEND.set(self)
+        token = ALERT_SEND.set(self)
         try:
             if self.urgent:
                 return send_admission_alert(recipient, message, once_key=once_key, urgent=True)
@@ -519,7 +564,7 @@ class AdmissionAlertSend:
                 return send_admission_alert(recipient, message, once_key=once_key)
             return send_admission_alert(recipient, message)
         finally:
-            _ALERT_SEND.reset(token)
+            ALERT_SEND.reset(token)
 
     def send_build_queue_alert(self, message: str, once_key: str = "") -> bool:
         try:
@@ -535,58 +580,14 @@ class AdmissionAlertSend:
             pass
 
 
-_ALERT_SEND: ContextVar[AdmissionAlertSend | None] = ContextVar("admission_alert_send", default=None)
-
-
-def run_admission_sender(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
-    """Run the sender and its transport in one process group."""
-    from scripts.mac_test import offload
-
-    sender = _ALERT_SEND.get()
-    controller = offload.ProcessController(launch_gate=sender.launch_gate if sender is not None else None)
-    with tempfile.TemporaryFile() as source, controller.own_captures():
-        _ = source.write(message.encode())
-        _ = source.seek(0)
-        with sender.active if sender is not None else nullcontext():
-            try:
-                result = controller.capture(command, offload.CommandTimeLimit(timeout), stdin=source.fileno(),
-                                            environment={**os.environ, "SEND_REPEAT_NOTICE_JOB": "1"})
-            except offload.CaptureStopped as error:
-                raise OSError("The service is closing.") from error
-    if isinstance(result, offload.CommandTimedOut):
-        raise subprocess.TimeoutExpired(command, timeout)
-    if isinstance(result, offload.CommandCouldNotStart):
-        raise OSError("The alert sender could not start.")
-    return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
-
-
 # The Queue reading, Placement recovery and Source refusal rows on the Alerts page (scripts/alerts/registry.py).
 READING_ALERT = 55
 PLACEMENT_ALERT = 58
-SOURCE_ALERT = 59
 # The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
 NO_CLIENT_ALERT = 67
 # A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
 # has stopped (List 1188). The factor is a rule of this code, not a value to tune.
 NO_CLIENT_REFRESH_TIMES = 2
-
-
-def send_admission_alert(recipient: str, message: str, *, once_key: str = "", urgent: bool = False) -> bool:
-    """Send an alert outside the admission pass; an urgent alert is a due-time send (List 2760)."""
-    from scripts.message import send_budget, send_result
-    from scripts.message.session_send import session_send_argv
-
-    try:
-        settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=urgent)
-        result = run_admission_sender(command, message=message,
-                                      timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
-        if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
-            return True
-        print(f"memory admission: alert to {recipient} failed: {result.stderr.strip()}", file=sys.stderr)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        print(f"memory admission: alert to {recipient} failed: {error}", file=sys.stderr)
-    return False
 
 
 def run_owner_address(session: str) -> str:
@@ -625,28 +626,6 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
     finally:
         if not delivered:
             outage_alerts.release(claimed)
-
-
-def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], bool],
-                           now: Callable[[], float] = time.time) -> bool:
-    """Claim and send the source alert. A switched-off alert counts as delivered."""
-    if not switch.allowed(SOURCE_ALERT):
-        return True
-    try:
-        claimed = outage_alerts.claim(alert.key)
-        if isinstance(claimed, outage_alerts.AlertClaim):
-            try:
-                recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
-                if not send(recipient.address, recipient.message(source_refusal_delivery_message(alert.message))):
-                    return False
-                outage_alerts.delivered(claimed, sent_at=now())
-                return True
-            finally:
-                outage_alerts.release(claimed)
-        return isinstance(claimed, outage_alerts.AlertDelivered)
-    except (OSError, ValueError) as error:
-        print(f"memory admission: source refusal alert failed: {error}", file=sys.stderr)
-        return False
 
 
 class AdmissionAlertSender:
@@ -701,61 +680,6 @@ def clear_source_refusal(prefix: str, observed_at: float) -> bool:
         return False
 
 
-@dataclass(frozen=True)
-class SourceLocation:
-    repository: str
-    folder: str
-
-    @property
-    def alert_prefix(self) -> str:
-        return source_alert_prefix(self.folder)
-
-    def alert_key(self, given: str, program: str) -> str:
-        cause = json.dumps((given, program))
-        return self.alert_prefix + hashlib.sha256(cause.encode()).hexdigest()
-
-
-def source_alert_prefix(folder: str) -> str:
-    location = json.dumps(os.path.normpath(folder) if folder else "")
-    return "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":"
-
-
-def start_source_refusal_alert(alert: SourceAlert) -> None:
-    """Send a Mac source alert from outside the feed loop."""
-    try:
-        threading.Thread(target=partial(deliver_source_refusal, send=send_admission_alert), args=(alert,),
-                         name="admission-source-refusal", daemon=True).start()
-    except RuntimeError as error:
-        print(f"memory admission: cannot start source refusal alert: {error}", file=sys.stderr)
-
-
-def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str,
-                           command: str, process: str, parent: str) -> str:
-    at = datetime.fromtimestamp(observed_at, user_zone()).strftime("%H:%M %Z")
-    return ("Build queue refused a run with no named source.\n"
-            f"Time: {at}. Machine: {machine}.\n"
-            "Given: not resolved.\n"
-            f"Repository: {source.repository}. Folder: {source.folder}.\n"
-            f"Command: {command}.\nProcess: {process}. Parent: {parent}.\n"
-            "Later refusals of this cause send no message until a run from this folder starts with a named source.")
-
-
-def source_refusal_delivery_message(message: str) -> str:
-    """Fill a missing repository name on the alert sender."""
-    match = re.search(r"(?m)^Repository: (.*?)\. Folder: (.*)\.$", message)
-    if match is None:
-        return message
-    name, folder = match[1], match[2]
-    if name and name != store.UNKNOWN_IDENTITY and not Path(name).is_absolute():
-        return message
-    if folder:
-        try:
-            name = repository.repo_name(folder) or store.UNKNOWN_IDENTITY
-        except (OSError, RuntimeError, ValueError):
-            name = store.UNKNOWN_IDENTITY
-    return message[:match.start(1)] + (name or store.UNKNOWN_IDENTITY) + message[match.end(1):]
-
-
 def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> SourceLocation:
     profile = request.profile
     identity = profile.repository
@@ -780,27 +704,6 @@ def resolved_source_folder(folder: str) -> str:
         return str(Path(folder).resolve())
     except (OSError, RuntimeError):
         return os.path.abspath(folder)
-
-
-def source_program(argv0: str) -> str:
-    """Show only a program name."""
-    name = Path(argv0).name
-    return name if re.fullmatch(r"[\w.+-]+", name) else "unavailable"
-
-
-def source_command_text(args: tuple[str, ...] | str) -> str:
-    """Show only the program name."""
-    if isinstance(args, str):
-        return source_observed_program(args)
-    return source_program(args[0]) if args else "unavailable"
-
-
-def source_observed_program(command: str) -> str:
-    """Read only the program name from a process command."""
-    try:
-        return source_program(shlex.split(command)[0])
-    except (IndexError, ValueError):
-        return "unavailable"
 
 
 def source_process_text(proc: Path, pid: int) -> str:
@@ -970,44 +873,11 @@ class SystemProc:
         return gate.reservation_lifetime(row, owner_live)
 
 
-@dataclass(frozen=True)
-class OrderNotStarted:
-    pass
-
-
-@dataclass(frozen=True)
-class NoLostLaunch:
-    """The queue has no lost launch for this episode."""
-
-
-@dataclass(frozen=True)
-class TokenNotLeft:
-    pass
-
-
 def matches_build_estimate(repo: str, repo_identity: str, shape: str,
                            profile: records.StepProfile, estimate_shape: str) -> bool:
     return (step_estimator.history_matches_repository({"repo": repo, "repo_identity": repo_identity}, profile.repository)
             and (not shape or not estimate_shape
                  or recorded_build_shape(shape) == recorded_build_shape(estimate_shape)))
-
-
-@dataclass(frozen=True)
-class WaiterPlace:
-    owner: wire.Owner
-    since: float
-    episode: str
-    priority_since: float | OrderNotStarted = OrderNotStarted()
-    token_left_at: float | TokenNotLeft = TokenNotLeft()
-    queue_identity: records.QueueLifeIdentity = field(kw_only=True)
-    landing_merge: bool = field(default=False, kw_only=True)
-    move_id: str = field(default="", kw_only=True)
-    ci_runner: str = field(default="", kw_only=True)
-    run: wire.RunIdentity | wire.NoRun = field(default=wire.NO_RUN, kw_only=True)
-    # The saved job start keeps the place of a CI step through a service restart.
-    ci_job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
-    lost_launch_at: float | NoLostLaunch = field(default=NoLostLaunch(), kw_only=True)
-    item: records.ItemRecord | None = field(default=None, kw_only=True)
 
 
 def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
@@ -1020,102 +890,6 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
         item=row.get("item"))
 
 
-@dataclass(frozen=True)
-class NotEnding:
-    pass
-
-
-@dataclass(frozen=True)
-class ReleaseStatus:
-    request_id: str
-    status: int
-
-
-@dataclass(frozen=True)
-class FirstStepHandOff:
-    """The caller gave its first-step grant to its command, which sends its own first step; no step ended."""
-    request_id: str
-
-
-@dataclass(frozen=True)
-class OwnerExited:
-    pass
-
-
-@dataclass(frozen=True)
-class LocalGrantReturned:
-    """The caller gave back its local placement grant."""
-
-
-@dataclass(frozen=True)
-class NoFinalizationIntent:
-    pass
-
-
-@dataclass(frozen=True)
-class TokenWaiting:
-    request_id: str
-    left_at: float
-
-
-ReservationEnding = NotEnding | ReleaseStatus | FirstStepHandOff | OwnerExited | LocalGrantReturned | TokenWaiting
-# The caller ended the grant itself, with a status or at a handoff.
-CallerRelease = ReleaseStatus | FirstStepHandOff
-
-
-@dataclass(frozen=True)
-class VerifySlotNotRecorded:
-    """The service granted the reservation before it recorded slot ownership."""
-
-
-@dataclass(frozen=True)
-class NoVerifySlot:
-    """The reservation took no Verify slot."""
-
-
-@dataclass(frozen=True)
-class VerifySlotGrant:
-    """The reservation uses this Verify slot."""
-
-    key: str
-
-
-@dataclass(frozen=True)
-class ReservationRecord:
-    """Service-owned reservation: width and call absence have domain names."""
-    episode: str
-    path: str
-    owner: wire.Owner
-    need: int
-    repo: str
-    step: str
-    worktree: str
-    admitted_at: str
-    sidecar: str
-    test_width: records.TestWidth
-    call: records.Call
-    reservation_id: str
-    queue_waiter: records.Waiter
-    repo_identity: str = ""
-    test_scope: records.TestScope = "full"
-    package: str = ""
-    filters: tuple[str, ...] = ()
-    shape: str = ""
-    test_phase_need: records.TestPhaseNeed | gate.NoTestPhaseNeed = gate.NoTestPhaseNeed("not_recorded")
-    ending: ReservationEnding = NotEnding()
-    finalization: records.FinalizationIntent | NoFinalizationIntent = NoFinalizationIntent()
-    charge_use: test_phase.TestPhaseChargeUse | test_phase.NoTestPhaseChargeUse = test_phase.NoTestPhaseChargeUse()
-    run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
-    place: wire.LocalPlace | wire.CloudPlace = wire.LocalPlace()
-    slot_staff: staff.StaffId | records.NoEndedStepStaff = records.NoEndedStepStaff()
-    cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
-    gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
-    cloud_launch_seen: bool = False
-    trace_sampling: wire.TraceSampling = wire.ScopeTraceSampling()
-    verify_slot: VerifySlotGrant | NoVerifySlot | VerifySlotNotRecorded = VerifySlotNotRecorded()
-    plan: records.StepPlan | records.NoStepPlan = records.NoStepPlan()
-    plan_ended: bool = False
-    landing_merge: bool = field(default=False, kw_only=True)
 
 
 def admitted_gate_job(request: wire.AdmitRequest, proc: Path, *,
@@ -1268,29 +1042,6 @@ def profile_repository_name(profile: records.StepProfile | records.ProgramProfil
     return profile.repo
 
 
-@dataclass(frozen=True)
-class LiveGrant:
-    pass
-
-
-@dataclass(frozen=True)
-class NoQueueUndoAnchor:
-    """The replay entry has no saved queue anchor."""
-
-
-@dataclass(frozen=True)
-class ReplayEntry:
-    reply: wire.Reply
-    ended_at: float | LiveGrant
-    reservation: str = ""
-    undo_anchor: QueueAnchor | NoQueueUndoAnchor = NoQueueUndoAnchor()
-
-
-@dataclass(frozen=True)
-class ClientReplayEntry(ReplayEntry):
-    """Identify a client reply that has the shape of an old clear."""
-
-
 def legacy_source_alert_clear(key: str, entry: ReplayEntry) -> SourceAlertClear | None:
     if (type(entry) is ReplayEntry and isinstance(entry.reply, wire.Ok)
             and isinstance(entry.ended_at, (int, float)) and not entry.reservation
@@ -1346,44 +1097,6 @@ class ReplayLedger(dict[str, ReplayEntry]):
             heapq.heappush(self.ended, item)
 
 
-@dataclass(frozen=True)
-class AdmissionFit:
-    room: int
-    loan: int
-    fit: Literal["free", "loan"]
-
-
-@dataclass(frozen=True)
-class PendingAdmission:
-    episode: str
-    need_source: records.NeedSource
-    # The step was the first queued row in queue order.
-    is_head: bool
-    wait_seconds: float
-    # The default exists only so that outbox entries saved before this field decode.
-    passed: gate.PassedRows | gate.PassedNotRecorded = gate.PassedNotRecorded()
-    memory_fit: AdmissionFit | None = None
-    aws_gate_refusal: records.AwsGateRefusal = records.NoAwsGateRefusal()
-
-
-@dataclass(frozen=True)
-class PendingLeft:
-    identity: records.QueueLifeIdentity
-    episode: str
-    reason: gate.LeftReason
-    ended_at: float
-    landing_merge: bool = False
-
-
-@dataclass(frozen=True)
-class PendingCloudGroup:
-    """Keep the group's place and first caller until admission or coordinator exit."""
-    target: str
-    group: status_wire.CloudGroup
-    unit: str = ""
-    session_id: str = ""
-
-
 CLOUD_REQUEST_ROW = "cloud-request:"
 CLOUD_GROUP_ROW = "cloud-group:"
 
@@ -1392,41 +1105,6 @@ def _cloud_wait_id(episode: str, place: wire.CloudPlace) -> str:
     if isinstance(place.group, status_wire.CloudGroup):
         return CLOUD_GROUP_ROW + place.group.key
     return CLOUD_REQUEST_ROW + episode
-
-
-@dataclass(frozen=True)
-class PendingVerifyGrants:
-    """The reservations can still return the slot before execution."""
-    reservations: frozenset[str]
-
-
-@dataclass(frozen=True)
-class UsedVerifySlot:
-    """A local step used the slot, so the run keeps it until exit."""
-
-
-@dataclass(frozen=True)
-class QueueHeadAnchor:
-    """Place a pinned row at the head of the full order."""
-
-
-@dataclass(frozen=True)
-class QueueRowAnchor:
-    """Place a pinned row directly after this row."""
-
-    row_id: str
-
-
-QueueAnchor = QueueHeadAnchor | QueueRowAnchor
-
-
-@dataclass(frozen=True)
-class QueuePin:
-    row_id: str
-    anchor: QueueAnchor
-
-
-QueuePins = tuple[QueuePin, ...]
 
 
 @dataclass(frozen=True)
@@ -1535,22 +1213,6 @@ def reordered_move_line(line: records.QueueMoveLine, order: Sequence[str]) -> re
                    kept_runs=tuple(kept_runs[member.row_id] for member in kept))
 
 
-@dataclass(frozen=True)
-class VerifyRunSlot:
-    """Hold one repository slot for the local part of a Verify run."""
-    repository: str
-    owner: wire.Owner
-    use: PendingVerifyGrants | UsedVerifySlot = UsedVerifySlot()
-
-    @property
-    def run_key(self) -> str:
-        return records.run_owner(self.owner.pid, self.owner.start_time)
-
-    @property
-    def key(self) -> str:
-        return f"{self.run_key}:{self.repository}"
-
-
 def reservation_uses_verify_slot(record: ReservationRecord, slot: VerifyRunSlot) -> bool:
     if isinstance(record.verify_slot, VerifySlotGrant):
         return record.verify_slot.key == slot.key
@@ -1559,57 +1221,6 @@ def reservation_uses_verify_slot(record: ReservationRecord, slot: VerifyRunSlot)
     # An old grant can outlive the process that linked it to the slot owner.
     return (isinstance(record.place, wire.LocalPlace) and "verify" in record.queue_waiter
             and record.queue_waiter.get("repository_name", record.repo) == slot.repository)
-
-
-@dataclass(frozen=True)
-class RemoteVerifyLineage:
-    """Save the verified owners before any of them takes a slot."""
-
-    slot_keys: frozenset[str]
-
-
-@dataclass(frozen=True)
-class MacOutageFence:
-    """Require a probe answer from after the outage guard starts."""
-
-    reported_at: float
-    recovery_observed: bool = False
-
-
-@dataclass(frozen=True)
-class ServiceState:
-    reservations: dict[str, ReservationRecord]
-    places: dict[str, WaiterPlace]
-    ledger: dict[str, ClientReplayEntry | ReplayEntry]
-    spacing: records.StartSpacing
-    priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
-    build_history_generation: int = 0
-
-    run_places: dict[str, wire.RunPlace] = field(default_factory=dict)
-    caller_versions: dict[str, str] = field(default_factory=dict)
-    lifecycle_outbox: tuple[PendingAdmission | PendingLeft | SourceAlert | SourceAlertClear, ...] = ()
-    placement_requests: dict[str, wire.PlacementRequest] = field(default_factory=dict)
-    assignments: dict[str, records.SavedPlacementAssignment] = field(default_factory=dict)
-    current_assignments: dict[str, str] = field(default_factory=dict)
-    pending_cloud_groups: dict[str, PendingCloudGroup] = field(default_factory=dict)
-    queue_pins: QueuePins = ()
-    bumps: person_actions.BumpProgress = field(default_factory=person_actions.BumpProgress)
-    verify_run_slots: dict[str, VerifyRunSlot] = field(default_factory=dict, kw_only=True)
-    remote_verify_slots: dict[str, str | RemoteVerifyLineage] = field(default_factory=dict, kw_only=True)
-    held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
-    placement_replacements: dict[str, ReplayEntry] = field(default_factory=dict, kw_only=True)
-    mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
-    planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
-    ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
-    machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
-    # The runs that ask for a machine and wait for the producer, and the producer refusals that they have not read (List 2760).
-    machine_asks: dict[str, wire.MachineAsk] = field(default_factory=dict, kw_only=True)
-    machine_refusals: dict[str, str] = field(default_factory=dict, kw_only=True)
-    run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
-    # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
-    placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
-    pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
-    guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -3110,14 +2721,7 @@ BeforeLaunchRefusal = placement.PrelaunchRefused | execution_identity.HanaComman
 SCALER_SETTLEMENT_REQUESTED = placement.AttemptDeclined("scaler settlement requested")
 # A cancelled AWS claim stays current until the provider settlement closes it.
 AWS_CANCEL_PENDING = "provider settlement remains pending"
-GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
 GUEST_SETTLED_WITHOUT_START = placement.PrelaunchRefused(GUEST_SETTLEMENT_REQUESTED.reason)
-# AWS is not eligible while every cloud gate slot is in use; the wait row shows this reason.
-CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
-
-
-def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
-    return placement.is_saved_gate_guest_destination(destination)
 
 
 @dataclass(frozen=True)
@@ -3152,7 +2756,6 @@ def _matches_retained_claim(destination: placement.PlacementDestination, claim: 
             and scopes_overlap(claim.scope, destination.scope, mac=destination.provider == "mac"))
 
 
-GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
 
 
 def uses_automatic_gate_targets(request: wire.PlacementRequest) -> bool:
@@ -3322,15 +2925,6 @@ def wait_positions(reading: records.QueueRead) -> dict[str, int]:
         position += int(in_line)
         positions[records.waiter_owner(row)] = position if in_line else 0
     return positions
-
-
-def numbered_waiting_view(reading: records.QueueRead) -> records.QueueRead:
-    """Keep only numbered waiters for reason and blocker lookup."""
-    floor_waits = gate.gpu_floor_waits(reading)
-    if not floor_waits:
-        return reading
-    waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in floor_waits)
-    return replace(reading, view=replace(reading.view, waiting=waiting))
 
 
 def without_owners(inputs: records.QueueInputs, owners: set[str]) -> records.QueueInputs:
@@ -12905,10 +12499,6 @@ def _missing_item_refusal(item: records.ItemRecord | None) -> wire.Refused | Non
     return None
 
 
-def read_state(directory: Path) -> ServiceState:
-    return parse_service_state((directory / "state.json").read_text())
-
-
 def saved_guest_attempts(directory: Path) -> tuple[SavedGuestAttempt, ...]:
     """Read all saved Mac Linux attempts and whether each holds the guest slot."""
     from scripts.build_targets.mac_linux import SavedGuestAttempt
@@ -12931,93 +12521,6 @@ def saved_guest_slots(directory: Path) -> tuple[tuple[float, str], ...]:
             name = _guest_slot_name(assignment, saved.placement_requests.get(assignment.episode))
             slots.append((permission.consumed_at, f"{name} [{guest_row_id(key)}]"))
     return tuple(slots)
-
-
-def _valid_current_assignments(state: ServiceState) -> dict[str, str]:
-    """Keep valid index entries and retain all assignment records."""
-    valid: dict[str, str] = {}
-    for episode, key in state.current_assignments.items():
-        saved = state.assignments.get(key)
-        if (saved is not None and saved.assignment.episode == episode
-                and isinstance(saved.state, placement.CurrentAssignment)):
-            valid[episode] = key
-    return valid
-
-
-def parse_service_state(text: str, *, warn_missing_folders: bool = False) -> ServiceState:
-    def check_placement_shape(value: object) -> None:
-        if isinstance(value, list):
-            for child in cast(list[object], value):
-                check_placement_shape(child)
-        elif isinstance(value, dict):
-            row = cast(dict[str, object], value)
-            required = ({"holder", "retry", "terminal_report"} if row.get("kind") == "SavedPlacementAssignment" else
-                {"identity", "run", "local", "prerequisite", "purpose"} if row.get("kind") == "PlacementRequest" else set[str]())
-            if not required.issubset(row):
-                raise ValueError("stored placement records require external conversion")
-            for child in row.values():
-                check_placement_shape(child)
-
-    raw_state = cast(dict[str, object], json.loads(text))
-    check_placement_shape(raw_state)
-    # Discard saved events from the removed promotion rule.
-    outbox = raw_state.get("lifecycle_outbox")
-    if isinstance(outbox, list):
-        entries = cast(list[object], outbox)
-        retained: list[object] = [entry for entry in entries if not (
-            isinstance(entry, dict) and cast(dict[str, object], entry).get("kind") == "PendingLandingPass")]
-        if len(retained) != len(entries):
-            raw_state["lifecycle_outbox"] = retained
-            text = json.dumps(raw_state)
-    state = wire.parse_record(text, ServiceState)
-    state = replace(state, current_assignments=_valid_current_assignments(state))
-    if "pending_guest_cleanup_actions" not in raw_state:
-        pending = tuple(key for key, saved in state.assignments.items()
-                        if isinstance(saved.state, placement.ClosedAssignment)
-                        and isinstance(saved.permission, placement.PermissionConsumed)
-                        and is_mac_linux_guest(saved.assignment.destination))
-        state = replace(state, pending_guest_cleanup_actions=pending)
-    saved_slots = cast(dict[str, dict[str, object]], raw_state.get("verify_run_slots", {}))
-    for key, row in saved_slots.items():
-        attempts = row.get("remote_attempts")
-        if isinstance(attempts, list):
-            for attempt in cast(list[object], attempts):
-                if isinstance(attempt, str):
-                    _ = state.remote_verify_slots.setdefault(attempt, state.verify_run_slots[key].key)
-    for key in state.current_assignments.values():
-        saved = state.assignments[key]
-        report = saved.terminal_report
-        if (is_mac_linux_guest(saved.assignment.destination) and isinstance(saved.permission, placement.PermissionAvailable)
-                and isinstance(report, placement.TerminalAttemptReport) and report.outcome == GUEST_SETTLEMENT_REQUESTED):
-            state.assignments[key] = replace(saved, terminal_report=placement.NoTerminalReport())
-    saved_reservations = cast(dict[str, dict[str, object]], raw_state["reservations"])
-    for episode, row in saved_reservations.items():
-        key = row.get("verify_slot_key")
-        if "verify_slot" not in row and isinstance(key, str):
-            record = state.reservations[episode]
-            state.reservations[episode] = replace(record,
-                verify_slot=VerifySlotGrant(key) if key else NoVerifySlot())
-    legacy_episodes = {episode for episode, record in saved_reservations.items() if "cargo_folder" not in record}
-    if not legacy_episodes:
-        return state
-    # A consumed local assignment proves that the service granted this owner a local start.
-    local_grants = {(assignment.episode, assignment.owner.pid, assignment.owner.start_time)
-                    for saved in state.assignments.values() for assignment in (saved.assignment,)
-                    if assignment.destination.provider == "local"
-                    and isinstance(saved.permission, placement.PermissionConsumed)}
-    for episode in legacy_episodes:
-        record = state.reservations[episode]
-        if not isinstance(record.place, wire.LocalPlace):
-            continue
-        submitted = state.placement_requests.get(episode)
-        grant = (episode, record.owner.pid, record.owner.start_time)
-        if (submitted is not None and grant in local_grants
-                and (submitted.owner.pid, submitted.owner.start_time) == (record.owner.pid, record.owner.start_time)):
-            state.reservations[episode] = replace(record, cargo_folder=submitted.constraints.cargo_folder)
-        elif warn_missing_folders:
-            print(f"memory admission: cannot recover the Cargo folder for reservation {record.reservation_id}",
-                  file=sys.stderr)
-    return state
 
 
 def state_check(directory: Path) -> int:

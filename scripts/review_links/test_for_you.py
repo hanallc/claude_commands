@@ -90,7 +90,7 @@ class ForYouTests(unittest.TestCase):
         members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("staff-a"), "producer", "Alice", staff.StaffRoot(),
                                                     current_session=staff.StaffId("session-a")),))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
-        _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
+        _ = self.enterContext(patch("scripts.accounts.account_colors.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
 
     def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:

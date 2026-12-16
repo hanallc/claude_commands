@@ -36,6 +36,7 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
+from scripts.production import list_records
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
@@ -1777,7 +1778,7 @@ else:
 
     def test_timeout_tells_only_the_producer_and_older_phone_notices_stay_unsent(self) -> None:
         schedule = the_list.ScheduledRun(START, "Check the figures.")
-        older_timeouts = cast(tuple[the_list.RunNotice, ...], getattr(the_list, "_OLDER_TIMEOUT_NOTICES"))
+        older_timeouts = cast(tuple[the_list.RunNotice, ...], getattr(list_records, "_OLDER_TIMEOUT_NOTICES"))
         sends: list[the_list.RunNotice] = []
         with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
               accept_scheduled_sends(lambda _identity, notice: sends.append(notice))):
@@ -7338,7 +7339,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         date = "2026-11-17"
         zone = ZoneInfo("America/New_York")
-        with patch.object(the_list, "user_zone", return_value=zone):
+        with (patch.object(the_list, "user_zone", return_value=zone),
+              patch.object(list_records, "user_zone", return_value=zone)):
             moment = datetime(2026, 11, 17, tzinfo=zone)
             parked = the_list.park(MORTY.id, item.id, moment, source="morty")
             path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -7355,21 +7357,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_load_decodes_an_item_again_only_after_a_change(self) -> None:
         item = self.add("Keep the decoded item")
         first = the_list.load(MORTY.id, item.id)
-        with patch.object(the_list, "_decode_item", side_effect=AssertionError("an unchanged item was decoded again")):
+        with patch.object(list_records, "_decode_item", side_effect=AssertionError("an unchanged item was decoded again")):
             self.assertIs(the_list.load(MORTY.id, item.id), first)
             self.assertIs(next(row for row in the_list.records(MORTY.id) if row.id == item.id), first)
         _ = the_list.update(MORTY.id, item.id, {"title": "Keep the new title"}, source="nate")
         self.assertEqual(the_list.load(MORTY.id, item.id).title, "Keep the new title")
         # A date with no time takes the user zone, so a new zone decodes the item again.
-        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("Asia/Tokyo")),
-              patch.object(the_list, "_decode_item", side_effect=AssertionError("decoded again")),
+        with (patch.object(list_records, "user_zone", return_value=ZoneInfo("Asia/Tokyo")),
+              patch.object(list_records, "_decode_item", side_effect=AssertionError("decoded again")),
               self.assertRaisesRegex(AssertionError, "decoded again")):
             _ = the_list.load(MORTY.id, item.id)
 
     def test_load_reads_an_item_when_the_zone_setting_cannot_be_read(self) -> None:
         item = self.add("Read without a zone")
         unusable = conf.Unusable("user_zone.conf: zone='<missing>'")
-        with patch.object(the_list, "user_zone", side_effect=unusable):
+        with patch.object(list_records, "user_zone", side_effect=unusable):
             first = the_list.load(MORTY.id, item.id)
             self.assertEqual(first.title, "Read without a zone")
             # With no zone to compare, the item is not kept, so each load decodes it again.
@@ -7598,7 +7600,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         row = folder / f"L{destination.number}.md"
         before = row.read_bytes()
         counter = (folder / ".next-number").read_bytes()
-        with patch.object(the_list, "load", side_effect=PermissionError("The row read failed.")):
+        with patch.object(list_records, "load", side_effect=PermissionError("The row read failed.")):
             with self.assertRaisesRegex(the_list.IncompleteListScan, "The row read failed"):
                 _ = the_list.moved_report_candidate(MORTY.id, report.evidence_key)
             with self.assertRaisesRegex(the_list.IncompleteListScan, "The row read failed"):

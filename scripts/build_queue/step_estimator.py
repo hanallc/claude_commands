@@ -16,6 +16,7 @@ from typing import Callable, Literal, cast
 from pathlib import Path
 
 
+from scripts.aws_target.config import gpu_trial_root
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue.admission_records import (
@@ -307,11 +308,6 @@ def anonymous_history_rows(path: Path, window: HistoryWindow | AllHistoryRows = 
         return not exact or (host in line and any(name in line for name in names))
 
     return store.locked_rows_in_order(path, reached, may_match)
-
-
-def gpu_trial_root() -> Path:
-    """The folder that holds each GPU trial and its exported source."""
-    return Path.home() / ".local/state/gpu-size-trial"
 
 
 @dataclass(frozen=True)

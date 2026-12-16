@@ -45,6 +45,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from scripts.build_queue import admission_records, execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
+from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_targets.gate_targets import (
     SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
 )
@@ -84,8 +85,7 @@ INNER_CONNECT_STATUS = 254
 GUEST_ACCEPTED = 'mac-linux command accepted'
 INNER_CONNECT_ERROR = re.compile(
     r'ssh: connect to host [^\s]+ port [0-9]+: Connection (?:reset by peer|refused)\r?\n?')
-# Allow time for setup, cleanup, and result transfer.
-TRANSFER_ALLOWANCE_SECONDS = 120
+TRANSFER_ALLOWANCE_SECONDS = MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 GUEST_REF_TIMEOUT_SECONDS = 30
 GUEST_KILL_GRACE_SECONDS = 3
 GUEST_CLEANUP_TIMEOUT_SECONDS = 25

@@ -26,6 +26,7 @@ from scripts.build_queue import admission_wire as wire
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.buildlog import repository, store, sync as buildlog_sync
 from scripts.build_targets import build_targets, mac_linux, target_config
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.direct import phase_wait_holder
 from scripts.lib import build_folders, conf, process_start as process_identity
@@ -95,7 +96,7 @@ class MacRunTests(unittest.TestCase):
             "MAC_TEST_STATE_DIR": str(self.root / "state"),
         }))
         _ = self.enterContext(mock.patch.object(claim_state, "submitting_session", return_value=NoOwningSession()))
-        _ = self.enterContext(mock.patch.object(copies, "remote_registry", return_value=self.root / "remote-registry"))
+        _ = self.enterContext(mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "remote-registry"))
         _ = self.enterContext(mock.patch.object(offload, "remote_fixed_folder", self.hold_fixed_folder))
         _ = self.enterContext(redirect_stdout(StringIO()))
         self.paths = claim_state.state_paths("mac")
@@ -1545,7 +1546,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     self.assertEqual(mac_test.command_release(waiting, self.paths), 0)
                     return offload.CommandOutput(0, "", "")
 
-                with mock.patch.object(copies, "remote_registry", return_value=self.root / "remote-registry"), \
+                with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "remote-registry"), \
                         mock.patch.object(offload, "claim_for_run", side_effect=claim) as take, \
                         mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()) as check, \
                         mock.patch.object(controller, "capture", side_effect=release) as release_child, \

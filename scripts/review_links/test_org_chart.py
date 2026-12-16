@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records
 from scripts.production import list_exchange, staff, the_list
 from scripts.review_links import change_page, console, list_page, org_chart, review_actions, staff_names, serve, studio_cache
 from scripts.review_links.server_test_support import started_review_server
@@ -395,9 +396,11 @@ class OrgChartTests(ListPageFixture):
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         data = path.read_text()
         _ = path.write_text(data.replace('parked_until: ""', 'parked_until: "2026-12-13"', 1))
-        with patch.object(the_list, "user_zone", return_value=ZoneInfo("America/New_York")):
+        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("America/New_York")),
+              patch.object(list_records, "user_zone", return_value=ZoneInfo("America/New_York"))):
             first = the_list.refresh_list_projections().rows[0].summary.parked_until
-        with patch.object(the_list, "user_zone", return_value=ZoneInfo("America/Los_Angeles")):
+        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("America/Los_Angeles")),
+              patch.object(list_records, "user_zone", return_value=ZoneInfo("America/Los_Angeles"))):
             self.assertTrue(the_list.list_projections().unindexed)
             second = the_list.refresh_list_projections().rows[0].summary.parked_until
         assert isinstance(first, datetime) and isinstance(second, datetime)

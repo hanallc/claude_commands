@@ -69,7 +69,7 @@ class ForYouPageTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
               patch.object(for_you, "read_for_console", return_value=snapshot),
               patch.object(producer_map, "read_rows", wraps=producer_map.read_rows) as read_rows,
-              patch("scripts.accounts.accounts.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
+              patch("scripts.accounts.account_colors.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
             markup = for_you_page.render().decode()
         read_rows.assert_called_once_with()
         self.assertIn('data-count="2" data-count-confirmed', markup)

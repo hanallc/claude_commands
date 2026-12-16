@@ -28,6 +28,7 @@ from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_runs
 from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.copies.workspace_test_support import registered_workspace
@@ -1653,7 +1654,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
     def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
         registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
         mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
-        with mock.patch.object(copies, "remote_registry", return_value=registry):
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=registry):
             copies.register_remote(mirror)
             record = copies.remote_record_path(mirror)
             previous = record.read_bytes()
@@ -1663,11 +1664,11 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
             import subprocess
             import sys
             from unittest import mock
-            from scripts.copies import copies
+            from scripts.copies import copies, remote_copy_records
 
             registry, program, session = sys.argv[1:]
             mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
-            with mock.patch.object(copies, "remote_registry", return_value=Path(registry)):
+            with mock.patch.object(remote_copy_records, "remote_registry", return_value=Path(registry)):
                 if session == "live":
                     with copies.remote_lease(mirror):
                         subprocess.run([sys.executable, "-c", program, registry, program, "contender"],

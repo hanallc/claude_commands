@@ -34,6 +34,7 @@ from scripts.herdr import herdr_types
 from scripts.agents import code_mode, set_model, shutdown_record, status_entry, test_stop_resume, worker_lifecycle
 from scripts.build_queue import admission_records
 from scripts.direct import progress_history
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies import remote_test_support
 from scripts.copies.workspace_test_support import registered_workspace
@@ -3290,7 +3291,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
     def peer_mirror_call(self, identity: staff.StaffId) -> tuple[int, str]:
         self.assertEqual(identity, self.unit_staff_id)
         output = io.StringIO()
-        with (mock.patch.object(copies, "remote_registry", return_value=self.root / "peer-mirrors"),
+        with (mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "peer-mirrors"),
               redirect_stdout(output)):
             code = shutdown.main(["_retire-check-mirrors", identity])
         return code, output.getvalue()
@@ -5345,7 +5346,7 @@ fi
         def registry_for_host() -> Path:
             return remote_registry if remote.local_machine() == "mac" else registry
 
-        with mock.patch.object(copies, "remote_registry", side_effect=registry_for_host):
+        with mock.patch.object(remote_copy_records, "remote_registry", side_effect=registry_for_host):
             self.check_busy_mirror_refusal(row)
         self.assertEqual(list(remote_registry.glob("*.json")), [])
         self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
@@ -5411,7 +5412,7 @@ fi
         with (ExitStack() as held, mock.patch.object(shutdown, "local_machine", return_value="mac"),
               mock.patch.object(shutdown, "other_machine", return_value="natedev"),
               mock.patch.object(shutdown, "retirement_move_list_items") as move_items):
-            with mock.patch.object(copies, "remote_registry", return_value=self.root / "peer-mirrors"):
+            with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "peer-mirrors"):
                 copies.register_remote(mirror)
                 _ = held.enter_context(copies.remote_lease(mirror))
                 registration = copies.remote_record_path(mirror)

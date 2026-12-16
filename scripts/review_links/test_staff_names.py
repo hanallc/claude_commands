@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.accounts import accounts
+from scripts.accounts import account_colors, accounts
 from scripts.production import staff
 from scripts.review_links import staff_names
 
@@ -25,23 +25,23 @@ class StaffNameTests(unittest.TestCase):
     def test_role_labels_use_accounts_colors_and_escape_the_text(self) -> None:
         colors = {"role.showrunner": "#123456", "role.unit-director": "yellow",
                   "role.worker": "bright-blue", "role.producer": "pink"}
-        with patch.object(accounts, "role_colors", return_value=colors):
+        with patch.object(account_colors, "role_colors", return_value=colors):
             names = staff_names.StaffNames(staff.StaffSnapshot(()))
         for role, group in (("producer", "producers"), ("showrunner", "showrunners"), ("unit", "units"),
                             ("unit director", "units"), ("merge director", "units"), ("style director", "units"),
                             ("worker", "workers")):
             with self.subTest(role=role):
-                color = accounts.role_color(group, colors)
-                assert isinstance(color, accounts.StaffRoleColor)
+                color = account_colors.role_color(group, colors)
+                assert isinstance(color, account_colors.StaffRoleColor)
                 self.assertEqual(names.role_label(role, '<Role & "text">'),
                     f'<span class="staff-name" data-color-text="{color.key}" style="color:{color.css}">'
                     + '&lt;Role &amp; &quot;text&quot;&gt;</span>')
         self.assertEqual(names.role_label("unlisted", "<Role>"), "&lt;Role&gt;")
-        with patch.object(accounts, "role_colors", return_value={"role.worker": "invalid"}):
+        with patch.object(account_colors, "role_colors", return_value={"role.worker": "invalid"}):
             uncolored = staff_names.StaffNames(staff.StaffSnapshot(()))
         self.assertIsInstance(uncolored.label_color("unlisted"), accounts.NoAccountColor)
         no_color = accounts.NoAccountColor()
-        with patch.object(accounts, "role_color", return_value=no_color):
+        with patch.object(account_colors, "role_color", return_value=no_color):
             self.assertIs(uncolored.label_color("worker"), no_color)
         self.assertEqual(uncolored.role_label("worker", "Worker"), "Worker")
         self.assertEqual(uncolored.role_label("unit", "Unit"), "Unit")
@@ -56,9 +56,9 @@ class StaffNameTests(unittest.TestCase):
             _ = path.write_text("role.showrunner=#123456\nrole.unit-director=yellow\nrole.worker=bright-blue\nrole.producer=pink\n")
             names = staff_names.StaffNames(staff.StaffSnapshot(rows))
             for row, group in zip(rows, ("showrunners", "units", "workers", "producers")):
-                color = accounts.staff_role_color(row, names.colors)
-                self.assertIsInstance(color, accounts.StaffRoleColor)
-                assert isinstance(color, accounts.StaffRoleColor)
+                color = account_colors.staff_role_color(row, names.colors)
+                self.assertIsInstance(color, account_colors.StaffRoleColor)
+                assert isinstance(color, account_colors.StaffRoleColor)
                 self.assertEqual(color.key, accounts.ROLE_COLOR_KEYS[group])
                 self.assertIn(f'data-color-text="{color.key}" style="color:{color.css}"', names.html(row.id, row.name))
             self.assertEqual(names.html("nate"), "nate")
