@@ -1702,7 +1702,8 @@ document.getElementById("result").textContent =
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         expected = f"mac: {reason}"
-        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{expected}</span>', table)
+        # nate, 12-16 (L2918): the row shows the machine as its icon, not its name in words.
+        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">[mac] {reason}</span>', icons_as_names(table))
         self.assertIn(expected, "\n".join(tips["waiters"][0]))
 
     def test_waiting_gate_note_and_hover_explain_the_daily_spending_limit(self) -> None:
@@ -2270,7 +2271,7 @@ document.getElementById("result").textContent =
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         _tips, table = self.render_assignment_table(payload)
         self.assertIn('<span class="cell-text">hana · test</span>', table)
-        self.assertIn('→ <span class="machine" data-machine="hana-gpu">hana-gpu</span>', table)
+        self.assertIn('→ [hana-gpu]', icons_as_names(table))
         self.assertIn('class="machine machine-icon run" data-machine="natedev"', table)
         row, = page["walk"]
         self.assertTrue(row.get("kill_ref"))
@@ -6768,8 +6769,10 @@ const refresh = createPageRefresh(tick);
         order_note = "Newest eligible copy starts first"
         row["order_note"] = order_note
         tips, table = self.render_assignment_table(payload)
-        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{expected}</span>', table)
-        self.assertEqual(table.count(expected), 1)
+        # nate, 12-16 (L2918): the row shows each machine as its icon, not its name in words.
+        shown = "[natedev] memory pressure · [mac] busy"
+        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{shown}</span>', icons_as_names(table))
+        self.assertEqual(icons_as_names(table).count(shown), 1)
         self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
         self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
 
@@ -7326,7 +7329,8 @@ const refresh = createPageRefresh(tick);
         line, table, event = self.aws_state_during_local_gate("off")
         detail = "AWS: off"
         self.assertIn(f"; {detail};", line)
-        self.assertIn(detail, table)
+        # nate, 12-16 (L2918): the page shows AWS as its icon, not its name in words.
+        self.assertIn("[aws] off", icons_as_names(table))
         self.assertEqual(event["aws_gate_state"], detail)
 
     def test_only_a_gate_that_allows_aws_reports_its_full_limit(self) -> None:
@@ -10553,6 +10557,12 @@ def machine_icons(row: str) -> list[tuple[str, str]]:
         cell.group(1)))
     assert all(label == (name if state else "") for state, name, label in machines), machines
     return [(state, name) for state, name, _ in machines]
+
+
+def icons_as_names(html: str) -> str:
+    """Return the HTML with each machine icon in a line of words replaced by "[name]"."""
+    return re.sub(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]* role="img" aria-label="([^"]+)">.*?</span>',
+                  r"[\1]", html, flags=re.S)
 
 
 def write_user_slices(user: Path, *, agents: bool = True, guarantee: str = "2147483648") -> None:
