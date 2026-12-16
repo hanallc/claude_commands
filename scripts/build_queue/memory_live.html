@@ -2442,7 +2442,7 @@ function bothLocalMachines(runsOn) {
   return names.length === 2 && names.includes('natedev') && names.includes('mac');
 }
 function routeFields(row) {
-  return [machineField('Can run on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
+  return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
     ...(row.wait_lines?.length || (bothLocalMachines(row.runs_on) && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
@@ -3059,7 +3059,7 @@ function machineWaitsTable(waits, placesPending, machineKinds) {
     const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
     return `<tr><td>${machineIcon(machine, "", "", machineKinds?.[machine])}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
   }).join("");
-  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Can run on</th>
+  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
     <th scope="col">Place</th><th scope="col">Waiting for</th></tr></thead><tbody>${rows}</tbody></table></dd>`;
 }
 function waitingMachineTooltip(key, data) {
