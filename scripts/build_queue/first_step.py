@@ -17,7 +17,6 @@ from uuid import uuid4
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
-from scripts.build_targets import target_config
 from scripts.buildlog import store, treekey
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
@@ -242,7 +241,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
         return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets,
-                                                 asked=asked_machines(targets), replaces=replaces))
+                                                 replaces=replaces))
     return queue_place.RefreshedRequest(refresh)
 
 
@@ -384,11 +383,6 @@ def canonical_gate_command(command: Sequence[str], source: Path) -> bool:
     return path == canonical and path.resolve() == canonical
 
 
-def asked_machines(targets: placement.GateTargets | None) -> wire.AskedMachines | wire.NoAskedMachine:
-    """The machines of the caller's own --targets or BUILDLOG_GATE_TARGETS, or none (List 2760)."""
-    return wire.AskedMachines(targets.names) if targets is not None and targets.caller_supplied else wire.NO_ASKED_MACHINE
-
-
 def direct_gate_targets(targets: tuple[str, ...] | None = None) -> tuple[str, ...]:
     """Read the targets that a gate without a prepared handoff can use."""
     from scripts.build_targets.gate_targets import direct_gate_targets as configured_direct_targets
@@ -413,14 +407,13 @@ def nightly_launch_command(command: Sequence[str]) -> bool:
         or word.startswith('--nightly-copy-commit=') for word in arguments)
 
 
-def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
-                 registry_default: bool = False) -> placement.GateTargets:
-    """Read the caller's gate targets or the source repository's default."""
+def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool = False) -> placement.GateTargets:
+    """Read the source repository's gate targets from the configuration; no caller names one (L2602 part a)."""
     program = parse_command_program(command)
     if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
         return placement.GateTargets((), ())
     from scripts.build_targets.gate_targets import (
-        NoEnabledTarget, caller_gate_targets, eligible_gate_targets, parent_reservation,
+        NoEnabledTarget, eligible_gate_targets, parent_reservation,
     )
 
     arguments = tuple(command)
@@ -428,17 +421,12 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
         return placement.GateTargets((), ())
     registry_default = registry_default or '--nightly' in program[1]
     pin = None if registry_default else _gate_pin_module().command_pin(arguments)
-    names = '' if registry_default else requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
-    if names:
-        selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
-    else:
-        try:
-            eligible = eligible_gate_targets(source, arguments)
-        except conf.Unusable as error:
-            raise FirstStepRefused(str(error)) from error
-        if isinstance(eligible, NoEnabledTarget):
-            raise FirstStepRefused(eligible.reason)
-        selected = eligible
+    try:
+        selected = eligible_gate_targets(source, arguments)
+    except conf.Unusable as error:
+        raise FirstStepRefused(str(error)) from error
+    if isinstance(selected, NoEnabledTarget):
+        raise FirstStepRefused(selected.reason)
     return selected if pin is None or not pin.pinned else pinned_gate_targets(selected, pin)
 
 
@@ -539,12 +527,11 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         facts.append("local-only")
     if no_handoff:
         facts.append("no-handoff")
-    identity = replace(local.identity, gate_targets=targets, asked=asked_machines(targets), facts=tuple(facts),
+    identity = replace(local.identity, gate_targets=targets, facts=tuple(facts),
                        reservation=parent_reservation(arguments))
-    # The candidates hold the targets; the route names no machine (List 2760).
-    route = target_config.ANY_ELIGIBLE_TARGET
+    # The request sends no route: the queue makes the route from the facts field (L2918).
     return wire.PlacementRequest(position.episode, placement.SubmittingOwner(store.host_name(), owner.pid, owner.start_time),
-        position.since, local.profile, constraints, identity=identity, run=local.run, route=route,
+        position.since, local.profile, constraints, identity=identity, run=local.run,
         local=queue_place.local_context(local))
 
 
@@ -593,7 +580,7 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
 
 @contextmanager
 def admitted_run(command: Sequence[str], source: Path, *,
-                 targets: placement.GateTargets | tuple[str, ...] | None = None,
+                 targets: placement.GateTargets | None = None,
                  place_unnamed_gate: bool = True,
                  inherit_placement: bool = True,
                  replaces: tuple[wire.RunIdentity, ...] = (),
@@ -604,9 +591,9 @@ def admitted_run(command: Sequence[str], source: Path, *,
     no_handoff asks the queue for a target that runs a gate without a prepared handoff (L2760 C2).
     """
     gate = command_program(command) in GATE_SCRIPTS
-    from scripts.build_targets.gate_targets import caller_gate_targets, is_claude_gate_source, local_only_flag
+    from scripts.build_targets.gate_targets import is_claude_gate_source, local_only_flag
 
-    selection = caller_gate_targets(targets) if isinstance(targets, tuple) else targets
+    selection = targets
     names = selection.names if selection is not None else ()
     if names and not gate:
         raise FirstStepRefused('named gate targets require a gate command')

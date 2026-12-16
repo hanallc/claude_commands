@@ -1277,10 +1277,6 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
     return RunsOn((LOCAL_TARGET,))
 
 
-# A run that asks for natedev: the plain words of the local caller route.
-RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
-
-
 def candidate_runs_on(candidates: Sequence[placement.CandidateEligibility]) -> tuple[str, ...]:
     """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
     names = (candidate.destination.target for candidate in candidates
@@ -1295,7 +1291,7 @@ def step_runs_on(route: target_config.StepRoute, routes: target_availability.Mac
     if named := candidate_runs_on(candidates):
         return RunsOn(named, route.reason if isinstance(route, target_config.LocalRequired) else "")
     if isinstance(route, target_config.LocalRequired):
-        return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
+        return RunsOn((LOCAL_TARGET,), route.reason)
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
     if isinstance(route, target_config.MacOnly):
@@ -3307,8 +3303,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
 
 def route_reason(reason: str) -> str:
     """Use a phrase for the route restriction."""
-    phrases = {"step writes the tree": "edits the tree", RUN_ASKS_TEXT: "requested by the caller",
-               "a direct cargo command runs where it starts": "direct cargo command"}
+    phrases = {"step writes the tree": "edits the tree", "a direct cargo command runs where it starts": "direct cargo command"}
     phrase = phrases.get(reason, reason.strip().removeprefix("it "))
     return phrase.rstrip(".!?")
 

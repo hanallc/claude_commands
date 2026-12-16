@@ -36,6 +36,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records as records, execution_identity, first_step, placement, queue_wait
 from scripts.build_queue import admission_wire as wire
 from scripts.build_queue.admission_wire import RunIdentity
+from scripts.build_targets import gate_targets as gate_target_rules
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, shell_function
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -97,18 +98,8 @@ class ImportTests(unittest.TestCase):
 class GateCommandEnvironmentTests(unittest.TestCase):
     def test_command_assignments_keep_the_supervisor_socket_and_run(self) -> None:
         prefix = ["env", "ADMISSION_SOCKET=/tmp/other.sock", "BUILDLOG_RUN=other", "BUILDLOG_PLACEMENT_FILE=other",
-                  "BUILDLOG_GATE_TARGETS=natedev", "FIXTURE=value"]
-        self.assertEqual(copies.gate_assignments(prefix), {"BUILDLOG_GATE_TARGETS": "natedev", "FIXTURE": "value"})
-
-    def test_command_configuration_does_not_reach_placement(self) -> None:
-        # List 2576: placement reads the host registry, so a private config cannot switch AWS off for its own run.
-        with mock.patch.dict(os.environ, {"CONF_DIR": "/host-config"}):
-            _ = os.environ.pop("BUILDLOG_GATE_TARGETS", None)
-            command = {"CONF_DIR": "private-config", "HOME": "/private-home", "BUILDLOG_GATE_TARGETS": "natedev"}
-            with copies.gate_target_environment(command):
-                self.assertEqual(os.environ["CONF_DIR"], "/host-config")
-                self.assertEqual(os.environ["BUILDLOG_GATE_TARGETS"], "natedev")
-            self.assertNotIn("BUILDLOG_GATE_TARGETS", os.environ)
+                  "FIXTURE=value"]
+        self.assertEqual(copies.gate_assignments(prefix), {"FIXTURE": "value"})
 
 
 class DetachRunTests(unittest.TestCase):
@@ -989,8 +980,9 @@ class RunCopyTests(unittest.TestCase):
             admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=launched)
             with (self.subTest(script=script, requested=requested), redirect_stderr(io.StringIO()) as errors,
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                  mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(
-                      requested, (), caller_supplied=True)),
+                  mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(requested, ())),
+                  # No caller names the gate's machines, so AWS-first holds here; the test checks only the restriction.
+                  mock.patch.object(gate_target_rules, "aws_first_holds", return_value=False),
                   mock.patch.object(copies, "_command_copy", return_value=nullcontext(
                       copies.AdmittedCommandCopy(tree, admitted))) as prepare):
                 status = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467", "--", *command])
@@ -1073,15 +1065,14 @@ class RunCopyTests(unittest.TestCase):
                     targets.append(gate_targets.names)
                     yield copies.AdmittedCommandCopy(tree, admitted)
 
-                override = "BUILDLOG_GATE_TARGETS=" + ",".join(requested)
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
+                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(requested, ())),
                       mock.patch.object(copies, "run_prepared_gate",
                                         return_value=subprocess.CompletedProcess(command, 0)) as handoff,
                       mock.patch.object(copies, "launch_command", side_effect=AssertionError("Missing gate handoff")),
                       mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
                     result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
-                                          "env", override, "--", *command])
+                                          "--", *command])
                 self.assertEqual(targets, [requested])
                 run_gate.assert_called_once()
                 handoff.assert_called_once()
@@ -5130,13 +5121,12 @@ with patch.object(subprocess, 'run', pause_clone):
             from scripts.copies import copies
             from scripts.production import gate
 
-            def submit(args, command, policy, merge, *, assignments):
+            def submit(args, command, policy, merge, **_options):
                 assert Path(args.repo) == Path.cwd(), args.repo
                 assert Path(args.repo) != Path({str(self.source)!r}), args.repo
                 assert policy.revision == gate.checked_git(Path.cwd(), "rev-parse", "HEAD")
                 assert command == ["./scripts/lib/py", "scripts/production/gate.py",
                                    "--tests-only", "--repo", "{{tree}}"], command
-                assert assignments == {{"BUILDLOG_GATE_TARGETS": ""}}, assignments
                 return 17
 
             with patch.object(copies, "run_copy", side_effect=submit) as submit_run:
@@ -5146,7 +5136,6 @@ with patch.object(subprocess, 'run', pause_clone):
             """)
         environment = {key: value for key, value in os.environ.items()
                        if key not in (*CALLER_RUN_VARIABLES, "GATE_PARENT_PID")}
-        environment["BUILDLOG_GATE_TARGETS"] = "natedev"
         with mock.patch.dict(os.environ, environment, clear=True):
             result = self.cli("run", "--repo", str(self.source), "--commit", commit, "--item", "L2467",
                               "--", "sh", "-c", 'exec "$@"', "gate-shell", "env",

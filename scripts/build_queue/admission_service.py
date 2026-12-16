@@ -2371,7 +2371,7 @@ def _hold_exclusion(request: wire.PlacementRequest, destination: placement.Place
     if destination.provider != "mac" or destination.target != "mac" or eligibility.reason not in (
             "blocked", "backoff", "unreachable"):
         return False
-    # A waiting Mac route or Mac pin keeps its place. An explicit --mac-only request keeps its refusal.
+    # A waiting Mac route or Mac pin keeps its place. A macos fact request keeps its refusal.
     selection, route = request.constraints.selection, request.route
     if isinstance(selection, placement.PinnedHost):
         return selection.target == "mac"
@@ -2736,8 +2736,7 @@ def _matches_retained_claim(destination: placement.PlacementDestination, claim: 
 
 def uses_automatic_gate_targets(request: wire.PlacementRequest) -> bool:
     targets = request.identity.gate_targets
-    return (targets is not None and isinstance(request.identity.asked, wire.NoAskedMachine)
-            and not request.constraints.aws_only.pinned and "local-only" not in request.identity.facts)
+    return (targets is not None and not request.constraints.aws_only.pinned and "local-only" not in request.identity.facts)
 
 
 def _placement_history_applies(saved: records.SavedPlacementAssignment, request: wire.PlacementRequest) -> bool:
@@ -3241,19 +3240,6 @@ def episode_constraints(first: placement.PlacementConstraints,
     return first
 
 
-def _linux_only_after_mac(target: str, constraints: placement.PlacementConstraints) -> bool:
-    """True when the macOS target skips Linux-only code of the package: the queue's own natedev-coverage check."""
-    from scripts.build_targets import build_targets
-
-    try:
-        registry = conf.read("build_targets")
-        targets = {item.name: item for item in target_config.read_targets(configuration=registry)}
-        return target in build_targets.local_followup_targets(constraints, targets, Path(constraints.repository),
-                                                                 constraints.package)
-    except (OSError, conf.Unusable):
-        return False
-
-
 class AdmissionServer:
     def __init__(self, state_dir: Path, clock: Clock, readings: Readings, proc: Proc, *,
                  fault: Callable[[str], None] = _no_fault, socket_path: Path | None = None,
@@ -3265,7 +3251,6 @@ class AdmissionServer:
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
                  member_producer: Callable[[str], staff.StaffRow | None] | None = None,
-                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None,
                  step_candidates: StepCandidates | None = None, gate_request: GateRequestMaker | None = None) -> None:
         from scripts.mac_test import offload
 
@@ -3295,9 +3280,6 @@ class AdmissionServer:
         self.step_candidates: StepCandidates = (step_candidates if step_candidates is not None
                                                 else partial(_configured_candidates, readers=self.repository_identities))
         self.gate_request: GateRequestMaker = gate_request if gate_request is not None else _configured_gate_request
-        # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
-        self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
-            linux_only_after_mac if linux_only_after_mac is not None else _linux_only_after_mac)
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -3394,8 +3376,6 @@ class AdmissionServer:
         # List 2602: the producer hears when a pinned run stops at the permission's end.
         self.pin_end_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.mac_return_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
-        # List 2760: the producer hears each machine ask at once.
-        self.machine_ask_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, urgent=True)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
         self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
@@ -3411,9 +3391,8 @@ class AdmissionServer:
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
         # List 2602: producer permissions to name machines, by the staff id that holds each one.
         self.machine_permissions: dict[str, wire.MachinePermission] = {}
-        # List 2760: the runs that ask for a machine, and the producer refusals that the runs have not read.
-        self.machine_asks: dict[str, wire.MachineAsk] = {}
-        self.machine_refusals: dict[str, str] = {}
+        # L2602 part a: the member whose permission pinned each episode, until the episode's assignment takes it.
+        self.pinned_episodes: dict[str, str] = {}
         # List 2602: the completed steps of each live run, which prove a step fact.
         self.run_steps: dict[str, wire.RunSteps] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
@@ -3559,8 +3538,8 @@ class AdmissionServer:
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
-            self.machine_asks = dict(state.machine_asks)
-            self.machine_refusals = dict(state.machine_refusals)
+            self.pinned_episodes = {episode: member for episode, member in state.pinned_episodes.items()
+                                    if episode in state.placement_requests}
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
@@ -3777,8 +3756,7 @@ class AdmissionServer:
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
-            machine_permissions=self.machine_permissions, machine_asks=self.machine_asks,
-            machine_refusals=self.machine_refusals, run_steps=self.run_steps,
+            machine_permissions=self.machine_permissions, pinned_episodes=self.pinned_episodes, run_steps=self.run_steps,
             placement_request_digests=self.placement_request_digests, mac_off_reading=self.mac_off_reading)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
@@ -4632,6 +4610,7 @@ class AdmissionServer:
                 key = self._placement_replacement_key(episode, submitted.owner)
                 self.placement_replacements[key] = ReplayEntry(refused, self.clock.now())
                 _ = self.placement_request_digests.pop(episode, None)
+                _ = self.pinned_episodes.pop(episode, None)
                 _ = self.placement_received_at.pop(episode, None)
                 _ = self.placement_heard_at.pop(episode, None)
                 self._end_placement_rank(submitted)
@@ -7808,6 +7787,7 @@ done
                 self._end_placement_rank(request)
             _ = self.placement_requests.pop(episode, None)
             _ = self.placement_request_digests.pop(episode, None)
+            _ = self.pinned_episodes.pop(episode, None)
             _ = self.placement_received_at.pop(episode, None)
             _ = self.placement_heard_at.pop(episode, None)
             _ = self.prerequisites.pop(episode, None)
@@ -8123,6 +8103,7 @@ done
         self._end_placement_rank(request)
         del self.placement_requests[request.episode]
         _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.pinned_episodes.pop(request.episode, None)
         _ = self.placement_received_at.pop(request.episode, None)
         _ = self.placement_heard_at.pop(request.episode, None)
         _ = self.prerequisites.pop(request.episode, None)
@@ -8402,7 +8383,8 @@ done
 
         command = request.constraints.command
         targets = request.identity.gate_targets
-        if isinstance(request.identity.asked, wire.AskedMachines) or "no-handoff" in request.identity.facts:
+        if "no-handoff" in request.identity.facts or isinstance(request.constraints.selection, placement.PinnedHost):
+            # A producer pinned this run: it goes to the permitted machine (L2602 part a).
             return candidates
         automatic = uses_automatic_gate_targets(request)
         if (not automatic and command_program(command) not in GATE_SCRIPTS) or local_only_flag(command) is not None:
@@ -8695,6 +8677,7 @@ done
             assigned_settings_generation=placement.AssignedSettingsGeneration(evidence_key.configuration_generation),
             remote_start_hold=hold, placement_candidates=candidates,
             item=request.identity.item or records.MISSING_ITEM)
+        self._take_pinned_permission(request)
         if self.lost_move_ids:
             place_key = _place_key(request.owner, request.since)
             place = self.places.get(place_key)
@@ -10736,10 +10719,11 @@ done
 
     def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection
                       ) -> wire.Request | wire.Refused | wire.PlacementWait:
-        """Only a producer, or a producer's permission, puts a run on one machine (List 2602).
+        """No caller names a machine; only a producer's permission pins a run (List 2602, L2602 part a).
 
-        A run that asks for a machine waits for its producer unless the peer's process chain proves a producer session,
-        or the caller's run holds a permission for that machine (List 2760). A permitted run is pinned even when it asks for nothing.
+        The queue makes the route and candidates from the facts field and its configuration. A macos fact needs proof
+        unless the run holds a permission for the Mac. A producer's word is its permission, so its step needs no proof.
+        The rule checks a permission and does not take it; the assignment takes it, so a retry still finds it (section 4c).
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
@@ -10748,143 +10732,61 @@ done
         # A repeat send of the bytes that passed at the first send asks for nothing new: the rule and its
         # configuration reading run once per episode, and a later configuration change cannot refuse it (bob 22:29, K1, K2).
         if placing is not None and self._repeat_send(placing, connection):
-            # The repeat passes as the first send did, with the route and candidates that the rule gave it then.
-            # It takes no permission again and cannot be refused (bob 00:54, point 2).
+            # The repeat passes as the first send did, with the route and candidates that the rule gave it then (bob 00:54, point 2).
             kept = self.placement_requests[placing.episode]
             return replace(placing, route=kept.route, constraints=replace(
                 placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
-        if placing is not None:
-            if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
-                # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
-                return wire.Refused(named_machines.NO_COMMAND_KIND)
-            # The asked and facts fields give the route; the queue keeps no route that the caller sent (List 2760).
-            made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
-            if isinstance(made, wire.Refused):
-                return made
-            # The page shows the fixed local reason when the configuration excludes every other machine.
-            placing = request = replace(made, route=named_machines.field_route(made))
-        stepwise = placing is not None and placing.identity.gate_targets is None
-        machines = named_machines.requested_machines(request)
-        fact = named_machines.request_fact(placing) if placing is not None else None
-        unreadable = named_machines.unreadable_step(placing) if placing is not None and stepwise else ""
-        if not machines and fact is None and not unreadable and not self.machine_permissions:
+        if placing is None:
             return request
+        if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
+            # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
+            return wire.Refused(named_machines.NO_COMMAND_KIND)
+        made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
+        if isinstance(made, wire.Refused):
+            return made
+        # The page shows the fixed local reason when the configuration excludes every other machine.
+        placing = replace(made, route=named_machines.field_route(made))
+        fact = named_machines.request_fact(placing)
+        unreadable = named_machines.unreadable_step(placing) if placing.identity.gate_targets is None else ""
+        if fact != target_config.StepFact.MACOS and not unreadable and not self.machine_permissions:
+            return placing
         role = self.caller_role(peer)
         if not isinstance(role, named_machines.NotProducer):
-            return request
-        permission = self._held_permission(role.member_id, request.run)
-        permitted = (permission is not None and set(machines) <= {permission.machine}
-                     and (fact is None or named_machines.fact_machine(fact) == permission.machine))
-        if machines and not permitted:
-            if isinstance(request, wire.PlacementRequest):
-                return self._ask_producer(request, machines, role)
-            return wire.Refused(named_machines.refusal(machines, role))
-        if placing is not None and self.machine_asks.pop(placing.episode, None) is not None:
-            # The producer's permission answers the ask.
-            self.persist()
+            return placing
+        permission = self._held_permission(role.member_id, placing.run)
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
-        if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
-            if fact == target_config.StepFact.MACOS and self._is_mac_berth_installer(request, peer=peer):
-                return request
-            unproved = self._unproved_fact(fact, request, role, peer)
-            if unproved:
-                return wire.Refused(named_machines.fact_refusal(fact, unproved))
-        if permission is None:
-            return request
-        ruled: wire.Request | wire.Refused = request
-        if not machines and fact is None:
-            # A tree write stays on natedev, and a local admission asks for no machine: neither takes the permission.
-            if not isinstance(request, wire.PlacementRequest) or named_machines.writes_tree(request):
-                return request
-            ruled = named_machines.pinned_request(request, permission)
-        if not isinstance(ruled, wire.Refused):
-            # Only a request that the rule lets through takes the permission.
-            self._take_permission(role.member_id, request.run, permission)
-        return ruled
+        if fact == target_config.StepFact.MACOS and (permission is None or permission.machine != target_config.MAC_TARGET):
+            if not self._is_mac_berth_installer(placing, peer=peer):
+                unproved = self._unproved_macos(placing, role, peer)
+                if unproved:
+                    return wire.Refused(named_machines.fact_refusal(fact, unproved))
+        # A tree write stays on natedev, and a step with no run of its own holds no permission.
+        if permission is None or named_machines.writes_tree(placing):
+            return placing
+        pinned = named_machines.pinned_request(self.permitted_candidates(placing, permission), permission)
+        if isinstance(pinned, wire.Refused) and fact is not None:
+            # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
+            return placing
+        if not isinstance(pinned, wire.Refused):
+            self.pinned_episodes[pinned.episode] = role.member_id
+            self.persist()
+        return pinned
 
-    def _ask_producer(self, request: wire.PlacementRequest, machines: tuple[str, ...],
-                      role: named_machines.NotProducer) -> wire.PlacementWait | wire.Refused:
-        """The run waits for its producer's answer; the producer gets one urgent message per ask (List 2760).
+    def permitted_candidates(self, request: wire.PlacementRequest, permission: wire.MachinePermission
+                             ) -> wire.PlacementRequest:
+        """The request with the candidates of the permitted machine, which the configured order can leave out (hana-gpu).
 
-        allow-machine lets the next send of the run through. refuse-machine ends the run with the producer's reason.
+        A caller no longer names the machine, so the queue builds the pinned candidate from its own configuration
+        (L2602 part a). A configuration read error keeps the request, and the pin then refuses as before.
         """
-        self._prune_machine_asks()
-        refusal = self.machine_refusals.pop(request.episode, None)
-        if refusal is not None:
-            _ = self.machine_asks.pop(request.episode, None)
-            self.persist()
-            return wire.Refused(refusal)
-        ask = self.machine_asks.get(request.episode)
-        if ask is None or ask.machines != machines:
-            if not role.member_id:
-                # No staff row is proved for the caller, so the queue has no producer to ask.
-                return wire.Refused(named_machines.refusal(machines, role))
-            member, producer = self.member_row(role.member_id), self.member_producer(role.member_id)
-            if member is None or producer is None:
-                return wire.Refused(named_machines.refusal(machines, role) + " The queue finds no producer to ask.")
-            ask = wire.MachineAsk(request.episode, role.member_id, member.name, producer.name, machines,
-                                  request.constraints.command, wire.RunIdentity(request.owner.pid, request.owner.start_time),
-                                  self.clock.now())
-            self.machine_asks[request.episode] = ask
-            self.persist()
-            print(f"memory admission: {ask.line()}", file=sys.stderr, flush=True)
-            self._send_machine_ask(ask, request.run)
-        return wire.PlacementWait(request.episode, request.since, 0, (),
-                                  wait=wire.PlacementResourceWait(status_wire.PRODUCER_RESOURCE, ask.line()))
-
-    def _send_machine_ask(self, ask: wire.MachineAsk, run: wire.RunIdentity | wire.NoRun) -> None:
-        """One urgent message to the producer, outside the request, keyed by the episode; the persisted ask is not sent again."""
-        run_words = f"run {run.pid}" if isinstance(run, wire.RunIdentity) else "a step outside a run"
-        message = (f"Build queue: {ask.line()}\n"
-                   + f"Command: {shlex.join(ask.command)} ({run_words}).\n"
-                   + f"Allow: admission_client.py allow-machine {ask.member} {ask.machines[0]} --until <time> \"<reason>\"\n"
-                   + f"Refuse: admission_client.py refuse-machine {ask.member} \"<reason>\"")
         try:
-            thread = threading.Thread(target=self.machine_ask_send.send,
-                                      args=(ask.producer, message, f"machine-ask-{ask.episode}"),
-                                      name="admission-machine-ask", daemon=True)
-            thread.start()
-        except RuntimeError as error:
-            print(f"memory admission: cannot send the machine ask: {error}", file=sys.stderr)
-
-    def _prune_machine_asks(self) -> None:
-        """A run that ends takes its ask and its unread refusal away."""
-        ended = [episode for episode, ask in self.machine_asks.items() if not self._run_alive(ask.owner)]
-        for episode in ended:
-            del self.machine_asks[episode]
-            _ = self.machine_refusals.pop(episode, None)
-        if ended:
-            self.persist()
-
-    def _refuse_machine(self, request: wire.MachineRefusalRequest,
-                        connection: Connection | NoConnection) -> wire.MachineRefused | wire.Refused:
-        """A producer ends the waiting asks of one staff member with its reason (List 2760)."""
-        words = request.words.strip()
-        if not words:
-            return wire.Refused("a machine refusal needs the staff member and the reason in words")
-        if isinstance(connection, NoConnection):
-            return wire.Refused("a machine refusal needs a local connection")
-        role = self.caller_role(_peer_pid(connection))
-        if isinstance(role, named_machines.NotProducer):
-            return wire.Refused(f"only a producer can refuse a machine; the caller is {role.reason}")
-        try:
-            row = self.member_row(request.member)
-        except staff.StaffUnreadable as error:
-            return wire.Refused(f"the staff record cannot be read, so nothing was refused: {error}")
-        if row is None:
-            return wire.Refused(f"no one staff member is named {request.member}")
-        self._prune_machine_asks()
-        holder = named_machines.permission_holder(row)
-        asks = [ask for ask in self.machine_asks.values() if ask.member_id == holder]
-        if not asks:
-            return wire.Refused(f"no waiting run of {row.name} asks for a machine")
-        for ask in asks:
-            self.machine_refusals[ask.episode] = f"producer {role.name} refused the machine for {ask.member}: {words}"
-        print(f"memory admission: producer {role.name} refuses the machine for {row.name}: {words}",
-              file=sys.stderr, flush=True)
-        self.persist()
-        return wire.MachineRefused(row.name, len(asks))
+            built = self.step_candidates(request, permission.machine)
+        except (OSError, conf.Unusable, target_config.ConfigError):
+            return request
+        if isinstance(built, str):
+            return request
+        return replace(request, constraints=replace(request.constraints, candidates=built))
 
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""
@@ -10896,9 +10798,9 @@ done
     def _queue_made(self, request: wire.PlacementRequest, peer: int) -> wire.PlacementRequest | wire.Refused:
         """The queue makes the step's candidates and selection from its fields and its own configuration (List 2760).
 
-        One asked machine other than the local one, or a pin from the queue's own records, pins the step.
-        Several asked machines keep only their candidates. A macOS fact selects the Mac.
-        The queue reads no candidate, selection or settings file of the caller. A gate gets its targets the same way.
+        A Mac copy's pin from the queue's own records pins the step. A macOS fact selects the Mac, and a linux-only fact
+        keeps only the Linux machines (L2602 part a). The queue reads no candidate, selection or settings file of the caller.
+        A gate gets its targets the same way.
         """
         if request.identity.gate_targets is not None:
             gate = self.gate_request(request)
@@ -10908,23 +10810,19 @@ done
         pin = self._queue_pin(request, peer)
         if isinstance(pin, wire.Refused):
             return pin
-        asked = request.identity.asked.names if isinstance(request.identity.asked, wire.AskedMachines) else ()
-        macos = False
+        fact = named_machines.request_fact(request)
+        macos = not pin and fact == target_config.StepFact.MACOS and not named_machines.writes_tree(request)
         try:
-            macos_step = (named_machines.request_fact(request) == target_config.StepFact.MACOS
-                          and not named_machines.writes_tree(request))
-            # A macOS step selects the Mac: a blocked Mac refuses it at once, as --mac-only did before (List 2760).
-            if not pin and not macos_step and len(asked) == 1 and asked[0] not in named_machines.local_machines():
-                pin = asked[0]
-            macos = not pin and macos_step
-            built = self.step_candidates(request, pin or (target_config.macos_target(target_config.read_registry())
-                                                          if macos else ""))
+            registry = target_config.read_registry()
+            # A macOS step selects the Mac: a blocked Mac refuses it at once (List 2760).
+            built = self.step_candidates(request, pin or (target_config.macos_target(registry) if macos else ""))
+            if not isinstance(built, str) and fact == target_config.StepFact.LINUX_ONLY:
+                linux = target_config.linux_targets(registry)
+                built = tuple(candidate for candidate in built if candidate.destination.target in linux)
         except (OSError, conf.Unusable, target_config.ConfigError) as error:
             built = str(error)
         if isinstance(built, str):
             return wire.Refused(f"The queue cannot read its configuration for this step: {built}")
-        if len(asked) > 1:
-            built = tuple(candidate for candidate in built if candidate.destination.target in asked)
         if isinstance(request.purpose, placement.SpeculativeCopy):
             built = tuple(candidate for candidate in built if candidate.destination.provider != "local")
         selection = placement.PinnedHost(pin) if pin else placement.MacOnlyHost() if macos else placement.ConfiguredOrder()
@@ -10944,42 +10842,32 @@ done
         if (parent is not None and isinstance(run, wire.RunIdentity) and parent.run == run
                 and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
-            return named_machines.fact_machine(target_config.StepFact.MACOS)
+            return target_config.MAC_TARGET
         # A producer's word is its permission, so its copy needs no proof.
         if isinstance(self.caller_role(peer), named_machines.NotProducer):
             return wire.Refused(named_machines.COPY_REFUSAL)
-        return named_machines.fact_machine(target_config.StepFact.MACOS)
+        return target_config.MAC_TARGET
 
-    def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
-                       role: named_machines.NotProducer, peer: int) -> str:
-        """Why the queue cannot prove the step fact from the caller or the earlier steps of this run, or empty when it can (List 2602).
+    def _unproved_macos(self, request: wire.PlacementRequest, role: named_machines.NotProducer, peer: int) -> str:
+        """Why the queue cannot prove the macos fact from the caller or the earlier steps of this run, or empty when it can (List 2602).
 
-        macos: a Mac command from the cgroup of a Mac job service (the nightly run, the folder sweep), an earlier
+        Proof: a Mac command from the cgroup of a Mac job service (the nightly run, the folder sweep), an earlier
         lint step of the run failed on the Mac, or a natedev hold applies to the caller of a lint step, so its judgment goes
         to the Mac. The hold proof reads the kernel's peer process and the staff row's session, not the request.
         The command words decide a lint step, as they decide a tree write; the command kind is the caller's claim.
-        linux-only: an earlier lint step of the run failed on natedev, or an earlier step ran on a macOS target that skips
-        Linux-only code of this package.
         """
         run = request.run
         # Only the caller's own run proves a fact: its process must be on the peer's chain (bob 15:01, point 5).
         steps = (self.run_steps.get(records.run_owner(run.pid, run.start_time), wire.RunSteps(run)).steps
                  if isinstance(run, wire.RunIdentity) and named_machines.run_on_chain(run, peer, proc=self.proc.path)
                  else ())
-        if fact == target_config.StepFact.MACOS:
-            if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
-                    or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)
-                    or target_config.command_is_lint(request.constraints.command)
-                    and self._local_hold_applies(peer, role.session_id)):
-                return ""
-            return ("it is not a Mac job of the code (the nightly run or the folder sweep), "
-                    + "no earlier lint step of this run failed on the Mac, and it is not a lint step under a natedev hold")
-        if any(step.step == "lint" and step.target == named_machines.local_machine() and step.status != 0 for step in steps):
+        if ((request.constraints.command_kind in placement.MAC_RUN_KINDS and role.mac_job)
+                or any(step.step == "lint" and step.macos and step.status != 0 for step in steps)
+                or target_config.command_is_lint(request.constraints.command)
+                and self._local_hold_applies(peer, role.session_id)):
             return ""
-        if any(step.macos and self.linux_only_after_mac(step.target, request.constraints) for step in steps):
-            return ""
-        return ("no earlier lint step of this run failed on natedev, and no earlier Mac step of this run "
-                + "skipped Linux-only code of this package")
+        return ("it is not a Mac job of the code (the nightly run or the folder sweep), "
+                + "no earlier lint step of this run failed on the Mac, and it is not a lint step under a natedev hold")
 
     def _local_hold_applies(self, peer: int, session: str) -> bool:
         """Check whether a natedev hold in force applies to the peer process, as its lint hold wait read it (List 2602).
@@ -11059,6 +10947,19 @@ done
             self.machine_permissions[member_id] = replace(permission, run=run)
         print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
               + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
+        self.persist()
+
+    def _take_pinned_permission(self, request: wire.PlacementRequest) -> None:
+        """The assignment of a pinned episode takes the producer permission that pinned it (L2602 part a, section 4c).
+
+        The rule only checks the permission, so a send again before the assignment still finds it.
+        """
+        member_id = self.pinned_episodes.pop(request.episode, None)
+        if member_id is None:
+            return
+        permission = self._held_permission(member_id, request.run)
+        if permission is not None:
+            self._take_permission(member_id, request.run, permission)
         self.persist()
 
     def _end_failed_pin(self, assignment: placement.PlacementAssignment, reason: str) -> None:
@@ -11172,7 +11073,7 @@ done
             return "ending a kept place requires the service account"
         if isinstance(request, wire.ServiceReloadRequest):
             return "a service reload requires the service account"
-        if isinstance(request, (wire.MachinePermissionRequest, wire.MachineRefusalRequest)):
+        if isinstance(request, wire.MachinePermissionRequest):
             return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
@@ -11486,8 +11387,6 @@ done
             return [self._request_reload(request, connection)]
         if isinstance(request, wire.MachinePermissionRequest):
             return [self._grant_machine_permission(request, connection)]
-        if isinstance(request, wire.MachineRefusalRequest):
-            return [self._refuse_machine(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):

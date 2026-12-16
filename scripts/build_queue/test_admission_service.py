@@ -3378,8 +3378,8 @@ class LandingTestTests(unittest.TestCase):
             aws, = landing.constraints.candidates
             local = local_candidate(fixture)
             landing = replace(landing, route=ANY_ELIGIBLE_TARGET,
-                identity=replace(landing.identity, step="gate", job=self.ALL_TESTS,
-                    asked=wire.AskedMachines((aws.destination.target, local.destination.target))),
+                # A direct gate keeps its local candidate while AWS is on (L2602 part a).
+                identity=replace(landing.identity, step="gate", job=self.ALL_TESTS, facts=("no-handoff",)),
                 profile=replace(landing.profile, repo="claude_commands", step="gate"),
                 constraints=replace(landing.constraints, candidates=(aws, local)))
             _ = read_aws_gate_evidence(fixture, first)
@@ -3463,8 +3463,8 @@ class LandingTestTests(unittest.TestCase):
             local = local_candidate(fixture)
             candidates = (aws, local) if expired_cloud is not None else (local, aws)
             request = replace(request, route=ANY_ELIGIBLE_TARGET,
-                identity=replace(request.identity, step="gate", job=self.ALL_TESTS,
-                    asked=wire.AskedMachines((aws.destination.target, local.destination.target))),
+                # A direct gate keeps its local candidate while AWS is on (L2602 part a).
+                identity=replace(request.identity, step="gate", job=self.ALL_TESTS, facts=("no-handoff",)),
                 profile=replace(request.profile, repo="claude_commands", step="gate"),
                 constraints=replace(request.constraints, candidates=candidates))
             if cloud_change != "placement_without_evidence":
@@ -6465,10 +6465,8 @@ class ReplyPublicationTests(unittest.TestCase):
                 owner=placement.SubmittingOwner(fixture.server.host, owner.pid, owner.start_time),
                 run=wire.RunIdentity(owner.pid, owner.start_time),
                 constraints=replace(request.constraints, candidates=candidates),
-                identity=replace(request.identity,
-                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), (),
-                                                       caller_supplied=True),
-                    asked=wire.AskedMachines(("natedev", "mac-linux", "claude-aws"))))
+                identity=replace(request.identity, facts=("no-handoff",),
+                    gate_targets=placement.GateTargets(("natedev", "mac-linux", "claude-aws"), ())))
             granted, = fixture.connect(request).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             key = fixture.server.current_assignments[request.episode]
@@ -8954,8 +8952,7 @@ class PlacementRestartTests(unittest.TestCase):
                     self.assertIsInstance(reply, wire.Wait)
                 pending = placement_request(fixture, since=fixture.clock.now() - 25)
                 consumed = placement_request(fixture, since=fixture.clock.now() - 10, scope=RepositoryScope("other"))
-                targets = placement.GateTargets(("mac",), tuple((machine, placement.GATE_CALLER_EXCLUSION)
-                    for machine in placement.GATE_REASON_LABELS), caller_supplied=True)
+                targets = placement.GateTargets(("mac",), tuple((machine, "off") for machine in placement.GATE_REASON_LABELS))
                 consumed = replace(consumed, identity=replace(consumed.identity, gate_targets=targets))
                 _ = publish_candidate(fixture, pending)
                 pending_assignment = assignment_for(fixture, pending)
@@ -9132,8 +9129,8 @@ class AwsGateReportingTests(unittest.TestCase):
 
     @staticmethod
     def gate_request(fixture: PlacementFixture, candidates: tuple[placement.PlacementCandidate, ...],
-                     exclusions: tuple[tuple[str, str], ...] = (), *, named: bool = False) -> wire.PlacementRequest:
-        """Make a Claude gate request; a named request keeps natedev while AWS is on (List 2521)."""
+                     exclusions: tuple[tuple[str, str], ...] = (), *, direct: bool = False) -> wire.PlacementRequest:
+        """Make a Claude gate request; a direct gate keeps natedev while AWS is on (L2602 part a)."""
         from scripts.build_queue.placement_test_support import placement_request
 
         request = placement_request(fixture)
@@ -9141,9 +9138,7 @@ class AwsGateReportingTests(unittest.TestCase):
         return replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
             constraints=replace(request.constraints, candidates=candidates),
             identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
-                gate_targets=placement.GateTargets(names, exclusions, caller_supplied=named),
-                # The asked field alone says that the caller named the targets (List 2760).
-                asked=wire.AskedMachines(names) if named else wire.NO_ASKED_MACHINE))
+                gate_targets=placement.GateTargets(names, exclusions), facts=("no-handoff",) if direct else ()))
 
     def test_a_waiting_gate_moves_to_natedev_at_the_next_pass_after_aws_turns_off(self) -> None:
         """Dec 9 09:41 HKT: gates placed while AWS was on kept an AWS-only request after AWS was switched off.
@@ -9296,8 +9291,8 @@ class AwsGateReportingTests(unittest.TestCase):
                 key = f"enabled.{scaler.destination.target}"
                 _ = write_config_fixture(path, f"{key}=off\n")
                 fixture.hold_starts()
-                # A caller-named local gate keeps its route; a default gate gets AWS back (see the test above).
-                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),), named=True)
+                # A direct local gate keeps its route; a default gate gets AWS back (see the test above).
+                request = self.gate_request(fixture, (local_candidate(fixture),), (("aws", reason),), direct=True)
                 initial, = fixture.connect(request).replies()
                 assert isinstance(initial, wire.PlacementWait) and isinstance(initial.wait, wire.Wait), initial
                 self.assertEqual(initial.wait.snapshot.aws_gate_refusal, records.AwsGateOff())
@@ -9339,7 +9334,7 @@ class AwsGateReportingTests(unittest.TestCase):
             _ = only_admitted(fixture.server.handle_request(cloud))
             fixture.hold_starts()
             for _index in range(3):
-                request = self.gate_request(fixture, candidates, named=True)
+                request = self.gate_request(fixture, candidates, direct=True)
                 _ = publish_candidate(fixture, request, admission_state.CLOUD_SLOTS_FULL)
                 waiting, = fixture.connect(request).replies()
                 assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
@@ -9406,7 +9401,7 @@ class AwsGateReportingTests(unittest.TestCase):
             local = local_candidate(fixture)
             # The request still carries the full scaler's earlier refusal.
             request = self.gate_request(fixture, (replace(full, eligibility=admission_state.CLOUD_SLOTS_FULL), limited, local),
-                                        named=True)
+                                        direct=True)
             spending = placement.TemporaryExclusion("The AWS daily spending limit is full")
             _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
                 candidates=(limited, full, local))), spending)
@@ -9428,7 +9423,7 @@ class AwsGateReportingTests(unittest.TestCase):
             cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
             _ = only_admitted(fixture.server.handle_request(cloud))
             local = local_candidate(fixture)
-            request = self.gate_request(fixture, (local, first, second), named=True)
+            request = self.gate_request(fixture, (local, first, second), direct=True)
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
             for scaler in (first, second):
                 _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
@@ -9520,8 +9515,7 @@ class CloudAdmissionTests(unittest.TestCase):
                 request = aws_gate_request(fixture, enabled=cause != "off", daily_room=cause != "daily")
                 if cause == "zero":
                     fixture.configure_cloud_lanes(0)
-                targets = placement.GateTargets(("claude-aws",), (("natedev", placement.GATE_CALLER_EXCLUSION),
-                    ("mac-linux", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True)
+                targets = placement.GateTargets(("claude-aws",), (("natedev", "off"), ("mac-linux", "off")))
                 request = replace(request, identity=replace(request.identity, gate_targets=targets))
                 if cause == "absent":
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev\n")

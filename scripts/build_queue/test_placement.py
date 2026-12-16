@@ -64,7 +64,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
-from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
+from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, PinnedTarget, mac_linux_end_proof_journal
 from scripts.message.session_send_test_support import forbid_real_sender
 
 
@@ -107,7 +107,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 with (mock.patch.object(client, "step_request", return_value=local),
                       mock.patch.object(client, "placement_constraint_builder", return_value=mock.Mock(return_value=constraints))):
                     status = client.main(["place-step", "--once", "--pid", str(owner.pid), "--episode", initial.episode,
-                        "--since", str(initial.since), "--target", "hana-gpu", "--region", region,
+                        "--since", str(initial.since), "--region", region,
                         "--assignment-file", str(fixture.root / "assignment.json"), "--request-file", str(request_file),
                         "--", *constraints.command])
                 self.assertEqual(status, 0)
@@ -691,28 +691,23 @@ class AwsGatePlacementTests(unittest.TestCase):
                 self.assertIn(placement.CandidateEligibility(local.destination,
                     placement.TemporaryExclusion(AWS_FIRST_REASON)), reply.eligibility)
 
-    def test_aws_first_holds_only_the_gate_without_asked_machines(self) -> None:
-        for named in (False, True):
-            with (self.subTest(named=named), PlacementFixture() as fixture,
-                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
-                request = aws_gate_request(fixture)
-                local = local_candidate(fixture)
-                names = (local.destination.target,)
-                selection = placement.GateTargets(names, (), caller_supplied=True) if named else None
-                request = replace(request, route=PinnedTarget(local.destination.target),
-                    profile=replace(request.profile, repo="claude_commands"),
-                    identity=replace(request.identity, gate_targets=selection,
-                                     asked=wire.AskedMachines(names) if named else wire.NO_ASKED_MACHINE),
-                    constraints=replace(request.constraints, candidates=(local,)))
-                reply, = fixture.server.handle_request(request)
-                if not named:
-                    assert isinstance(reply, wire.PlacementWait), reply
-                    self.assertEqual(reply.eligibility, (placement.CandidateEligibility(local.destination,
-                        placement.TemporaryExclusion(AWS_FIRST_REASON)),))
-                    _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
-                    reply, = fixture.server.handle_request(request)
-                assert isinstance(reply, wire.LocalPlacementGranted), reply
-                self.assertEqual(reply.assignment.destination, local.destination)
+    def test_aws_first_holds_the_gate_until_aws_is_off(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request = aws_gate_request(fixture)
+            local = local_candidate(fixture)
+            request = replace(request, route=PinnedTarget(local.destination.target),
+                profile=replace(request.profile, repo="claude_commands"),
+                identity=replace(request.identity, gate_targets=None),
+                constraints=replace(request.constraints, candidates=(local,)))
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.PlacementWait), reply
+            self.assertEqual(reply.eligibility, (placement.CandidateEligibility(local.destination,
+                placement.TemporaryExclusion(AWS_FIRST_REASON)),))
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.LocalPlacementGranted), reply
+            self.assertEqual(reply.assignment.destination, local.destination)
 
     def test_an_aws_grant_records_aws_first_when_natedev_is_low_on_memory(self) -> None:
         with (PlacementFixture() as fixture,
@@ -3129,12 +3124,13 @@ class PlacementTests(unittest.TestCase):
             fixture.hold_starts()
             local = placement_request(fixture, since=fixture.clock.now() - 60)
             mac = local.constraints.candidates[0]
-            local = replace(local, prerequisite=placement.TokenNotRequired(), route=LOCAL_CALLER,
-                identity=replace(local.identity, asked=wire.AskedMachines(("natedev",))),
+            local_files = target_config.LocalRequired("requires local files")
+            local = replace(local, prerequisite=placement.TokenNotRequired(),
                 constraints=replace(local.constraints, candidates=(local_candidate(fixture),
-                    replace(mac, eligibility=placement.FixedExclusion(LOCAL_CALLER.reason)))))
+                    replace(mac, eligibility=placement.FixedExclusion(local_files.reason)))))
+            # A caller pins no machine (L2602 part a); the macos fact gives the Mac-only route.
             pinned = placement_request(fixture, since=fixture.clock.now() - 30)
-            pinned = with_route_fields(pinned, PinnedTarget("mac"))
+            pinned = with_route_fields(pinned, target_config.MAC_ONLY)
             routed = placement_request(fixture, since=fixture.clock.now() - 10)
             routed = replace(routed, constraints=replace(routed.constraints,
                 candidates=(local_candidate(fixture), replace(mac, eligibility=placement.FixedExclusion("linux_only")))))
@@ -3143,7 +3139,7 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([(row.pid, row.route) for row in view.reading.view.waiting],
-                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("mac")),
+                             [(local.owner.pid, local_files), (pinned.owner.pid, target_config.MAC_ONLY),
                               (routed.owner.pid, target_config.LocalRequired("linux_only"))])
             fixture.free(60 * GIB)
             write_pressure_reading(fixture.root / "pressure")
@@ -3153,7 +3149,7 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([step.route for step in view.reading.view.running if step.pid == local.owner.pid],
-                             [LOCAL_CALLER])
+                             [local_files])
 
     def test_token_readiness_blocks_local_memory_but_allows_remote_placement(self) -> None:
         cases = ((False, False, False, True), (True, False, False, True),
@@ -3617,7 +3613,7 @@ class PlacementTests(unittest.TestCase):
                 if slot_key:
                     self.assertIsInstance(fixture.server.slots[slot_key], records.ContinuationSlot)
 
-                later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+                later = local_cargo_request(fixture)
                 if not slot_key:
                     # The later row fits alone but not beside the head's need, so it waits (List 705).
                     assert isinstance(later.profile, records.StepProfile)
@@ -3738,7 +3734,7 @@ class PlacementTests(unittest.TestCase):
             remote = assignment_for(fixture, head)
             self.assertEqual(remote.destination.provider, "mac")
 
-            later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+            later = local_cargo_request(fixture)
             started, = fixture.connect(later).replies()
             self.assertIsInstance(started, wire.LocalPlacementGranted)
             self.assertEqual(set(fixture.caller_reservations()), {later.episode})
@@ -3826,7 +3822,7 @@ class PlacementTests(unittest.TestCase):
                 candidates=(*head.constraints.candidates, local_candidate(fixture))))
             _ = assignment_for(fixture, head)
 
-            later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+            later = local_cargo_request(fixture)
             granted, = fixture.connect(later).replies()
             self.assertIsInstance(granted, wire.LocalPlacementGranted)
             self.assertEqual(set(fixture.caller_reservations()), {later.episode})
@@ -3841,7 +3837,7 @@ class PlacementTests(unittest.TestCase):
             _ = publish_candidate(fixture, head)
             _ = assignment_for(fixture, head)
 
-            later = replace(local_cargo_request(fixture), route=LOCAL_CALLER)
+            later = local_cargo_request(fixture)
             granted, = fixture.connect(later).replies()
             self.assertIsInstance(granted, wire.LocalPlacementGranted)
             self.assertEqual(set(fixture.caller_reservations()), {later.episode})
@@ -7604,8 +7600,8 @@ class MacOrderTests(unittest.TestCase):
                 self.assert_probe_recovers_in_order(fixture, order)
 
     def test_waiting_mac_pin_holds_its_place_during_a_block(self) -> None:
-        for selection, route in ((placement.PinnedHost("mac"), ANY_ELIGIBLE_TARGET),
-                                 (placement.ConfiguredOrder(), PinnedTarget("mac"))):
+        # Only the queue's pinned host pins a waiting run; no caller route names the Mac (L2602 part a).
+        for selection, route in ((placement.PinnedHost("mac"), ANY_ELIGIBLE_TARGET),):
             with (self.subTest(selection=selection, route=route), MacProbeFixture() as fixture,
                   mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
                 order = self.probe_mac_order(fixture, "blocked", selection, route)

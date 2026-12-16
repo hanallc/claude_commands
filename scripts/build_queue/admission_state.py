@@ -332,9 +332,8 @@ class ServiceState:
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
-    # The runs that ask for a machine and wait for the producer, and the producer refusals that they have not read (List 2760).
-    machine_asks: dict[str, wire.MachineAsk] = field(default_factory=dict, kw_only=True)
-    machine_refusals: dict[str, str] = field(default_factory=dict, kw_only=True)
+    # The assignment takes the permission of the member who pinned the episode.
+    pinned_episodes: dict[str, str] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)

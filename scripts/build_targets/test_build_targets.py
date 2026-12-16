@@ -1356,13 +1356,11 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                          placement.AllowedHost())
         self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
                                                                  target_config.ANY_ELIGIBLE_TARGET), {})
-        # The queue builds the route from the fields (List 2760): a local route is an ask, a step fact or a tree write,
-        # so the Mac stays excluded, even when the reasons read the same as a configuration reason.
+        # The queue builds the route from the fields (List 2760): a local route is a step fact or a tree write,
+        # so the Mac stays excluded, even when the reason reads the same as a configuration reason.
         configured_local = target_config.LocalRequired("offload_exclude")
-        for route in (target_config.LOCAL_CALLER, configured_local):
-            with self.subTest(route=route):
-                self.assertEqual(build_targets.current_fixed_eligibility(constraints, route)["mac"],
-                                 placement.FixedExclusion(route.reason))
+        self.assertEqual(build_targets.current_fixed_eligibility(constraints, configured_local)["mac"],
+                         placement.FixedExclusion(configured_local.reason))
 
     def test_copy_folder_names_keep_the_repository_linux_only_policy(self) -> None:
         # A prepared or merged copy is a shared clone in a folder that is not named for the repository.
