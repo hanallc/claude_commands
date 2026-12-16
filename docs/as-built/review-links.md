@@ -1803,7 +1803,8 @@ A cached Accounts response carries its render failure to the status line.
 
 The Logins card appears before Accounts. When Moves is present, it appears after Moves.
 On natedev, it lists reported login ends in date order, with one row per account.
-A row clears when its stored end changes. Each row gives the `/login` action.
+Each row shows the account, machine, login end, and `/login` action.
+A row clears when its stored end changes.
 The card uses account colors and formats dates in the user's zone.
 `login_card.error_days` and `login_card.warning_days` set the color limits.
 The card uses the timer's selector for the next sitting or safety request.

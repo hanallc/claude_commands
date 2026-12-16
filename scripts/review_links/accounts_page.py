@@ -2327,7 +2327,7 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
         tone = "error" if remaining < thresholds.error else "warning" if remaining < thresholds.warning else "default"
         when = f'<time datetime="{end.at.isoformat()}"><span class="{tone}">{at:%a %m-%d %H:%M %Z}</span></time>'
         action = f"/login in a {html.escape(end.account)} session"
-        rows.append("<tr>" + _cell(account) + _cell(when) + _cell(action) + "</tr>")
+        rows.append("<tr>" + _cell(account) + _cell(html.escape(end.machine)) + _cell(when) + _cell(action) + "</tr>")
     upcoming = ""
     if isinstance(requests.upcoming, login_sittings.ScheduledLoginRequest):
         next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account))
@@ -2335,7 +2335,7 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
         upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)}, '
                     f'{at:%a %m-%d}</p>')
     headers = "".join(f'<th class="left" scope="col">{name}</th>'
-                      for name in ("account", "login ends", "action"))
+                      for name in ("account", "machine", "login ends", "action"))
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")
