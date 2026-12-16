@@ -4354,7 +4354,12 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(grant.destination.target, "mac")
             self.assertEqual(saved.item, records.ItemRecord("L3", "STANDING"))
 
-    def test_refused_mac_install_waits_for_another_return_without_holding_natedev(self) -> None:
+    def test_refused_mac_install_retries_on_the_next_probe_without_holding_natedev(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.check_mac_install_retry(restart=restart)
+
+    def check_mac_install_retry(self, *, restart: bool) -> None:
         from scripts.build_queue.placement_test_support import local_candidate, placement_request
         from scripts.mac_test import offload
 
@@ -4375,25 +4380,19 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
                 def finish_install() -> None:
                     with mock.patch.object(threading.Thread, "start", autospec=True) as start:
-                        self.assertIsInstance(self.read_mac_return(server, fixture.key).eligibility,
-                                              placement.TemporaryExclusion)
+                        evidence = self.read_mac_return(server, fixture.key)
+                        self.assertTrue(evidence.probe_answered)
+                        self.assertEqual(evidence.eligibility,
+                                         placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
                         install_thread = server.mac_berth_install
                         assert install_thread is not None
                         start.assert_called_once_with(install_thread.thread)
+                        self.assertEqual(server.mac_berth_pending_file.read_text().strip(), "pending")
                     install_thread.thread.run()
 
                 finish_install()
                 reason = f"{service.MAC_BERTH_INSTALL_FAILED}: {refusal}"
                 self.assertEqual(server.mac_berth_pending_file.read_text().strip(), reason)
-                server.publish_host_evidence(replace(unreachable, eligibility=placement.AllowedHost()))
-                evidence = server.host_evidence(fixture.key)
-                assert isinstance(evidence, placement.FreshHostEvidence)
-                self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(reason))
-                for _ in range(2):
-                    self.assertEqual(self.read_mac_return(server, fixture.key).eligibility,
-                                     placement.TemporaryExclusion(reason))
-                    self.assertIsNone(server.mac_berth_install)
-                self.assertEqual(install.call_count, 1)
 
                 local = placement_request(fixture.admission)
                 candidate = local_candidate(fixture.admission)
@@ -4404,14 +4403,21 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 assert isinstance(reply, wire.LocalPlacementGranted), reply
                 self.assertEqual(reply.assignment.destination, candidate.destination)
 
-                registry = conf.path("build_targets")
-                _ = write_config_fixture(registry, "enabled.mac=off\n")
+                if restart:
+                    fixture.admission.restart()
+                    server = fixture.admission.server
                 server.host_requests[fixture.key] = build
-                self.assertEqual(self.read_mac_return(server, fixture.key).eligibility, placement.TemporaryExclusion("off"))
-                _ = write_config_fixture(registry, "enabled.mac=on\n")
+                server.publish_host_evidence(replace(unreachable, eligibility=placement.AllowedHost()))
+                evidence = server.host_evidence(fixture.key)
+                assert isinstance(evidence, placement.FreshHostEvidence)
+                self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(reason))
+                self.assertIsNone(server.mac_berth_install)
+                self.assertEqual(install.call_count, 1)
+
                 finish_install()
-                self.assertEqual(self.read_mac_return(server, fixture.key).eligibility, placement.AllowedHost())
                 self.assertEqual(install.call_count, 2)
+                self.assertFalse(server.mac_berth_pending_file.exists())
+                self.assertEqual(self.read_mac_return(server, fixture.key).eligibility, placement.AllowedHost())
 
     @contextmanager
     def mac_cycle_fixture(self, *, keys: int, probe_seconds: int = 0, blocked_key: bool = False,

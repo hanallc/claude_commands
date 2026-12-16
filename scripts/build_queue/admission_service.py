@@ -7478,11 +7478,12 @@ class AdmissionServer:
 
         with self.mac_recovery_lock:
             pending = self.mac_berth_return
-            if pending is None or pending.failed or self.mac_berth_install is not None or self.closed:
+            if pending is None or self.mac_berth_install is not None or self.closed:
                 return
             if not target_config.target_enabled(conf.read("build_targets"), "mac"):
                 return
-            if pending.reason in ("off", "backoff", "unreachable"):
+            retrying = pending.failed
+            if retrying or pending.reason in ("off", "backoff", "unreachable"):
                 pending = self.mac_berth_return = MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
             thread = threading.Thread(target=self._install_mac_berth, args=(pending, controller),
@@ -7493,6 +7494,8 @@ class AdmissionServer:
                 self._fail_mac_berth_install(str(error))
             else:
                 self.mac_berth_install = MacBerthInstall(controller, thread)
+                if retrying:
+                    self._save_mac_berth_return("pending")
 
     def _install_mac_berth(self, pending: MacBerthReturn, controller: offload.ProcessController) -> None:
         from scripts.mac_test import offload
@@ -7514,11 +7517,12 @@ class AdmissionServer:
                 except OSError as error:
                     failure = str(error)
             if failure:
+                # Let the scheduled probe set the pace of the next install.
                 self._fail_mac_berth_install(failure)
             else:
                 self.mac_berth_return = None
-            if (worker := self.host_targets.get(("mac", "mac"))) is not None:
-                worker.expedite_all()
+                if (worker := self.host_targets.get(("mac", "mac"))) is not None:
+                    worker.expedite_all()
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
                                    floor: float | None = None) -> MacDiskRecoveryState:

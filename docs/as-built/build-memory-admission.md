@@ -133,7 +133,10 @@ The admission service starts `mac_queue_run.py` after the Mac answers its return
 The install requests a cargo-liner placement and builds the fetched `origin/main` in a detached Git worktree.
 The Mac cargo gate checks the placement for that build.
 Only the installer that the service starts can pass the return hold.
-If the install fails, the service saves the failure and holds new Mac work until the next Mac return.
+If the install fails, the service saves the failure text and shows it on the Builds page until the next try.
+The next scheduled probe that confirms the Mac answers starts one new install.
+The service applies the same rule after a restart.
+When the install succeeds, the service releases the hold on new Mac work.
 natedev admission continues during the hold.
 
 ### Placement lifetime
