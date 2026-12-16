@@ -2085,7 +2085,13 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             change = changes[index]
             if isinstance(change, PublicationChange) and change.entry_fill:
                 # add-entries: the line fills the entry of its item that has no check steps, else it does nothing.
-                if (fill := _enrich_entry(path, lines, change.item, merged)) is not None and fill:
+                try:
+                    fill = _enrich_entry(path, lines, change.item, merged)
+                except ChangeReviewError as error:
+                    # A line image that is gone stops only this fill; the entry waits and the other rows go on.
+                    on_image_problem(change, str(error))
+                    continue
+                if fill:
                     filled.append(fill)
                 settled_indices.append(index)
                 continue
