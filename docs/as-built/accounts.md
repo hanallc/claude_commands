@@ -1665,7 +1665,7 @@ A fault must stay for `fault_bug.after_minutes` (10 minutes) before the watch al
 The alert gives the fault, machine, and start time in the configured time zone.
 It tells the holder to check for an open List item titled `Accounts page: <words> on <machine>`.
 The holder adds the read to an open item or makes and assigns one item if none exists.
-The watch repeats the alert every `fault_bug.repeat_hours` (24 hours) while the fault stays.
+The watch repeats the alert every `fault_bug.repeat_minutes` (1440 minutes) while the fault stays.
 A repeat tells the holder to use the same List item.
 A hand step for the same cause interrupts the count of clean reads.
 After `fault_bug.clean_reads_to_close` clean reads (3), the watch sends one alert with the time the fault went away.

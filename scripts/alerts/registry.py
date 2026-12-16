@@ -430,7 +430,7 @@ SECTIONS: tuple[Section, ...] = (
               "Capacity back", "scripts/production/worker_capacity.py"),
         Alert(75, "Accounts fault", "An Accounts page fault stays",
               (_minutes("accounts", "fault_bug.after_minutes"),), "account-faults duty",
-              (Setting("accounts", "fault_bug.repeat_hours", Unit.HOURS, before="Every ", after=" while the fault stays"),),
+              (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while the fault stays"),),
               "After fault_bug.clean_reads_to_close clean reads", "scripts/accounts/account_faults.py"),
     )),
     Section("Sessions", (

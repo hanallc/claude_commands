@@ -2049,6 +2049,7 @@ window.fetch=(url,options)=>options?.method==='POST'
 
     def test_faults_dialog_shows_the_alert_time_or_the_hold(self) -> None:
         from scripts.accounts import account_faults
+        from scripts.production.staff_test_support import duty_holder_fixture
 
         zone = timezone.utc
         sent = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214,
@@ -2057,7 +2058,9 @@ window.fetch=(url,options)=>options?.method==='POST'
                                           AT + timedelta(minutes=5))
         pending = account_faults.ActiveFault("Mac status read timed out", "Mac", AT - timedelta(minutes=10), AT, 6, None, AT)
 
-        markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS, "fixture <holder>")
+        with staff.supplied_snapshot(staff.StaffSnapshot((holder,))):
+            markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
         self.assertIn('<dialog id="accounts-faults-dialog"', markup)
         self.assertIn('<table aria-label="Active faults">', markup)
         self.assertIn("read warning: &lt;pane&gt;", markup)
@@ -2066,13 +2069,19 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn(f"alert sent {(AT - timedelta(minutes=2)):%H:%M}", markup)
         self.assertIn(f"Alert at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
         self.assertIn("Alert pending", markup)
-        self.assertIn("A fault that stays 10 minutes sends an alert to the account-faults duty holder.", markup)
+        self.assertIn("A fault that stays 10 minutes sends an alert to fixture &lt;holder&gt;.", markup)
+        renamed = replace(holder, name="new fixture holder")
+        with staff.supplied_snapshot(staff.StaffSnapshot((renamed,))):
+            markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
+        self.assertIn("A fault that stays 10 minutes sends an alert to new fixture holder.", markup)
 
     def test_faults_dialog_without_a_fault_says_so(self) -> None:
-        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7))
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7))
         self.assertIn("<p>No active faults.</p>", markup)
         self.assertNotIn("<table", markup)
         self.assertIn("A fault that stays 7 minutes", markup)
+        self.assertIn("No one holds the account-faults duty.", markup)
 
     def test_account_tooltips_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")

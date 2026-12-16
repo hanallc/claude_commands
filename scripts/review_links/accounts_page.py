@@ -2246,8 +2246,15 @@ def _fault_alert(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo)
 def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta) -> str:
     """Show each active fault and when its alert was sent."""
     minutes = round(hold.total_seconds() / 60)
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes sends an alert to the '
-            'account-faults duty holder.</p>')
+    hold_note = f"A fault that stays {minutes} minutes is due for an alert."
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.ACCOUNT_FAULTS)
+    except (OSError, ValueError, staff.StaffRefused):
+        alert_note = hold_note + " The account-faults duty holder is unavailable."
+    else:
+        alert_note = (f"A fault that stays {minutes} minutes sends an alert to {html.escape(holder.name)}."
+                      if isinstance(holder, staff.StaffRow) else hold_note + " No one holds the account-faults duty.")
+    note = f'<p class="fault-note next-muted">{alert_note}</p>'
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
             ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "alert")))

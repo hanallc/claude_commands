@@ -1,4 +1,4 @@
-"""Send an Accounts fault alert after the hold, at each repeat, and when the fault clears."""
+"""Send Accounts fault alerts to the current duty holder after the hold, at each repeat, and when the fault clears."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from scripts.accounts.status_note import StatusNote
-from scripts.alerts import active as alert_state, switch
+from scripts.alerts import active as alert_state, registry, switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 
@@ -168,8 +168,8 @@ def _fault_line(key: str, entry: Entry, zone: tzinfo) -> str:
 
 def _notice(key: str, entry: Entry, repeat: timedelta, zone: tzinfo) -> str:
     line = _fault_line(key, entry, zone)
-    hours = repeat.total_seconds() / 3600
-    cadence = f"Alert 75 (Accounts fault). It repeats every {hours:g} h while the fault stays."
+    interval = registry.shown_value(registry.Unit.MINUTES, repeat.total_seconds() / 60)
+    cadence = f"Alert 75 (Accounts fault). It repeats every {interval} while the fault stays."
     if entry.last_alert is not None:
         return line + "\nThe fault is still there. Do not make a second List item.\n" + cadence
     name = title(Fault(key, entry.note))
@@ -276,7 +276,7 @@ def _send_alert(message: str) -> None:
 def run(notes: Iterable[str], hand_steps: Iterable[str], now: datetime, zone: tzinfo) -> list[str]:
     """Watch the faults from one status read and send the alerts due."""
     steps = tuple(hand_steps)
-    repeat = timedelta(hours=conf.read("accounts").whole("fault_bug.repeat_hours"))
+    repeat = timedelta(minutes=conf.read("accounts").whole("fault_bug.repeat_minutes"))
     return watch(faults(notes, steps, mac_off=mac_off()), now, _send_alert, zone=zone,
                  hold=hold_time(), repeat=repeat, close_after=clean_reads_to_close(), hand_steps=steps,
                  enabled=switch.allowed(ACCOUNT_FAULT_ALERT))

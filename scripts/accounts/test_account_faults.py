@@ -20,7 +20,7 @@ from scripts.alerts import active
 AT = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
 ZONE = ZoneInfo("America/New_York")
 HOLD = timedelta(minutes=10)
-REPEAT = timedelta(hours=24)
+REPEAT = timedelta(minutes=1440)
 CLEAN_READS = 3
 LOGIN_FAULT = "* claude3: usage unavailable; login token expired; a probe session at 00:50 failed; log in on it by hand"
 LOGIN_STEP = ("* claude3: usage unavailable; login token expired; a probe session at 01:50 failed; "
@@ -181,7 +181,7 @@ class AccountFaultsTest(unittest.TestCase):
             deliveries.append((recipient, sender, message))
 
         _ = write_config_fixture(config / "accounts.conf",
-                                 "fault_bug.after_minutes=10\nfault_bug.repeat_hours=24\nfault_bug.clean_reads_to_close=3\n")
+                                 "fault_bug.after_minutes=10\nfault_bug.repeat_minutes=45\nfault_bug.clean_reads_to_close=3\n")
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
               patch.object(account_faults, "mac_off", return_value=False),
               patch.object(account_faults, "state_path", return_value=self.path),
@@ -190,10 +190,14 @@ class AccountFaultsTest(unittest.TestCase):
             self.assertEqual(account_faults.run((WARNING,), (), AT, timezone.utc), [])
             self.assertEqual(deliveries, [])
             self.assertEqual(account_faults.run((WARNING,), (), AT + HOLD, timezone.utc), ["account faults: sent alert 75"])
-        (recipient, sender, message), = deliveries
+            self.assertEqual(account_faults.run((WARNING,), (), AT + timedelta(minutes=54), timezone.utc), [])
+            self.assertEqual(account_faults.run((WARNING,), (), AT + timedelta(minutes=55), timezone.utc),
+                             ["account faults: sent alert 75"])
+        (recipient, sender, message), (_, _, repeat) = deliveries
         self.assertEqual((recipient, sender), (f"staff:{holder.id}", "account_faults"))
         self.assertIn("Nov 30, 2026, 14:00 UTC", message)
-        self.assertIn("Alert 75 (Accounts fault).", message)
+        self.assertIn("Alert 75 (Accounts fault). It repeats every 45 min while the fault stays.", message)
+        self.assertIn("It repeats every 45 min while the fault stays.", repeat)
 
     def test_the_title_is_what_is_wrong_and_where(self) -> None:
         def title(note: str) -> str:

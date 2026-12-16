@@ -1725,6 +1725,7 @@ An **Active faults** button with the Lucide `bug` icon follows Moves.
 Its dialog lists the faults from the last read, oldest first.
 Each row shows the fault, machine, first read, last read, count, and alert status.
 The alert status shows the last send time, the end of the hold, or a pending alert.
+The note shows the current duty holder's staff name. It reports when the duty has no holder.
 With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
 A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
