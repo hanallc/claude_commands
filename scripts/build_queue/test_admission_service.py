@@ -4898,6 +4898,22 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(fixture.eligibility(), placement.AllowedHost())
             self.assertFalse(fixture.backoff.exists())
 
+    def test_an_expired_mac_probe_record_does_not_start_a_berth_install(self) -> None:
+        from scripts.mac_test import offload
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            fixture.backoff.parent.mkdir(parents=True, exist_ok=True)
+            _ = fixture.backoff.with_name("failed_probe").write_text("failed\n")
+            _ = fixture.backoff.write_text(str(time.time() - 1))
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
+            server = fixture.admission.server
+            with mock.patch.object(offload, "refresh_cargo_berth") as install:
+                evidence = self.read_mac_return(server, fixture.key)
+                self.assertTrue(evidence.probe_answered)
+                self.assertEqual(evidence.eligibility, placement.AllowedHost())
+                install.assert_not_called()
+                self.assertFalse(server.mac_berth_pending_file.exists())
+
     def test_good_mac_probe_preserves_a_backoff_written_during_the_probe(self) -> None:
         from scripts.mac_test import offload
 
