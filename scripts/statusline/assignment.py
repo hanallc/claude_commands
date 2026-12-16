@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
 from scripts.production.development_roles import is_test_kind
+from scripts.statusline import render_cache
+from scripts.statusline.render_cache import NO_READ_DEADLINE
 
 if TYPE_CHECKING:
     from scripts.production import staff
 
-NO_READ_DEADLINE = 2**63 - 1
 # The Codex footer names its account home here; statusline.sh keys the saved rows on it.
 CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
 
@@ -201,10 +202,6 @@ def file_stamp(path: Path) -> str:
             return "missing"
 
 
-def state_directory() -> Path:
-    return Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
-
-
 @dataclass(frozen=True)
 class ActionFields:
     other_count: str
@@ -280,13 +277,7 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
     if (not sources.complete or not sources.stamps or not time.time() < sources.deadline < NO_READ_DEADLINE
             or any("\0" in value for value in fields.values())):
         return
-    from datetime import datetime, timezone
     from scripts.lib import atomic_file
-
-    def stat_time(nanoseconds: str) -> str:
-        seconds, fraction = divmod(int(nanoseconds), 10**9)
-        moment = datetime.fromtimestamp(seconds, timezone.utc)
-        return f"{moment:%Y-%m-%d %H:%M:%S}.{fraction:09} +0000"
 
     rows: list[str] = []
     for path, stamp in sources.stamps.items():
@@ -294,7 +285,7 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
             return
         if stamp != "missing":
             device, inode, modified, changed = stamp.split(":")
-            stamp = f"{device}:{inode}:{stat_time(modified)}:{stat_time(changed)}"
+            stamp = f"{device}:{inode}:{render_cache.stat_time(int(modified))}:{render_cache.stat_time(int(changed))}"
         rows.append(f"{path}\t{stamp}")
     content = "\n".join((key, str(sources.deadline), str(len(rows)), json.dumps(fields), *rows, ""))
     with atomic_file.prepared_replacement(target, content, mode=0o600) as temporary:
@@ -349,10 +340,7 @@ def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: Foote
 
 def render_cache_file(session_id: str) -> Path | None:
     """Give the cache file for a session ID that fits a file name."""
-    safe_session = len(session_id) <= 128 and all(
-        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
-    # Save renders below counts to preserve the watched state directory's modification time.
-    return state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}" if safe_session else None
+    return render_cache.cache_file(session_id)
 
 
 def render_status(*, mode: FooterMode) -> None:
