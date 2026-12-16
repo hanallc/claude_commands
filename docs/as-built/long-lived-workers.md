@@ -717,6 +717,9 @@ A failed end retains its transition record for retry.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
 `new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
+This value lets a live producer, showrunner, or unit director start a fresh document job.
+With `new_open=true`, these callers use the held roles.
+Test callers can start fresh jobs with either value.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.

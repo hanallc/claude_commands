@@ -34,6 +34,7 @@ from scripts.direct import recorder_state
 from scripts.usage.agents_log import PHASE_REVIEW_LENSES
 
 if TYPE_CHECKING:
+    from scripts.astra import astra_work
     from scripts.direct import progress_history
     from scripts.herdr import side_pane, worker_panes
     from scripts.lib import models_registry, unit_runs
@@ -1568,15 +1569,49 @@ def main() -> int:
     return submission_result(execute_herdr(args, run, phase, prompt, role, paths, env))
 
 
+def resume_held_document_job(brief: astra_work.DocumentBrief) -> int:
+    """Send the brief to its existing held role."""
+    from tempfile import TemporaryDirectory
+
+    from scripts.astra import design_roles
+
+    designs: dict[str, design_roles.HeldDesign] = {}
+    for revision in brief.documents:
+        held = design_roles.held_document(Path(revision.path))
+        if isinstance(held, design_roles.HeldDesign):
+            designs[held.placement.design_id] = held
+    if len(designs) != 1:
+        refuse("The request must identify one document with a held role.")
+    design = next(iter(designs.values()))
+    checkout = Path(design.repository).resolve()
+    if checkout != Path(brief.checkout):
+        refuse("The held role uses a different checkout.")
+    if brief.role == "designer":
+        binding = design.binding
+        if (not isinstance(binding, design_roles.DesignBoundToPhase)
+                or {(checkout / path).resolve() for path in binding.output_paths} != set(map(Path, brief.plan_paths))):
+            refuse("The held designer uses different output paths.")
+    context = json.dumps({"documents": [revision.path for revision in brief.documents],
+                          "allowed_plan_paths": brief.plan_paths, "prior_findings": brief.prior_findings,
+                          "rulings": brief.rulings, "nate_decisions": brief.nate_decisions}, indent=2)
+    with TemporaryDirectory(prefix="held-document-job-") as temporary:
+        prompt = Path(temporary) / "brief.md"
+        _ = prompt.write_text(f"{context}\n\n{brief.prompt}", encoding="utf-8")
+        submitted = design_roles.resume(f"{design.placement.design_id}/{brief.role}", prompt)
+    design_roles.submitted_review(submitted.reply, submitted.run)
+    return 0
+
+
 def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.agents import remote
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
     from scripts.production import document_job, staff, worker_admission
+    from scripts.production.development_roles import document_job_admits
 
     try:
         record = staff.snapshot()
-        parent = worker_admission.document_job_caller(record, staff.runtime_id())
+        parent = document_job.verified_document_job_caller(record, staff.runtime_id())
         identity = astra_work.document_job_id(parent.id, args.request_id)
         folder = astra_work.job_folder(identity)
         checkout = Path(args.cwd).expanduser().resolve()
@@ -1617,8 +1652,13 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
             documents = tuple(revisions[path] for path in dict.fromkeys((*named, *allowed)))
             brief = astra_work.DocumentBrief(parent.id, args.request_id, role, args.profile_name, str(checkout), prompt,
                 documents, allowed, tuple(args.prior_finding), tuple(args.ruling), tuple(args.nate_decision), request_digest)
-            host = staff.reserve_document_job_host(parent, identity, brief.digest, remote.local_machine(),
-                                                   request_digest=request_digest, plan_paths=allowed)
+            if isinstance(saved_host, staff.NoDocumentJob) and not document_job_admits(parent.kind):
+                return resume_held_document_job(brief)
+            try:
+                host = staff.reserve_document_job_host(parent, identity, brief.digest, remote.local_machine(),
+                                                       request_digest=request_digest, plan_paths=allowed)
+            except staff.DocumentJobsClosed:
+                return resume_held_document_job(brief)
             if not staff.same_worktree_host(host, remote.local_machine()):
                 print(f"Document job {identity} is recorded on {host} at {folder}.")
                 return 0

@@ -461,9 +461,14 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
             pin = moves.member_pin(member_id, group, test_pin=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
-        return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True, service_tier=tier)
+        return live_worker_account(settings, service_tier=tier)
     except (OSError, ValueError) as error:
         raise LaunchConfigurationRefused(f"{role}: {' '.join(str(error).splitlines())}") from error
+
+
+def live_worker_account(settings: models_registry.LaunchSettings, *, service_tier: str = "") -> ConfiguredLaunch:
+    """Select the live worker account for the requested family."""
+    return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True, service_tier=service_tier)
 
 
 def document_job_account(settings: models_registry.LaunchSettings) -> ConfiguredLaunch:

@@ -3220,6 +3220,73 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"):
             self.assertEqual(staff.reserve_document_job_host(peer, peer_job, digest, "mac", plan_paths=(plan,)), "mac")
 
+    def test_live_document_job_publication_uses_its_reservation_after_rollback(self) -> None:
+        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
+        _ = write_config_fixture(configuration, "new_open=false\n")
+        caller = fixture_member("producer", name="live-document-caller")
+        name = "live-document-worker"
+        native = staff.native_id(fixture_runtime_id(name))
+        home = staff.SessionHome(self.root)
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc))
+        job_id, digest = "a" * 64, "b" * 64
+        with self.assertRaisesRegex(staff.StaffRefused, "no document job reservation"):
+            _ = staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer")
+        self.assertEqual(staff.reserve_document_job_host(caller, job_id, digest, "natedev"), "natedev")
+
+        _ = write_config_fixture(configuration, "new_open=true\n")
+        self.assertEqual(staff.reserve_document_job_host(caller, job_id, digest, "natedev"), "natedev")
+        with self.assertRaisesRegex(staff.StaffRefused, "launch host does not match"):
+            _ = staff.publish_document_job(caller, native, name, home, replace(proof, host="mac"), job_id, "reviewer")
+        row = staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer")
+        self.assertTrue(row.is_live_document_worker)
+        self.assertEqual(staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer"), row)
+
+    def test_live_document_job_handoff_advances_binding_and_allows_retirement(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "design_roles.conf", "new_open=false\n")
+        caller = fixture_member("producer", name="document-handoff-caller")
+        native = staff.native_id(fixture_runtime_id("document-handoff-worker"))
+        next_native = staff.native_id(fixture_runtime_id("document-handoff-replacement"))
+        home = staff.SessionHome(self.root)
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc))
+        job_id = "a" * 64
+        _ = staff.reserve_document_job_host(caller, job_id, "b" * 64, proof.host)
+        row = staff.publish_document_job(caller, native, "document-handoff-worker", home, proof, job_id, "reviewer")
+        moved = staff.update_current_session(native, next_native, expected_owner=row, owner_start=proof)
+        self.assertEqual(moved.job_binding, staff.DocumentJobBinding(job_id, "reviewer", 2, live_worker=True))
+        record = staff.snapshot()
+        self.assertEqual(staff.resolve_document_job(record, native), staff.NoDocumentJob())
+        active = staff.resolve_document_job(record, next_native)
+        assert isinstance(active, staff.ActiveDocumentJob)
+        self.assertEqual((active.owner.generation, active.owner.row), (2, moved))
+        self.assertFalse(staff.retire_document_job(native, job_id))
+        reply = staff.DocumentJobReply("completed", "The new native owner completed the job.")
+        self.assertTrue(staff.publish_document_job_reply(caller.id, next_native, job_id, reply))
+        self.assertTrue(staff.retire_document_job(next_native, job_id))
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertEqual(staff.document_job_reply(caller.id, job_id), reply)
+
+    def test_one_live_document_job_reservation_binds_one_worker(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "design_roles.conf", "new_open=false\n")
+        caller = fixture_member("producer", name="document-reservation-caller")
+        name = "document-reservation-worker"
+        native = staff.native_id(fixture_runtime_id(name))
+        other_native = staff.native_id(fixture_runtime_id("document-reservation-other"))
+        home = staff.SessionHome(self.root)
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc))
+        job_id = "a" * 64
+        _ = staff.reserve_document_job_host(caller, job_id, "b" * 64, proof.host)
+        row = staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer")
+        self.assertEqual(staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer"), row)
+        for second_native, second_name in ((native, "other-name"), (other_native, name), (other_native, "other-name")):
+            with self.subTest(native=second_native, name=second_name), self.assertRaises(staff.StaffRefused):
+                _ = staff.publish_document_job(caller, second_native, second_name, home, proof, job_id, "reviewer")
+        self.assertIsNone(staff.snapshot().by_current_session(other_native))
+        reply = staff.DocumentJobReply("completed", "Done.")
+        self.assertTrue(staff.publish_document_job_reply(caller.id, native, job_id, reply))
+        self.assertTrue(staff.retire_document_job(native, job_id))
+        with self.assertRaisesRegex(staff.StaffRefused, "already has a reply"):
+            _ = staff.publish_document_job(caller, other_native, "other-name", home, proof, job_id, "reviewer")
+
     def test_document_job_binding_requires_the_current_test_worker(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         started = datetime.now(timezone.utc)

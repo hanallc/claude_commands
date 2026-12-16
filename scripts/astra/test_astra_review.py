@@ -7,7 +7,9 @@ import io
 import json
 import os
 import subprocess
+import sys
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -19,7 +21,8 @@ from scripts.agents import detached_runs, remote
 from scripts.astra import astra_review  # noqa: E402
 from scripts.astra import astra_roles, astra_work, design_roles  # noqa: E402
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture, unit_membership
-from scripts.production import staff, worker, worker_admission, worker_capacity  # noqa: E402
+from scripts.production import document_job, staff, worker, worker_admission, worker_capacity  # noqa: E402
+from scripts.production.development_roles import document_job_admits
 from scripts.production.production_doc import EnrolledPaths
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production import test_worker as worker_tests
@@ -29,7 +32,8 @@ from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
 from scripts.direct import assign, pass_record, progress_history, remove_run_scratch, workers
 from scripts.message import send
 from scripts.lib.signal_test_support import install_signal_pid_guard  # noqa: E402
-from scripts.lib import unit_runs
+from scripts.lib import conf, models_registry, unit_runs
+from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 from scripts.lib.test_models_registry import write_registry
 
 STUB = """#!/usr/bin/env python3
@@ -124,6 +128,122 @@ class AstraReviewTests(StaffTestCase):
         _ = (run / unit_runs.STATE_FILE).write_text(json.dumps(state))
         _ = history.write_text(json.dumps(pass_record.record_event(state, "run_started", 1)) + "\n")
         return design
+
+    def test_review_cutover_uses_fresh_jobs_even_when_a_reviewer_is_held(self) -> None:
+        configuration = conf.path("design_roles")
+        live = fixture_member("producer", name="document-review-producer")
+        test = fixture_member("test_producer", name="i1716-document-review-producer")
+        with patch.dict(os.environ, self.environment):
+            held = self.held_reviewer()
+        for caller, new_open, use_fresh in ((live, "false", True), (test, "true", True), (live, "true", False)):
+            with self.subTest(caller=caller.kind, new_open=new_open):
+                _ = write_config_fixture(configuration, f"new_open={new_open}\n")
+                self.environment["CODEX_THREAD_ID"] = caller.current_session
+                with (patch.object(astra_review, "fresh_review", return_value=worker.DispatchSubmission.SUBMITTED) as fresh,
+                      patch.object(astra_review, "held_review", return_value=0) as continuing):
+                    result = self.run_script(str(self.document))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if use_fresh:
+                    fresh.assert_called_once()
+                    self.assertEqual(fresh.call_args.args[3], caller)
+                    continuing.assert_not_called()
+                else:
+                    fresh.assert_not_called()
+                    continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
+
+    def test_live_review_uses_held_route_when_authority_has_not_cut_over(self) -> None:
+        local_config = conf.path("design_roles")
+        _ = write_config_fixture(local_config, "new_open=false\n")
+        owner_config = self.root / "owner-config"
+        _ = write_config_fixture(owner_config / local_config.name, "new_open=true\n")
+        caller = fixture_member("producer", name="remote-review-producer")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        record = staff.snapshot()
+        with patch.dict(os.environ, self.environment):
+            held = self.held_reviewer()
+
+        def authority(command: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[0], "ssh")
+            self.assertIn("owner-write reserve-job", command[-1])
+            with (patch.dict(os.environ, {"CONF_DIR": str(owner_config)}), patch.object(staff, "is_owner", return_value=True),
+                  patch.object(sys, "stdin", io.StringIO(input)), contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                result = staff.cli_result(lambda: staff.main(["owner-write", "reserve-job", "--json"]))
+            return subprocess.CompletedProcess(command, result, output.getvalue(), errors.getvalue())
+
+        with (patch.object(staff, "snapshot", return_value=record), patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(remote, "local_machine", return_value="mac"),
+              patch.object(subprocess, "run", side_effect=authority) as request,
+              patch.object(design_roles, "held_document", return_value=held),
+              patch.object(document_job, "open_document_job", side_effect=AssertionError("started a fresh job")),
+              patch.object(astra_review, "held_review", return_value=0) as continuing):
+            result = self.run_script(str(self.document))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        request.assert_called_once()
+        continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
+
+    def test_live_held_review_does_not_read_the_staff_authority_for_admission(self) -> None:
+        _ = write_config_fixture(conf.path("design_roles"), "new_open=true\n")
+        caller = fixture_member("producer", name="held-review-producer")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        record = staff.snapshot()
+        with patch.dict(os.environ, self.environment):
+            held = self.held_reviewer()
+        with (patch.object(staff, "snapshot", side_effect=AssertionError("read the staff authority")),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(design_roles, "held_document", return_value=held),
+              patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a fresh job")),
+              patch.object(astra_review, "held_review", return_value=0) as continuing):
+            result = self.run_script(str(self.document))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
+
+    def test_review_retry_reads_a_live_reply_after_rollback(self) -> None:
+        configuration = conf.path("design_roles")
+        _ = write_config_fixture(configuration, "new_open=false\n")
+        caller = fixture_member("producer", name="document-review-retry")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        folder = unit_runs.ASTRA_RUN_ROOT / "admitted-review"
+        brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(self.root), "Review.", (), ())
+        job_id = astra_work.document_job_id(caller.id, str(folder))
+        _ = staff.reserve_document_job_host(caller, job_id, brief.digest, "natedev")
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "xhigh", "")
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile(*settings, "codex1"))
+        outcome = astra_work.DocumentJobOutcome("completed", "Saved review.", f"document-job:{job_id}", True, True)
+        astra_work.write_document_job(folder, replace(job, outcome=outcome))
+
+        _ = write_config_fixture(configuration, "new_open=true\n")
+        with (patch.object(models_registry, "preview_snapshot", side_effect=AssertionError("read the model registry")),
+              patch.object(document_job, "start_document_job", side_effect=AssertionError("job restarted"))):
+            result = self.run_script("--retry", str(folder))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Saved review.\n", ""))
+
+    def test_invalid_live_cutover_values_keep_the_held_route_without_warnings(self) -> None:
+        configuration = conf.path("design_roles")
+        _ = write_config_fixture(configuration, "new_open=false\n")
+        commit_config_fixture(configuration)
+        caller = fixture_member("producer", name="document-review-old-route")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        with patch.dict(os.environ, self.environment):
+            held = self.held_reviewer()
+        cases = ((None, "missing file"), (b"host=natedev\n", "missing value"),
+                 (b"new_open=False\n", "invalid value"), (b"\xff", "unreadable file"))
+        for contents, case in cases:
+            with self.subTest(case=case):
+                if contents is None:
+                    configuration.unlink()
+                else:
+                    _ = configuration.write_bytes(contents)
+                with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("fresh job started")),
+                      patch.object(astra_review, "held_review", return_value=0) as continuing):
+                    result = self.run_script(str(self.document))
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
+
+        with patch.object(conf, "read", side_effect=AssertionError("read config for a test role or a worker")):
+            self.assertTrue(document_job_admits("test_producer"))
+            self.assertFalse(document_job_admits("worker"))
 
     def test_document_with_a_held_reviewer_resumes_that_thread_and_saves_each_reply(self) -> None:
         assignments: list[tuple[str, design_roles.ThreadAccessPolicy]] = []

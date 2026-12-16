@@ -21,7 +21,7 @@ from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from scripts.production import staff, session_staff
-from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.development_roles import base_kind, document_job_admits, is_test_kind
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
 
 
@@ -196,12 +196,11 @@ def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) ->
 
 
 def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
-    """Admit an active test producer, showrunner or unit director."""
+    """Admit an active caller on the fresh document job route."""
     owner = staff.resolve_native_owner(record, native)
-    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_kind(owner.row.kind)
-            and base_kind(owner.row.kind) in ("producer", "showrunner", "unit")):
+    if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and document_job_admits(owner.row.kind):
         return owner.row
-    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
+    raise AdmissionRefused("Fresh document jobs require an admitted producer, showrunner or unit.")
 
 
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:

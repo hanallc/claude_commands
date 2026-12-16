@@ -1,10 +1,11 @@
 # Fresh designer and reviewer jobs
 
-A test producer, showrunner, or unit director can start one job for a document.
+A test producer, showrunner, or unit director can start a fresh job for a document.
+A live caller in one of these roles can start a fresh job when `new_open=false` in `config/design_roles.conf`.
+When `new_open=true`, a live caller uses the held roles.
 The caller can start a job with or without an open unit phase.
 A call for a designer or a reviewer asks for a high end design or a high end review.
 Use `worker.review` for the normal code review of a unit.
-The existing held roles remain available for live callers.
 
 ## Start a job
 
@@ -49,4 +50,4 @@ Use a new request ID to authorize another job from the saved documents.
 
 An unregistered caller can use `/astra_review <document path>` for a standalone consultation.
 A standalone consultation waits for the review and prints it.
-Use `/astra_review --retry <run folder>` to recover a test role review.
+Use `/astra_review --retry <run folder>` to recover a fresh review job.

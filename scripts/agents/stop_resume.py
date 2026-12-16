@@ -2161,7 +2161,7 @@ def _stop_recorded(session: str, kind: str = "", *,
         return StopFailed(session, "the fenced source changed before the stop")
     if isinstance(idle_restart, herdr.IdleRestartSource) and (row is None or row.current_session != idle_restart.identity):
         return StopFailed(session, "The staff binding changed before the stop")
-    if row is not None and development_roles.is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding):
+    if row is not None and row.is_document_worker:
         return stop_document_job(record, row)
     before = None
     if row is not None and base_kind(row.kind) == "worker" and not isinstance(idle_restart, herdr.IdleRestartSource):
@@ -3145,7 +3145,7 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
-        if development_roles.is_test_kind(member.kind) and isinstance(member.job_binding, staff.DocumentJobBinding):
+        if member.is_document_worker:
             return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker\n" +
                                 "A continuing worker does not use the saved job brief and access rules.")
         if isinstance(member.worktree, staff.RemovedWorktree):

@@ -40,5 +40,24 @@ def staff_kind(kind: BaseKind, *, test: bool) -> BaseKind | TestKind:
             return kind
 
 
+def document_job_caller_kind(kind: BaseKind | TestKind) -> bool:
+    """Check the staff kind for a document job caller."""
+    return base_kind(kind) in ("producer", "showrunner", "unit")
+
+
+def document_job_admits(kind: BaseKind | TestKind) -> bool:
+    """Check whether this staff kind can start a fresh document job."""
+    return document_job_caller_kind(kind) and (is_test_kind(kind) or live_document_jobs_enabled())
+
+
+def live_document_jobs_enabled() -> bool:
+    """Read the live setting on this host."""
+    from scripts.lib import conf
+
+    settings = conf.read("design_roles").settings
+    return (isinstance(settings, dict) and (setting := settings.get("new_open")) is not None
+            and setting.value == "false")
+
+
 def is_test_role(name: str) -> bool:
     return name.startswith("i1716-")
