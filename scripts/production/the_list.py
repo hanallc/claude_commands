@@ -1384,6 +1384,8 @@ def save_message(
             if item.question_kind is not NoQuestionItem.ORDINARY and item.state in (ItemState.NEW, ItemState.ANSWERED):
                 changed = _move_question(changed, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
             changed = _with_marks(_clear_unread(changed), changed.marks - {ItemMark.NEW_ANSWER})
+            if unread_reply_times(item):
+                changed = replace(changed, log=(*changed.log, ItemChange(moment, MarkedRead(), PAGE_SOURCE)))
         elif action is list_exchange.ConversationAction.REPLY:
             target = next(message for message in conversation.messages if message.id == reply_to)
             event = QuestionAnswered(target.local_question) if target.local_question else None
@@ -6767,7 +6769,11 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
-        if changed.state is ItemState.CLOSED:
+        conversation = changed.conversation
+        if (changed.state is ItemState.CLOSED
+                or (question_move is QuestionMove.READ and conversation is not None
+                    and conversation.origin is list_exchange.ConversationOrigin.FROM_NATE
+                    and conversation.turn is list_exchange.ConversationTurn.NATE)):
             changed = _close_conversation(changed)
         _require_question_move(item, question_move, changed.state)
         if changed.state is not item.state:
@@ -6863,6 +6869,13 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                     notice = replace(notice, words=new_item_dialog.append_feedback(notice.words, action_words),
                                      carries_action_words=True)
                     action_words = ""
+                if notice.action == "read" and changed.conversation is not None:
+                    conversation = changed.conversation
+                    message = list_exchange.Message(f"read/{notice.request}", list_exchange.Nate.USER, notice.words,
+                                                   moment, conversation.messages[-1].id, f"read/{notice.request}",
+                                                   list_exchange.ConversationAction.MARK_READ,
+                                                   list_exchange.SendIntent(notice.recipient_id(keeper), notice.request))
+                    changed = replace(changed, conversation=conversation.append(message))
                 entries.append(ItemChange(moment, notice, PAGE_SOURCE))
             if action_words and not any(isinstance(entry.what, PageFeedback) and entry.what.carries_action_words
                                         for entry in entries):

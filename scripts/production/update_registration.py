@@ -46,7 +46,7 @@ from scripts.production import change_routing, delivery_state, showrunners, sess
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
 from scripts.console_text import check as console_text
-from scripts.production import investigation, new_item_answer, production_log, record_store
+from scripts.production import investigation, list_exchange, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -2528,11 +2528,35 @@ def read_open_fields(path: Path | None, *, production: QuestionScope | None = No
                 return entries
         if sources is not None and isinstance(document, Path):
             sources.append(document)
-        entries.extend(record.item.copy() for record in question_records_for_document(document, identities, sources=sources, statuses=("open",))
-                       if record.status == "open")
+        entries.extend(item for record in question_records_for_document(
+            document, identities, sources=sources, statuses=("open",))
+                       if record.status == "open" and (item := _open_question_view(record, sources)) is not None)
         return entries
     except (RegistrationFailure, InputError) as error:
         raise QuestionStoreUnreadable(str(error)) from error
+
+
+def _open_question_view(record: QuestionRecord, sources: list[Path] | None) -> OutstandingItem | None:
+    read = cast(Callable[[QuestionRecord, list[Path] | None], list_exchange.Conversation | None],
+                import_module("scripts.review_links.answer_sources").saved_question_conversation)
+    conversation = read(record, sources)
+    fields = record.item.copy()
+    if conversation is None:
+        return fields
+    membership = conversation.membership()
+    if membership is list_exchange.ConversationMembership.CLOSED:
+        return None
+    if membership is list_exchange.ConversationMembership.WAITING:
+        replies = conversation.replies()
+        pending = next((message for message in reversed(conversation.messages)
+                        if message.action is list_exchange.ConversationAction.ASK and message.id not in replies
+                        and message.id not in conversation.cancelled and message.recipient == conversation.turn), None)
+        if pending is not None and isinstance(pending.time, datetime):
+            fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(),
+                                  "recipient": staff.StaffId(conversation.turn)}
+    else:
+        _ = fields.pop("followup", None)
+    return fields
 
 
 def read_open_items(path: Path | None, *, production: QuestionScope | None = None,
@@ -3556,6 +3580,17 @@ def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, wo
     return prepare_submission_reply(path, key, words, token, owner=owner)()
 
 
+class _SaveSourceReply(Protocol):
+    def __call__(self, record: QuestionRecord, members: staff.StaffSnapshot, *,
+                 words: str, question_id: str, prompt: str) -> bool | None: ...
+
+
+def _save_list_reply(record: QuestionRecord, members: staff.StaffSnapshot, *,
+                     words: str, question_id: str, prompt: str) -> bool | None:
+    save = cast(_SaveSourceReply, import_module("scripts.review_links.answer_sources").save_source_reply)
+    return save(record, members, words=words, question_id=question_id, prompt=prompt)
+
+
 def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
@@ -3573,6 +3608,12 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                 return False
             if current != selected:
                 raise record_store.SubmissionError("The selected Question changed.")
+            if (followup := current.item.get("followup")) is not None:
+                saved_reply = _save_list_reply(current, staff.snapshot(), words=settled.words,
+                                               question_id=key.request_id, prompt=followup["text"])
+                if saved_reply is not None:
+                    console_text.clear_refusal(review_key)
+                    return saved_reply
             record_followup_reply(current.item, settled.words, current.owner, review_unavailable=settled.unavailable)
             write_question_record(current)
             console_text.clear_refusal(review_key)
@@ -3642,6 +3683,14 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             current, current_exchange = _native_reply_target(record, text, question_id)
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
+            if (followup := current.item.get("followup")) is not None:
+                identity = question_id or staff_question_exchange_id(current.item)
+                saved_reply = _save_list_reply(current, identities.record, words=settled.words,
+                                               question_id=identity, prompt=followup["text"])
+                if saved_reply is not None:
+                    console_text.clear_refusal(review_key)
+                    report("reply", "ok", f"{scope.name}: {current.item['text']}: the reply is saved")
+                    return
             record_followup_reply(current.item, settled.words, who, review_unavailable=settled.unavailable)
             _ = _publish_question(current, allow_unnumbered_reply=True)
         console_text.clear_refusal(review_key)

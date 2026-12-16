@@ -331,6 +331,16 @@ class ListReply(NamedTuple):
     state_pill: ListChip | None
 
 
+def conversation_membership(item: the_list.ListItem) -> list_exchange.ConversationMembership | None:
+    if item.conversation is None:
+        return None
+    membership = item.conversation.membership()
+    if (membership is list_exchange.ConversationMembership.CLOSED
+            and item.question_kind is the_list.NoQuestionItem.ORDINARY and item.state is not the_list.ItemState.CLOSED):
+        return None
+    return membership
+
+
 def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
                open_question: bool, open_ask: bool, agent_question: bool,
                open_followup: bool | None = None, answered_to_nate: bool | None = None) -> ListReply:
@@ -338,6 +348,9 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = the_list.NoQuestionItem.ORDINARY
+    if (membership := conversation_membership(item)) is not None:
+        chip = ListChip.PARKED if parked and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
+        return ListReply(chip, reply_pill(item, ListChip(membership)))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
@@ -369,12 +382,13 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool) -> bool:
     chips = (chip,)
-    if agent_question and entry.item.state is not the_list.ItemState.CLOSED:
+    membership = conversation_membership(entry.item)
+    if membership is None and agent_question and entry.item.state is not the_list.ItemState.CLOSED:
         if open_ask and chip is ListChip.NEEDS_ME:
             chips = (chip, ListChip.QUESTION)
         elif chip is ListChip.ANSWERED and (open_ask or not parked):
             chips = (chip, ListChip.NEEDS_ME, ListChip.QUESTION) if open_ask else (chip, ListChip.QUESTION)
-    if open_followup and not parked and chip is not ListChip.ANSWERING:
+    if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
     effective = next((choice for choice in chips if choice == selected["show"]), chip)
     show_counts = counts["show"]
@@ -1586,6 +1600,10 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
 
 def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *, followup: bool | None = None) -> str:
     item = entry.item
+    if item.conversation is not None and item.conversation.membership() is list_exchange.ConversationMembership.WAITING:
+        recipient = staff.StaffId(item.conversation.turn)
+        label = names.html(recipient, owner_name(names.members, recipient))
+        return f'<small data-open-question-note>{label} answering</small>'
     if followup is None:
         followup = the_list.has_open_followup(item)
     if item.question_kind is not the_list.QuestionItemKind.TO_NATE and not followup:
@@ -1811,7 +1829,7 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
     filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
-    for exchange in item.filed_exchanges:
+    for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
             continue
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
@@ -3511,6 +3529,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if conversation_membership(item) is not None:
+        attributes["conversation-chip"] = reply.chip.value
     if delivery := delivered_key(key, item.state, facts["state_entered"]):
         attributes["delivery-key"] = delivery
     for name, active in (
@@ -3775,6 +3795,7 @@ class SavedActionState(TypedDict):
     type_icon_html: NotRequired[str]
     description: NotRequired[str]
     description_html: NotRequired[str]
+    conversation_chip: NotRequired[str]
 
 
 def saved_action_state(keeper: str, identity: str, *, status: change_page.DeliveryStatus | None = None,
@@ -3849,6 +3870,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
+    if item.conversation is not None:
+        saved["conversation_chip"] = reply.chip.value if conversation_membership(item) is not None else ""
     if open_question and (item.question_kind is the_list.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
         saved["question_note_html"] = question_answering_note(entry, staff_names.StaffNames(members))
     if include_detail and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
@@ -4912,6 +4935,18 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
     for entry in records(include_closed=True):
         if stopping():
             return
+        if entry.item.conversation is not None:
+            current = the_list.load(entry.keeper, entry.item.id)
+            messages = current.conversation.messages if current.conversation is not None else ()
+            for message in messages:
+                if stopping():
+                    return
+                if message.local_question and message.intent is not None:
+                    try:
+                        pending = list_question_delivery.claim_saved_question(entry.keeper, current, message, status)
+                        change_page.deliver(pending, status)
+                    except (OSError, ValueError) as error:
+                        print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
         for feedback in the_list.feedback_requests(entry.item).values():
             if stopping():
                 return
@@ -6872,6 +6907,7 @@ function listRowChip(data){
 }
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
+ if(data.conversationChip) return [data.conversationChip];
  const chip=listRowChip(data);
  if(data.state==='Closed') return [chip];
  const chips=[chip],parked=isParked(data) && data.askedAfterPark!=='true';
@@ -7729,7 +7765,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','questionUpdate',
+        'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
         'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
@@ -7809,6 +7845,7 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 
 function applyListReply(item,result){
  if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
+ if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
  if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
 }
 

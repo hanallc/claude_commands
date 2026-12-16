@@ -43,7 +43,7 @@ from scripts.lib.file_lock import LockResult
 from scripts.message import send_result
 from scripts.message.address import STAFF_PREFIX
 from scripts.production import change_review as change_review
-from scripts.production import investigation, proposal_issue, session_staff, unit_lookup, record_store
+from scripts.production import investigation, list_exchange, proposal_issue, session_staff, unit_lookup, record_store
 from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
@@ -1024,7 +1024,8 @@ def _open_list_question(listing: record_store.NumberedRecords,
         raise ValueError("The List question source has a different item ID.")
     if fields["state"] == "Closed":
         raise ClosedQuestionSource("The List question source is Closed.")
-    questions = delivery_state.read_list_questions(fields.get("questions", "[]"))
+    questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")),
+                                                list_exchange.decode_conversation(fields.get("conversation", "")))
     question = _verify_open_question(record, questions)
     if question.recipient_id(listing.owner) != record.recipient_id:
         raise StaleQuestionAttempt("The List question has a different recipient.")
@@ -4662,7 +4663,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
                            question_id: str, text: str, who: str, status: DeliveryStatus,
                            members: staff.StaffSnapshot) -> bool:
     """Save a tracked reply and file it on the linked Studio item."""
-    from scripts.review_links.answer_sources import file_saved_question
+    from scripts.review_links.answer_sources import file_saved_question, save_source_reply
 
     recovered_record: update_registration.QuestionRecord | None = None
     recovered_slots: DeliverySlots | None = None
@@ -4721,6 +4722,12 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         current = read_current()
         slots = status.slots(page, row)
         question = reply_target(current, slots)
+        if isinstance(question, OpenQuestion):
+            saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
+                                            prompt=question.text)
+            if saved_reply is not None:
+                console_text.clear_refusal(review_key)
+                return saved_reply
         latest_slot = isinstance(slots.question, OpenQuestion) and slots.question.question_id == question_id
         pending = current.item.get("followup")
         finish_slot = latest_slot and pending is None

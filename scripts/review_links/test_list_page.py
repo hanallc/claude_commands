@@ -6831,6 +6831,29 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_conversation_has_one_membership(self) -> None:
+        item = self.add("Which layout fits?", the_list.ItemState.WORKING)
+        saved = the_list.save_message(
+            MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+            words="Does the layout fit?", request="browser-ask", recipient=DWIGHT.id)
+        assert saved is not None
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const waiting=show('answering');
+ const item=row(1);
+ check(waiting.dataset.filterCount==='1','The waiting count includes the item once.');
+ check(show('answered').dataset.filterCount==='0','Answered excludes the waiting item.');
+ waiting.click();
+ await paint();
+ check(!item.hidden,'The Answering filter shows the item.');
+ show('answered').click();
+ await paint();
+ check(item.hidden,'The Answered filter hides the item.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
         pending = self.studio_team_question()
         self.file_answered_studio_question()

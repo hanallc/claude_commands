@@ -365,6 +365,7 @@ class ConversationAction(StrEnum):
     ASK = "ask"
     ANSWER = "answer"
     REPLY = "reply"
+    MARK_READ = "mark read"
 
 
 class ConversationMembership(StrEnum):
@@ -411,7 +412,8 @@ class Conversation:
         return ConversationMembership.WAITING
 
     def replies(self) -> dict[str, Message]:
-        return {message.reply_to: message for message in self.messages if message.action is not ConversationAction.ASK}
+        return {message.reply_to: message for message in self.messages
+                if message.action in (ConversationAction.ANSWER, ConversationAction.REPLY)}
 
     def next_turn(self) -> StaffId | ConversationTurn:
         replies = self.replies()
@@ -425,6 +427,8 @@ class Conversation:
 
     def append(self, message: Message) -> Conversation:
         changed = replace(self, first=self.first or message.id, messages=(*self.messages, message))
+        if message.action is ConversationAction.MARK_READ:
+            return changed
         return replace(changed, turn=changed.next_turn())
 
 
