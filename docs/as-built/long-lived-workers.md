@@ -807,21 +807,26 @@ The waiter saves the group leader's exit status in a file beside the run record 
 The waiter exits. Its launcher waits for that exit, moves to `/`, and enters a separate session.
 The launcher wakes the finisher for the run folder. Admission wakes it to handle waiter signals.
 `start`, `stop`, and `reap` also wake the finishers for saved exits and deliveries.
-Each run folder has a `.finish.lock`. Other folders finish exits in parallel.
+Each run folder has a `.finish-results.lock`. Other folders can finish exits in parallel.
 One launcher can wait on the folder lock to cover an exit during finisher shutdown.
 The launcher starts the finisher again if a signal kills it.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
 Other runs save the main checkout as their finish source.
 The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
 `finish` records the exit status and cleans the run slice.
-A slice read error keeps the exit file for another cleanup attempt.
+A nonzero finish status removes the automatic queue entry. It keeps the exit file for reap.
 Worker restore reports a saved exit status and its log path while completion is pending.
 `finish` saves a delivery job, marks the run finished, and removes the command-active marker and the exit file.
 Each finished run has its own delivery process. The finisher starts deliveries in finish order within its folder.
 The next exit can finish while a delivery is in progress.
-`finish-pending` finds run folders through the saved queue links and wakes them without the old machine lock.
-After the installed source updates, run `detached_runs.py finish-pending` once to recover the existing queue.
-The old launcher can still call that command with its lock descriptor. The command uses the folder locks.
+`start` and `finish-pending` move legacy result entries into `$XDG_STATE_HOME/detached-run-results`.
+The state root defaults to `$HOME/.local/state`.
+The move preserves the queue links and signal notes. Each entry moves with one rename.
+An old folder launcher releases its lock when it starts a new finisher with the old lock descriptor.
+`finish-pending` releases the old machine lock after it starts the drain.
+The drain saves exits while delivery is in progress. It uses `detached_runs.live_run_limit` to cap delivery folders.
+The process that drains the queue uses its own source for `finish --save-only`.
+Start a test gate with the installed launcher. The test module and its waiter use state under temporary folders.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.

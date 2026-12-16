@@ -220,6 +220,8 @@ class DetachedRunsTests(unittest.TestCase):
         _, self.unit, _ = fixture.tree()
         self.unit = staff.set_worktree(self.unit.id, staff.PresentWorktree("natedev", self.root), expected=self.unit.worktree)
         self.stack.enter_context(patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "UNIT_RUN_DIR": str(self.session),
             "DESIGN_ROLES_STATE": str(self.root / "astra/design-roles"),
             "AGENT_NOTES_DIR": str(self.root / "notes"),
         }))
@@ -415,7 +417,7 @@ class DetachedRunsTests(unittest.TestCase):
         return cast(detached_runs.RunRecord, json.loads(path.read_text(encoding="utf-8")))
 
     def finisher_queue(self) -> Path:
-        queue = self.root / "state/detached-runs"
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
         queue.mkdir(parents=True, exist_ok=True)
         self.addCleanup(wait_for_fixture_finishers, self, queue)
         return queue
@@ -2995,7 +2997,7 @@ sys.exit(1)
                 queued = self.record(["queued command"], run_id="queued")
                 self.update_record(queued, pid=DEAD_PID, shell_waiter=True, machine_finisher=True)
                 write_text_atomic(queued.with_suffix(".exit"), "23\n")
-                queue = self.root / "state/detached-runs"
+                queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
                 queue.mkdir(exist_ok=True, parents=True)
                 (queue / queued.name).symlink_to(queued)
                 self.addCleanup((queue / queued.name).unlink, missing_ok=True)
@@ -4662,6 +4664,40 @@ class PaneRunDeliveryTests(unittest.TestCase):
         progress_history.save_dispatch_delivery(self.run_dir, dispatch,
             pass_recorder.DispatchDelivery(str(prompt), dispatch, str(reply)))
         return dispatch, reply
+
+    def test_assignment_accepts_a_saved_exit_before_delivery(self) -> None:
+        row = self.fixture.worker("impl-finish", family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        delivery = pass_recorder.dispatch_delivery(passed)
+        agent = test_worker.DispatchAgent(self.fixture)
+        agent.append(pane, "user", delivery.line)
+        record = self.record(row)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, machine_finisher=True)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        write_text_atomic(path.with_suffix(".exit"), "23\n")
+        agent.append(pane, "assistant", f"DONE {dispatch}")
+        self.fixture.world.locations[pane]["agent_status"] = "done"
+        prompt = self.fixture.root / "next.txt"
+        write_text_atomic(prompt, "Start the next pass.")
+
+        def admit() -> pass_recorder.DispatchSelection | worker.ExitCode:
+            return worker.admit_dispatch(self.fixture.parent.id, staff.WorkerName(row.name), "impl", prompt,
+                session_dir=self.run_dir, slot="next", phase="40", launcher_command=["assign.sh"],
+                work=progress_history.DispatchWork("assign", "", 0), prompt_source=prompt, record=staff.snapshot())
+
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(admit(), worker.ExitCode.BUSY)
+        self.assertIn(worker.CompletionRecovery.WAITING_ON_REAP.value, error.getvalue())
+        self.assertEqual(detached_runs.main(["finish", str(path), "--save-only"]), 0)
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 23))
+        self.assertFalse(saved.get("delivery"))
+        self.assertIsInstance(admit(), pass_recorder.DispatchSelection)
+        self.assertEqual(self.inputs, [])
 
     def showrunner_result(self, role: staff.WorkerRole, *, with_pass: bool = False,
                           parked: bool = False) -> Path:
@@ -7463,8 +7499,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 serving = pool.submit(server.serve_forever)
                 try:
                     environment = {**os.environ, "CLAUDE_PYTHON": str(launcher)}
-                    finish = module_budget.loaded_modules(entry, ["finish", str(path), "--queued"], environment)
-                    completion = module_budget.loaded_modules(entry, ["deliver-finished", str(path)], environment)
+                    finish = module_budget.loaded_modules(entry, ["finish", str(path), "--save-only"], environment)
+                    completion = module_budget.loaded_modules(entry, ["deliver-finished", str(path), "--automatic"],
+                                                              environment)
                 finally:
                     server.shutdown()
                 serving.result()
@@ -11170,8 +11207,8 @@ class SignaledWaiterFinishTests(unittest.TestCase):
         for name in ("detached_runs", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
                                          config / f"{name}.conf")
-        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state"), "CONF_DIR": str(config)}))
-        queue = root / "state/detached-runs"
+        self.enterContext(patch.dict(os.environ, {**waiter_fixture.private_run_roots(root), "CONF_DIR": str(config)}))
+        queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
         queue.mkdir(parents=True)
         path = root / "run.json"
         write_text_atomic(path, "{}")
@@ -11195,14 +11232,14 @@ class SignaledWaiterFinishTests(unittest.TestCase):
                 raise AssertionError("the finisher signaled the ended command again")
             return signal_command(path, record, deadline, now)
 
-        lock = os.open(path.parent / ".finish.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        lock = os.open(path.parent / detached_runs.FOLDER_FINISH_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, lock)
         with (patch.object(detached_runs, "_read_record_if_present", return_value=record),
               patch.object(detached_runs, "_signal_waiter_command", signal_once),
               patch.object(detached_runs, "_finish_queued", return_value=0) as finish):
             self.assertEqual(detached_runs.main(["finish-folder", str(path.parent), str(lock)]), 0)
         self.assertEqual(calls, [path])
-        finish.assert_called_once_with(path, record)
+        finish.assert_called_once_with(path)
 
 
 if __name__ == "__main__":

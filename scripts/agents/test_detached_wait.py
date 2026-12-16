@@ -1,6 +1,7 @@
 """Check the shell waiter's memory, module budgets, and result recovery."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -13,11 +14,12 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Callable, cast
 from unittest.mock import patch
 
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
-from scripts.agents.detached_wait_test_support import private_waiter
+from scripts.agents.detached_wait_test_support import private_run_roots, private_waiter
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf, module_budget, process_group, process_start
 from scripts.lib.atomic_file import write_text_atomic
@@ -38,6 +40,42 @@ def locale_environment(environment: dict[str, str]) -> dict[str, str]:
 
 
 class DetachedWaitTests(unittest.TestCase):
+    def test_a_gate_module_and_its_waiter_use_private_run_roots(self) -> None:
+        from scripts.production import gate
+
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            caller = root / "caller"
+            caller_queue = caller / "state/detached-runs"
+            caller_queue.mkdir(parents=True)
+            caller_record = caller / "saved.json"
+            write_text_atomic(caller_record, "caller record\n")
+            write_text_atomic(caller_record.with_suffix(".exit"), "42\n")
+            (caller_queue / caller_record.name).symlink_to(caller_record)
+            module = root / "module"
+            module.mkdir()
+            environment = gate.test_module_environment(module, {**os.environ, **private_run_roots(caller)})
+            self.assertEqual(environment["XDG_STATE_HOME"], str(module / "state"))
+            self.assertEqual(environment["SESSION_TEMP_ROOT"], str(module / "session"))
+            fixture = root / "fixture"
+            environment.update(private_run_roots(fixture))
+            queue = fixture / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            entry = self.delivery_fixture(fixture, "pass")
+            path = self.queue_exit(fixture / "run", queue, entry, "fixture")
+            with (patch.dict(os.environ, environment, clear=True),
+                  patch.object(detached_runs, "__file__", str(entry)),
+                  patch.object(detached_runs, "command_start", return_value=0),
+                  patch.object(subprocess, "Popen") as launch):
+                self.assertEqual(detached_runs.main(["start", "--session-dir", str(path.parent.parent), "--", "true"]), 0)
+                launch.assert_called_once()
+                child = cast(dict[str, str], launch.call_args.kwargs["env"])
+                self.assertEqual(child["HOME"], str(fixture))
+                self.assertEqual(child["XDG_STATE_HOME"], str(fixture / "state"))
+            self.assertEqual((caller_queue / caller_record.name).readlink(), caller_record)
+            self.assertEqual(caller_record.read_text(), "caller record\n")
+            self.assertEqual(caller_record.with_suffix(".exit").read_text(), "42\n")
+
     def test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row(self) -> None:
         if not Path("/proc/self/smaps_rollup").is_file():
             self.skipTest("The waiter memory check requires Linux.")
@@ -49,8 +87,7 @@ class DetachedWaitTests(unittest.TestCase):
     def check_waiter(self, locale: str | None) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
             root = Path(directory)
-            environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
-                           "SHUTDOWN_STATE_DIR": str(root / "shutdown")}
+            environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0"}
             _ = environment.pop("LC_ALL", None)
             if locale is not None:
                 environment["LC_ALL"] = locale
@@ -213,7 +250,7 @@ wait
             write_text_atomic(pin / entry, workload)
             _ = (pin / ".verify-source").write_bytes(os.fsencode(source) + b"\0" + b"a" * 40 + b"\0")
             write_text_atomic(pin / ".verify-owner", f"{os.getpid()}\n")
-            environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
+            environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0",
                            "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(source),
                            "VERIFY_SCRIPT_COMMIT": "a" * 40}
             with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
@@ -278,50 +315,150 @@ wait
                                           (process_start.Gone, process_start.Zombie))
                 self.assertEqual(retry.exists(), command == "unreadable identity")
 
-    def test_the_finisher_retries_when_the_first_finish_cannot_import(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
+    def test_a_finish_usage_error_removes_the_automatic_queue_entry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
-            address = root / "import-failed"
-            repaired = root / "repaired"
+            attempts = root / "attempts"
             source = f"""from pathlib import Path
-if sys.argv[1] == 'finish' and not Path({str(repaired)!r}).exists():
-    import socket
-    with socket.socket(socket.AF_UNIX) as peer:
-        peer.settimeout(20)
-        peer.connect({str(address)!r})
-        peer.sendall(b'x')
-        peer.recv(1)
-    raise ImportError('fixture completion import failed')
 from scripts.agents import detached_runs
+detached_runs.__file__ = __file__
+if sys.argv[1] == 'finish':
+    with Path({str(attempts)!r}).open('a') as attempts:
+        attempts.write('finish' + chr(10))
+    detached_runs.main(['finish', sys.argv[2], '--obsolete'])
 raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
             entry = private_waiter(root / "tools/scripts", source).with_name("detached_runs.py")
-            environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
-                           "SHUTDOWN_STATE_DIR": str(root / "shutdown")}
-            with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
-                  patch.object(detached_runs, "__file__", str(entry)),
-                  patch.object(detached_runs, "caller_from_environment",
-                               return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
-                  socket.socket(socket.AF_UNIX) as failed):
-                failed.bind(str(address))
-                failed.listen()
-                failed.settimeout(20)
-                write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
-                _ = copy_config_file_fixture(CONFIG, Path(os.environ["CONF_DIR"]) / CONFIG.name)
-                self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--",
-                                                    "sh", "-c", "printf 'recorded output'; exit 23"]), 0)
-                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
-                log = path.with_suffix(".log")
-                with failed.accept()[0] as connection:
-                    connection.settimeout(20)
-                    self.assertEqual(connection.recv(1), b"x")
-                    self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
-                    self.assertIn("recorded output", log.read_text())
-                    repaired.touch()
-                self.wait_for_finishes([path], lambda: not path.with_suffix(".exit").exists())
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            config = root / "conf"
+            config.mkdir()
+            _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
+                  patch.object(detached_runs, "__file__", str(entry))):
+                path = self.queue_exit(root, queue, entry, "bad-usage")
+                before = path.read_bytes()
+                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                self.wait_for_folder_cleanup([path], queue)
+                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
+                self.assertEqual(attempts.read_text().splitlines(), ["finish"])
+                self.assertIn("unrecognized arguments: --obsolete", path.with_suffix(".log").read_text())
+
+    def test_a_queued_finish_uses_the_active_code_with_an_old_saved_source(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            old = private_waiter(root / "old/scripts", f"""from pathlib import Path
+Path({str(root / "old-called")!r}).touch()
+raise SystemExit(2)
+""").with_name("detached_runs.py")
+            entry = self.delivery_fixture(root, "pass")
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            config = root / "conf"
+            config.mkdir()
+            _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
+                  patch.object(detached_runs, "__file__", str(entry))):
+                path = self.queue_exit(root, queue, old, "old-source")
+                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                self.wait_for_folder_cleanup([path], queue)
                 saved = detached_run_record.read_detached_record(path)
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 23))
-                self.assertIn("fixture completion import failed", log.read_text())
+                self.assertEqual((root / "finished").read_text().splitlines(), ["old-source"])
+                self.assertFalse((root / "old-called").exists())
+
+    def test_the_queue_moves_while_a_legacy_folder_lock_is_held(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            old = queue.with_name("detached-runs")
+            old.mkdir(parents=True)
+            entry = self.delivery_fixture(root, "pass")
+            path = self.queue_exit(root, old, entry, "moved")
+            note = old / f"{path.stem}.signaled"
+            note.touch()
+            entries = (old / path.name, note)
+            inodes = [file.lstat().st_ino for file in entries]
+            before = path.read_bytes()
+            config = root / "conf"
+            config.mkdir()
+            _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
+            environment = {**os.environ, **private_run_roots(root), "CONF_DIR": str(config)}
+            stray = f"""import fcntl, os, subprocess, sys
+from pathlib import Path
+runs = Path({str(path.parent)!r})
+with (runs / '.finish.lock').open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print('ready', flush=True)
+    if sys.stdin.readline() == 'moved\\n':
+        old = Path({str(old)!r})
+        print(sorted(file.suffix for file in old.iterdir()), flush=True)
+        if Path({str(note)!r}).is_file():
+            print('would send SIGTERM', flush=True)
+        raise SystemExit(subprocess.run([sys.executable, {str(entry)!r}, 'finish-folder', str(runs),
+                                         str(lock.fileno())], pass_fds=(lock.fileno(),)).returncode)
+"""
+            with (patch.dict(os.environ, environment, clear=True),
+                  patch.object(detached_runs, "__file__", str(entry)),
+                  subprocess.Popen([sys.executable, "-c", stray], env=environment, text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child):
+                assert child.stdout is not None
+                self.assertTrue(select.select([child.stdout], [], [], 20)[0])
+                self.assertEqual(child.stdout.readline(), "ready\n")
+                detached_runs._move_finish_queue()  # pyright: ignore[reportPrivateUsage]
+                detached_runs._move_finish_queue()  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([file.lstat().st_ino for file in (queue / entry.name for entry in entries)], inodes)
+                self.assertEqual((queue / path.name).readlink(), path)
+                self.assertEqual(child.communicate("moved\n", timeout=20)[0], "[]\n")
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                self.wait_for_folder_cleanup([path], queue)
+                self.assertFalse((queue / note.name).exists())
+                self.assertEqual((root / "finished").read_text().splitlines(), ["moved"])
+
+    def test_first_drain_bounds_the_delivery_folders(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            config = root / "conf"
+            config.mkdir()
+            _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
+            paths: list[Path] = []
+            for number in range(70):
+                path = root / f"run-{number}" / "detached_runs" / f"result-{number}.json"
+                path.parent.mkdir(parents=True)
+                write_text_atomic(path, "{}")
+                (queue / path.with_suffix(".delivery-job").name).symlink_to(path)
+                paths.append(path)
+
+            live: set[Path] = set()
+            launched: list[Path] = []
+            peak = 0
+
+            def wake(*, record: Path) -> object:
+                nonlocal peak
+                launched.append(record)
+                live.add(record)
+                peak = max(peak, len(live))
+                return SimpleNamespace(poll=lambda: None if record in live else 0)
+
+            def finish_one(_delay: float) -> None:
+                path = min(live)
+                live.remove(path)
+                (queue / path.with_suffix(".delivery-job").name).unlink()
+
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
+                  patch.object(detached_runs, "_wake_finisher", side_effect=wake),
+                  patch("scripts.lib.release_waiter.local_release_waiter",
+                        return_value=nullcontext(SimpleNamespace(arm=lambda: None, wait=finish_one)))):
+                self.assertEqual(detached_runs.main(["drain-results"]), 0)
+                limit = conf.read("detached_runs").whole("live_run_limit")
+            self.assertEqual(peak, limit)
+            self.assertCountEqual(launched, paths)
 
     def test_a_dead_finisher_is_started_again_and_delivers(self) -> None:
         self.check_folder_finisher(interrupt=True)
@@ -338,7 +475,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
     def check_blocked_delivery(self, *, other_folder: bool) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
-            queue = root / "state/detached-runs"
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
             queue.mkdir(parents=True)
             address = root / "delivery"
             entry = self.delivery_fixture(root, f"""
@@ -353,7 +490,7 @@ if path.stem == 'first':
             config = root / "conf"
             config.mkdir()
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
-            with (patch.dict(os.environ, {"XDG_STATE_HOME": str(queue.parent), "CONF_DIR": str(config)}),
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
                   patch.object(detached_runs, "__file__", str(entry)),
                   socket.socket(socket.AF_UNIX) as blocked):
                 blocked.bind(str(address))
@@ -385,7 +522,7 @@ if path.stem == 'first':
     def test_a_deferred_delivery_retries_in_its_own_process(self) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
-            queue = root / "state/detached-runs"
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
             queue.mkdir(parents=True)
             attempts = root / "attempts"
             entry = self.delivery_fixture(root, f"""
@@ -398,7 +535,7 @@ if len(attempts.read_text().splitlines()) == 1:
             config = root / "conf"
             config.mkdir()
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
-            with (patch.dict(os.environ, {"XDG_STATE_HOME": str(queue.parent), "CONF_DIR": str(config)}),
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
                   patch.object(detached_runs, "__file__", str(entry))):
                 path = self.queue_exit(root, queue, entry, "deferred")
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
@@ -448,8 +585,9 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
     def check_folder_finisher(self, *, interrupt: bool) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
             root = Path(directory)
-            queue = root / "state/detached-runs"
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
             queue.mkdir(parents=True)
+            queue.with_name("detached-runs").mkdir()
             runs = root / detached_runs.DETACHED_RUNS_DIR
             runs.mkdir()
             finished = root / "finished"
@@ -475,10 +613,11 @@ detached_runs._attempt_finished_delivery = deliver
 raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
             entry = private_waiter(root / "tools/scripts", source).with_name("detached_runs.py")
-            environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(queue.parent)}
+            environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0"}
             with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
                   patch.object(detached_runs, "__file__", str(entry)),
-                  (queue / ".finish.lock").open("a") as legacy, (runs / ".finish.lock").open("a") as folder):
+                  (queue.with_name("detached-runs") / ".finish.lock").open("a") as legacy,
+                  (runs / detached_runs.FOLDER_FINISH_LOCK).open("a") as folder):
                 fcntl.flock(legacy, fcntl.LOCK_EX)
                 fcntl.flock(folder, fcntl.LOCK_EX)
                 director = fixture_member("showrunner", name="waiter-fixture")
@@ -506,7 +645,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
                    for path in paths):
                 return False
             for folder in {path.parent for path in paths}:
-                with (folder / ".finish.lock").open("a") as lock:
+                with (folder / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
@@ -525,8 +664,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
     def test_director_start_module_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
             root = Path(directory)
-            environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
-                           "SHUTDOWN_STATE_DIR": str(root / "shutdown")}
+            environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0"}
             with isolated_staff_file(root / "staff.json", environment):
                 parent = fixture_member("showrunner", name="waiter-fixture")
                 environment.update(CODEX_THREAD_ID=parent.current_session, CLAUDE_CODE_SESSION_ID="")

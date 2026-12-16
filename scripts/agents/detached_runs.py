@@ -378,15 +378,59 @@ def _runs_dir(session_dir: str) -> Path:
     return Path(session_dir) / DETACHED_RUNS_DIR
 
 
+FINISH_QUEUE_NAME = "detached-run-results"
+FOLDER_FINISH_LOCK = ".finish-results.lock"
+DELIVERY_JOB_SUFFIX = ".delivery-job"
+
+
 def _finish_queue() -> Path:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return state / "detached-runs"
+    return state / FINISH_QUEUE_NAME
 
 
-def _queue_finish(path: Path) -> None:
+def _finish_source_queue(source: Path) -> Path:
     queue = _finish_queue()
+    script = source / "scripts/agents/detached_runs.py"
+    if (source / "scripts/lib/package_root.py").is_file():
+        try:
+            if b'def _move_finish_queue()' not in script.read_bytes():
+                return queue.with_name("detached-runs")
+        except FileNotFoundError:
+            pass
+    return queue
+
+
+def _move_finish_queue() -> None:
+    """Move result entries before a finisher reads the new queue."""
+    queue = _finish_queue()
+    old = queue.with_name("detached-runs")
+    if not old.is_dir():
+        return
+    queue.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (queue / ".move.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for entry in old.iterdir():
+            if entry.suffix not in (".json", ".signaled", DELIVERY_JOB_SUFFIX):
+                continue
+            try:
+                destination = queue / entry.name
+                if destination.is_symlink() and destination.readlink() != entry.readlink():
+                    raise FileExistsError(f"detached_runs: different records use the queue entry {entry.name}")
+                os.rename(entry, destination)
+            except FileNotFoundError:
+                # An older finisher can remove an entry before the move.
+                continue
+
+
+def _queue_finish(path: Path, source: Path) -> None:
+    queue = _finish_source_queue(source)
     queue.mkdir(mode=0o700, parents=True, exist_ok=True)
     (queue / f"{path.stem}.json").symlink_to(path)
+
+
+def _finish_is_queued(path: Path) -> bool:
+    queue = _finish_queue()
+    return (queue / path.name).is_symlink() or (queue.with_name("detached-runs") / path.name).is_symlink()
 
 
 # Take the folder lock before loading the finisher. One standby covers an exit during shutdown.
@@ -403,7 +447,7 @@ for name in ('VERIFY_PY_ENTRY', 'VERIFY_SCRIPT_PIN', 'VERIFY_SCRIPT_REPO',
 # A work tree can launch commands before the installed source has List 2965.
 if os.path.isfile(os.path.join(os.path.dirname(script), '../lib/package_root.py')):
     with open(script, 'rb') as entry:
-        folder_finishing = b'def command_finish_folder(' in entry.read()
+        folder_finishing = b'def _move_finish_queue()' in entry.read()
     if not folder_finishing:
         from pathlib import Path
         source = Path(script).parents[2]
@@ -415,7 +459,7 @@ if not record:
     os.execv(python, [python, script, 'finish-pending'])
 folder = os.path.dirname(record)
 try:
-    lock = open(os.path.join(folder, '.finish.lock'), 'a')
+    lock = open(os.path.join(folder, '.finish-results.lock'), 'a')
 except FileNotFoundError:
     sys.exit(0)
 with lock:
@@ -424,7 +468,7 @@ with lock:
     except BlockingIOError:
         if watch:
             sys.exit(0)
-        with open(os.path.join(folder, '.finish.standby.lock'), 'a') as standby:
+        with open(os.path.join(folder, '.finish-results.standby.lock'), 'a') as standby:
             try:
                 fcntl.flock(standby, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -460,9 +504,6 @@ def _main_checkout(tree: Path) -> Path:
     return main if common.name == ".git" and (main / "scripts/agents/detached_runs.py").is_file() else tree
 
 
-DELIVERY_JOB_SUFFIX = ".delivery-job"
-
-
 def _delivery_job(path: Path) -> Path:
     return _finish_queue() / path.with_suffix(DELIVERY_JOB_SUFFIX).name
 
@@ -494,10 +535,11 @@ def _finish_records() -> list[Path]:
     return sorted(pending)
 
 
-def _wake_finisher(source: Path | None = None, *, record: Path | None = None, watch: bool = False) -> None:
+def _wake_finisher(source: Path | None = None, *, record: Path | None = None,
+                   watch: bool = False) -> subprocess.Popen[bytes] | None:
     if record is None and not any(path.with_suffix(".exit").is_file() or _delivery_job(path).is_symlink()
                                   for path in _finish_records()):
-        return
+        return None
     environment = dict(os.environ)
     if source is None:
         source = Path(environment.pop("DETACHED_FINISH_SOURCE_ROOT", "") or
@@ -505,11 +547,12 @@ def _wake_finisher(source: Path | None = None, *, record: Path | None = None, wa
     for key in (*verify_script_pin.PIN_ENV, "VERIFY_PY_ENTRY"):
         _ = environment.pop(key, None)
     try:
-        _ = subprocess.Popen(_finish_launch_arguments(source, record, watch=watch), env=environment, cwd=source,
-                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+        return subprocess.Popen(_finish_launch_arguments(source, record, watch=watch), env=environment, cwd=source,
+                                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
     except OSError as error:
         print(f"detached_runs: could not start the finisher: {error}", file=sys.stderr)
+        return None
 
 
 @contextlib.contextmanager
@@ -1499,8 +1542,9 @@ def reap_orphan(path: Path) -> None:
     record = worker_lifecycle.read_json_object(path)
     if not _is_run_record(record):
         return
-    if _delivery_job(path).is_symlink() or (record.get("machine_finisher") and path.with_suffix(".exit").is_file()):
-        _wake_finisher(record=path)
+    if _delivery_job(path).is_symlink() or (
+            record.get("machine_finisher") and path.with_suffix(".exit").is_file() and _finish_is_queued(path)):
+        _ = _wake_finisher(record=path)
         return
     if record["status"] == "finished" and not (_needs_completion(record) or _result_retry_pending(record)):
         return
@@ -1519,7 +1563,7 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     The start lock serializes orphan scans.
     """
     runs = _runs_dir(session_dir)
-    _wake_finisher()
+    _ = _wake_finisher()
     result = OrphanReapResult()
     if runs.is_dir():
         with (runs / ".start.lock").open("a") as admission:
@@ -1553,7 +1597,7 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
         if _delivery_job(path).is_symlink():
             continue
         if raw.get("machine_finisher"):
-            if path.with_suffix(".exit").is_file():
+            if path.with_suffix(".exit").is_file() and _finish_is_queued(path):
                 continue
             if (path.with_suffix(f".exit.{raw['pid']}").is_file()
                     and isinstance(_saved_process(raw["pid"], raw.get("supervisor_started")), process_start.Started)):
@@ -3378,7 +3422,7 @@ def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: floa
     scoped = _place_command_in_run_slice(plain)
     launch_args = [str(script.with_name("detached_wait.sh")), str(record), str(retry_delay)]
     wake = _finish_launch_arguments(source, record)
-    environment["DETACHED_WAIT_SIGNAL"] = str(_finish_queue() / f"{record.stem}.signaled")
+    environment["DETACHED_WAIT_SIGNAL"] = str(_finish_source_queue(source) / f"{record.stem}.signaled")
     # The waiter and the admission stub load no locale. Each gives the caller's LC_ALL back before its exec.
     environment[WAIT_LOCALE] = f"set:{environment['LC_ALL']}" if "LC_ALL" in environment else "unset"
     environment["LC_ALL"] = "C"
@@ -3474,7 +3518,7 @@ def _admit_waiter(record: Path, waiter: int, scope: process_stop.ScopeUnit,
             if pin:
                 pin.take_detached_ownership()
         source = Path(current.get("finish_source_root") or Path(__file__).resolve().parents[2])
-        _wake_finisher(source, record=record, watch=True)
+        _ = _wake_finisher(source, record=record, watch=True)
         _ = writer.write(b"go\n")
         return True
     return False
@@ -3704,7 +3748,7 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
-            _queue_finish(record_path)
+            _queue_finish(record_path, finish_source)
             with log_path.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
@@ -4765,7 +4809,7 @@ def _resume_orphan_result(path: Path, *, replay_completion: bool = False) -> Non
     if path == _SUPERVISED_RECORD.get():
         return
     if _delivery_job(path).is_symlink():
-        _wake_finisher(record=path)
+        _ = _wake_finisher(record=path)
         return
     record = _read_record_if_present(path)
     if (record is None or record["status"] != "finished" or not (replay_completion or _result_retry_pending(record))
@@ -5640,37 +5684,32 @@ def command_finish(args: argparse.Namespace) -> int:
             return FINISH_RETRY
         if status == 0:
             path.with_suffix(".exit").unlink(missing_ok=True)
-    if status == 0 and _delivery_job(path).is_symlink() and not getattr(args, "queued", False):
-        _wake_finisher(record=path)
+    if status == 0 and _delivery_job(path).is_symlink() and not getattr(args, "save_only", False):
+        _ = _wake_finisher(record=path)
     return status
 
 
-def _finish_queued(path: Path, record: RunRecord | None) -> int:
-    source = Path(record.get("finish_source_root") or Path(__file__).resolve().parents[2]) if record else Path(
-        __file__).resolve().parents[2]
-    environment = dict(os.environ)
-    if record:
-        environment.update(record.get("waiter_pin", {}))
-    if not (source / "scripts/agents/detached_runs.py").is_file():
-        source = Path(__file__).resolve().parents[2]
-    command = [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"),
-               "finish", str(path), "--queued"]
+def _finish_queued(path: Path) -> int:
+    # The active finisher and its child use the same CLI. The saved source can predate List 2965.
+    script = Path(__file__).resolve()
+    command = [str(script.parents[1] / "lib/py"), str(script), "finish", str(path), "--save-only"]
     signaled = _finish_queue() / f"{path.stem}.signaled"
     if signaled.is_file():
         command.append("--signaled")
     with path.with_suffix(".log").open("ab") as log:
-        status = subprocess.run(command, env=environment, cwd=source, stdin=subprocess.DEVNULL,
+        status = subprocess.run(command, cwd=script.parents[2], stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, check=False).returncode
-    if not path.with_suffix(".exit").exists():
-        signaled.unlink(missing_ok=True)
-        (_finish_queue() / path.name).unlink(missing_ok=True)
+    # Keep a failed exit for explicit reap, but remove its automatic queue entry.
+    signaled.unlink(missing_ok=True)
+    (_finish_queue() / path.name).unlink(missing_ok=True)
     return status
 
 
 def _launch_finished_delivery(path: Path) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     with path.with_suffix(".log").open("ab") as log:
-        return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "deliver-finished", str(path)],
+        return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "deliver-finished", str(path),
+                                 "--automatic"],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
@@ -5696,12 +5735,75 @@ def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None
 
 
 def command_finish_pending(_args: argparse.Namespace) -> int:
-    """Wake one finisher for each folder in the saved queue."""
-    folders: set[Path] = set()
-    for path in _finish_records():
-        if path.parent not in folders:
-            folders.add(path.parent)
-            _wake_finisher(record=path)
+    """Start the queue drain and release any inherited legacy machine lock."""
+    _move_finish_queue()
+    if not _finish_records():
+        return 0
+    script = Path(__file__).resolve()
+    # The launcher exits after it starts the drain. Delivery does not hold the legacy machine lock.
+    _ = subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "drain-results"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    return 0
+
+
+def _drain_saved_exits(paths: Sequence[Path]) -> None:
+    queue = _finish_queue()
+    for path in paths:
+        if not path.with_suffix(".exit").is_file() or (queue / f"{path.stem}.signaled").is_file():
+            continue
+        try:
+            with run_file_lock(path.parent, path.parent / FOLDER_FINISH_LOCK, blocking=False) as claimed:
+                if not claimed or not (queue / path.name).is_symlink():
+                    continue
+                record = _read_record_if_present(path)
+                if record is None or not _supervisor_alive(path, record):
+                    _ = _finish_queued(path)
+        except (OSError, ValueError, SystemExit) as error:
+            print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
+
+
+def command_drain_results(_args: argparse.Namespace) -> int:
+    """Save queued exits and bound the folders that deliver at one time."""
+    from scripts.lib.release_waiter import local_release_waiter
+
+    queue = _finish_queue()
+    queue.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (queue / ".drain.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            with (queue / ".drain.standby.lock").open("a") as standby:
+                try:
+                    fcntl.flock(standby, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return 0
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        settings = conf.read("detached_runs")
+        limit = settings.whole("live_run_limit")
+        delay = settings.number("result_push_retry_seconds")
+        children: dict[Path, subprocess.Popen[bytes]] = {}
+        launched: set[Path] = set()
+        with local_release_waiter(queue, queue) as changes:
+            while True:
+                changes.arm()
+                paths = _finish_records()
+                _drain_saved_exits(paths)
+                children = {folder: child for folder, child in children.items() if child.poll() is None}
+                for path in paths:
+                    if len(children) >= limit:
+                        break
+                    if path in launched or path.parent in children:
+                        continue
+                    if not (_delivery_job(path).is_symlink() or (queue / f"{path.stem}.signaled").is_file()
+                            or path.with_suffix(".exit").is_file() and (queue / path.name).is_symlink()):
+                        continue
+                    launched.add(path)
+                    if (child := _wake_finisher(record=path)) is not None:
+                        children[path.parent] = child
+                if not children:
+                    break
+                changes.wait(delay)
     return 0
 
 
@@ -5709,11 +5811,14 @@ def command_finish_folder(args: argparse.Namespace) -> int:
     """Finish one folder's exits and start its deliveries in order."""
     runs = Path(cast(str, args.folder))
     lock = cast(int, args.lock)
-    if not os.path.samestat(os.fstat(lock), (runs / ".finish.lock").stat()):
-        raise ValueError("the finisher did not inherit the folder lock")
+    try:
+        current = (runs / FOLDER_FINISH_LOCK).stat()
+    except FileNotFoundError:
+        return 0
+    if not os.path.samestat(os.fstat(lock), current):
+        return 0
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     delay = conf.read("detached_runs").number("result_push_retry_seconds")
-    due: dict[Path, float] = {}
     stop_due: dict[Path, float] = {}
     blocked: set[Path] = set()
     delivery: subprocess.Popen[bytes] | None = None
@@ -5739,7 +5844,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 exit_file = path.with_suffix(".exit")
                 job = _delivery_job(path)
                 queued = (queue / path.name).is_symlink()
-                if not (queued or job.is_symlink() or exit_file.is_file()):
+                if not (queued or job.is_symlink()):
                     continue
                 try:
                     record = _read_record_if_present(path)
@@ -5756,17 +5861,8 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             active = True
                             continue
                         if exit_file.is_file():
-                            if (attempt := due.get(path, 0)) > now:
-                                active = True
-                                next_attempt = min(next_attempt, attempt)
-                                continue
-                            status = _finish_queued(path, record)
-                            if status in (os.EX_CONFIG, FINISH_FAILED):
+                            if _finish_queued(path):
                                 blocked.add(path)
-                                continue
-                            if status != 0:
-                                due[path] = time.monotonic() + delay
-                                active = True
                                 continue
                             record = _read_record_if_present(path)
                     if record is not None and record["status"] == "finished":
@@ -5920,17 +6016,20 @@ def main(argv: list[str] | None = None) -> int:
     _ = finish.add_argument("record")
     _ = finish.add_argument("--first-attempt", action="store_true")
     _ = finish.add_argument("--signaled", action="store_true")
-    _ = finish.add_argument("--queued", action="store_true", help=argparse.SUPPRESS)
+    _ = finish.add_argument("--save-only", action="store_true", help=argparse.SUPPRESS)
     finish.set_defaults(handler=command_finish)
     finisher = verbs.add_parser("finish-pending", help="wake the finishers for saved records")
     _ = finisher.add_argument("lock", type=int, nargs="?", help=argparse.SUPPRESS)
     finisher.set_defaults(handler=command_finish_pending)
+    drain = verbs.add_parser("drain-results", help=argparse.SUPPRESS)
+    drain.set_defaults(handler=command_drain_results)
     folder = verbs.add_parser("finish-folder", help="finish the exits of one run folder")
     _ = folder.add_argument("folder")
     _ = folder.add_argument("lock", type=int)
     folder.set_defaults(handler=command_finish_folder)
     finished_delivery = verbs.add_parser("deliver-finished", help="deliver and retry one finished result")
     _ = finished_delivery.add_argument("record")
+    _ = finished_delivery.add_argument("--automatic", required=True, action="store_true", help=argparse.SUPPRESS)
     finished_delivery.set_defaults(handler=command_deliver_finished)
     record_exit = verbs.add_parser("record-exit", help="save a command status without completing its run")
     _ = record_exit.add_argument("--pid", type=int, default=0)
@@ -5956,9 +6055,13 @@ def main(argv: list[str] | None = None) -> int:
     reap.set_defaults(handler=command_reap)
     args = parser.parse_args(argv)
     handler = cast("Callable[[argparse.Namespace], int]", getattr(args, "handler"))
+    verb = cast(str, args.verb)
     try:
-        if cast(str, args.verb) in ("start", "stop"):
-            _wake_finisher()
+        if (verb == "start"
+                and _finish_source_queue(_main_checkout(Path(__file__).resolve().parents[2])) == _finish_queue()):
+            _move_finish_queue()
+        if verb in ("start", "stop"):
+            _ = _wake_finisher()
         return handler(args)
     except conf.Unusable as error:
         print(f"detached_runs: {' '.join(str(error).splitlines())}", file=sys.stderr)

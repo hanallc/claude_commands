@@ -51,6 +51,14 @@ fi
 """
 
 
+def private_run_roots(root: Path) -> dict[str, str]:
+    """Give a test and its children private run roots."""
+    return {"HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+            "SESSION_TEMP_ROOT": str(root / "session"), "UNIT_RUN_DIR": str(root / "run"),
+            "SHUTDOWN_STATE_DIR": str(root / "shutdown"), "CONF_DIR": str(root / "conf"),
+            "DETACHED_FINISH_SOURCE_ROOT": ""}
+
+
 def run_command(command: list[str], environment: dict[str, str], log: Path) -> int:
     """Run a private fixture command in a separate session."""
     with patch.object(time, "sleep", _REAL_SLEEP), log.open("ab") as output:
@@ -81,7 +89,7 @@ def finish_or_deliver(path: Path, *, first: bool = False) -> int:
     if path.with_suffix(".exit").is_file():
         with patch.object(detached_runs, "_queue_delivery"):
             status = detached_runs.command_finish(Namespace(record=str(path), first_attempt=first,
-                                                            signaled=False, queued=True))
+                                                            signaled=False, save_only=True))
         if status:
             return status
     owned = detached_runs._SUPERVISED_RECORD  # pyright: ignore[reportPrivateUsage]
