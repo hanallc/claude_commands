@@ -1753,8 +1753,9 @@ document.getElementById("result").textContent =
         route_fit, = self.placement_wait_page("/fixture/hana", ())["waiters"]
         self.assertNotIn("mac-linux", row.get("targets", []))
         self.assertNotIn("mac-linux", row.get("runs_on", ""))
+        # The queue's own candidates name the machines; the route fit keeps only the reason (L2918).
         self.assertEqual((row.get("runs_on"), row.get("targets"), row.get("because")),
-                         (route_fit.get("runs_on"), route_fit.get("targets"), route_fit.get("because")))
+                         ("natedev or hana-gpu", ["natedev", "hana-gpu"], route_fit.get("because")))
 
     def test_an_allowed_guest_is_a_target_and_a_fixed_exclusion_is_not(self) -> None:
         candidates = tuple(replace(candidate, eligibility=placement.FixedExclusion("offload_exclude"))
@@ -2355,7 +2356,7 @@ document.getElementById("result").textContent =
         (row,) = (row for row in page["walk"] if row.get("scaler_run"))
         self.assertEqual(row.get("scaler_run"), {"target": "claude-aws"})
         self.assertEqual((row.get("machine"), row.get("state")), ("claude-aws", "running"))
-        self.assertEqual((row.get("targets"), row.get("runs_on")), (["claude-aws"], "claude-aws only"))
+        self.assertEqual((row.get("targets"), row.get("runs_on")), (["claude-aws"], "claude-aws"))
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         # The run shows once in the running list, with the AWS icon in the Machine cell.
@@ -4403,7 +4404,7 @@ process.stdout.write(JSON.stringify({
                 host = FIXTURE_MACHINE
                 self.assertEqual(run.get("machine"), host)
                 self.assertEqual(page["waiters"][0].get("targets"), [host])
-                self.assertEqual(page["waiters"][0].get("runs_on"), f"{host} only")
+                self.assertEqual(page["waiters"][0].get("runs_on"), host)
         impostor = replace(base.view.waiting[0], unit="other", session_name="hana-linux-1")
         self.assertNotEqual(memory_feed.feed_step_labels(impostor, {}, frozenset({"hana-linux-1"})).owner_text, "hana CI")
 

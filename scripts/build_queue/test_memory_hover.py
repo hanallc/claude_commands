@@ -1200,8 +1200,8 @@ class MemoryHoverTests(unittest.TestCase):
         grid = ElementTree.fromstring(body)
         because = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Because")
         self.assertEqual((because.text, list(because)), ("builder", []))
-        # Runs on names machines, so its words take the machine colors and never a staff color.
-        runs_on = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Runs on")
+        # Can run on names machines, so its words take the machine colors and never a staff color.
+        runs_on = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Can run on")
         self.assertEqual([(span.get("class"), span.text) for span in runs_on.iter("span")], [("machine", "builder")])
         for label, role, color, name in (("Showrunner", "showrunner", "#a379fd", "helper"),
                                          ("Worker", "worker", "#ff0404", "builder")):

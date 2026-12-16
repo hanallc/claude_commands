@@ -6052,7 +6052,7 @@ try {
             assert.equal(cloudProof.localWaiting.shown,cloudProof.localWaiting.targets);
             assert.equal(cloudProof.waitingVcpus,undefined);
             assert.match(cloudProof.waiting,/waits for a cloud slot: 1 of 1 in use/);
-            assert.match(cloudProof.slots,/Runs on  AWS.*Because  natedev when AWS cannot start/s);
+            assert.match(cloudProof.slots,/Can run on  AWS.*Because  natedev when AWS cannot start/s);
             assert.ok(!cloudProof.cloudCard,'The page retains a separate Cloud card.');
             assert.ok(!cloudProof.cloudMemory,'Cloud work has a memory reservation.');
             assert.ok(cloudProof.localMemory,'The local memory bar is absent.');
