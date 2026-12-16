@@ -222,6 +222,8 @@ def _perform(part: Part) -> int:
 
         for line in turn_end.report_quota_refusals():
             print(line)
+        for line in turn_end.report_ended_turns():
+            print(line)
     elif part is Part.WATCHDOG:
         from scripts.accounts import unit_watchdog
         for line in unit_watchdog.run(datetime.now(timezone.utc), dry_run=False):

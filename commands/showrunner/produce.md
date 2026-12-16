@@ -227,10 +227,10 @@ When you have no text for nate, end the turn with `—` alone.
     auto-mode refusal, an order relayed from a unit tab) goes in For you at
     once. A question in your own tab alone is not enough: the user may not
     look there. File it:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
     The add refuses tab directions in the command and sentences that fail the text check.
     Withdraw it the moment the word arrives or the wait ends:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
+    `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
     (List 1068, 2026-12-01).
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
@@ -488,7 +488,7 @@ At the start and on every resume, register this session:
 
 Registration retains a stopped `showrunner-<staff id>` timer for discovery and session ownership.
 The timer targets `session:<staff id>` and stores `PROMPT=scheduled`.
-Only timers for `i1716-` roles look up the recorded owner at delivery.
+Timers for staff with a test kind look up the recorded owner at delivery.
 Registration creates no prompt file.
 It sends no automatic report and ignores the production document's old Updates interval.
 Registration creates stall-watch only when absent.
@@ -1020,11 +1020,11 @@ Use `cargo-berth sequence` for merge order.
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
-   Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+   Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
    File a For you question when a refusal stops work and you need Nate.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
    Use `--question` for the decision Nate must make. End it with a question mark.
    Use `--action` for what the unit tried and `--why` for why it tried it.
    Put the exact command in backticks in an answer that asks Nate to run it.

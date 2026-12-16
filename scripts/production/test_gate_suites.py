@@ -42,7 +42,7 @@ from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.production.gate_test_support import prepared_gate_main
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
+from scripts.production.gate_test_support import SUITE_MODULE, fixture_type_folders, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.test_gate_default_placement import placed
 
@@ -984,9 +984,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         def read_memory(roots: set[int]) -> dict[int, float]:
             return dict.fromkeys(roots, 6144.0)
 
-        cases = ((gate.WholeMachine(), AssertionError("process_memory_mib")),
-                 (gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8)), read_memory))
-        for index, (machine, sample) in enumerate(cases):
+        cases = (gate.WholeMachine(), gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8)))
+        for index, machine in enumerate(cases):
             with self.subTest(machine=machine):
                 if index:
                     self.restore_fixture(("lib",))
@@ -996,7 +995,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                       mock.patch.object(os, "cpu_count", return_value=2),
                       mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
                       mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
-                      mock.patch.object(gate, "process_memory_mib", side_effect=sample),
+                      mock.patch.object(gate, "process_memory_mib", side_effect=read_memory),
                       contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
                     for name in ("BuildHoldWait", "gate_reservation", "shared_cpu_pool",
                                  "gate_memory_limit_gib", "SampledRSSAdmission",
@@ -1338,7 +1337,8 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
                 self.assertIn(expected, output.getvalue())
         starts = [row["module"] for row in self.module_events() if row["event"] == "start"]
         self.assertCountEqual(starts, ["test_first.py", "test_second.py"] * 2)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
+        self.assertCountEqual([call["args"][-1] for call in self.calls() if call["tool"] == "basedpyright"],
+                              fixture_type_folders(self.suites))
 
     def test_a_named_module_needs_tests_only(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
@@ -1486,7 +1486,8 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         self.assertIn("Rerun alone: types/test_x.py passed", report)
         self.assertRegex(report, r"(?m)^types: OK \d+\.\d+s$")
         self.assertIn("basedpyright: OK", report)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
+        self.assertCountEqual([call["args"][-1] for call in self.calls() if call["tool"] == "basedpyright"],
+                              fixture_type_folders(self.suites))
         self.assertIn("types/test_x.py", read_measures(self.state / "runner/module_seconds.json"))
 
     def test_a_test_file_directly_under_scripts_is_refused_before_jobs_start(self) -> None:

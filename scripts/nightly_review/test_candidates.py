@@ -303,6 +303,33 @@ class CandidatesTests(unittest.TestCase):
             self.assertEqual((after.state, after.closing_words),
                              (the_list.ItemState.CLOSED, "The efficiency ledger records: declined."))
 
+    def test_outcome_refuses_a_damaged_list_report_before_writing_the_ledger(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
+        ledger = self.root / "ledger.md"
+        proposal = "- 2026-10-12 rust/hana: Run the GPU tests 8 at a time — proposed\n"
+        _ = ledger.write_text(proposal)
+        title = "Run the GPU tests 8 at a time"
+        report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+        destination = the_list.file_report(self.keeper, report, title, owner=self.keeper, producer=self.keeper,
+                                           unit="", source="efficiency ledger")
+        identity = f"L{destination.number}"
+        path = the_list.folder(self.keeper) / f"{identity}.md"
+        original = path.read_bytes()
+        damaged = original.replace(b'state: "New"', b'state: "invalid"')
+        self.assertNotEqual(original, damaged)
+        _ = path.write_bytes(damaged)
+
+        status, output, error = self.run_main(["outcome", "E1", "declined"])
+
+        self.assertEqual(ledger.read_text(), proposal)
+        self.assertEqual(path.read_bytes(), damaged)
+        self.assertFalse(self.note.exists())
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(identity, error)
+        _ = path.write_bytes(original)
+        self.assertEqual(self.run_main(["outcome", "E1", "declined"])[0], 0)
+        self.assertIs(the_list.load(self.keeper, identity).state, the_list.ItemState.CLOSED)
+
     def test_cli_ledger_writes_exclude_a_review_writer_from_the_read_through_the_write(self) -> None:
         ledger = self.root / "ledger.md"
         report = self.root / "2026-10-12/report.md"

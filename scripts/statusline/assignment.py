@@ -16,10 +16,15 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
+from scripts.production.development_roles import is_test_kind
+from scripts.statusline import render_cache
+from scripts.statusline.render_cache import NO_READ_DEADLINE
+
 if TYPE_CHECKING:
     from scripts.production import staff
 
-NO_READ_DEADLINE = 2**63 - 1
+# The Codex footer names its account home here; statusline.sh keys the saved rows on it.
+CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
 
 
 class RenderSources:
@@ -66,6 +71,8 @@ def assignment(record: staff.StaffSnapshot, session_id: str) -> tuple[str, str]:
     row = record.by_current_session(session_id)
     if row is None:
         return "unassigned", "unassigned"
+    if is_test_kind(row.kind):
+        return f"{row.name} {row.kind}", row.kind
     if row.kind == "showrunner":
         return f"{row.name} showrunner", "showrunner"
     if row.kind == "worker":
@@ -109,7 +116,7 @@ def read_staff(path: Path) -> RenderRead[staff.StaffSnapshot]:
 
 def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[str]:
     sources = RenderSources()
-    return RenderRead(current_branch(payload, pwd, sources) if role == "unit-director" else "", sources)
+    return RenderRead(current_branch(payload, pwd, sources) if role in ("unit-director", "test_unit") else "", sources)
 
 
 def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
@@ -195,10 +202,6 @@ def file_stamp(path: Path) -> str:
             return "missing"
 
 
-def state_directory() -> Path:
-    return Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
-
-
 @dataclass(frozen=True)
 class ActionFields:
     other_count: str
@@ -274,13 +277,7 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
     if (not sources.complete or not sources.stamps or not time.time() < sources.deadline < NO_READ_DEADLINE
             or any("\0" in value for value in fields.values())):
         return
-    from datetime import datetime, timezone
     from scripts.lib import atomic_file
-
-    def stat_time(nanoseconds: str) -> str:
-        seconds, fraction = divmod(int(nanoseconds), 10**9)
-        moment = datetime.fromtimestamp(seconds, timezone.utc)
-        return f"{moment:%Y-%m-%d %H:%M:%S}.{fraction:09} +0000"
 
     rows: list[str] = []
     for path, stamp in sources.stamps.items():
@@ -288,7 +285,7 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
             return
         if stamp != "missing":
             device, inode, modified, changed = stamp.split(":")
-            stamp = f"{device}:{inode}:{stat_time(modified)}:{stat_time(changed)}"
+            stamp = f"{device}:{inode}:{render_cache.stat_time(int(modified))}:{render_cache.stat_time(int(changed))}"
         rows.append(f"{path}\t{stamp}")
     content = "\n".join((key, str(sources.deadline), str(len(rows)), json.dumps(fields), *rows, ""))
     with atomic_file.prepared_replacement(target, content, mode=0o600) as temporary:
@@ -303,6 +300,25 @@ class SessionFooter:
     rebuild_refresh_due: bool
 
 
+def read_codex_account(home: Path) -> RenderRead[str]:
+    """The account label of a Codex home, with the files that decide it."""
+    from scripts.lib import conf
+    from scripts.whoami import note_file
+    from scripts.whoami.agent_accounts import codex_home_role_label
+
+    sources = RenderSources()
+    sources.watch(home / "auth.json")
+    sources.watch(conf.path("accounts"))
+    try:
+        notes = note_file.notes_dir()
+        sources.watch(notes)
+        for path in notes.glob("*.md"):
+            sources.watch(path)
+    except (OSError, ValueError, conf.Unusable):
+        sources.mark_incomplete()
+    return RenderRead(codex_home_role_label(home), sources)
+
+
 def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: FooterMode) -> SessionFooter:
     session_id = str(payload.get("session_id", ""))
     members = read_staff(file)
@@ -315,15 +331,16 @@ def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: Foote
     sources = members.sources
     for read_sources in (branch.sources, adhoc.sources, actions.sources):
         sources.merge(read_sources)
+    if codex_home := os.environ.get(CODEX_HOME_VARIABLE, ""):
+        account = read_codex_account(Path(codex_home))
+        fields["codex_account"] = account.value
+        sources.merge(account.sources)
     return SessionFooter(fields, sources, actions.value.refresh_due)
 
 
 def render_cache_file(session_id: str) -> Path | None:
     """Give the cache file for a session ID that fits a file name."""
-    safe_session = len(session_id) <= 128 and all(
-        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
-    # Save renders below counts to preserve the watched state directory's modification time.
-    return state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}" if safe_session else None
+    return render_cache.cache_file(session_id)
 
 
 def render_status(*, mode: FooterMode) -> None:

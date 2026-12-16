@@ -2313,6 +2313,10 @@ class MacBerthReturn:
 
     reason: str
 
+    @property
+    def failed(self) -> bool:
+        return self.reason.startswith(MAC_BERTH_INSTALL_FAILED + ": ")
+
 
 @dataclass(frozen=True)
 class MacBerthInstall:
@@ -2367,6 +2371,8 @@ class HostEvidenceWorker:
         self.guest_outages: dict[GuestProbeRoute, GuestProbeOutage] = {}
         self.dispatch_probes: dict[str, DispatchEvidenceProbe] = {}
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
+        # The count of readings published from outside the probe, per key; a probe that started before one does not replace it.
+        self.publications: dict[placement.HostEvidenceKey, int] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
         self.subscriptions: dict[placement.HostEvidenceKey, object] = {key: object()}
         # The probe time limit of each key; a call that passes it plus one pass gives an unreachable reading.
@@ -2394,6 +2400,7 @@ class HostEvidenceWorker:
 
     def publish(self, evidence: placement.HostEvidence, observed_monotonic: float) -> None:
         with self.lock:
+            self.publications[evidence.key] = self.publications.get(evidence.key, 0) + 1
             self._publish_evidence(evidence, observed_monotonic)
 
     def _publish_evidence(self, evidence: placement.HostEvidence, observed_monotonic: float) -> None:
@@ -2510,6 +2517,7 @@ class HostEvidenceWorker:
             _ = self.subscriptions.pop(key, None)
             _ = self.timeouts.pop(key, None)
             _ = self.observations.pop(key, None)
+            _ = self.publications.pop(key, None)
             for attempt, probe in tuple(self.dispatch_probes.items()):
                 if probe.key == key:
                     del self.dispatch_probes[attempt]
@@ -2573,6 +2581,7 @@ class HostEvidenceWorker:
             cycle = _MAC_HOST_PROBE_CYCLE.get()
             refresh_generation = (cycle.refresh_generation if isinstance(cycle, _MacHostProbeCycle)
                                   else self.refresh_generation)
+            publications = self.publications.get(key, 0)
         observed_at = self.clock.now()
         observed_monotonic = self.clock.monotonic()
         try:
@@ -2618,7 +2627,9 @@ class HostEvidenceWorker:
                 return True
             current = self.observations.get(key)
             # A reading published after this probe started is newer, so this probe does not replace it.
-            superseded = current is not None and current.observed_at > observed_at
+            # The count catches a reading with the same clock time as the probe start.
+            superseded = (self.publications.get(key, 0) != publications
+                          or (current is not None and current.observed_at > observed_at))
             repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
             if not guest and not superseded:
                 self._publish_evidence(evidence, observed_monotonic)
@@ -3773,8 +3784,7 @@ class AdmissionServer:
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
         self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
-        self.mac_berth_return: MacBerthReturn | None = (
-            MacBerthReturn(MAC_BERTH_INSTALL_PENDING) if self.mac_berth_pending_file.exists() else None)
+        self.mac_berth_return = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
         self.mac_berth_outage_at: float | None = None
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
@@ -4098,7 +4108,8 @@ class AdmissionServer:
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
                     self._return_slot(key)
         return replace(remaining, slots=tuple(self.slots.values()), cargo_folders=folders,
-                       occupied_cargo_folders=occupied, verify_run_owners=self._verify_run_owners(),
+                       occupied_cargo_folders=occupied, cargo_folder_holders=self._cargo_folder_holders(),
+                       verify_run_owners=self._verify_run_owners(),
                        planned_hold_order=self._planned_hold_order(ordered))
 
     def _planned_hold_order(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> records.PlannedHoldOrder:
@@ -5956,7 +5967,8 @@ class AdmissionServer:
                     and records.waiter_owner(order.waiter) not in waiting_owners):
                 decision = replace(row.decision, order_hold=records.NoOrderHold())
                 folder = inputs.cargo_folders.get(row.owner)
-                cause = placement.CargoFolderWait() if folder in occupied_folders else records.ReadyForAdmission()
+                cause = (placement.CargoFolderWait(inputs.cargo_folder_holders.get(str(folder.path), ()))
+                         if folder is not None and folder in occupied_folders else records.ReadyForAdmission())
                 reason = (replace(reason, cause=cause, decision=decision)
                           if isinstance(reason, records.HeadAdmissionStatus) else cause)
                 row = replace(row, decision=decision, reason=reason, holder=records.NoHolder())
@@ -7126,7 +7138,8 @@ class AdmissionServer:
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
-            request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only)
+            request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only,
+            mac_berth_installer=destination.target == "mac" and self._is_mac_berth_installer(request))
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
         if key.destination.provider == "local":
@@ -7177,7 +7190,8 @@ class AdmissionServer:
             if key.destination.provider == "mac" and isinstance(evidence.eligibility, placement.AllowedHost):
                 floor = self._mac_key_floor(key)
                 with self.mac_recovery_lock:
-                    if reason := self._mac_berth_hold(key.destination, key.mac_switch_check):
+                    if reason := self._mac_berth_hold(key.destination, key.mac_switch_check,
+                                                      installer=key.mac_berth_installer):
                         return replace(evidence, eligibility=placement.TemporaryExclusion(reason))
                     if self._mac_disk_excluded(key.destination.host, floor):
                         return replace(evidence, eligibility=placement.TemporaryExclusion("disk"))
@@ -7387,9 +7401,28 @@ class AdmissionServer:
             self.mac_recovery_retry_at[target] = float("inf")
             return True
 
+    def _is_mac_berth_installer(self, request: wire.PlacementRequest, *, peer: int | None = None) -> bool:
+        """Identify the exact install that this service started."""
+        if request.constraints.command_kind != "install" or request.owner.host != self.host:
+            return False
+        from scripts.mac_test import offload
+
+        if request.constraints.command != offload.CARGO_BERTH_REFRESH_COMMAND:
+            return False
+        with self.mac_recovery_lock:
+            install = self.mac_berth_install
+        if install is None or not install.controller.owns_capture(request.owner.pid):
+            return False
+        if peer is None:
+            return True
+        owner = wire.RunIdentity(request.owner.pid, request.owner.start_time)
+        return named_machines.run_on_chain(owner, peer, proc=Path("/proc"))
+
     def _mac_berth_hold(self, destination: placement.PlacementDestination,
-                        switch_check: target_config.MacSwitchCheck) -> str:
+                        switch_check: target_config.MacSwitchCheck, *, installer: bool = False) -> str:
         """Read the Mac install hold with the recovery lock held."""
+        if installer:
+            return ""
         pending = self.mac_berth_return
         if pending is None or destination.target != "mac":
             return ""
@@ -7414,14 +7447,32 @@ class AdmissionServer:
             if previous is not None and previous.reason == reason:
                 return
             self.mac_berth_return = MacBerthReturn(reason)
-            if previous is None:
-                try:
-                    self.writes.require(self.mac_berth_pending_file)
-                    write_text_atomic(self.mac_berth_pending_file, "pending\n", new_file_mode=0o600)
-                except (OSError, override_guard.SharedStateWriteRefused) as error:
-                    print(f"memory admission: cannot save the Mac install hold: {error}", file=sys.stderr)
+            if previous is None or previous.failed:
+                self._save_mac_berth_return("pending")
 
-    def _start_mac_berth_install(self, settings: eligibility.SshProbeSettings) -> None:
+    def _save_mac_berth_return(self, reason: str) -> None:
+        try:
+            self.writes.require(self.mac_berth_pending_file)
+            write_text_atomic(self.mac_berth_pending_file, reason + "\n", new_file_mode=0o600)
+        except (OSError, override_guard.SharedStateWriteRefused) as error:
+            print(f"memory admission: cannot save the Mac install hold: {error}", file=sys.stderr)
+
+    def _read_mac_berth_return(self) -> MacBerthReturn | None:
+        try:
+            reason = self.mac_berth_pending_file.read_text().strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as error:
+            return MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {error}")
+        saved = MacBerthReturn(reason)
+        return saved if saved.failed else MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
+
+    def _fail_mac_berth_install(self, detail: str) -> None:
+        reason = f"{MAC_BERTH_INSTALL_FAILED}: {' '.join(detail.split())}"
+        self.mac_berth_return = MacBerthReturn(reason)
+        self._save_mac_berth_return(reason)
+
+    def _start_mac_berth_install(self, _settings: eligibility.SshProbeSettings) -> None:
         """Start the install after a probe confirms the Mac can answer."""
         from scripts.mac_test import offload
 
@@ -7431,29 +7482,31 @@ class AdmissionServer:
                 return
             if not target_config.target_enabled(conf.read("build_targets"), "mac"):
                 return
-            if pending.reason in ("off", "backoff", "unreachable"):
+            retrying = pending.failed
+            if retrying or pending.reason in ("off", "backoff", "unreachable"):
                 pending = self.mac_berth_return = MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            thread = threading.Thread(target=self._install_mac_berth, args=(settings, pending, controller),
+            thread = threading.Thread(target=self._install_mac_berth, args=(pending, controller),
                                       name="mac-berth-install", daemon=True)
             try:
                 thread.start()
             except RuntimeError as error:
-                self.mac_berth_return = MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {error}")
+                self._fail_mac_berth_install(str(error))
             else:
                 self.mac_berth_install = MacBerthInstall(controller, thread)
+                if retrying:
+                    self._save_mac_berth_return("pending")
 
-    def _install_mac_berth(self, settings: eligibility.SshProbeSettings, pending: MacBerthReturn,
-                           controller: offload.ProcessController) -> None:
+    def _install_mac_berth(self, pending: MacBerthReturn, controller: offload.ProcessController) -> None:
         from scripts.mac_test import offload
 
         try:
             with controller.own_captures():
-                failure = offload.refresh_cargo_berth(controller, settings)
+                failure = offload.refresh_cargo_berth(controller, self.socket_path)
         except offload.CaptureStopped:
             failure = "the install stopped"
         except Exception as error:
-            failure = str(error)
+            failure = str(error) or type(error).__name__
         with self.mac_recovery_lock:
             self.mac_berth_install = None
             if self.closed or self.mac_berth_return is not pending:
@@ -7464,8 +7517,8 @@ class AdmissionServer:
                 except OSError as error:
                     failure = str(error)
             if failure:
-                reason = " ".join(failure.split())
-                self.mac_berth_return = MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {reason}")
+                # Let the scheduled probe set the pace of the next install.
+                self._fail_mac_berth_install(failure)
             else:
                 self.mac_berth_return = None
                 if (worker := self.host_targets.get(("mac", "mac"))) is not None:
@@ -7616,7 +7669,8 @@ class AdmissionServer:
                 if name == "mac" and enabled:
                     self._mark_mac_berth_return("backoff")
                 return _MacHostExcluded("backoff")
-            if name == "mac" and enabled and isinstance(eligibility.read_failed_probe(name), eligibility.FailedProbe):
+            if name == "mac" and enabled and isinstance(
+                    eligibility.read_failed_probe(eligibility.state_directory(name), time.time()), eligibility.FailedProbe):
                 self._mark_mac_berth_return("unreachable")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
             probe = offload.probe_mac_host(controller, settings, name, claims)
@@ -7855,7 +7909,7 @@ class AdmissionServer:
                 eligibility = placement.TemporaryExclusion(mac_answer)
         if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
             with self.mac_recovery_lock:
-                if reason := self._mac_berth_hold(destination, key.mac_switch_check):
+                if reason := self._mac_berth_hold(destination, key.mac_switch_check, installer=key.mac_berth_installer):
                     eligibility = placement.TemporaryExclusion(reason)
         if paths.platform == "macos":
             held = tuple(claim for claim in held if mac_test.claim_uses_mac_lane(claim, mac_test.MacClaimKind.MIRROR))
@@ -9301,6 +9355,15 @@ done
         return wire.PlacementWait(request.episode, request.since, position, reading,
             provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
 
+    def _cargo_folder_holders(self) -> dict[str, tuple[str, ...]]:
+        """Name the session and step of each local step that holds a Cargo folder (List 2862)."""
+        holders: dict[str, tuple[str, ...]] = {}
+        for record in self.reservations.values():
+            if isinstance(record.place, wire.LocalPlace) and isinstance(record.cargo_folder, placement.CargoFolder):
+                path = str(record.cargo_folder.path)
+                holders[path] = (*holders.get(path, ()), gate.reservation_holder_name(reservation_row(record)))
+        return holders
+
     def _occupied_local_cargo_folders(self) -> frozenset[placement.CargoFolder]:
         """Keep each local folder occupied until its reservation ends."""
         # Automatic cleanup waits for owner exit and an empty or absent scope.
@@ -9722,7 +9785,7 @@ done
                                 destination: placement.PlacementDestination) -> bool:
         key = self.placement_host_keys.get((request.episode, destination))
         switch_check = key.mac_switch_check if key is not None else target_config.MacSwitchCheck.BEFORE_CLAIM
-        reason = self._mac_berth_hold(destination, switch_check)
+        reason = self._mac_berth_hold(destination, switch_check, installer=key is not None and key.mac_berth_installer)
         if not reason:
             floor = self._mac_key_floor(key) if key is not None else None
             if not self._mac_disk_excluded(destination.host, floor):
@@ -10990,6 +11053,8 @@ done
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
+            if fact == target_config.StepFact.MACOS and self._is_mac_berth_installer(request, peer=peer):
+                return request
             unproved = self._unproved_fact(fact, request, role, peer)
             if unproved:
                 return wire.Refused(named_machines.fact_refusal(fact, unproved))
@@ -11037,7 +11102,7 @@ done
                                   wait=wire.PlacementResourceWait(status_wire.PRODUCER_RESOURCE, ask.line()))
 
     def _send_machine_ask(self, ask: wire.MachineAsk, run: wire.RunIdentity | wire.NoRun) -> None:
-        """One urgent message to the producer, outside the request; send.py keeps the once key across restarts."""
+        """One urgent message to the producer, outside the request, keyed by the episode; the persisted ask is not sent again."""
         run_words = f"run {run.pid}" if isinstance(run, wire.RunIdentity) else "a step outside a run"
         message = (f"Build queue: {ask.line()}\n"
                    + f"Command: {shlex.join(ask.command)} ({run_words}).\n"

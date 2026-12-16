@@ -21,6 +21,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import repeat_guard, send_budget, session_send
 from scripts.message.send_result import ConfirmedSendOutcome, send_outcome
 from scripts.production import duty_alert, staff
+from scripts.production.development_roles import base_kind
 
 
 RECORD_FILE = "failed_lookups.json"
@@ -90,11 +91,11 @@ def notice_owner(sender: str) -> staff.StaffId | duty_alert.Recipient:
             return duty_alert.recipient(duty, membership)
     else:
         parent = membership.parent_of(member)
-        if member.kind == "worker" and parent is not None:
+        if base_kind(member.kind) == "worker" and parent is not None:
             return parent.id
         visited = {member.id}
         while parent is not None and parent.id not in visited:
-            if parent.kind == "showrunner":
+            if base_kind(parent.kind) == "showrunner":
                 return parent.id
             visited.add(parent.id)
             parent = membership.parent_of(parent)

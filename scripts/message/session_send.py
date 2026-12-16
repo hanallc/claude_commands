@@ -44,7 +44,8 @@ def session_send_argv(to: str, *,
     command = send_argv("--to", to, "--from", sender,
                         "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", urgent=urgent)
     if once_key:
-        command.extend(("--key", once_key, "--once-per-key"))
+        # send.py refuses --once-per-key with --urgent (List 2893), so an urgent send keeps a plain key.
+        command.extend(("--key", once_key) if urgent else ("--key", once_key, "--once-per-key"))
     return command
 
 

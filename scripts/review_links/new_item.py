@@ -32,7 +32,7 @@ from scripts.message import send_result
 from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
 )
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
 from scripts.console_text import check as console_text
 
@@ -382,7 +382,7 @@ def filing_receipt(assignment: str, identity: str) -> str:
 
 def producer_line(member: staff.StaffRow, mapped: producer_map.MappedProducer) -> str:
     """Name the producer selected for a new filing."""
-    if member.kind == "producer":
+    if base_kind(member.kind) == "producer":
         return ""
     why = "set for" if mapped.set_by == member else "from"
     return f" Producer: {mapped.producer.name} ({why} {mapped.set_by.name})."
@@ -866,7 +866,7 @@ class ScheduledFiling:
              requested_by: the_list.ListRequester = the_list.RequestedBy.NATE) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
-            "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
+            "unit": self.member.name if base_kind(self.member.kind) == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
         return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
@@ -911,7 +911,7 @@ def _assignment_notices(title: str, producer_id: staff.StaffId, keeper: staff.St
     if producer_assigns:
         return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it."),), ""
     showrunner = producer_map.showrunner_of(member, members)
-    if showrunner.kind == "showrunner":
+    if base_kind(showrunner.kind) == "showrunner":
         notices = (
             review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}."),
             review_submissions.ListAssignmentNotice(showrunner.id, "showrunner", f"{title} "
@@ -991,7 +991,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
-            if request.producer_route and recipient.kind != "producer":
+            if request.producer_route and base_kind(recipient.kind) != "producer":
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
@@ -1150,16 +1150,13 @@ def _command_filing(session: str, words: new_item_dialog.FilingWords,
     return new_item_dialog.CommandFiling(origin, words)
 
 def test_filing_caller(session: str) -> bool:
-    """Check the exported name or read the caller's local staff row."""
-    name = os.environ.get("CLAUDE_SESSION_NAME", "")
-    if name:
-        return is_test_role(name)
+    """Read the stored kind of the calling session."""
     try:
         with redirect_stderr(io.StringIO()):
             row = staff.local_by_current_session(staff.native_id(session))
     except (OSError, ValueError, staff.StaffRefused):
         return False
-    return row is not None and is_test_role(row.name)
+    return row is not None and is_test_kind(row.kind)
 
 
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:

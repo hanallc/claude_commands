@@ -17,12 +17,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast, final, override
-from unittest.mock import call, patch
+from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
+from scripts.notify import review
 from scripts.production import investigation, issues, record_store, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -196,7 +198,46 @@ class RefusedActionTests(RefusedActionFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.enterContext(accepting_console_text())
         self.scan(NOW - 61 * MINUTE)
+
+    def test_file_reviews_the_question_context_and_each_choice(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted("")) as reader:
+            self.file("move")
+        reader.assert_called_once_with(
+            ANY, "## Move the file to the archive?\n\nThe archive needs the file. The unit tried to move the file."
+            + "\n\nChoices:\n- Move it: The archive gets the file.\n- Keep it: The file stays here.",
+            console_kind="question")
+        question, = self.questions()
+        self.assertEqual(question.item["text"], "Move the file to the archive?")
+
+    def test_file_reports_review_defects_before_saving_and_allows_a_retry(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        verdict = review.QuestionAwaitingFacts("", ("Which file does the unit want to move?",),
+                                              (review.RuleFailure("console-standard-10", "the file"),))
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(review, "review_question", return_value=verdict) as reader,
+              patch.object(review, "rewrite_console_text", return_value="no rewrite"),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        reader.assert_called_once()
+        self.assertIn("Which file does the unit want to move?", errors.getvalue())
+        self.assertIn("console-standard-10: the file", errors.getvalue())
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(review_items.question_items(self.members, (), zone=ZoneInfo("UTC")), [])
+        with patch.object(review, "review_question") as repeated:
+            self.file("move")
+        repeated.assert_not_called()
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_file_saves_when_the_reviewer_is_unavailable(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        verdict = review.QuestionReviewUnavailable("", "The fixture reviewer timed out.")
+        with patch.object(review, "review_question", return_value=verdict) as reader:
+            self.file("move")
+        reader.assert_called_once()
+        self.assertEqual(len(self.questions()), 1)
 
     def test_refused_question_close_and_resume_send_notices_without_cards(self) -> None:
         close = "scripts/lib/py -m scripts.production.update_registration withdraw Q828"
@@ -208,6 +249,7 @@ class RefusedActionTests(RefusedActionFixture):
 
         self.assertEqual(self.questions(), [])
         self.assertEqual(len(self.alerts), 4)
+        notice_command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
         for tool_id, refused in (("close", close), ("resume", resume)):
             identity = self.identity(tool_id)
             messages = [command for command in self.alerts
@@ -221,8 +263,8 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
-                self.assertIn(f"resumed {identity}", message)
-                self.assertIn(f"file {identity} --question", message)
+                self.assertIn(f"\n{notice_command} resumed {identity}\n", message)
+                self.assertIn(f"\n{notice_command} file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:

@@ -99,8 +99,10 @@ OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 def quota_test_role() -> str:
     """Return the test role only when HOME and the quota state are private."""
+    from scripts.production import staff
+
     name = os.environ.get(QUOTA_TEST_ROLE, "")
-    if not development_roles.is_test_role(name):
+    if not name:
         return ""
     try:
         login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -110,6 +112,12 @@ def quota_test_role() -> str:
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
     except (KeyError, OSError, RuntimeError):
+        return ""
+    try:
+        member = staff.local_snapshot().resolve_member_reference(name)
+    except (OSError, RuntimeError):
+        return name
+    if isinstance(member, staff.StaffRow) and not development_roles.is_test_kind(member.kind):
         return ""
     return name
 
@@ -647,7 +655,7 @@ def recipients(config: Config, here: str | None = None) -> list[QuotaRecipient]:
     identities: set[str] = set()
     for target in names:
         member = send.staff_named(target, membership) if not target.startswith("uds:") else None
-        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
+        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_kind(member.kind)):
             continue
         if isinstance(member, staff.StaffRow):
             if isinstance(excluded, staff.StaffRow) and member.id == excluded.id:
@@ -748,7 +756,7 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
             members = staff.snapshot()
             recipient = duty_alert.recipient(duty, members)
             member = members.by_id(recipient.staff_id)
-            if not test_role or member is not None and development_roles.is_test_role(member.name):
+            if not test_role or member is not None and development_roles.is_test_kind(member.kind):
                 _ = _start_detached(f"no-worker mode FYI to {recipient.address}", _fyi(recipient, active))
     except (OSError, ValueError) as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")

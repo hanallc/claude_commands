@@ -44,6 +44,7 @@ from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import caller_env, copies
 from scripts.lib import folder_publication
+from scripts.lib import removal_approval
 from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows, waits)
 from scripts.lib.build_copies import CopyQueuePosition
@@ -67,7 +68,7 @@ from scripts.production.staff_test_support import (
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.gate_test_support import (
-    prepared_gate_main,
+    fixture_type_folders, prepared_gate_main,
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
 from scripts.production.test_gate_default_placement import placed
@@ -490,6 +491,7 @@ class GateFolderGuardTests(unittest.TestCase):
                   build_folders.use_build_root(build),
                   mock.patch.object(sweep, "form_folder_use", return_value=""),
                   mock.patch.object(sweep, "record_target_deletes"),
+                  mock.patch.object(removal_approval, "approval_fault", return_value=""),
                   mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
                 guard = removal_guard.read(build_top=build, names=names)
                 with guard.check(output) as checked:
@@ -1750,8 +1752,8 @@ Path({str(marker)!r}).write_text(merge)
             result = self.run_gate("--types-only")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        reserve.assert_called_once()
-        self.assertEqual(reserve.call_args.args[2], 7424)
+        self.assertEqual([call.args[2] for call in reserve.call_args_list],
+                         [7424] * len(fixture_type_folders(self.suites)))
 
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:

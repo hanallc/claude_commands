@@ -385,10 +385,9 @@ The watch sends the `build-queue-alerts` duty holder one message after `alert_se
 The message names the block, idle claim, free Mac, disk exclusion, or unreachable Mac.
 It lists the waiting steps and their wait evidence.
 The views place the same `MAC IDLE` alert first.
-`MAC UNREACHABLE` shows the retry deadline while the connection backoff is active.
-After the deadline, running Mac CI counts as work when eligible steps wait.
-The `failed_probe` mark keeps the alert visible when the watch finds no work.
-The line says that the last probe failed.
+`MAC UNREACHABLE` shows the deadline of the current retry backoff or failed probe.
+The failed probe stops contributing to this alert at its deadline.
+Running Mac CI counts as work after the connection backoff when eligible steps wait.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
 The outage clock starts when the watch first reads an unreachable or unreadable state.
@@ -399,8 +398,8 @@ The unreadable state sends no message or phone push.
 The machine watch, `scripts/buildlog/machine_watch.py`, sends the phone push. See [build-targets.md](build-targets.md).
 It reads the saved alert of the same pass.
 The unreachable state uses `mac_idle.unreachable` with `need=blocked` after `excluded_notice_seconds.mac` (600 s) while eligible steps wait.
-The failed probe mark keeps the same outage across retry deadlines.
-A successful probe clears the mark.
+An expired Mac probe stops contributing to the outage.
+The Mac Linux guest keeps its outage notice until a probe answers.
 A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone push.
 `mac_idle` counts a waiting step only after `alert_seconds`.
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
@@ -988,8 +987,10 @@ The token boundary, local repair rule, and step records remain in verify.sh.
 
 ### Failed probes and recovery
 
-A failed reach writes `failed_probe` in the target state folder.
-The record has no expiry time.
+A failed Mac probe writes `failed_probe` in the target state folder.
+The record contains an absolute deadline based on `unreachable_backoff_s`.
+Old `failed` records expire at their `unreachable_until` deadline.
+A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
 An unresolved startup or an interrupted target keeps the record unchanged.
 
@@ -1014,10 +1015,11 @@ A second step does not duplicate a running recovery probe.
 The step routes without waiting for recovery.
 Repeated reads from a waiting step start no recovery probe.
 
-Target status reports a failed probe as unreachable.
+Target status and the Builds page show the Mac as off while its machine switch is off.
+With the switch on, target status reports a current failed probe as unreachable.
 The reach error shows only the last nonempty stderr line.
-A fixed target returns when the next new step probes it.
-Existing waits keep their place on natedev until then.
+An idle Mac with an expired mark and no active backoff shows as free.
+The next step probes the Mac.
 
 ### Disk floor recovery
 

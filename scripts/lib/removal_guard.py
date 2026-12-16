@@ -19,7 +19,7 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -1126,25 +1126,57 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
             info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:
-    """Record the identity of each entry without following links."""
+@dataclass(frozen=True)
+class Survey:
+    """What one walk of an entry records (List 2901).
+
+    size is the allocated bytes of the entries below the root, and newest is the newest change time of the root
+    and its entries, in nanoseconds. A walk with no checked entry also records the device and mount of each folder
+    and any Git metadata, so accept_survey can check the entry later with no second walk.
+    """
+
+    fingerprint: str
+    size: int
+    newest: int
+    root: tuple[int, ...]
+    mounts: frozenset[tuple[int, str]]
+    has_git: bool
+
+
+def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
+    """Record the identity, size and newest change of each entry without following links."""
     digest = hashlib.sha256()
+    size = 0
+    newest = 0
+    root: tuple[int, ...] = ()
+    mounts: set[tuple[int, str]] = set()
+    has_git = False
 
     def visit(parent: int, name: str, relative: str) -> None:
+        nonlocal size, newest, root, has_git
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         digest.update(json.dumps((relative, _stamp(info))).encode())
+        newest = max(newest, info.st_mtime_ns)
+        if relative == ".":
+            root = _stamp(info)
+        else:
+            size += info.st_blocks * 512
         if stat.S_ISDIR(info.st_mode):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                if checked is not None and (info.st_dev != checked.info.st_dev or mount_id(descriptor) != checked.mount):
+                if checked is None:
+                    mounts.add((info.st_dev, mount_id(descriptor)))
+                elif info.st_dev != checked.info.st_dev or mount_id(descriptor) != checked.mount:
                     raise Refused(RefusalReason.MOUNT, str(path / relative))
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
                 with os.scandir(descriptor) as entries:
                     names = sorted(entry.name for entry in entries)
                 for child in names:
-                    if checked is not None and child.casefold() == ".git":
-                        raise ChangedEntry("the folder contains Git metadata")
+                    if child.casefold() == ".git":
+                        if checked is not None:
+                            raise ChangedEntry("the folder contains Git metadata")
+                        has_git = True
                     visit(descriptor, child, f"{relative}/{child}")
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
@@ -1164,7 +1196,28 @@ def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:
             visit(parent, path.name, ".")
         finally:
             os.close(parent)
-    return digest.hexdigest()
+    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git)
+
+
+def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:
+    """Record the identity of each entry without following links."""
+    return survey(path, checked).fingerprint
+
+
+def accept_survey(found: Survey, checked: CheckedEntry) -> str:
+    """Give the fingerprint of a walk made with no checked entry, when it meets the checks of a checked walk.
+
+    The entry must be the walked one, unchanged at its root, on the mount of the checked entry, with no Git metadata.
+    A change below the root after the walk shows at removal, when ListedEntry.surveyed walks the row again.
+    """
+    checked.recheck()
+    if _stamp(os.stat(checked.name, dir_fd=checked.parent, follow_symlinks=False)) != found.root:
+        raise ChangedEntry("entry changed during assessment")
+    if any(mount != (checked.info.st_dev, checked.mount) for mount in found.mounts):
+        raise Refused(RefusalReason.MOUNT, str(checked.path))
+    if found.has_git:
+        raise ChangedEntry("the folder contains Git metadata")
+    return found.fingerprint
 
 
 @dataclass(frozen=True)
@@ -1178,9 +1231,15 @@ class ListedEntry:
     fingerprint: str
     assessed_ns: int
 
-    def verify(self, checked: CheckedEntry) -> None:
-        if fingerprint(self.path, checked) != self.fingerprint:
+    def surveyed(self, checked: CheckedEntry) -> Survey:
+        """Walk the row once under the caller's locks, and refuse it when it changed since the list was written."""
+        found = survey(self.path, checked)
+        if found.fingerprint != self.fingerprint:
             raise ChangedEntry("identity or contents changed since the list was written")
+        return found
+
+    def verify(self, checked: CheckedEntry) -> None:
+        _ = self.surveyed(checked)
 
     def line(self) -> str:
         fields: dict[str, object] = {
@@ -1269,11 +1328,15 @@ def single_line(error: BaseException | str) -> str:
 @dataclass(frozen=True)
 class Removed:
     detail: str = ""
+    # The seconds that the removal held a Cargo lock; 0 when it held none.
+    lock_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
 class Kept:
     reason: str
+    # The cause holds for each row of the output, so its other rows are not tried (List 2901).
+    stop: bool = False
 
 
 class _BuildRemoval(Protocol):
@@ -1290,8 +1353,19 @@ def _remove_row(row: ListedEntry, guard: RemovalGuard) -> Removed | Kept:
     return build.remove_listed_output(row, guard)
 
 
-def remove_list(path: Path, approved_hash: str) -> int:
-    """Verify the complete list before processing its rows."""
+type RowReport = Callable[[ListedEntry, Removed | Kept], None]
+
+
+def print_row(row: ListedEntry, result: Removed | Kept) -> None:
+    """Print one line for each processed row."""
+    if isinstance(result, Kept):
+        print(f"kept {str(row.path)!r}: {single_line(result.reason)}")
+    else:
+        print(f"removed {str(row.path)!r}" + (f": {single_line(result.detail)}" if result.detail else ""))
+
+
+def _verified_rows(path: Path, approved_hash: str) -> tuple[ListedEntry, ...] | None:
+    """Give the rows of a complete list that matches its approved hash, or None after a refusal line."""
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
@@ -1305,8 +1379,30 @@ def remove_list(path: Path, approved_hash: str) -> int:
             raise ValueError("duplicate paths in the removal list")
     except (OSError, UnicodeError, ValueError, TypeError) as error:
         print(f"removal list refused: {single_line(error)}", file=sys.stderr)
-        return 1
+        return None
+    return rows
 
+
+def _remove_rows(rows: Iterable[ListedEntry], guard: RemovalGuard, report: RowReport, *,
+                 stop_requested: Callable[[], bool] = lambda: False, stop_at_fault: bool = False) -> None:
+    """Process each row. Stop before the next row when stop_requested is true, or after a stop result."""
+    for row in rows:
+        if stop_requested():
+            return
+        try:
+            result = _remove_row(row, guard)
+        except (OSError, Refused, ChangedEntry, RecursionError, ValueError, conf.Unusable) as error:
+            result = Kept(single_line(error))
+        report(row, result)
+        if stop_at_fault and isinstance(result, Kept) and result.stop:
+            return
+
+
+def remove_list(path: Path, approved_hash: str, *, stop_requested: Callable[[], bool] = lambda: False) -> int:
+    """Verify the complete list before processing its rows."""
+    rows = _verified_rows(path, approved_hash)
+    if rows is None:
+        return 1
     if not rows:
         return 0
     try:
@@ -1318,15 +1414,22 @@ def remove_list(path: Path, approved_hash: str) -> int:
         for row in rows:
             print(f"kept {str(row.path)!r}: {error}")
         return 0
-    for row in rows:
-        try:
-            result = _remove_row(row, guard)
-        except (OSError, Refused, ChangedEntry, RecursionError, ValueError, conf.Unusable) as error:
-            result = Kept(single_line(error))
-        if isinstance(result, Kept):
-            print(f"kept {str(row.path)!r}: {single_line(result.reason)}")
-        else:
-            print(f"removed {str(row.path)!r}" + (f": {single_line(result.detail)}" if result.detail else ""))
+    _remove_rows(rows, guard, print_row, stop_requested=stop_requested)
+    return 0
+
+
+def remove_listed_rows(path: Path, approved_hash: str, selected: Collection[Path], guard: RemovalGuard,
+                       report: RowReport, *, stop_requested: Callable[[], bool] = lambda: False) -> int:
+    """Verify the complete list, then process only its selected rows, in list order (List 2901).
+
+    The sweep publishes the list with the rows of one output, then removes those rows before it judges the next output.
+    The first stop result ends the rows of the output.
+    """
+    rows = _verified_rows(path, approved_hash)
+    if rows is None:
+        return 1
+    _remove_rows((row for row in rows if row.path in selected), guard, report, stop_requested=stop_requested,
+                 stop_at_fault=True)
     return 0
 
 

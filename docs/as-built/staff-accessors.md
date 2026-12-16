@@ -36,13 +36,14 @@ The first line names the missing duty and gives the `agents duty move` command.
 
 | Duty | Setting or use |
 | --- | --- |
-| `scratch-folder-cleaner` | Scratch folder cleanup |
+| `scratch-folder-cleaner` | No reader. The scratch sweep sends no notice since List 2858. |
 | `simplify-reports` | `adhoc_review.conf` `simplify_report_recipient` |
 | `aws-cost-changes` | `aws_target.conf` `cost_explorer_change_recipient` |
 | `aws-notices` | `aws_target.conf` `notification_recipient` |
 | `backup-alerts` | `production_backup.conf` `failure_alert_recipient` |
 | `prompt-ledger-alerts` | `prompt_ledger.conf` `alert_to` |
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
+| `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
@@ -86,23 +87,28 @@ Stored references keep the staff id and resolve current staff facts when used.
 
 ## Test-role routes
 
-`is_test_role` in `scripts/production/development_roles.py` selects names that start with `i1716-`.
+`is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
 Live rows use the legacy route.
+
+A new child takes its test status from its parent's stored kind.
+A test producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
+The root takes its test status from the producer's stored kind.
+The `i1716-` prefix selects the test kind for a new producer without a parent.
 
 | File | Function | Gate |
 |---|---|---|
-| `scripts/production/update_registration.py` | `register` | Use Codex identity and mark the scheduled timer only for test names. Require `CLAUDE_CODE_SESSION_ID` for live names. |
+| `scripts/production/update_registration.py` | `register` | Accept Codex identity for a test showrunner. Store its kind in the timer. Require `CLAUDE_CODE_SESSION_ID` for a live showrunner. |
 | `scripts/hooks/staff_start.py` | `record_hook_start` | Collect start evidence for a test producer, including on Stop. |
-| `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve recorded ownership only for test names. Keep the new fields as unknown data on live rows. |
-| `scripts/production/staff.py` | `publish_owner` | Publish owner proof only when the expected and current names are test names. |
-| `scripts/production/staff.py` | `ensure`, `_ensure_row`, `admit_producer_clone`, `transfer_producer` | Use owner observations and probe for start evidence only for test names. |
+| `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve recorded ownership for test kinds. Keep the ownership fields as unknown data on live rows. |
+| `scripts/production/staff.py` | `publish_owner` | Publish owner proof for a stored test kind. |
+| `scripts/production/staff.py` | `ensure`, `_ensure_row`, `admit_producer_clone`, `transfer_producer` | Use owner observations and probe for start evidence for test producers. |
 | `scripts/production/staff.py` | `ensure`, `update_current_session` | Include `--recover-committed` in the peer command only when the caller supplies an expected owner and requests recovery. |
 | `scripts/production/staff.py` | `_check_handoff_owner`, `_changed_native_session`, `_found_backends` | Use recorded proof to check handoffs, change generations, and select worker backends. Refuse a handoff with incomplete test owner proof. |
 | `scripts/production/staff.py` | `_with_owner_receipt`, `record_start` | Save dated start evidence for test producers. |
 | `scripts/production/staff.py` | `reserve_delivery` | Reserve a delivery only for a test role at the staff authority. |
 | `scripts/production/staff.py` | `publish_document_job`, `bind_document_job`, `resolve_document_job`, `retire_document_job` | Bind a fresh test job to a proved native worker generation. Resolve and retire that binding by its job and owner. |
 | `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a designer's plan paths across hosts. Allow a new job on those paths after the authority saves the reply. |
-| `scripts/production/staff.py` | `rename` | Clear recorded ownership and delivery state when a test role gets a live name. |
+| `scripts/production/staff.py` | `rename` | Keep the stored kind, recorded ownership, and delivery state when the name changes. |
 | `scripts/agents/stop_resume.py` | `code_mode_opening`, `confirm_director_opening` | Save and check the observed owner for a test director. |
 | `scripts/message/roster.py` | `_current_owner_entries` | Use resolved proof for recorded addresses, host checks, and parent links. |
 | `scripts/message/send.py` | `_staff_recipient_match`, `_staff_delivery_owner`, `main` | Use the recorded owner for test delivery and scheduled target lookup. |
@@ -113,7 +119,7 @@ Live rows use the legacy route.
 | `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Launch notice recovery when a test document job is pending. |
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
 | `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Use the recorded owner to recover a test unit. |
-| `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
+| `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
 | `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a test document job. |
 
 `publish_owner` writes the proved owner and generation.
@@ -297,7 +303,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/staff_folders.py` | read | Reads published folders from the local replica for discovery. Requires a complete authority snapshot before removal. |
-| `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains staff file contents during a guard read phase. |
+| `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains the staff file contents during a guard read. |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/alerts/github_sign_in.py` | read | Uses `Duty.UNROUTED_ALERTS` and `duty_alert.recipient` to find the GitHub sign-in alert recipient. |
 | `scripts/astra/astra_review.py` | read and write | runtime_id, snapshot and reserve_document_job_host |
@@ -396,7 +402,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/memory_admit.py` | read | snapshot; queue priority takes waiter units from recorded staff rows |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run |
-| `scripts/lint/tmp_sweep.py` | read | local_snapshot |
+| `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
 | `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |
@@ -424,6 +430,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/bind_staff_test_support.py` | write | operation; LiveDoc and PresentWorktree; fixture_member calls ensure |
 | `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
+| `scripts/production/change_record_alert.py` | read | snapshot gives the name of the duty holder for the Studio line. |
 | `scripts/production/change_review.py` | read | snapshot |
 | `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List keeper |
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
@@ -490,8 +497,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/staff_move.py` | write | cli_result, main, move, operation, snapshot |
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
-| `scripts/production/stall_watch.py` | read | snapshot |
+| `scripts/production/stall_watch.py` | read | The snapshot shows the unit's showrunner and the destinations in the merge line. |
 | `scripts/production/store_owner.py` | read | snapshot |
+| `scripts/production/stranded_checkpoints.py` | read | active, StaffRow, StaffSnapshot; finds the active showrunner of a checkpoint's unit |
 | `scripts/production/style_units.py` | read | snapshot |
 | `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |
@@ -573,7 +581,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
-| `scripts/statusline/codex_footer.py` | read | `record_path` supplies the local staff file path to the shared footer reader. |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | staff.json (shell) |
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |

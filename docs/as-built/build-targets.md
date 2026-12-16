@@ -348,7 +348,7 @@ It saves no pass because a saved pass describes this machine.
 - The hold and routing messages repeat only when their text or decline reason changes. `verify.sh: running on natedev` marks local execution.
 - After routing, every command checks the hold before taking the cargo token. A test gives this wait the same Mac retry hook, so a hold that starts just after routing still permits a Mac run. Per step, `scripts/lint/invoke.sh` checks it again after memory admission. A new hold returns the memory reservation, waits, then repeats memory admission. Mac runs answer to Mac claims, not natedev holds.
 - `verify.sh` and `invoke.sh` create a missing, nonempty `$TMPDIR` before they make temp files. The lint CLI sources `invoke.sh` before it runs a command, so it uses the same setup.
-- `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. Three minutes without a natedev build or test on the Mac gives `MAC IDLE` when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or a failed probe mark shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`.
+- `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. After three minutes without natedev work, `MAC IDLE` appears when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or an unexpired failed probe shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`. The page and status show `off` while the Mac switch is off.
 - Every pass atomically saves `~/.local/state/mac-idle/alert.json`. The views read that file and shared timing config without subprocesses or locks. Before a view shows a Mac condition line, it checks the local block, claim, backoff and failed probe files. The line shows only when the saved condition agrees with the live state. The watch message uses the reading from the current pass. After three minutes by default, the watch sends one message to the `build-queue-alerts` duty holder. The machine watch sends the phone push. The idle interval and its send keys reset after an active job. The idle line requires waiting steps.
 - The machine watch, `scripts/buildlog/machine_watch.py`, is the one watch for every registered and pinned target: natedev, mac, mac-linux and hana-gpu. `buildlog sample` runs it each pass on natedev. It runs the Mac idle watch first, then one rule for each machine. A machine whose switch `enabled.<machine>` is on sends one notice when, for longer than its notice time, it is unusable or steps wait for it and it runs none.
 - The notice time is `excluded_notice_seconds.<machine>` in `config/build_targets.conf`, else `excluded_notice_seconds`. The Mac uses 600 seconds; every other machine uses 3600 seconds.
@@ -913,8 +913,18 @@ Files inside `UNIT_SESSION_DIR` and `UNIT_RUN_DIR` do not count.
 `start_tree_watch` and `finish_tree_watch` enclose nextest, including a remote nextest run.
 Lint watches only the clippy judgment after mend, fixes, and formatting.
 Other commands have no tree watcher.
-The watcher checks every `VERIFY_TREE_WATCH_S` seconds, with a default of five seconds.
-A changed nonempty key writes `FIRED`, records the changed path, and sends USR2 to the parent.
+At startup, Python saves file details for the watched inputs and their directories.
+It also saves details for the global Git excludes file and its parent directory.
+`tree_watch.sh` checks these details every five seconds.
+`VERIFY_TREE_WATCH_S` can change this interval.
+The shell starts Python when the details change.
+The shell uses Python on every check until the file details cover all key inputs.
+Each check runs in a separate process group.
+Verify stops the watcher during cleanup. The watcher then stops the check group.
+The watcher retries after a check dies.
+A changed nonempty key writes `FIRED` and records the changed path.
+Python stops the registered workload after it writes the result.
+Verify reads the result and cancels the run.
 An unreadable snapshot cannot prove a change and does not fire.
 A missing parent ends the watcher with status 3.
 
@@ -1016,6 +1026,7 @@ Token wait timestamps read `scripts/lib/user_zone.py` directly and need no `USER
 The helper imports each Python program once and calls its existing `main` on the main thread.
 Each request carries the arguments, environment, working directory, and input text.
 The helper restores this state after each call.
+Between calls the helper waits in `/`, so a call can remove the folder where verify.sh started the helper.
 Each call runs in a copy of the helper's context, so a `ContextVar` value lasts for one call, as in its own process.
 It returns the exit status and captured output to the caller.
 The helper replays stderr when each call ends.
@@ -1032,6 +1043,10 @@ Shell fixtures and scripts with no line that starts `def main(` use their origin
 The helper finds that line with a text search, not a parse.
 The helper changes only the environment names that differ between calls.
 A failed helper request also uses that path. A `SystemExit` while the helper loads a program is a failed request.
+Only a call that the helper did not start uses that path: the helper is gone before the request, or the helper replies `fallback`.
+When the helper gets a request and then stops with no status, `verify.sh` does not run the call again.
+It prints `the Python helper stopped during <program> <command>; the call was not run again` and the helper's traceback, and returns 2.
+The helper closes its request pipe before it sends that traceback, so each later call uses its own process.
 The change does not wrap or re-execute `verify.sh`.
 
 `VERIFY_PY_TRACE` retains one timing row for each helper call.

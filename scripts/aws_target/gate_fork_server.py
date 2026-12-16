@@ -4,6 +4,9 @@ systemd starts this server from the socket unit that gate_fork_waiter creates. E
 the waiter, which sends its standard streams, environment, folder and cgroup. The server forks a
 child, moves it into the run unit's cgroup and runs the same controller code there. The children
 share the imported code with the server, so each run adds only its own data.
+
+The server lives only while a run lives. It exits when its last child has ended and no request
+waits. The socket unit stays and starts a new server at the next request.
 """
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -135,8 +139,24 @@ def run_child(request: ForkRequest, descriptors: list[int]) -> int:
     return code
 
 
+def end_run(runs: dict[int, int], run: int) -> None:
+    """Collect the ended child of one pidfd and close the pidfd."""
+    _ = os.waitpid(runs.pop(run), 0)
+    os.close(run)
+
+
 def serve(listener: socket.socket, identity: CodeIdentity) -> None:
+    """Fork one controller for each request. Return when no run lives and no request waits."""
+    # A pidfd becomes readable when its child ends. The key is the pidfd and the value is the child.
+    runs: dict[int, int] = {}
     while True:
+        ready = select.select([listener.fileno(), *runs], [], [], None if runs else 0)[0]
+        if not ready:
+            return
+        for run in runs.keys() & set(ready):
+            end_run(runs, run)
+        if listener.fileno() not in ready:
+            continue
         connection = listener.accept()[0]
         try:
             request, descriptors = read_request(connection)
@@ -158,12 +178,15 @@ def serve(listener: socket.socket, identity: CodeIdentity) -> None:
         if child == 0:
             listener.close()
             connection.close()
+            for run in runs:
+                os.close(run)
             try:
                 code = run_child(request, descriptors)
             except BaseException:
                 traceback.print_exc()
                 code = 1
             os._exit(code)
+        runs[os.pidfd_open(child)] = child
         for descriptor in descriptors:
             os.close(descriptor)
         try:
@@ -180,8 +203,7 @@ def main(environment: Mapping[str, str] = os.environ) -> int:
     marker = running_marker()
     alert_unclean_end(marker)
     _ = marker.write_text(f'{os.getpid()}\n')
-    # The kernel reaps the children; each child reports its status to its waiter.
-    _ = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    # Each child reports its status to its waiter. The server collects each ended child in serve().
     # A stop of the unit is a clean exit: it removes the marker, so the next server sends no alert.
     _ = signal.signal(signal.SIGTERM, lambda _number, _frame: sys.exit(0))
     listener = socket.socket(fileno=LISTEN_FD)

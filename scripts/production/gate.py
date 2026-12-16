@@ -82,7 +82,7 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO,
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            OutsideDailyLimit, daily_limit_scope)
-from scripts.lib import process_group
+from scripts.lib import process_group, process_supervisor
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
@@ -366,15 +366,67 @@ class RunningGateJob:
 
 
 @dataclass(frozen=True)
+class TypeCheckGroup:
+    folder: Path
+    directories: tuple[str, ...]
+
+    @property
+    def types_key(self) -> str:
+        return " ".join(self.directories)
+
+    @property
+    def module(self) -> str:
+        return f"{gate_record.TYPE_CHECK_JOB[1]}/{self.folder.as_posix()}"
+
+
+def type_check_groups(repo: Path, type_dirs: Sequence[str]) -> list[TypeCheckGroup]:
+    """Group paths by their first folder under scripts."""
+    scripts = Path("scripts")
+    paths = {Path(name).relative_to(repo) if Path(name).is_absolute() and Path(name).is_relative_to(repo)
+             else Path(name) for name in type_dirs}
+    if scripts in paths:
+        paths.remove(scripts)
+        for child in (repo / scripts).iterdir():
+            if (child.is_dir() and any(path.is_file() for path in child.rglob("*.py"))
+                    or child.is_file() and child.suffix == ".py"):
+                paths.add(child.relative_to(repo))
+    groups: dict[Path, list[str]] = {}
+    for path in sorted(paths):
+        if any(parent in paths for parent in path.parents):
+            continue
+        folder = Path(*path.parts[:2]) if path.is_relative_to(scripts) else path
+        groups.setdefault(folder, []).append(path.as_posix())
+    return [TypeCheckGroup(folder, tuple(directories)) for folder, directories in sorted(groups.items())]
+
+
+@dataclass(frozen=True)
+class TypeCheckReservations:
+    whole_mib: float
+    groups_mib: Mapping[str, float]
+
+    def admits(self, request: GateJobRequest, running: Sequence[RunningGateJob]) -> bool:
+        if request.kind is not GateJobKind.TYPE_CHECK:
+            return True
+        active = [self.groups_mib[job.module] for job in running if job.kind is GateJobKind.TYPE_CHECK]
+        return not active or sum(active) + self.groups_mib[request.module] <= self.whole_mib
+
+    def next_index(self, pending: deque[GateJobRequest], running: Sequence[RunningGateJob]) -> int | None:
+        """Let tests start while the next type group waits for memory."""
+        if self.admits(pending[0], running):
+            return 0
+        return next((index for index, job in enumerate(pending) if job.kind is not GateJobKind.TYPE_CHECK), None)
+
+
+@dataclass(frozen=True)
 class RecordedJobPeaks:
     """Size module jobs from recorded peaks and use the calculated type reservation."""
     modules_mib: dict[str, float]
-    type_reservation_mib: float
+    types: TypeCheckReservations
 
     def reservation_mib(self, job: GateJobRequest) -> float:
         from scripts.build_queue.step_estimator import MEMORY_PEAK_MARGIN
         if job.kind is GateJobKind.TYPE_CHECK:
-            return self.type_reservation_mib
+            return self.types.groups_mib[job.module]
         if not self.modules_mib:
             return float(UNRECORDED_MODULE_RESERVATION_MIB)
         peak_mib = self.modules_mib.get(f"{job.suite}/{job.module}")
@@ -1776,6 +1828,28 @@ def finish_gate_job(job: RunningGateJob, status: int) -> GateJobResult:
                          wall_clock=gate_record.WallClockSpan(job.started_at, time.time()))
 
 
+def joined_type_results(results: Sequence[GateJobResult]) -> list[GateJobResult]:
+    """Keep one type-check verdict and print each output line once."""
+    suite, module = gate_record.TYPE_CHECK_JOB
+    groups = sorted((job for job in results if job.kind is GateJobKind.TYPE_CHECK and job.module != module),
+                    key=lambda job: (bool(job.returncode), job.module))
+    if not groups:
+        return list(results)
+    failed = [job for job in groups if job.returncode]
+    spans = [job.wall_clock for job in groups if isinstance(job.wall_clock, gate_record.WallClockSpan)]
+    span = (gate_record.WallClockSpan(min(item.started_at for item in spans), max(item.ended_at for item in spans))
+            if spans else gate_record.WallClockNotRecorded("no type group started"))
+    joined = GateJobResult(
+        suite, module, failed[0].returncode if failed else 0,
+        span.ended_at - span.started_at if isinstance(span, gate_record.WallClockSpan) else 0.0,
+        "\n".join(dict.fromkeys(line for job in groups for line in job.output.splitlines())),
+        next((job.killed_for for job in groups if job.killed_for), ""),
+        any(job.tripwire_tripped for job in groups), GateJobKind.TYPE_CHECK,
+        sum(job.cpu_seconds for job in groups), gate_record.TimingNotApplicable(),
+        max(job.peak_mib for job in groups), wall_clock=span)
+    return [job for job in results if job.kind is not GateJobKind.TYPE_CHECK] + [joined]
+
+
 def rerun_scope(result: GateJobResult) -> WholeModule | FailedTests:
     """Rerun only the failed tests when each failure is inside a named test, else the whole module."""
     if isinstance(result.times, (gate_record.NoModuleTimes, gate_record.TimingNotApplicable)):
@@ -2459,6 +2533,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     absent = [name for name in type_dirs if not (repo / name).exists()]
     if absent:
         raise GateRefused(f"type dirs not found under {repo}: {', '.join(absent)}")
+    type_groups = {group.module: group for group in type_check_groups(repo, type_dirs)}
     runner = module_runner(repo)
     gate_parent = gate_suite_parent(repo, suite_location)
     report_retained_gate_test_folders(gate_parent)
@@ -2535,13 +2610,17 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     cpu_path = state_directory / "module_cpu_seconds.json"
     cpu_measures = read_measures(cpu_path) if shared else {}
     run_cpu: dict[str, float] = {}
-    types_peaks_path = state_directory / TYPE_PEAKS_FILE
-    types_peaks = read_measures(types_peaks_path) if shared else {}
+    types_state = gate_state_dir() if type_dirs and not shared else state_directory
+    types_peaks_path = types_state / TYPE_PEAKS_FILE
+    types_peaks = read_measures(types_peaks_path) if type_dirs else {}
     types_key = " ".join(type_dirs)
     module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared else {}
     type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
-    recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservation_mib)
+    type_reservations = TypeCheckReservations(type_reservation_mib, {
+        module: type_check_reservation_mib(type_heap_mib, types_peaks.get(group.types_key, 0.0))
+        for module, group in type_groups.items()})
+    recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservations)
     slow_modules: list[str] = []
     history_path = state_directory / "module_history.json"
     history = read_history(history_path) if shared else {}
@@ -2609,7 +2688,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
     def suite_result() -> GateRun:
         coverage = ModuleCoverage.COMPLETE if len(modules) == module_count else ModuleCoverage.SUBSET
-        return GateRun(tuple(results), elapsed, admission.peak_mib if admission is not None else 0.0, reused,
+        return GateRun(tuple(joined_type_results(results)), elapsed, admission.peak_mib if admission is not None else 0.0, reused,
                        isinstance(selection, (AffectedSelection, SelectedModules)), tuple(executions),
                        time_limit_report, coverage=coverage)
 
@@ -2679,7 +2758,13 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
-            pending.appendleft(GateJobRequest(types_suite, repo / types_module, types_module, GateJobKind.TYPE_CHECK))
+            pending.extendleft(GateJobRequest(types_suite, repo / "scripts" / types_suite / module,
+                                             module, GateJobKind.TYPE_CHECK) for module in reversed(type_groups))
+            if not type_groups:
+                result = GateJobResult(types_suite, types_module, 0, 0.0, "No Python files in the type directories",
+                                       kind=GateJobKind.TYPE_CHECK, times=gate_record.TimingNotApplicable())
+                results.append(result)
+                executions.append(result)
         elif types_python:
             result = GateJobResult(types_suite, types_module, 1, 0.0, types_python,
                                    kind=GateJobKind.TYPE_CHECK, times=gate_record.TimingNotApplicable())
@@ -2725,11 +2810,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             admission.release(job.process.pid)
                         if shared and result.memory_stopped:
                             tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
-                        if not shared and result.returncode:
+                        if not shared and result.returncode and job.kind is not GateJobKind.TYPE_CHECK:
                             print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
                                   + indent_module_output(failure_log_tail(result.output))
                                   + "\n--- end module failure ---", flush=True)
-                        if not shared:
+                        if not shared and job.kind is not GateJobKind.TYPE_CHECK:
                             print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
                                                 + f" seconds={result.seconds:.2f}"
                                                 + (" stopped" if result.killed_for else ""))
@@ -2748,7 +2833,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             cpu_measures[cpu_key] = result.cpu_seconds
                         if not job.killed_for and whole and job.peak_memory_mib:
                             if job.kind is GateJobKind.TYPE_CHECK:
-                                types_peaks[types_key] = job.peak_memory_mib
+                                types_peaks[type_groups[job.module].types_key] = job.peak_memory_mib
                             else:
                                 module_peaks[f"{job.suite}/{result.module}"] = job.peak_memory_mib
                         if job.kind is GateJobKind.TEST_MODULE and not rerunning:
@@ -2796,10 +2881,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             executions.append(result)
                         pending.clear()
                     if ((admission is not None and admission.sample_due(now))
-                            or (isinstance(box_memory_stop, BoxModuleMemoryStop)
+                            or ((type_groups or isinstance(box_memory_stop, BoxModuleMemoryStop))
                                 and running and now >= next_box_memory_sample_at)):
-                        sampled_jobs = (running if admission is not None
-                                        else [job for job in running if job.kind is not GateJobKind.TYPE_CHECK])
+                        sampled_jobs = (running if admission is not None else [job for job in running
+                                        if job.kind is GateJobKind.TYPE_CHECK
+                                        or isinstance(box_memory_stop, BoxModuleMemoryStop)])
                         roots = {job.process.pid for job in sampled_jobs}
                         if admission is not None:
                             maximum_load = max(maximum_load, one_minute_load())
@@ -2827,10 +2913,15 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                                   f"exceeds {module_memory_limit_text}")
                                 print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                                 stop_gate_jobs([job])
-                    while (pending and len(running) < max_running_jobs
-                           and (admission is None or admission.admits(recorded_peaks.reservation_mib(pending[0])))
-                           and (not rerunning or not running)):
+                    while pending and len(running) < max_running_jobs and (not rerunning or not running):
                         cancellation.check()
+                        index = type_reservations.next_index(pending, running)
+                        if index is None:
+                            break
+                        request = pending[index]
+                        reservation_mib = recorded_peaks.reservation_mib(request)
+                        if admission is not None and not admission.admits(reservation_mib):
+                            break
                         if hold is not None and not hold.admits():
                             if not running:
                                 cancellation.interruptible(hold.wait_until_free)
@@ -2851,7 +2942,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                     break
                         else:
                             slot = cpu_pool
-                        request = pending.popleft()
+                        del pending[index]
                         suite, path = request.suite, request.path
                         folder_cleanup = ExitStack()
                         _ = module_folders.callback(folder_cleanup.close)
@@ -2871,7 +2962,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             node_options = job_environment.get("NODE_OPTIONS", "")
                             job_environment["NODE_OPTIONS"] = f"{node_options} --max-old-space-size={type_heap_mib}".strip()
                             argv = [os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--pythonpath",
-                                    str(types_python), *type_dirs]
+                                    str(types_python), *type_groups[request.module].directories]
                         elif request.kind is GateJobKind.IMPORT_CHECK:
                             argv = [*scope_prefix, python, "-IB", "-c", IMPORT_BATCH, python, IMPORT_ONE, *imports]
                         else:
@@ -2893,7 +2984,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if job.kind is GateJobKind.TEST_MODULE:
                             _ = suite_started.setdefault(suite, job.started)
                         if admission is not None:
-                            admission.reserve(job.process.pid, recorded_peaks.reservation_mib(request))
+                            admission.reserve(job.process.pid, reservation_mib)
                     if rerun_failed_modules and not time_limit_report and not pending and not running:
                         failed = [] if rerunning else [result for result in results
                                   if result.kind is GateJobKind.TEST_MODULE and result.returncode and not result.killed_for
@@ -2927,10 +3018,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         job.output.close()
                         if isinstance(job.cpu_slot, SharedCPUSlot):
                             job.cpu_slot.release()
+            if type_groups:
+                save_measures(types_peaks_path, types_peaks)
             if shared and not named:
                 save_measures(timings_path, timings)
                 save_measures(cpu_path, cpu_measures)
-                save_measures(types_peaks_path, types_peaks)
                 save_measures(module_peaks_path, module_peaks)
                 save_measures(history_path, history)
         if reservation is not None:
@@ -2967,8 +3059,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 label = "rerun alone " if first is not None else ""
                 print(f"--- {suite}/{module.module} {label}exit={module.returncode} ---\n"
                       + indent_module_output(module.output), flush=True)
-    for result in results:
+    for result in run.jobs:
         if result.kind is GateJobKind.TYPE_CHECK:
+            if not shared:
+                print_module_record(f"{result.suite}/{result.module} exit={result.returncode} seconds={result.seconds:.2f}")
             print(f"basedpyright: {'RED' if result.returncode else 'OK'}\n"
                   + indent_module_output(result.output), flush=True)
         elif shared and result.kind is GateJobKind.IMPORT_CHECK and result.returncode:
@@ -3587,6 +3681,10 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
                 for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
                     print(line, flush=True)
             raise
+        # List 2607 plan A: the count runs at the end of each push to main, and alerts the duty holder once.
+        # The import is here: a verify target loads gate.py from a partial scripts tree without the change_review code.
+        from scripts.production import change_record_alert
+        change_record_alert.check(repo)
     else:
         from scripts.production.checkpoint_gate import Stop
         try:
@@ -4418,6 +4516,8 @@ class NightlyUnitDiagnostic:
 
 
 AWS_GATE_REPO_ROOT = Path("/var/lib/gate-trial/repo")
+QUEUED_TYPE_RECHECK = ("Commit locally, then run `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run "
+                       "--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.")
 
 
 def _nightly_diagnostic_line(line: str, limit: int) -> str:
@@ -4432,7 +4532,7 @@ def _nightly_type_recheck(diagnostics: Sequence[NightlyUnitDiagnostic], limit: i
     arguments = shlex.join("./" + path if path.startswith("-") else path for path in files)
     listed = _nightly_diagnostic_line(arguments, limit)
     if listed != arguments:
-        return f"Files include {listed} Run `basedpyright scripts` to see every diagnostic."
+        return f"Files include {listed}\n{QUEUED_TYPE_RECHECK}"
     return f"Run `basedpyright {listed}` to see every diagnostic in these files."
 
 
@@ -4484,7 +4584,7 @@ def _notify_nightly_type_authors(repo: Path, tip: str, notice_id: str, type_fail
         try:
             limit = conf.read("gate").whole("nightly.type_line_bytes")
         except conf.Unusable as error:
-            diagnostics_text = f"{error}\nRun `basedpyright scripts` to see every diagnostic."
+            diagnostics_text = f"{error}\n{QUEUED_TYPE_RECHECK}"
         else:
             diagnostics_text = _nightly_diagnostic_excerpt(lines, limit) + "\n" + _nightly_type_recheck(items, limit)
         try:
@@ -4690,14 +4790,17 @@ def _nightly_unit(args: GateArguments) -> str:
 
 
 @contextmanager
-def _stop_nightly_child_on_error(child: subprocess.Popen[str] | subprocess.Popen[bytes]) -> Generator[None]:
+def _stop_nightly_child_on_error(child: subprocess.Popen[bytes] | process_supervisor.ManagedProcess[str]) -> Generator[None]:
     try:
         yield
     except BaseException as error:
         if child.returncode is None:
             signum = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
-            with suppress(ProcessLookupError):
-                process_group.send_process_group(child.pid, signum)
+            if isinstance(child, process_supervisor.ManagedProcess):
+                child.send_group_signal(signum)
+            else:
+                with suppress(ProcessLookupError):
+                    process_group.send_process_group(child.pid, signum)
             _ = child.wait()
         raise
 
@@ -4710,7 +4813,7 @@ def run_nightly_child(command: Sequence[str], clone: Path, child_start: NightlyC
 
     child_start.state = NightlyChildState.NOT_STARTED
     child_start.placement_failure = ""
-    child: subprocess.Popen[str] | subprocess.Popen[bytes] | None = None
+    child: subprocess.Popen[bytes] | process_supervisor.ManagedProcess[str] | None = None
     with ExitStack() as handshake:
         with cancellation.deferred_stops():
             read_fd, write_fd = os.pipe()
@@ -4722,10 +4825,12 @@ def run_nightly_child(command: Sequence[str], clone: Path, child_start: NightlyC
                 with cancellation.deferred_stops():
                     environment = {**os.environ, _NIGHTLY_START_FD_ENV: str(write_fd)}
                     descriptors = (*copies.COMMAND_LOCKS.get(), write_fd)
-                    child = (copies.start_prepared_gate(command, cwd=clone, environment=environment,
-                                                        descriptors=descriptors, start_new_session=True)
-                             if prepared else subprocess.Popen(command, cwd=clone, env=environment,
-                                                                start_new_session=True, pass_fds=descriptors))
+                    if prepared:
+                        child = running.enter_context(copies.start_prepared_gate(
+                            command, cwd=clone, environment=environment, descriptors=descriptors))
+                    else:
+                        child = subprocess.Popen(command, cwd=clone, env=environment,
+                                                 start_new_session=True, pass_fds=descriptors)
                     _ = running.enter_context(_stop_nightly_child_on_error(child))
                     child_start.state = NightlyChildState.STARTED
                     confirm.close()
@@ -4837,6 +4942,9 @@ def nightly(args: GateArguments, clone: Path) -> int:
     commit = checked_git(clone, "rev-parse", "HEAD")
     if commit != args.nightly_copy_commit:
         raise GateRefused(f"Nightly checkout HEAD is {commit}, expected {args.nightly_copy_commit}")
+    # List 2607 plan A: the nightly run is the second check of the change record count on all of main.
+    from scripts.production import change_record_alert
+    change_record_alert.check(clone)
     run: GateRun | None = None
     has_result = False
     owns_nightly = False

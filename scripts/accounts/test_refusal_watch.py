@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Literal, Self, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
 from scripts.lib import conf, transcripts
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.accounts.home_test_support import scratch_account_home
@@ -514,7 +515,7 @@ class RefusalWatchTests(unittest.TestCase):
         owner["config_dir"] = str(accounts.account_dir(call.target))
 
     def groups(self, units: str = "claude1", showrunners: str = "claude3") -> Path:
-        path = self.home / ".local/state/accounts/groups.json"
+        path = checked_groups_file(self.home / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": units, "showrunners": showrunners}))
         return path
@@ -3444,7 +3445,7 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_producers_next_move_skips_a_fable_refused_account_and_showrunners_next_move_uses_it(self) -> None:
         self.write_models()
-        path = self.home / ".local/state/accounts/groups.json"
+        path = checked_groups_file(self.home / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude1", "producers": "claude1"}))
         producer = self.owner("producer")
@@ -5951,6 +5952,28 @@ class RefusalWatchTests(unittest.TestCase):
               patch.object(accounts, "move_sessions", wraps=accounts.move_sessions) as move):
             _ = self.cli()
         move.assert_called_once()
+        self.assertEqual(move.call_args.kwargs["cause"], "auto")
+
+    def test_group_discovery_and_automatic_move_skip_a_test_unit(self) -> None:
+        _ = self.groups()
+        live = self.owner("live-unit", host="unit")
+        test = self.owner("test-unit", host="unit")
+        record = self.membership()
+        record = replace(record, rows=tuple(
+            replace(row, kind="test_unit") if row.current_session == test["session_id"] else row
+            for row in record.rows))
+        self.next_entries(self.low_rule())
+        self.reading(SOURCE_LOGIN, 1)
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "snapshot", return_value=record),
+              patch.object(accounts, "move_sessions", wraps=accounts.move_sessions) as move):
+            group = accounts.group_move_members("units")
+            self.assertEqual([member.session.session_id for member in group.live], [live["session_id"]])
+            self.assertEqual(group.without_live_account, ())
+            self.assertEqual(group.inactive, ())
+            _ = self.cli()
+        move.assert_called_once()
+        self.assertEqual(tuple(cast(list[str] | tuple[str, ...], move.call_args.args[0])), (live["session_id"],))
         self.assertEqual(move.call_args.kwargs["cause"], "auto")
 
     @contextmanager

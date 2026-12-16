@@ -214,9 +214,10 @@ def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
 def closed_proposals(read: set[str]) -> list[tuple[investigation.ListDestination, str]]:
     """Find each open List item of a proposal that the Review page no longer reads because it is not open."""
     found: list[tuple[investigation.ListDestination, str]] = []
-    for entry in the_list.display_list_records(include_closed=False):
+    for entry in the_list.scan_list_records():
         report = entry.item.report
-        if (not isinstance(report, the_list.ListReport) or report.kind is not the_list.ReportKind.PROPOSAL
+        if (entry.item.state is the_list.ItemState.CLOSED
+                or not isinstance(report, the_list.ListReport) or report.kind is not the_list.ReportKind.PROPOSAL
                 or report.evidence_key in read or not report.evidence_key.startswith("proposal/")
                 or report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY)):
             continue
@@ -260,7 +261,11 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
 def move(kind: str, *, write: bool) -> int:
     decision = DECISIONS[kind]
     members = staff.snapshot()
-    moving = plan(decision, members)
+    try:
+        moving = plan(decision, members)
+    except the_list.IncompleteListScan as error:
+        print(f"Cannot plan the {decision.plural} move: {error}", file=sys.stderr)
+        return 1
     closed = sum(item.state is review_items.ReviewState.DONE for item in moving.file)
     print(f"{len(moving.file)} {decision.plural} move: {len(moving.file) - closed} open, {closed} closed.")
     for tag in decision.tags:
@@ -330,10 +335,14 @@ def record_proposal_decision(item: the_list.ListItem, path: Path, decision: the_
         _ = proposal_issue.record_review(path, events, ReviewMark.DONE, day, check=check)
 
 
-def close_ledger_line(ledger: Path, index: int, line: str) -> None:
-    """Close the List item of a ledger line after the ledger records its outcome."""
-    the_list.close_reports(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/{index}", efficiency_words(line),
-                           source=DECISIONS["efficiency"].source)
+def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, str]]) -> tuple[bool, str]:
+    """Check the List rows before saving the outcome and closing the rows."""
+    with efficiency_reviews.improvement_ledger_lock(ledger):
+        close_items = the_list.prepare_report_closure(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/{index}",
+                                                     source=DECISIONS["efficiency"].source)
+        changed, line = save()
+        close_items(efficiency_words(line))
+    return changed, line
 
 
 def main(arguments: list[str]) -> int:

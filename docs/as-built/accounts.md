@@ -153,34 +153,24 @@ In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second 
 `parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
-The module sends only on `login_sitting_machine`.
+The module reads dates and sends reminders only on `login_sitting_machine`.
 It reads the current login in each numbered Claude settings file.
 It uses the Accounts date reader to get that login's end date from stored usage.
 It skips removed folders and logins with no stored date.
-The timer does not read credentials, refresh usage, or scan Herdr panes.
-The timer runs `login_sittings exchange` through `ssh -o BatchMode=yes` and `remote.other_machine()`.
-One call sends the current reminder state and returns the peer's login dates.
-The peer writes and flushes the date record before it tries to save the copy.
-It writes `copy_status` on a separate last line.
-The timer saves a complete date record even if the copy status misses the deadline.
-It logs one line when the copy status indicates a problem.
-An attempt time limits peer calls, including failed calls.
-The last successful peer read time and dates remain available after a failed date read.
+The timer uses stored usage and does not read credentials or scan Herdr panes.
 
 `config/accounts.conf` supplies all reminder settings:
 
 | Key | Current value | Meaning |
 | --- | --- | --- |
-| `login_sitting_machine` | `natedev` | The machine that sends reminders. |
+| `login_sitting_machine` | `natedev` | The machine that checks login dates and sends reminders. |
 | `login_sitting_first` | `2026-11-17T10:00:00-05:00` | The first sitting. |
 | `login_sitting_interval_days` | `5` | The interval between sittings. |
 | `login_safety_margin_days` | `3` | The immediate reminder margin. |
-| `login_peer_read_minutes` | `60` | The minimum interval between timer peer calls. |
-| `login_peer_read_timeout_seconds` | `30` | The peer command limit. |
 
 Each pass reads these settings through `conf.read`.
-The earliest unreported end on either machine selects one account for a sitting.
-The sitting push includes only unreported machine dates for that account.
+The earliest unreported end on natedev selects one account for a sitting.
+The sitting push includes the unreported end for that account.
 An accepted push marks its dates as reported.
 When a login renews, the old end leaves the list and the new end takes its place in date order.
 When all current dates are reported, the sitting sends no push.
@@ -188,13 +178,13 @@ The latest sitting replaces any missed sittings.
 `next_login_request` selects the next batch and its due time for the timer and the Logins card.
 The safety margin can make a batch due before the next sitting.
 A due sitting takes precedence over a safety batch on the same pass.
-Safety pushes include only machine, account, and end-date combinations that no accepted push has named.
+Safety pushes include only accounts and end dates that no accepted push has named.
 Only a safety push can name more than one account.
 An unknown date never enters either list.
 
 The atomic state file is `accounts_home()/.local/state/accounts/login_sittings.json`.
-It holds the latest completed sitting, named login dates, local and peer dates, peer read times, and peer attempt times.
-It also holds the last observed end for each machine and account, plus the key and dates of each accepted batch.
+It holds the latest completed sitting, reported login dates, and the latest local dates.
+It also holds the last observed end for each account and the key and dates of each accepted batch.
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
@@ -211,46 +201,34 @@ It compares the login end from the live sign-in check with the usage store and u
 It leaves the probe record unchanged.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
 For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
-An observation removes a named record only when the same machine and account have a different known end date.
-A missing date keeps the named record.
-Cached peer dates remain current evidence until the next successful peer read replaces them.
-The peer command validates all timestamps before it saves `login_sittings_copy.json`.
-A rejected copy or failed file replacement leaves the last good copy in place.
-If the directory sync fails after replacement, the reply marks the new copy's durability as unconfirmed.
-The copy reflects the sending machine's state at the start of the call.
-The next call sends reminders that the timer records after the previous call starts.
-The Accounts page uses the timer's next request selector and reads only local data for the Logins card.
-The page hides the card when no login is due.
-**Read now** on the reminder host uses the Accounts POST action.
-The action reads the latest saved usage on each machine under the timer lock.
-It skips the wait between timer exchanges.
-A new login appears after that machine's next usage read.
-In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
-On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+An observation removes a reported date when the same account has a different known end date.
+A missing date keeps the reported date.
+The natedev Accounts page uses the timer's next request selector with local dates.
+The page hides the Logins card when no login is due.
+**Read now** uses the Accounts POST action.
+The action reads the latest saved usage on natedev under the timer lock.
+A new login appears after natedev's next usage read.
+In `config/agent_notes.conf`, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A busy lock causes the action to refuse the request.
 The action updates the card in place when the read succeeds.
 The button stays disabled during the read.
-The server and browser use the sum of `login_peer_read_timeout_seconds` and `accounts_page_seconds` as the deadline.
+The server and browser use `accounts_page_seconds` as the deadline.
 At the browser deadline, the button becomes available and the card shows a retry message.
-If the peer read fails, the card shows a message while a login is due.
-The other machine uses the copied dates for the next request.
-The timer and card match login dates by SSH alias.
-A changed local date can clear its own reported row before the next copy.
-The copy expires after two peer intervals plus the peer timeout.
-The module saves each peer attempt and its result before it reads local dates.
-It contains no credential or login identity.
+
+The state contains account labels and dates.
 `locked_history` holds the lock in `login_sittings/` beside the state file throughout each pass.
-The lock covers state reads, local and peer reads, sends, retirements, and saves.
+The lock covers state reads, local date reads, sends, retirements, and saves.
 A busy pass performs no account reads, sends, or retirements.
 The module records a sitting after an accepted push or an empty selection.
 A failed push leaves its sitting and named dates unrecorded for another attempt.
 The `accounts.login_sitting` catalog entry supplies both push kinds as normal notes.
 The key uses the push kind and the machine, account, and end date for each entry in the batch.
 A retry of the same batch uses the same key. Silence retains different batches under different keys.
-The timer checks saved observations after the read attempts, even if a read fails.
+The timer checks saved observations even if a date read fails.
 It retires a batch when the saved end differs for every date in it.
+It tries to retire an old Mac-only batch on the first pass.
 It uses `send.py retire` with the batch key and the same sender as the push.
-It removes the batch from state after successful retirement. A failed retirement keeps the batch for the next pass.
+It removes the batch after successful retirement. A failed retirement keeps the batch for the next pass.
 It keeps a batch with a current or unknown date.
 Delivery uses `push_texts.user_send_argv` and checks `send_result.send_outcome`.
 It never sets `--through-silence`.
@@ -362,6 +340,8 @@ Without a usable map, the operation refuses.
 No reader invents a replacement account.
 
 `account_for_group_launch()` resolves unit and showrunner launches.
+A new worker, unit, or child showrunner uses its parent's kind to select the live or test route.
+A saved unit launch checks the unit's kind, or its parent's kind before admission.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.
@@ -1126,6 +1106,8 @@ The count tooltip lists counts by account when any observed sessions run outside
 The tooltip also lists accounts outside the selected account when their counts are unknown.
 If the role has no selected account, the tooltip lists the count for each observed account.
 If a role has no selected account, the account cell shows muted `no account` text.
+A test role row shows the saved test route account for each family with sessions of that role.
+If none of those families has a saved route, the cell shows muted `no account` text.
 The next column shows the next move of the selected account as text.
 Only the Accounts table has the control that changes the next move.
 The total row stays last, including when the account list is empty.
@@ -1299,7 +1281,7 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
-An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+An active producer records a dated start from a native hook only when its staff kind is `test_producer`.
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 

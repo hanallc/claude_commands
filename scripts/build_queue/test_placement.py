@@ -260,7 +260,7 @@ class CargoFolderTests(unittest.TestCase):
                 self.assertIsInstance(waiting, wire.PlacementWait)
                 assert isinstance(waiting, wire.PlacementWait)
                 assert isinstance(waiting.wait, wire.Wait)
-                self.assertEqual(waiting.wait.text, "waits for the build in the same Cargo folder")
+                self.assertEqual(waiting.wait.text, "waits for the build in the same Cargo folder: fixture nextest")
                 self.assertEqual(waiting.position, 1)
                 if prior_need:
                     assert isinstance(second.run, wire.RunIdentity)
@@ -536,7 +536,7 @@ class CargoFolderTests(unittest.TestCase):
                 assert isinstance(waiting.wait.reason, records.HeadAdmissionStatus)
                 self.assertIsInstance(waiting.wait.reason.cause, placement.CargoFolderWait)
                 self.assertEqual(waiting.position, 1)
-                self.assertEqual(waiting.wait.text, "waits for the build in the same Cargo folder")
+                self.assertEqual(waiting.wait.text, "waits for the build in the same Cargo folder: fixture nextest")
                 fixture.clock.advance(1)
 
                 remote = placement_request(fixture)
@@ -6084,7 +6084,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             _ = settings.write_text(broken)
             state = eligibility.state_directory(destination.target)
             state.mkdir(parents=True, exist_ok=True)
-            (state / "failed_probe").touch()
+            _ = (state / "failed_probe").write_text(str(time.time() + 300))
             with mock.patch.object(build_targets, "start_probe_recovery") as start:
                 evidence = self.read_target(fixture, request)
                 assert isinstance(evidence, placement.FreshHostEvidence), evidence

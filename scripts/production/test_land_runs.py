@@ -111,8 +111,8 @@ class LandRunTests(unittest.TestCase):
 
     def test_merge_checkpoint_records_each_land_result(self) -> None:
         request = cast(merge_checkpoint.MergeRequest, cast(object, SimpleNamespace(
-            commit="a" * 40, phase="board", unit=SimpleNamespace(name="unit-board"),
-            production=SimpleNamespace(name="sdlc", checkout=self.root))))
+            commit="a" * 40, phase="board", unit=SimpleNamespace(name="unit-board"), staff_record=None,
+            production=SimpleNamespace(name="sdlc", checkout=self.root, merge_branch="main"))))
         stop = checkpoint_gate.Stop("conflicts", "held", "scripts/x.py conflicts\nmore", "resolve it")
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(merge_checkpoint.report_checkpoint_stop(request, stop), 1)

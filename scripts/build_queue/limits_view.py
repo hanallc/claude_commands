@@ -596,15 +596,12 @@ def spending(now: float) -> Metric:
     try:
         account = conf.read("aws_target")
         limit = float(account.value("daily_limit_usd", aws_config.money, recover_invalid=False))
-        today = datetime.fromtimestamp(now, UTC).date().isoformat()
         directory = target_config.ssh_target_state_directory("aws")
-        shown = spend.read_spend(account.source, directory, int(now), today)
-        if isinstance(shown, spend.Spend):
+        day = spend.read_today_spend(account.source, directory, int(now))
+        if not isinstance(day, aws_config.MeasurementUnavailable):
             unreadable = False
-            day = next((item for item in shown.days if item.day == today), None)
-            if day is not None:
-                used = float(day.usd)
-                qualifier = "bill" if day.source == "AWS bill" else "estimate"
+            used = float(day.usd)
+            qualifier = "bill" if day.source == "AWS bill" else "estimate"
     except (OSError, ValueError, KeyError, ArithmeticError):
         pass
     return Metric("money", used, limit, "USD", qualifier, unreadable=unreadable)
@@ -917,13 +914,17 @@ def mac_state(snapshots: target_availability.Snapshots, zone: tzinfo) -> str:
     if snapshot is None:
         return ""
     state = snapshot.states[0]
+    if isinstance(state, targets.SwitchedOff):
+        return PAGE_WORDS["off"]
     if isinstance(state, targets.Held):
         if isinstance(state.end, targets.ExpiresAt):
             return PAGE_WORDS["held_until"].format(time=targets.clock(state.end.when, zone))
         return PAGE_WORDS["held"]
     if isinstance(state, targets.StateUnreadable):
         return PAGE_WORDS["not_available"]
-    return PAGE_WORDS["on"] if isinstance(state, (targets.Free, targets.Running)) else ""
+    if isinstance(state, targets.Unreachable):
+        return PAGE_WORDS["unreachable"]
+    return PAGE_WORDS["on"]
 
 
 def mac_row_name(scope: str) -> str:

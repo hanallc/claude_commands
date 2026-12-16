@@ -305,6 +305,8 @@ class MacRoutes:
                            + " | " + hold_words.words_line(state.words))
         if isinstance(state, targets.Unreachable):
             return Allowed("unreachable, " + state.reason)
+        if isinstance(state, targets.SwitchedOff):
+            return Allowed("off")
         if isinstance(state, targets.StateUnreadable):
             return FitUnreadable("Mac state unreadable, " + state.reason)
         # The Mac state leaves out guest claims, so the note reads the claim folder, as repository_jobs does.

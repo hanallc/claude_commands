@@ -965,6 +965,38 @@ class RegistrationTests(RegistrationFixture):
         reviewer.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), title,
                                          console_kind="question")
 
+    def assert_staff_question_review(self, selection: tuple[str, str], asker: staff.StaffId) -> None:
+        title = "Show the new layout?"
+        context = "The current layout hides the date."
+        recommendation = "Show the date next to the title so it is easy to see."
+        yes = "Yes: Show the date next to the title."
+        no = "No: Keep the date in the details."
+        args = ["ask", *selection, "--ask", title, "--context", context, "--recommend", recommendation,
+                "--choice", yes, "--choice", no]
+        verdict = review.QuestionAwaitingFacts("", ("Where does the date appear now?",))
+        with mock.patch.object(review, "review_question", return_value=verdict) as reader:
+            result = invoke_cli(registration, registration.main, args, self.env, self.checkout, production_state=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Where does the date appear now?", result.stdout)
+        self.assertEqual(self.open_rows(), [])
+        words = f"{title}\n\n{context}\n\nRecommended: {recommendation}\n\nChoices:\n- {yes}\n- {no}"
+        reader.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), words,
+                                       console_kind="question")
+
+        with mock.patch.object(review, "review_question") as repeated:
+            result = invoke_cli(registration, registration.main, args, self.env, self.checkout, production_state=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        repeated.assert_not_called()
+        saved, = self.open_rows()
+        self.assertEqual(saved["asked_by"], asker)
+
+    def test_unit_question_reaches_the_model(self) -> None:
+        unit = self.fixture_staff_id("model-check-unit")
+        self.assert_staff_question_review(("--unit", unit), unit)
+
+    def test_showrunner_question_reaches_the_model(self) -> None:
+        self.assert_staff_question_review(("--production", self.fixture_owner_name()), self.owner_id)
+
     def test_questions_uses_the_console_check_before_filing_a_new_question(self) -> None:
         title = "Keep the layout?"
         body = "Read ../notes/proof. Keep the layout?"

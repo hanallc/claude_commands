@@ -195,9 +195,10 @@ from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
-from scripts.production import behavior_check, change_review, checkpoint_gate, land_queue, land_runs, merge_bisect
+from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
+                                land_runs, merge_bisect)
 from scripts.production import merge_group_record, production_log, promotion, the_list
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
@@ -756,7 +757,7 @@ def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout:
 def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot
                       ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path]:
     name = unit_names.name(name)
-    rows = record.find(kind="unit", parent=production.owner.id)
+    rows = record.children(production.owner.id, "unit")
     selected = next((row for row in rows if row.name == name), None)
     selected = selected if selected is not None else unit_lookup.unit_row(name, record)
     try:
@@ -766,9 +767,9 @@ def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnap
     parent = None
     if selected.parent != staff.ReportsTo(production.owner.id):
         parent = record.parent_of(selected)
-        if parent is None or parent.kind != "showrunner" or not worktree_in_repo(selected, main_checkout):
+        if parent is None or base_kind(parent.kind) != "showrunner" or not worktree_in_repo(selected, main_checkout):
             raise Refusal(f"unit {name}: staff parent is {parent.name if parent else 'unavailable'}; use that production")
-        rows.extend(record.find(kind="unit", parent=parent.id))
+        rows.extend(record.children(parent.id, "unit"))
     if isinstance(selected.worktree, staff.RemovedWorktree):
         raise Refusal(f"unit {name} is not a staff unit of this production")
     return selected, parent, rows, main_checkout
@@ -891,7 +892,7 @@ class MergedCheckpoint(NamedTuple):
 def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | None = None) -> tuple[MergedCheckpoint, ...]:
     """Git proves which recorded unit checkpoints reached the merge branch."""
     record = record if record is not None else staff.snapshot()
-    units = {row.worktree.path.resolve(): row.name for row in record.find(kind="unit", parent=production.owner.id)
+    units = {row.worktree.path.resolve(): row.name for row in record.children(production.owner.id, "unit")
              if not isinstance(row.worktree, staff.WorktreeUnfilled)}
     branches = (f"refs/heads/{production.merge_branch}", f"refs/remotes/origin/{production.merge_branch}")
     refs = good(git(production.checkout, "show-ref", "--", *branches), "ancestry")
@@ -1026,7 +1027,7 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
         if row is not None and isinstance(row.run, staff.OpenRun):
             directory = phase_reservation.phase_directory(row.run.path, request.phase)
             override = phase_reservation.phase_worktree_override(directory)
-            if override is None and is_test_role(request.unit.name):
+            if override is None and is_test_kind(row.kind):
                 override = phase_reservation.retained_phase_checkout(row, request.phase)
         if override is not None:
             trees = (override,)
@@ -2495,6 +2496,8 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
         published = promotion.publish(approval, source, branch, tip, install, record=record)
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
     gate.record_pushed_main(source, published.sha)
+    # List 2607 plan A: the count runs at the end of each push to main, and alerts the duty holder once.
+    change_record_alert.check(source)
     if not local_only:
         finish_promotion_targets(destinations, label=label, result=published)
     return published
@@ -2859,8 +2862,8 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
     promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
     record(request, merge_head, tests_green)
     owner = (request.staff_record.by_id(request.unit.staff_id)
-             if is_test_role(request.unit.name) and request.staff_record is not None else None)
-    if owner is not None:
+             if request.staff_record is not None else None)
+    if owner is not None and is_test_kind(owner.kind):
         try:
             work = _checkpoint_work(request, owner)
             _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head, work=work)
@@ -2868,7 +2871,8 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)
-    print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")
+    promotion.report_checkpoint_publication(showrunner_checkout(request.production), request.production.merge_branch,
+                                            promotion.CheckpointMainNotice(request.unit.name, request.phase, merge_head))
     try:
         promotion_done.parent.mkdir(parents=True, exist_ok=True)
         promotion_done.touch()
@@ -5076,7 +5080,11 @@ def _complete_group_rows_on_main(batch: _GroupBatch, group: merge_group_record.G
         receipts = {row: _record_row_on_main(batch, members[row], main) for row in rows}
         for row in rows:
             _group_land_receipt(batch.requests[row], group, landed=True, step="", state="", detail="")
-        return group.complete_on_main(frozenset(rows), main, receipts)
+        group = group.complete_on_main(frozenset(rows), main, receipts)
+        if not promotion.is_main_branch(batch.production.merge_branch):
+            for row in rows:
+                promotion.CheckpointMainNotice(row.unit, row.phase, row.commit).on_main(main)
+        return group
 
 
 def _main_delivery(checkout: Path, commit: str, main: str) -> tuple[str, str]:

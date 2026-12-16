@@ -34,6 +34,7 @@ from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
@@ -43,6 +44,7 @@ from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production.development_roles import base_kind, staff_kind
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
@@ -203,7 +205,7 @@ def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: s
     """Supply numbered selections for a test with a private home."""
     legacy = worker_names.legacy_accounts_state(home).file
     accounts = worker_names.migrated_accounts_state(home).file
-    groups = accounts.with_name("groups.json")
+    groups = checked_groups_file(accounts.with_name("groups.json"))
     if home.resolve() == _LOGIN_HOME.resolve() or any(
         not path.resolve().is_relative_to(home.resolve()) for path in (legacy, accounts, groups)
     ):
@@ -409,7 +411,7 @@ with patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(row.curr
 def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     """Seed an old unit name in the private staff file."""
     configured = os.environ.get("STAFF_FILE") or os.environ.get("STAFF_TEST_OWNER_FILE")
-    if row.kind != "unit" or not configured:
+    if base_kind(row.kind) != "unit" or not configured:
         raise AssertionError("A saved unit name requires a private staff fixture.")
     path = Path(configured).resolve()
     temporary_roots = (Path(tempfile.gettempdir()), Path("/tmp"))
@@ -430,7 +432,7 @@ def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.Staf
     record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     for row in cast(list[dict[str, object]], record["rows"]):
         if row["id"] == identity:
-            assert row["kind"] == "producer"
+            assert row["kind"] in ("producer", "test_producer")
             if profile:
                 row[staff.LEGACY_PRODUCER_MARK] = profile
             else:
@@ -448,6 +450,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
                    runtime_id: str = "",
                    backend: staff.ClaudeBackend | staff.CodexBackend = CLAUDE_BACKEND) -> staff.StaffRow:
     """Publish the identity returned by the private fixture backend, never live evidence."""
+    kind = staff.admission_kind(kind, name)
     relationship = (parent if isinstance(parent, (staff.ReportsTo, staff.StaffRoot)) else
                     staff.ReportsTo(parent) if parent is not None else staff.StaffRoot())
     parent_id = relationship.id if isinstance(relationship, staff.ReportsTo) else None
@@ -455,17 +458,17 @@ def fixture_member(kind: staff.Kind, *, name: str,
                 if row.name == name and row.parent == relationship]
     identity = runtime_id or (existing[0].current_session if len(existing) == 1 else
                               fixture_runtime_id(f"{kind}:{parent_id or ''}:{name}"))
-    if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
+    if (base_kind(kind) == "showrunner" and not isinstance(doc, staff.DocUnfilled)
             and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
             and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
         showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
-    if kind == "worker":
+    if base_kind(kind) == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
         row = staff.ensure_worker(staff.native_id(identity), name, parent_id)
         fixture_session(identity, backend)
         return staff.by_id(row.id) or row
-    if kind == "unit" and not existing:
+    if base_kind(kind) == "unit" and not existing:
         try:
             staff.validate_unit_name_for_write(name)
         except staff.StaffRefused:
@@ -475,6 +478,29 @@ def fixture_member(kind: staff.Kind, *, name: str,
             return fixture_unit_saved_name(row, name)
     return staff.ensure(kind, name=name, parent=relationship,
                         worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
+
+
+def use_test_tree(root: staff.StaffRow) -> staff.StaffRow:
+    """Mark one private fixture tree with test kinds."""
+    path = staff.record_path()
+    if (private := _PRIVATE_STAFF_FILE.get()) is None or path.resolve() != private:
+        raise AssertionError("a test tree must use the private staff fixture")
+    record = staff.initial_snapshot()
+    members = {root.id}
+    row = root
+    while (parent := record.parent_of(row)) is not None:
+        members.add(parent.id)
+        row = parent
+    while descendants := {row.id for row in record.rows if isinstance(row.parent, staff.ReportsTo)
+                          and row.parent.id in members and row.id not in members}:
+        members.update(descendants)
+    changed = replace(record, rows=tuple(
+        replace(row, kind=staff_kind(base_kind(row.kind), test=True)) if row.id in members else row
+        for row in record.rows))
+    write_text_atomic(path, changed.encode())
+    result = changed.by_id(root.id)
+    assert result is not None
+    return result
 
 
 def fixture_worker(name: str, parent: staff.StaffId, *, runtime_id: str = "",
@@ -670,7 +696,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
 def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
     """Find fixture identities by their short names, then set the desired edge."""
     with staff.operation():
-        rows = {row.name: row for row in staff.initial_snapshot().find(kind="showrunner")}
+        rows = {row.name: row for row in staff.initial_snapshot().rows if base_kind(row.kind) == "showrunner"}
 
         def intended_row(short_name: str) -> staff.StaffRow:
             if short_name not in rows:
@@ -685,7 +711,7 @@ def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
 def recorded_showrunner(name: str, doc: Path, parent: str = "", *,
                         log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
     """Record the document that identifies one private production owner."""
-    rows = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == name]
+    rows = [row for row in staff.initial_snapshot().find(kind=staff.admission_kind("showrunner", name)) if row.name == name]
     row = rows[0] if rows and not parent else showrunner_relationship(name, parent)
     location = staff.LiveDoc(remote.local_machine(), doc)
     if row.doc != location:
@@ -734,7 +760,7 @@ def unit_membership(showrunner: str, unit: str) -> staff.StaffRow:
     """Add an intended fixture member using its displayed short name."""
     from scripts.production import unit_names
 
-    parents = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == showrunner]
+    parents = [row for row in staff.initial_snapshot().find(kind=staff.admission_kind("showrunner", showrunner)) if row.name == showrunner]
     parent = parents[0] if parents else fixture_member("showrunner", name=showrunner)
     return fixture_member("unit", name=unit_names.name(unit), parent=parent.id)
 
@@ -1453,12 +1479,12 @@ class StaffTestCase(unittest.TestCase):
         record = staff.local_snapshot()
         owner = record.by_current_session(director)
         if owner is None:
-            owner = next(row for row in record.find(kind="unit") if row.name == unit)
+            owner = next(row for row in record.find(kind=staff.admission_kind("unit", unit)) if row.name == unit)
         participants: dict[str, object] = {}
         for passed in passes:
             reference = passed.get("worker_id")
             member = (record.by_id(staff.StaffId(reference)) if isinstance(reference, str) else
-                      next((row for row in record.find(kind="worker", parent=owner.id)
+                      next((row for row in record.children(owner.id, "worker")
                             if row.name == passed.get("worker_name")), None))
             if member is not None and member.parent == staff.ReportsTo(owner.id):
                 participants[str(passed.get("team_slot") or member.id)] = {

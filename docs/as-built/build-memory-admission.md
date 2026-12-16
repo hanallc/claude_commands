@@ -126,6 +126,21 @@ A query holds no step and no cargo token, so its reason does not say "step stopp
 `_query` does not print a refusal. The caller prints the reason once.
 The Mac cargo gate runs this check over ssh. A failed check refuses the call with the status and the last error line of the check.
 The check grants no permission and records no caller version.
+
+### cargo-berth on Mac return
+
+The admission service starts `mac_queue_run.py` after the Mac answers its return probe.
+The install requests a cargo-liner placement and builds the fetched `origin/main` in a detached Git worktree.
+The Mac cargo gate checks the placement for that build.
+Only the installer that the service starts can pass the return hold.
+If the install fails, the service saves the failure text and shows it on the Builds page until the next try.
+The next scheduled probe that confirms the Mac answers starts one new install.
+The service applies the same rule after a restart.
+When the install succeeds, the service releases the hold on new Mac work.
+natedev admission continues during the hold.
+
+### Placement lifetime
+
 The status and replay paths share the same placement lifetime check.
 An ended local reservation or run returns closed even when its saved assignment still says current.
 Without a terminal report, claim release requires a later provider reading, an ended holder, and no pending start.
@@ -238,6 +253,7 @@ An unavailable key permits placement and sends no source key with the copy.
 The timer controls polling even when the queue, view, hold, or release files change.
 `placement_wait_command` gives the same wait with no Python process alive between checks (List 2710).
 The caller saves its request and replaces itself with `scripts/lib/wait.sh` (exec).
+The waiter installs its stop traps before it parses arguments or opens the pause pipe.
 At each interval, wait.sh runs `queue_place.py place-once`, which sends the request once.
 Exit 0 means the request waits. Exit 10 means the grant is in the assignment file.
 Exit 2 means the queue ended the placement with no machine; the `.refused` file holds the reason.
@@ -2136,6 +2152,9 @@ A step with no other place keeps its wait on the closed lane.
 `lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
 `lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 A run limit holds only candidates on that machine.
+A wait for the run limit, the GPU test slot, or a busy Cargo folder names each holder as session and step (List 2862).
+`RunLimitWait.holders`, `GpuSlotWait.holders` and `CargoFolderWait.holders` carry the names, for example `1 of 1 hana runs on natedev (p45-merge nextest)`.
+A run with no recorded session shows as `run <pid>`. The names are not part of the wait's identity, so two waits with the same counts are equal.
 A follower can start on the Mac while a natedev-only head waits for a run limit, Cargo folder, build space, or memory.
 The head keeps its place for natedev.
 A local run limit lets the head check its other candidates while the local token check or reading is pending.
@@ -2469,12 +2488,9 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   The tmp sweep lists eligible entries for vetted manual removal.
   It runs when `tmp-sweep.stamp` in the lint-sweep state folder is at least `RUN_INTERVAL_SECONDS` old (one hour).
   It updates the stamp before each run, so a failed run also waits an hour.
-  A list with rows from the nightly call goes to the staff row that holds the `scratch-folder-cleaner` duty (`staff.duty_holder`).
-  The notice has its own stamp, `tmp-sweep-notice.stamp`, and goes at most once in `NOTICE_INTERVAL_SECONDS` (20 hours).
-  A daily timer can start a little early, so the wait is less than a full day.
-  A due notice runs the sweep even when `tmp-sweep.stamp` is less than one hour old.
-  That unit removes the folders of ended sessions by `docs/as-built/removal-by-hand.md`. Folders of a running session stay.
-  No holder, two holders and a failed send are each a failed sweep entry, and the temporary sweep failure notice reports it.
+  The published list goes into nate's approval of each kind (List 2858). The sweep sends no notice and asks nobody.
+  `sweep.row_kind` gives its rows the kind `scratch` and its dataclass code rows the kind `dataclass-code`.
+  No removal exists for these two kinds yet, and nobody removes a listed entry by hand.
   Run `tmp_sweep.py [--dry-run]` to start an assessment now.
   Run `tmp_sweep.py --plan <new-plan.json>` to save each candidate with `keep` or `remove` and a reason.
   The diagnostic plan requires end evidence from ended workers, an expired scratch task, or a stopped Verify run.

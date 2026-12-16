@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import sys
@@ -13,7 +14,7 @@ from unittest import mock
 
 from scripts.lib import cargo_output, removal_guard
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
-from scripts.lint import session_sweep
+from scripts.lint import session_sweep, sweep
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.lint.test_sweep_finished import HOLD, set_removal_mode
 
@@ -154,7 +155,7 @@ if proved == "proved":
     runs = [sweep() for _ in range(3)]
     lists = [line.removeprefix("removal list: ") for found in runs for line in found.stdout.splitlines()
              if line.startswith("removal list: ")]
-    prove = run(str(Path(checkout) / "scripts/lint/session_sweep.py"), "prove", *lists)
+    prove = run(str(Path(checkout) / "scripts/lint/sweep.py"), "prove", "session", *lists)
     assert prove.returncode == 0, [found.stdout + found.stderr for found in (*runs, prove)]
 result = sweep()
 for child in holders:
@@ -323,6 +324,19 @@ class SessionGuardTests(unittest.TestCase):
 
 
 class SessionProofRecordTests(unittest.TestCase):
+    def test_a_record_from_the_earlier_session_sweep_prove_counts(self) -> None:
+        """The record that session_sweep.py prove wrote before removal_proof.py existed stays valid, with no new prove step."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="session-proof-"))).resolve()
+        with mock.patch.dict(os.environ, {"HOME": str(home), cargo_output.SWEEP_STATE_ENV: str(home / "state")}):
+            self.assertFalse(session_sweep.SESSION_RULE.proved())
+            # The bytes and the path that session_sweep.record_session_proof wrote at main 7c089b0472.
+            record = home / "state" / "session-removal-proof.json"
+            record.parent.mkdir(mode=0o700)
+            names = sorted(f"sweep-{index:032x}.jsonl" for index in range(3))
+            _ = record.write_bytes((json.dumps({"removal_lists": names}) + "\n").encode())
+            self.assertEqual(session_sweep.SESSION_RULE.path(), record)
+            self.assertTrue(session_sweep.SESSION_RULE.proved())
+
     def test_the_record_needs_three_different_lists_with_session_rows(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="session-proof-"))).resolve()
         environment = {"HOME": str(home), cargo_output.SWEEP_STATE_ENV: str(home / "state")}
@@ -339,12 +353,12 @@ class SessionProofRecordTests(unittest.TestCase):
             _ = path.write_text(row.line() + "\n")
         _ = lists[2].write_text("")
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
-            self.assertEqual(session_sweep.main(["prove", *map(str, lists)]), 1)
-            self.assertFalse(session_sweep.session_removal_proved())
-            self.assertEqual(session_sweep.main(["prove", str(lists[0]), str(lists[0]), str(lists[1])]), 2)
+            self.assertEqual(sweep.main(["prove", "session", *map(str, lists)]), 1)
+            self.assertFalse(session_sweep.SESSION_RULE.proved())
+            self.assertEqual(sweep.main(["prove", "session", str(lists[0]), str(lists[0]), str(lists[1])]), 2)
             _ = lists[2].write_text(lists[0].read_text())
-            self.assertEqual(session_sweep.main(["prove", *map(str, lists)]), 0)
-        self.assertTrue(session_sweep.session_removal_proved())
+            self.assertEqual(sweep.main(["prove", "session", *map(str, lists)]), 0)
+        self.assertTrue(session_sweep.SESSION_RULE.proved())
 
 
 class CloneTargetTests(unittest.TestCase):

@@ -395,7 +395,11 @@ The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
 An ended invocation without a receipt preserves the record.
-The stop reports the missing receipt and gives the journal unit name.
+The stop reports the missing receipt and gives the unit name.
+For gate runs, the stop also gives the controller log path.
+The controller and its cleanup command append output to this log.
+Cleanup closes a booking as absent when its launch record has no send arguments and identifies no instance.
+When the launch record is missing, cleanup can use the booked client token to look up the instance.
 The cleanup log reports when termination is unconfirmed.
 If AWS confirms termination but the booking is open, the cleanup log reports the cause of the pending close.
 The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
@@ -1801,6 +1805,9 @@ scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resour
 ```
 
 `gate-image` registers one AMI in Ohio and saves its identity in `cpu-gate-image.json`.
+It converts the disk to `image.raw` in a `cpu-gate-image` tool folder under `<build root>/claude/.aws`.
+The folder lease removes the work folder when the upload scope ends.
+Deployment records stay in `~/.local/state/aws-build/deployment`. Old image work folders stay where they are.
 It records the Ohio snapshot cost in the fixed inventory at registration.
 Approved `up` reads the source snapshot's full stored bytes and the current Standard snapshot rate for each configured region.
 It prints the monthly cost of one full copy in each region before it requests a copy.
@@ -1887,24 +1894,27 @@ It retains diagnostics when a run has no valid status record.
 It then keeps only `prepare.log` and removes the other files and GC root links.
 Host trial folders must be canonical direct children of `~/.local/state/gpu-size-trial`.
 The commands refuse nested paths, outside paths, and paths through directory links before deletion.
-A new preparation removes earlier trial folders under `~/.local/state/gpu-size-trial` when no live run holds their locks.
+A new preparation lists earlier trial folders for manual removal.
 It refuses to create another folder while a live run holds an earlier folder.
 Preparation, its worker, the service launcher, and the online worker hold folder locks.
-The locks remain outside the trial folders.
-A successful preparation keeps only these inputs and records:
+The locks and cleanup receipts stay in `.locks` under the trial root.
+New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
+The target folder stays available after preparation ends.
+Manifest schema 3 uses the trial ID to find the inputs.
+Manifest schema 2 reads the inputs from the state folder.
 
-1. `hana-tests.tar.zst`, `closure.export`, and `source.tar`.
-2. `cargo-home/`, `runtime.env`, `gpu-trial.nix`, and `gpu_trial_wrapper.py`.
-3. `closure.json`, `request.json`, `manifest.json`, and `inventory.json`.
-4. `machines/` with baseline reports, samples, and logs, plus `prepare.log`.
+A successful preparation keeps `hana-tests.tar.zst`, `closure.export`, `source.tar`, and `cargo-home/` in the target folder.
+A new trial uses its target folder for `payload.tar` and transfer work.
+The trial folder keeps `runtime.env`, `gpu-trial.nix`, `gpu_trial_wrapper.py`, and `prepare.log`.
+It also keeps `closure.json`, `request.json`, `manifest.json`, `inventory.json`, and the reports under `machines/`.
 
 After the archive and closure exist, preparation replaces the build tree with the source tar's clean contents.
 It removes that source copy and the temporary Nix profile links after baseline measurement.
 Each measurement removes its extraction directory, source copy, and Cargo target directory when the run ends, including failures.
-Reports, samples, and logs remain.
+Preparation saves the baseline reports, samples, and logs in the trial folder when measurement returns or fails.
 The measured inputs imply an estimated peak near 32 GiB during preparation and about 12 GiB after preparation.
 Local measurement needs about 19 GiB because only one extracted archive remains at a time.
-These estimates cover the trial folder; Nix store use is separate.
+These estimates cover host trial files. Nix store use is separate.
 
 The service reads the applied G and VT Spot quota in each deployed candidate region.
 A failed quota read excludes that region from the comparison.
@@ -1954,6 +1964,9 @@ The export contains every path without an accepted answer.
 The export keeps the Rust overlay, NVIDIA driver, and NVIDIA kernel modules when the public cache lacks them.
 The measured rebuild times and regional read estimates favor importing all three parts.
 The export cache uses those paths as its key.
+New trials share the export cache at `<build root>/claude/.aws/closure-cache`.
+The cache follows the existing unused-folder sweep rule.
+The state folder keeps the cache lock, public path answers, and older exports.
 The bucket uses the export's SHA-256 as its key.
 Each box substitutes the public paths with the NixOS cache signing key.
 The prepared manifest records the checksum of `closure.json`.
@@ -2082,6 +2095,7 @@ A restart can complete a comparison from saved outcomes after the uploaded paylo
 A saved budget stop ends the trial.
 After an online run ends, the worker saves its result or error before removing the archive, closure export, source tar, and Cargo cache.
 It removes the temporary upload payload after upload, including an upload failure.
+When it removes the inputs of a new trial, it removes that trial's target folder.
 Metadata, results, and logs remain for comparison.
 A restart uses the saved input bucket, hashes, and uploaded inputs when upload completed.
 For Hana trials and comparisons without an upload marker, the worker keeps local inputs until the regional upload is confirmed.

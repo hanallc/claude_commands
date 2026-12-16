@@ -11,6 +11,11 @@ The output follows the existing sweep rule for expired output.
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
+AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
+The `cpu-gate-image` tool folder lasts for the upload scope.
+Each `trial-<id>` target folder lasts until the trial removes its inputs.
+The shared `closure-cache` target folder follows the existing unused-folder sweep rule.
+
 ## Paths and names
 
 The build root is `/build` on natedev and `~/build` on the Mac and the Hana AWS guest. The table uses `/build` for the build root.
@@ -316,6 +321,18 @@ A full `cargo clean` for an assigned worktree or linked main checkout empties it
 
 The Cargo seed is absent. The first test build of a new Hana worktree takes about 3.5 minutes more without it. The shared `sccache` stays warm.
 
+## Detached stage removal
+
+`tool_folder(..., detached_removal=True)` hands the delete of a finished tool folder to a removal service (List 2858).
+Only the `copies-source` snapshot of `copies.py` uses it, so the run ends without a wait on a large delete.
+1. Cleanup renames the folder to its `.removing-<pid>-<hex>` stage and keeps the stage record in the lease.
+2. After all locks and names are free, it starts one unit: `systemd-run --user --collect --no-block -- build_folders.py remove-stage <source> <stage> <device> <inode>`.
+3. `remove-stage` removes only the stage with that name, device and inode beside the source. It takes no list and no pattern.
+4. It refuses another inode, a held stage lock and a path outside the build root. It prints `kept <stage>: ...` and exits 1.
+5. If the unit does not start, cleanup prints `build folders: the removal service for <stage> did not start (<detail>); removing it here` and removes the stage itself.
+Off Linux and in a test run, the delete runs in the process.
+`RemoveStageTests` proves the removal and the three refusals in bubblewrap.
+
 ## Numbered copies and removal
 
 Use a numbered copy for tests and proofs that need a source copy.
@@ -391,14 +408,49 @@ For each output that stays whole, the sweep lists the target folder parts that n
 
 1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
 2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
+3. Kind 3: each incremental crate folder and each `build/<package>/<hash>` unit whose newest mtime is older than the sweep cutoff (`folders.unused_days`).
+   The newest crate folder of each crate name and the newest unit of each package stay, also when old.
+   The crate name is the crate folder name without its last `-<hash>`. A kind 3 crate folder gets no kind 2 rows.
 
 A held Cargo lock keeps the parts of its profile with no notice.
 Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
 The row has the part as its path, the output as its anchor, the kind as its reason, and a fingerprint.
+One walk of each part (`removal_guard.survey`) gives its fingerprint, size, newest mtime, root stamp and mounts.
+`removal_guard.accept_survey` checks that walk against the checked entry, so the list needs no second walk.
+A walk is kept for the run (`target_leftovers.WALKS`). The kind 3 rule reads the newest mtime of a sibling from it while the sibling keeps its inode.
+The sweep works output by output (`sweep.sweep_output_parts`, L2901):
+
+1. Judge the parts of the output and add its rows.
+2. Publish the list.
+3. In `remove` mode, remove the rows of that output (`removal_guard.remove_listed_rows`).
+4. Print one line: `sweep parts of <output>: N listed (G GiB), M removed (G GiB), longest Cargo lock hold X s; kept n: <reason>`.
+
+The next output is judged only after this. A run cut in the middle leaves no removal without its list row.
+An output whose owner is not the sweep user is not judged; its line is `sweep parts of <output>: not judged, owned by <user>`.
+The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner user owns them, and the sweep user can only read them.
+A held publication name or a `PermissionError` holds for each part of the output (`sweep.ends_output`).
+The first one ends the removal of the output, and the line ends with `stopped at row k of N: <cause>`.
+No line is printed for each row, and the output gets one failure notice.
+The parts step runs last, after whole outputs, finished worktrees, ended sessions and idle copies, because its backlog has no fixed end.
+SIGTERM (`sweep.stop_on_signal`) asks the sweep to stop. The part in work finishes and gets its build-log record.
+No further row, worktree or copy starts. The sweep prints `stopped by a signal after N outputs`, publishes the list and its notices, and returns.
+The sweep prints each line when it is made, so the journal time of each line is its real time.
+The last line gives the seconds of each step: `sweep steps: judge X s, outputs X s, worktrees X s, sessions X s, copies X s, parts X s`.
+`OldUnitProofTests` proves the held name, the refused write and the stop signal in bubblewrap.
 In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
-Under the locks it checks the part rule and the fingerprint again, then removes the part.
+Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
+A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
+Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.
+With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
+`sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
+A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
+Cargo selects units and crate folders only under its locks, and the rule runs again under them.
+Before the lock it checks that no process of this user uses a path in the part. The process scan runs once for each profile in one removal list run (`sweep.profile_uses`, about 0.35 s on natedev).
+Under the locks it checks the rule and the fingerprint again, then removes the part. The line of the output gives the longest Cargo lock hold.
+`OldUnitProofTests` proves report mode, remove mode without the record, and remove mode with the record while the output lease is held. A held Cargo lock keeps its profile.
+It also proves the order: each row is listed before its removal, and the second output is judged after each part of the first output is gone.
 A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
 `finished_output.fixed_build_folders` names these folders. A folder in one of them is no worktree output.
 The guard accepts such a folder only as a part anchor (`Form.FIXED` in `check_part`). `check` refuses it, so no sweep removes the whole folder.
@@ -440,6 +492,8 @@ A saved removal can come from the hand command or the unit release, which make n
 So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
 So the sweep checks a staged checkout for process use only, and then finishes the removal.
+If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path.
+That checkout then gets every Git check, shows deleted files, and stays. The sweep sends the `build-folder-sweep-alerts` duty holder one keyed person notice for it.
 The ignored `target/` folder and use stamp are generated files in a numbered copy.
 The sweep checks a saved checkout at its staging path if the checkout still exists there.
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
@@ -498,8 +552,11 @@ Report mode prints `kept for a manual removal list: <path> (sweep, ended session
 and `kept <path>: <reason>` for each other folder and target.
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS sandbox proof.
 Until then `removal.mode=remove` removes in `/build` and prints `session sweep: report only. The session proof record is missing or invalid.`
-After the tests are on main and testcut passed three report runs in a row, `scripts/lint/session_sweep.py prove <list> <list> <list>`
+With the record, session rows also wait for nate's approval of `session` ("nate's approval of each kind" below).
+After the tests are on main and testcut passed three report runs in a row, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
+`sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
+A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.
 With the record, remove mode checks each rule again: rule A under the folder lock, rule B under the Cargo locks.
 It then removes through `removal_guard.check_session`, which accepts only `<folder>` and `<folder>/<clone path>/target`.
 The walk opens each name without links and refuses a mount. A target removal refuses Git metadata.
@@ -597,6 +654,28 @@ The recheck uses the supplied scan and leaves the copy and its files in place.
 The unused inventory and the removal checks continue to treat the kept copy as in use after a clear result.
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
+
+### nate's approval of each kind
+
+A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
+The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `scratch` and `dataclass-code`.
+`sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
+The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
+Root must own the record, its folder and each folder above it, and no group or other user may write them.
+An agent has no sudo, so an agent cannot write a record. The check reads only the record, so a sudo command or a session record of nate's word can write it.
+Without a valid record, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
+The worktree, session and Mac sweeps print `... sweep: report only. <that text>.` and remove nothing of the kind.
+Inside a user namespace root cannot be checked. There the record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
+The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
+`sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
+The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+`scratch` and `dataclass-code` read the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`). No removal and no proof record exist for them yet, so `approve` refuses them.
+nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
+It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
+It shows the rule, the proof record and the first-run list with totals. A kind with a missing proof record cannot be approved.
+nate types `yes` and then his words. The record holds them, the digest, the report path and the time.
+A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
+A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.
 
 ## Cleanup of places outside the model
 

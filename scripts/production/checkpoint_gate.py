@@ -983,8 +983,10 @@ class BumpGateRecord(TypedDict):
     proc_start: str
     # The transient unit under builds.slice that holds the gate; older records have none.
     scope: NotRequired[str]
-    # True after the one run again that a placement fault allows.
+    # True after the one run again that a placement fault or a failure before the first test step allows.
     placement_retry: NotRequired[bool]
+    # False when the gate ended before its first test step; older records have none (L2915).
+    tests_started: NotRequired[bool]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
@@ -1059,7 +1061,8 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> bool:
+def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
+                  tests_started: bool | None = None) -> bool:
     """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
@@ -1068,6 +1071,8 @@ def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "
             return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
+        if tests_started is not None:
+            current["tests_started"] = tests_started
         save_record(path, current)
     send_result(path, current)
     return True

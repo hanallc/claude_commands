@@ -46,13 +46,26 @@ def setUpModule() -> None:
 
 
 class WorkersFamilyPolicyTests(unittest.TestCase):
+    def test_private_quota_marker_uses_the_stored_kind(self) -> None:
+        with ExitStack() as scope:
+            _ = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+            live = fixture_member("showrunner", name="quota-live")
+            test = fixture_member("test_showrunner", name="quota-test")
+            live = replace(live, name="i1716-quota-live")
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((live, test))):
+                for name, expected in ((live.name, ""), (test.name, test.name), ("absent-test", "absent-test")):
+                    with self.subTest(name=name), mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
+                        self.assertEqual(quota_alert.quota_test_role(), expected)
+
     def test_empty_codex_pool_preserves_assignments_and_test_isolation(self) -> None:
         for marked in (False, True):
             with self.subTest(marked=marked), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
                 _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
-                _ = fixture_member("showrunner", name="live-quota-runner")
+                live_runner = fixture_member("showrunner", name="live-quota-runner")
                 role = support.manual_role_name("runner") if marked else ""
+                if marked:
+                    _ = fixture_member("test_showrunner", name=role)
                 _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": role})))
                 self.assertEqual(quota_alert.quota_test_role(), role)
                 _ = case.note(1, "off")
@@ -72,11 +85,11 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
                     (case.now + timedelta(days=2)).isoformat()})
                 self.assertEqual(push.values["outcome"], "Codex workers are paused.")
                 if marked:
-                    test_runner = fixture_member("showrunner", name=role)
-                    _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, test_runner.id)
+                    test_runner = fixture_member("test_showrunner", name=role)
                     config = quota_alert.load_config()
-                    with mock.patch.object(quota_alert, "registered_showrunners", return_value=support.running("live-quota-runner")):
-                        self.assertEqual([recipient.address for recipient in quota_alert.recipients(config)], [f"staff:{test_runner.id}"])
+                    with mock.patch.object(quota_alert, "showrunners_now",
+                                           return_value=support.running(live_runner.name, test_runner.name)):
+                        self.assertEqual([recipient.address for recipient in quota_alert.recipients(config)], [test_runner.id])
                     with quota_alert.state_file() as state:
                         state["no_worker_stop_at"] = (case.now - timedelta(days=1)).isoformat()
                     broadcast, stop = case.broadcasts.commands

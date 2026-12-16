@@ -47,10 +47,12 @@ Claude uses `--resume --fork-session`.
 Codex uses `codex fork`.
 The first prompt names both sessions and asks the clone to wait for a request addressed to it.
 The command refuses occupied names and reserved message addresses.
-The fork uses the source account environment.
-An absent `CLAUDE_CONFIG_DIR` stays absent.
+The fork uses the source account environment for a live producer or a standalone session.
+A producer clone inherits the stored kind of its source.
+A test producer clone uses the saved test route for the source backend.
+A fork on the source account preserves an absent `CLAUDE_CONFIG_DIR`.
 Resume and restart keep the saved implicit Claude home unless an explicit account is selected.
-The command verifies the fork before it saves the launch or adds a root `session` row.
+The command verifies the fork before it saves the launch and adds a staff row.
 It saves the launch before the staff write.
 A definite refusal closes only the fork terminal.
 The staff owner checks the name and ID together before it creates the row.
@@ -529,6 +531,9 @@ For producer retirement, `--to PRODUCER` selects the recipient of open List item
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+When staff removes a test unit, it records the model keys for the unit's current and former names.
+`agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
+Prune keeps a named unit override when its only test evidence is a name prefix.
 The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
@@ -746,6 +751,11 @@ A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
 It keeps the conversation files and document folder.
 A producer clone skips the handoff.
+When staff removes a test producer, it records the model keys for the producer's current and former names.
+`agents prune-test-state` removes those model overrides after the test producer is absent.
+After the registry save succeeds, prune clears the keys for the overrides it removed.
+A later producer can use the same name and save a new override before admission.
+Prune keeps an override if an enrolled producer owns the name.
 
 ### First start
 
@@ -984,6 +994,9 @@ Worker restore uses the shared run index.
 The stop helpers use the shared Codex snapshot.
 Action checks still prove the target process before a signal.
 Independent rows stop and start in parallel.
+`restart.start_parallel` in `config/shutdown.conf` limits concurrent native history loads during a bulk restart.
+The default is 4. The accepted range is 1 through 64.
+`worker.stop_parallel` limits concurrent worker stops in no-worker mode.
 Each row stop reads the pane list and pane processes once, inside its own `herdr.observation_snapshot()`.
 Each identity check forgets its pane's evidence before it reads that pane again.
 A pane process that exits between the pane read and the process read counts as starting or exiting; the scan prints no notice.
@@ -1259,6 +1272,20 @@ An unconfirmed worker stop needs targeted proof of process absence before restar
 Live or unknown evidence leaves the worker pending.
 The worker check uses the same function as the Codex row check.
 
+### Restart one idle agent
+
+`agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its current Herdr pane.
+The command reads the active staff row by ID and requires a restart reason.
+It checks that the pane's foreground process belongs to the row's current conversation.
+It checks that the agent is idle before it stops the process.
+It resumes the same conversation in the same pane.
+A confirmed restart removes the row's entry from the restart record.
+The command prints one result line.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
+
 ### Legacy Claude launchers
 
 `assign_claude.run` installs no signal handler.
@@ -1333,6 +1360,9 @@ The local import and type checks after the cloud result still need the local cal
 
 A surviving run keeps its memory queue place and its age.
 A new process does not take over the place of a dead waiter.
+A restart can kill a shell waiter after its command ends but before its finish step.
+Then `detached_runs.py reap` runs the gate controller cleanup of that step and finishes the record.
+A command that still runs in the run slice keeps its record and its gate controllers.
 
 A session restart is not a machine restart. A reboot or power-off can end local supervisors and waiting processes.
 

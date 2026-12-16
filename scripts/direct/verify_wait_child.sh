@@ -24,8 +24,8 @@ shift 4
 if [[ "$separate_group" == 1 ]]; then set -m; else set +m; fi
 (
     eval "exec $output_fd>&- $error_fd>&-"
-    if [[ -n "$owner_pid" ]]; then trap - INT QUIT; fi
-    exec "$@"
+    if [[ -n "$owner_pid" ]]; then trap - QUIT; fi
+    exec env --default-signal=INT "$@"
 ) <&0 >&"$output_fd" 2>&"$error_fd" &
 child_pid=$!
 set +m
@@ -48,9 +48,11 @@ if [[ -n "$owner_pid" ]]; then
         [[ "${owner_fields[19]:-}" == "$owner_start" && "${owner_fields[0]:-}" != [ZX] ]]
     }
     exec {pause_fd}<> <(:)
+    child_target=$child_pid
+    if [[ "$separate_group" == 1 ]]; then child_target=-$child_pid; fi
     while kill -0 "$child_pid" 2>/dev/null; do
         if ! owner_alive 2>/dev/null; then
-            kill -TERM %1 2>/dev/null || true
+            kill -TERM -- "$child_target" 2>/dev/null || true
             break
         fi
         read -r -t "$verify_wait_interval" -u "$pause_fd" _ 2>/dev/null || true

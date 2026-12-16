@@ -11,7 +11,7 @@ import ast
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, auto
 import errno
@@ -33,13 +33,13 @@ import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO, cast, override
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, cast, override
 from urllib.parse import unquote, urlsplit
 
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
+    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start, process_supervisor,
 )
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
@@ -1578,6 +1578,17 @@ def snapshot_inputs(source: Path, policy: SourcePolicy, *, movable: bool) -> Gen
         yield
 
 
+def frozen_at_head(source: Path, policy: SourcePolicy, merge: MergePolicy) -> bool:
+    """Whether the source is a snapshot that this process froze, asked for at its own HEAD with no merge.
+
+    A second snapshot of it would name the first one as its repository. That folder is in the build root, which
+    nix_env does not trust, so direnv blocks the .envrc of the second snapshot (the cargo-liner bump gate).
+    """
+    return (isinstance(merge, NoMerge) and isinstance(policy, CommittedSource)
+            and any(copy.tree.resolve() == source for copy in ADMISSION_SOURCE_COPIES.get())
+            and commit_at(source, policy.revision) == commit_at(source, "HEAD"))
+
+
 @contextmanager
 def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      release: Callable[[Path], None] | None = None,
@@ -1585,16 +1596,21 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      command_use: build_folders.CommandFolderUse = build_folders.ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
     """Freeze the requested files for admission without taking a numbered copy."""
     with ExitStack() as lifetime, ExitStack() as claims:
-        # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
-        folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
-                                                                  command_use=command_use))
-        _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
-        tree = folder / "source"
-        # Keep the prefix through preparation so each Git command can use the same hold.
-        with build_folders.hold_publication_names(build_folders.path_change_names((tree,)), extend=True, wait=True):
-            tree.mkdir()
-            origin = prepare_requested_source(tree, source, policy, merge)
-            write_snapshot_origin(tree, origin, policy)
+        with ExitStack() as preparing:
+            # Keep the allocation hold until the source is ready: a run that takes free names cannot take this one (List 2887).
+            use = (command_use if isinstance(command_use, build_folders.AllocateCommandFolder)
+                   else build_folders.AllocatePreparedFolder(preparing))
+            # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+            # A removal service deletes the snapshot after the run, so a stop of the run slice cannot leave a stage.
+            folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
+                                                                      command_use=use, detached_removal=True))
+            _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
+            tree = folder / "source"
+            # Keep the prefix through preparation so each Git command can use the same hold.
+            with build_folders.hold_publication_names(build_folders.path_change_names((tree,)), extend=True, wait=True):
+                tree.mkdir()
+                origin = prepare_requested_source(tree, source, policy, merge)
+                write_snapshot_origin(tree, origin, policy)
         token = ADMISSION_SOURCE_COPIES.set((*ADMISSION_SOURCE_COPIES.get(),
             AdmissionSourceCopy(tree, copy_source(source))))
         try:
@@ -2172,7 +2188,8 @@ def _command_copy(
                 source = Path(repo).expanduser().resolve()
                 if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
-                        or isinstance(verify_command(command), VerifyCommand)):
+                        or isinstance(verify_command(command), VerifyCommand)) and not (
+                        check_source is None and frozen_at_head(source, policy, merge)):
                     source = scope.enter_context(requested_source(source, policy, merge, validate=check_source))
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
@@ -4482,72 +4499,81 @@ TERMINATED_EXIT = 128 + signal.SIGTERM
 
 @dataclass
 class RunStop:
-    """The TERM state of one copies run and the command child that TERM reaches first."""
+    """The first stop request and the command group that receives it."""
 
-    child: subprocess.Popen[str] | None = None
-    # True while the command child starts: TERM then waits for the child instead of ending the run.
+    child: process_supervisor.ManagedProcess[str] | None = None
+    # A stop during startup waits for the command group.
     starting: bool = False
-    requested: bool = False
-    forwarded: bool = False
+    requested: signal.Signals | None = None
+    forwarded: set[signal.Signals] = field(default_factory=set[signal.Signals])
 
-    def forward(self) -> None:
-        """Send TERM to the command child once."""
-        if self.child is not None and not self.forwarded:
-            self.forwarded = True
-            self.child.send_signal(signal.SIGTERM)
+    def forward(self, signum: signal.Signals) -> None:
+        """Send the signal to the command group once."""
+        if (child := self.child) is not None and signum not in self.forwarded:
+            self.forwarded.add(signum)
+            child.send_group_signal(signum)
+
+    def finish(self) -> None:
+        """Finish with the result for the first stop signal."""
+        if self.requested is signal.SIGTERM:
+            cancellation.stop(RunTerminated())
+        elif self.requested is signal.SIGINT:
+            cancellation.stop(KeyboardInterrupt())
+        elif self.requested is signal.SIGHUP:
+            cancellation.stop(SystemExit(128 + signal.SIGHUP))
 
 
-RUN_STOP: ContextVar[RunStop] = ContextVar("run_stop", default=RunStop())
+RUN_STOP: ContextVar[RunStop | None] = ContextVar("run_stop", default=None)
 
 
 @contextmanager
 def term_ends_run() -> Generator[None]:
-    """End the run on TERM: stop the command child first, then leave the queue and free the copy."""
+    """Stop the command group before the run leaves the queue and frees the copy."""
     stop = RunStop()
 
-    def terminate(_number: int, _frame: object) -> None:
-        if stop.requested:
-            # A second TERM must not cut the cleanup of the first.
+    def terminate(number: int, _frame: object) -> None:
+        if stop.requested is not None:
+            # Keep the cleanup for the first stop.
             return
-        stop.requested = True
+        signum = signal.Signals(number)
+        stop.requested = signum
         if stop.child is not None or stop.starting:
-            stop.forward()
+            stop.forward(signum)
             return
-        cancellation.stop(RunTerminated())
+        stop.finish()
 
     token = RUN_STOP.set(stop)
-    previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        yield
+        with ExitStack() as handlers:
+            for signum in cancellation.CANCELLATION_SIGNALS:
+                _ = handlers.callback(signal.signal, signum, signal.signal(signum, terminate))
+            yield
     finally:
-        _ = signal.signal(signal.SIGTERM, previous)
         RUN_STOP.reset(token)
 
 
-def wait_command_child(start: Callable[[], subprocess.Popen[str]], *,
-                       wait: Callable[[subprocess.Popen[str], Callable[[], None]], int] | None = None) -> int:
-    """Wait for the command child; after a TERM, end the run once the child has exited."""
-    stop = RUN_STOP.get()
-    # Start the child with TERM open: a child keeps a blocked signal mask, and bash never opens it again.
+def wait_command_child(start: Callable[[], process_supervisor.ManagedProcess[str]], *,
+                       wait: Callable[[process_supervisor.ManagedProcess[str], Callable[[], None]], int] | None = None) -> int:
+    """Wait for the command and let the guardian clear its session before release."""
+    stop = RUN_STOP.get() or RunStop()
+    # Leave stop signals open so the command inherits an open signal mask.
     stop.starting = True
     try:
         child = start()
         stop.child = child
     finally:
         stop.starting = False
-    if stop.requested:
-        stop.forward()
     try:
-        status = child.wait() if wait is None else wait(child, stop.forward)
-    except BaseException:
-        with cancellation.defer_cleanup_signals():
-            child.kill()
-            _ = child.wait()
-        raise
+        if (requested := stop.requested) is not None:
+            stop.forward(requested)
+        status = child.wait() if wait is None else wait(child, lambda: stop.forward(signal.SIGTERM))
     finally:
-        stop.child = None
-    if stop.requested:
-        raise RunTerminated
+        with cancellation.defer_cleanup_signals():
+            try:
+                child.close()
+            finally:
+                stop.child = None
+    stop.finish()
     return status
 
 
@@ -4558,8 +4584,8 @@ def command_write_paths(cwd: Path, env: Mapping[str, str]) -> tuple[Path, ...]:
 
 
 def launch_command(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
-                   env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
-    """Run a command under its reserved names. Forward TERM before the run ends."""
+                   env: dict[str, str], text: Literal[True]) -> subprocess.CompletedProcess[str]:
+    """Run a supervised command under its reserved names."""
     paths = command_write_paths(cwd, env)
     hold = build_folders.command_publication_hold(paths)
     inherited = build_folders.command_publication_descriptors(paths, pass_fds, hold)
@@ -4568,7 +4594,7 @@ def launch_command(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, 
         if env.get("COPIES_STEP_SOURCE") == str(cwd):
             inherited = (*inherited, pinned.enter_context(build_folders.pin_publication_checkout(cwd, *paths[1:])))
         env["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, inherited))
-        return subprocess.CompletedProcess(arguments, wait_command_child(lambda: subprocess.Popen(
+        return subprocess.CompletedProcess(arguments, wait_command_child(lambda: process_supervisor.launch(
             arguments, cwd=cwd, pass_fds=inherited, env=env, text=text)))
 
 
@@ -4643,7 +4669,7 @@ def absolute_gate_outputs(environment: Mapping[str, str]) -> tuple[Path, ...]:
 
 
 def start_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
-                        environment: dict[str, str], start_new_session: bool = False) -> subprocess.Popen[str]:
+                        environment: dict[str, str]) -> process_supervisor.ManagedProcess[str]:
     """Bind the prepared gate token to the child process."""
     with ExitStack() as pipes:
         reader, writer = os.pipe()
@@ -4656,28 +4682,26 @@ def start_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple
         build_folders.check_command_output_links(cwd, environment, command)
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, inherited))
 
-        child = subprocess.Popen(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True,
-                                 start_new_session=start_new_session)
+        child = process_supervisor.launch(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True)
         try:
             _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
             pipes.close()
         except BaseException:
-            child.kill()
-            _ = child.wait()
+            with cancellation.defer_cleanup_signals():
+                child.close()
             raise
         return child
 
 
-type PreparedGateWait = Callable[[subprocess.Popen[str], Path, Callable[[], None]], int]
+type PreparedGateWait = Callable[[process_supervisor.ManagedProcess[str], Path, Callable[[], None]], int]
 
 
 def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
                       environment: dict[str, str], wait: PreparedGateWait | None = None
                       ) -> subprocess.CompletedProcess[str]:
     """Keep the copy until the prepared gate wait ends."""
-    def start() -> subprocess.Popen[str]:
-        return start_prepared_gate(command, cwd=cwd, descriptors=descriptors, environment=environment,
-                                   start_new_session=wait is not None)
+    def start() -> process_supervisor.ManagedProcess[str]:
+        return start_prepared_gate(command, cwd=cwd, descriptors=descriptors, environment=environment)
 
     if wait is None:
         return subprocess.CompletedProcess(command, wait_command_child(start))
@@ -5699,7 +5723,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
 
 
 def run_type_check(args: CopyArguments) -> int:
-    """Fetch origin/<branch> and type check it through the queue. A run with no result tells the owner."""
+    """Type check the advertised branch commit through the queue. Tell the owner if the run gives no result."""
     from scripts.production import nightly_run
     from scripts.production.gate_modules import GateRefused
 
@@ -5708,9 +5732,14 @@ def run_type_check(args: CopyArguments) -> int:
 
     source = Path(args.repo or "").expanduser().resolve()
     try:
-        _ = nightly_run.git(source, "check-ref-format", f"refs/heads/{args.branch}")
-        _ = nightly_run.git(source, "fetch", "origin", f"+refs/heads/{args.branch}:refs/remotes/origin/{args.branch}")
-        commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
+        ref = f"refs/heads/{args.branch}"
+        _ = nightly_run.git(source, "check-ref-format", ref)
+        reply = nightly_run.git(source, "ls-remote", "origin", ref, strip_output=False)
+        commit, _, advertised_ref = reply.removesuffix("\n").partition("\t")
+        if advertised_ref != ref or not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            raise GateRefused(f"nightly git ls-remote: expected one full commit ID for origin {ref}")
+        _ = nightly_run.git(source, "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune", "--refmap=",
+                            "--no-recurse-submodules", "origin", commit)
         args.owner = args.owner or fallback_owner("nightly")
         command = list(type_check_command(args.branch, args.production))
         # A timer job says no owner, so the queue refuses its steps; the run names its own owner.
@@ -5867,7 +5896,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_copy(args, command, policy, merge, assignments=assignments, wait_args=wait_args)
         if args.action == "gate-step":
             try:
-                return run_gate_step(args, args.command)
+                with term_ends_run():
+                    return run_gate_step(args, args.command)
             except (build_folders.CommandPublicationRefused, build_folders.PublicationNameHeld) as error:
                 print(f"copies: {error}", file=sys.stderr)
                 return GATE_PRELAUNCH_REFUSED_STATUS

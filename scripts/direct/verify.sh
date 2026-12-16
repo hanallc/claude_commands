@@ -1287,6 +1287,20 @@ collect_child() {
     fi
 }
 
+# Stop the helper before a new helper or final cleanup uses its lock path.
+stop_verify_helper() {
+    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
+        local killed=0
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null && killed=1
+        wait "$VERIFY_HELPER_PID" 2>/dev/null || true
+        if [[ "${1:-}" == --close-status && "$killed" == 1 && -t "${VERIFY_EXIT_STDERR_FD:-2}" ]]; then
+            printf '\n' >&2 || true
+        fi
+    fi
+    exec 70>&- 71<&-
+    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+}
+
 # Remove the tool folder $2 with build_folders.py remove. An empty $2 does nothing.
 # $1 names the removal in the line that a failure prints.
 # Status 1 means that another process holds the lock. The folder stays for collection.
@@ -1313,7 +1327,6 @@ finish_verify_verb_list() {
         rm -f -- "$VERIFY_PLAN_PROGRESS"
     fi
     finish_verify_run "$status"
-    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
     finish_verify_script_pin
     exit "$status"
 }
@@ -1440,7 +1453,7 @@ verify_helper() {
             mapfile -d '' -t verify_helper_environment
         } < <(command env -0 && printf '\0')
     fi
-    local input="" helper_mode=$1 status output errors entry
+    local input="" helper_mode=$1 status output errors="" entry sent=0
     local forwarded=()
     shift
     if [[ "$helper_mode" == --stdin ]]; then
@@ -1469,19 +1482,30 @@ verify_helper() {
             printf '\0%s\0' "$input"
             if [[ ${#forwarded[@]} -gt 0 ]]; then printf '%s\0' "${forwarded[@]}"; fi
             printf '\0'
-        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null \
-            && IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
-            && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
-            && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
-            exec 72>&-
-            if [[ "$status" =~ ^[0-9]+$ ]]; then
-                printf '%s' "$output"
-                printf '%s' "$errors" >&2
-                return "$status"
+        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null; then
+            # The helper has the whole request, so the call can have run.
+            sent=1
+            if IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
+                if [[ "$status" =~ ^[0-9]+$ ]]; then
+                    exec 72>&-
+                    printf '%s' "$output"
+                    printf '%s' "$errors" >&2
+                    return "$status"
+                fi
+                # The helper returns fallback only when the program did not start.
+                [[ "$status" != fallback ]] || sent=0
             fi
-        else
-            exec 72>&-
         fi
+        exec 72>&-
+    fi
+    if [[ "$sent" == 1 ]]; then
+        # A second run can repeat a change, and its error hides the first error.
+        printf 'verify.sh: the Python helper stopped during %s %s; the call was not run again\n' \
+            "${1##*/}" "${2:-}" >&2
+        printf '%s' "$errors" >&2
+        return 2
     fi
     if [[ "$helper_mode" == --require-helper ]]; then
         printf 'verify.sh: the Python helper could not run %s %s\n' "${1##*/}" "${2:-}" >&2
@@ -1578,6 +1602,11 @@ finish_verify_run() {
     fi
     if [[ -n "${UNIT_DETACHED_RECORD:-}" ]]; then
         verify_helper "$DETACHED_RUNS_SCRIPT" record-exit "$UNIT_DETACHED_RECORD" "$1" --pid "$$" || true
+    fi
+    if [[ -n "${VERIFY_HELPER_LOCK:-}" ]]; then
+        # The helper can write a signal marker until it stops.
+        stop_verify_helper
+        rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
     fi
 }
 STEP_RECORD_ACTIVE=0
@@ -3032,22 +3061,7 @@ collect_hold_wait() {
     fi
 }
 
-# A signal to the verify process group also stops the helper, and a request that
-# the signal cuts leaves its reply for the next request. One new helper runs all
-# cleanup requests: a new Python process for each request made the exit slow.
-stop_verify_helper() {
-    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-        local killed=0
-        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null && killed=1
-        wait "$VERIFY_HELPER_PID" 2>/dev/null || true
-        if [[ "${1:-}" == --close-status && "$killed" == 1 && -t "${VERIFY_EXIT_STDERR_FD:-2}" ]]; then
-            printf '\n' >&2 || true
-        fi
-    fi
-    exec 70>&- 71<&-
-    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
-}
-
+# Replace the helper when an interrupted request can leave a reply in its pipe.
 restart_verify_helper() {
     stop_verify_helper --close-status
     verify_helper --start
@@ -3094,7 +3108,6 @@ finish_hold_wait() {
         fi
         HOLD_WAIT_DIR=""
     fi
-    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
 }
 
 # Pass records (see the header): on for `test` and `lint` in a
@@ -3321,14 +3334,18 @@ start_tree_watch() {
     set_verdict_keys --watch-start "$TREE_WATCH_DIR/start"
     [[ -s "$TREE_WATCH_DIR/start" ]] || { remove_tree_watch; return 0; }
     local scope=() metadata_input=/dev/null
-    if [[ -r "${GATE_METADATA_FILE:-}" ]]; then metadata_input=$GATE_METADATA_FILE; fi
+    if [[ -r "${GATE_METADATA_FILE:-}" ]]; then
+        cp -- "$GATE_METADATA_FILE" "$TREE_WATCH_DIR/metadata" || { remove_tree_watch; return 0; }
+        metadata_input="$TREE_WATCH_DIR/metadata"
+    fi
     if [[ "$CMD" == test ]]; then if [[ -n "${ARGS[0]}" ]]; then scope=(--package "${ARGS[0]}"); fi; fi
     (
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec "$PY" "$TREE_WATCH_SCRIPT" "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/state.tree_changed" "$$" \
+        exec "${TREE_WATCH_SCRIPT%.py}.sh" --wait "$PY" "$TREE_WATCH_SCRIPT" \
+            "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/state.tree_changed" "$$" "$metadata_input" \
             ${scope[@]+"${scope[@]}"} --
-    ) < "$metadata_input" >/dev/null 2>&1 &
+    ) >/dev/null 2>&1 &
     TREE_WATCH_PID=$!
 }
 
@@ -3530,13 +3547,17 @@ LINT_COPY_ALLOCATION="" LINT_COPY_IDENTITY=""
 LINT_COPY_ARGS=()
 
 forward_mac_runner_signal() {
-    local signal_name=$1 exit_status=$2 runner_pid
+    local signal_name=$1 exit_status=$2 stop_context=${3:-attached} runner_pid
     # TERM stops the child even while Bash ignores INT.
     if [[ "$signal_name" == INT ]]; then signal_name=TERM; fi
     find_mac_runner_pid
     stop_tree_watch
     remove_tree_watch
-    trap - INT TERM HUP
+    if [[ "$stop_context" == resumed ]]; then
+        trap '' INT TERM HUP
+    else
+        trap - INT TERM HUP
+    fi
     if [[ -n "$runner_pid" ]]; then
         collect_child "$runner_pid" "$signal_name"
         if [[ -n "${MAC_RUNNER_SUPERVISOR_PID:-}" ]]; then
@@ -3555,6 +3576,8 @@ forward_mac_runner_signal() {
         if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
     fi
+    # The wait exec removed the original EXIT trap.
+    if [[ "$stop_context" == resumed ]]; then verify_interrupted "$((exit_status - 128))"; fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
     finish_hana_gpu_cost
     exit "$exit_status"
@@ -4524,9 +4547,9 @@ continue_verify_wait() {
     fi
     if [[ "$VERIFY_WAIT_KIND" == mac-runner ]]; then
         case "$end" in
-            'stopped INT') forward_mac_runner_signal INT 130 ;;
-            'stopped HUP') forward_mac_runner_signal HUP 129 ;;
-            'stopped TERM') forward_mac_runner_signal TERM 143 ;;
+            'stopped INT') forward_mac_runner_signal INT 130 resumed ;;
+            'stopped HUP') forward_mac_runner_signal HUP 129 resumed ;;
+            'stopped TERM') forward_mac_runner_signal TERM 143 resumed ;;
         esac
     fi
     case "$end" in
@@ -4636,6 +4659,7 @@ exec_verify_wait() {
         start_gate=(--step "$gate_start")
         stop="exec $fd>&-; verify_gate_opened=1; $stop"
     fi
+    # Keep Verify's stop traps active until exec. wait.sh installs its traps before parsing arguments.
     # A timed read in wait.sh returns nonzero while the child is still active.
     exec env -u SHELLOPTS "$BASH" "$waiter" --interval "$verify_wait_interval" --pid "$wait_pid" "${start_gate[@]}" \
         --on-stop "{ $stop; } 2>/dev/null || true" --finish "$finish"
@@ -6679,7 +6703,6 @@ verify_cleanup() {
     if [[ "${VERIFY_WAIT_FOLDER_CLOSED:-0}" == 1 && "$token_released" == 1 && -n "${VERIFY_WAIT_RECOVERY_FILE:-}" ]]; then
         rm -f -- "$VERIFY_WAIT_RECOVERY_FILE"
     fi
-    [[ -z "${VERIFY_HELPER_LOCK:-}" ]] || rm -f -- "$VERIFY_HELPER_LOCK"
 }
 
 finish_exit_diagnostics() {

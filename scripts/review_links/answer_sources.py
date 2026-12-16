@@ -1983,7 +1983,7 @@ class _LiveFiling(StrEnum):
 def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, *,
                filing: _LiveFiling = _LiveFiling.BEST_EFFORT) -> None:
     try:
-        entries = _strict_list_entries()
+        entries = the_list.scan_exchange_destinations(key)
         filed = ((investigation.ListDestination(entry.keeper, entry.item.number), exchange)
                  for entry in entries for exchange in entry.item.filed_exchanges if exchange.source_key == key)
         plans = tuple(_plans(reload(), filed))
@@ -2117,9 +2117,12 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
     def reload() -> Iterable[Exchange]:
         for current in update_registration.selected_question_records(
                 [record.path], ("open", "closed"), None, owner=record.owner):
-            key = _native_question_origin(current).source_key
-            links = _list_review_links(_strict_list_entries())
-            return _native_question_exchanges(current, key, links, zone, members, the_list.exchange_history(key))
+            origin = _native_question_origin(current)
+            entries = (the_list.scan_exchange_destinations(origin.source_key)
+                       if origin.kind is the_list.QuestionItemKind.TO_NATE else _strict_list_entries())
+            links = _list_review_links(entries)
+            return _native_question_exchanges(current, origin.source_key, links, zone, members,
+                                              the_list.exchange_history(origin.source_key))
         return ()
 
     return reload

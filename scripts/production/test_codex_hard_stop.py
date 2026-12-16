@@ -108,7 +108,7 @@ class CodexHardStopTests(unittest.TestCase):
 
     def test_bad_move_claim_refuses_one_process_and_continues(self) -> None:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
-        row = staff.StaffRow(identity, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+        row = staff.StaffRow(identity, "test_producer", "i1716-fixture-producer", staff.STAFF_ROOT,
                              current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "natedev"))
         leader = ProcessLifetime(41, "fixture-start")
         processes = tuple(codex_hard_stop.AccountStopProcess(
@@ -609,7 +609,7 @@ class CodexHardStopTests(unittest.TestCase):
         zero = codex_hard_stop.WeeklyZero("Codex", login, datetime(2026, 11, 29, tzinfo=timezone.utc))
         request = codex_hard_stop.MacCodexStopRequest(zero)
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
-        test = staff.StaffRow(identity, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+        test = staff.StaffRow(identity, "test_producer", "i1716-fixture-producer", staff.STAFF_ROOT,
                               current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "mac"))
         for close_after, expected in ((None, pids), (0, ()), (1, pids[:1])):
             read, write = os.pipe()
@@ -692,7 +692,7 @@ class CodexHardStopTests(unittest.TestCase):
     def _move_claim(self, *, pending: bool = False, retain: bool = False, machine: str = "mac") -> str:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         member = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
-        row = staff.StaffRow(member, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+        row = staff.StaffRow(member, "test_producer", "i1716-fixture-producer", staff.STAFF_ROOT,
                              current_session=identity, ownership=staff.RecordedOwnership(1, "codex", machine))
         request = moves.MemberMoveRequest("fixture", "revision", "codex2",
                                         moves.NativeGroupMove(member, identity) if retain else moves.ProfileFamilyMove.SWITCH)

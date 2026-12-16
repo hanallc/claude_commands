@@ -592,6 +592,8 @@ class ConfirmedDeletion:
     failures: int
     removed: int = 0
     device_bytes: dict[int, int] = field(default_factory=dict)
+    # The error that stopped a part removal; the caller reports it once for its output (List 2901).
+    fault: OSError | removal_guard.Refused | None = None
 
 
 @dataclass(frozen=True)
@@ -633,6 +635,7 @@ def removed_entry_account(entry: PendingUnlink, confirmed: bool) -> ConfirmedDel
 class LeasedCargoGroup(Enum):
     MAC_OUTPUT = "the caller holds the output locks for this group"
     OUTPUT_PART = "the caller holds the output lease and Cargo locks for this part"
+    PROFILE_PART = "the caller holds the Cargo locks of the profile of this part"
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
@@ -655,6 +658,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
                              account=account)
 
     failures = 0
+    fault: OSError | removal_guard.Refused | None = None
     try:
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
@@ -663,12 +667,13 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
                                        reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
-        if isinstance(lease, LeasedCargoGroup):
+        if lease is LeasedCargoGroup.MAC_OUTPUT:
             print(display_field(f"{error} (kept {checked.path})"))
-        else:
+        elif not isinstance(lease, LeasedCargoGroup):
             print(f"kept {checked.path}: {removal_guard.single_line(error)}")
+        fault = error
         failures = 1
-    return ConfirmedDeletion(freed, failures, removed, device_bytes)
+    return ConfirmedDeletion(freed, failures, removed, device_bytes, fault)
 
 
 def record_sweep_removal(target: str,
@@ -1264,6 +1269,22 @@ def user_process_uses(prefix: str) -> tmp_sweep.ProcessUsesKnown | str:
         return removal_guard.single_line(failure)
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     return uses
+
+
+def path_use(uses: tmp_sweep.ProcessUsesKnown, path: Path) -> str:
+    """Name the process that uses the path or a path in it. This process counts only when it works in the path."""
+    from scripts.lint import tmp_sweep
+
+    inside = str(path) + os.sep
+    return next((f"pid {pid} {how}" for name, pid, how in uses.paths
+                 if (name == str(path) or name.startswith(inside)) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN)),
+                "")
+
+
+def live_use(path: Path) -> str:
+    """The process of this user that uses the path, or why the scan failed. Unreadable processes do not count."""
+    uses = user_process_uses(str(path))
+    return uses if isinstance(uses, str) else path_use(uses, path)
 
 
 def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,

@@ -38,9 +38,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
-from scripts.production import (change_review, change_routing, delivery_state, delivery_store, investigation, list_exchange,
-                                merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners, staff,
-                                the_list, unrouted_alert, update_registration, waiting_why)
+from scripts.production import (change_record_alert, change_review, change_routing, delivery_state, delivery_store, investigation,
+                                list_exchange, merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners,
+                                staff, the_list, unrouted_alert, update_registration, waiting_why)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.production.update_registration import QuestionStaff
@@ -48,6 +48,7 @@ from scripts.review_links import list_question_delivery, question_answers
 from scripts.review_links import (console, go_ledger, image_store, list_draft, list_page, org_chart, page_frame,
                                   picture_links, serve, settings_page, staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
+from scripts.review_links import studio_cache
 from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
@@ -55,6 +56,7 @@ from scripts.review_links.setting_controls_test_support import assert_shared_swi
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
+                                                         DELIVERED_SEEN_FETCH_STUB,
                                                          AWAIT_STUDIO_FORM, closes_idle_firefox, complete_studio_detail,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
@@ -657,11 +659,11 @@ window.fetch=async (path,options={})=>{
                                         new_item_dialog.render).decode()
         _ = self.add("A Working item after the send", number=31)
         fresh = self.render_card_fixture(root, include_counts=False).decode()
-        setup = r"""<script>
+        setup = "<script>" + DELIVERED_SEEN_FETCH_STUB + r"""
 const owner=__OWNER__,fresh=__FRESH__;
 let reads=0;
 window.setInterval=()=>0;
-window.fetch=async (path,options={})=>{
+window.fetch=withDeliveredSeenResponse(async (path,options={})=>{
  if(path===location.pathname){
   if(options.method==='POST') return Response.json({});
   reads++;
@@ -671,7 +673,7 @@ window.fetch=async (path,options={})=>{
  if(request.search==='?page=list') return Response.json({token:'fixture',page_owner:owner,recipients:[{id:owner,name:'morty'}]});
  if(options.body && JSON.parse(options.body).page_capture) return Response.json({});
  return Response.json({id:'Q1',key:'fixture-review-key'});
-};
+});
 </script>""".replace("__OWNER__", json.dumps(MORTY.id)).replace(
             "__FRESH__", json.dumps(fresh).replace("<", r"\u003c"))
         probe = r"""<script>
@@ -1003,6 +1005,16 @@ if(example.filterOn){
         tab = studio.split(f'data-filter-value="staff:{DWIGHT.id}"', 1)[1].split('</button>', 1)[0]
         self.assertIn(f'src="{studio_page.AVATAR_PATH}/{DWIGHT.id}/01-128.webp"', tab)
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
+
+    def test_the_change_record_warning_box_shows_only_while_the_alert_is_active(self) -> None:
+        _ = self.fixture_items()
+        quiet = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertNotIn('data-page-warning', quiet)
+        words = "2 finished changes are missing from their List items (2608, 2610), so you cannot check them there. morty is fixing this."
+        with patch.object(change_record_alert, "studio_line", return_value=words):
+            active = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertLess(active.index('data-page-warning'), active.index('<h1 class="page-title">'))
+        self.assertIn(f'<b>Warning</b><span>{html.escape(words)}</span></div>', active)
 
     @unittest.skipUnless(shutil.which("google-chrome") or shutil.which("firefox"),
                          "Chrome or Firefox is required to check the Studio view.")
@@ -9558,7 +9570,8 @@ document.body.append(result);
         good = self.add("Valid item")
         bad = self.add("Invalid item")
         path = the_list.folder(MORTY.id) / f"{bad.id}.md"
-        _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "bad"'))
+        valid_record = path.read_text()
+        _ = path.write_text(valid_record.replace('state: "Working"', 'state: "bad"'))
         errors = io.StringIO()
         with redirect_stderr(errors):
             the_list.publish_list_replacements((path,))
@@ -9568,6 +9581,112 @@ document.body.append(result);
         self.assertNotIn('<strong>Invalid item</strong>', body)
         self.assertEqual(news, frozenset({f"{MORTY.id}/{good.id}/{NOW.isoformat()}"}))
         self.assertEqual(len(errors.getvalue().splitlines()), 2)
+
+        with self.subTest(finding="F002", action="acknowledge a delivery during a partial read"):
+            root = self.root / "reviews"
+            seen = self.add("Seen delivery", the_list.ItemState.DELIVERED)
+            unseen = self.add("Unseen delivery", the_list.ItemState.DELIVERED)
+            seen_key, unseen_key = (f"{MORTY.id}/{entry.id}/{NOW.isoformat()}" for entry in (seen, unseen))
+            list_page.mark_delivered_seen(root, frozenset({seen_key}))
+            self.assertTrue(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset({unseen_key})))
+            seen_path = the_list.folder(MORTY.id) / f"{seen.id}.md"
+            original = seen_path.read_text()
+            _ = seen_path.write_text(original.replace('state: "Delivered"', 'state: "bad"', 1))
+            try:
+                with redirect_stderr(io.StringIO()):
+                    list_page.mark_delivered_seen(root, frozenset({unseen_key}))
+            finally:
+                _ = seen_path.write_text(original)
+            self.assertFalse(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset({unseen_key})))
+
+        with self.subTest(finding="F006", action="refuse a save when a shown delivery cannot be read"):
+            root = self.root / "reviews"
+            _ = path.write_text(valid_record)
+            delivery = self.add("Delivery with a read error", the_list.ItemState.DELIVERED)
+            shown = frozenset({f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"})
+            delivery_path = the_list.folder(MORTY.id) / f"{delivery.id}.md"
+            read_text = record_store.NumberedRecords.text
+
+            def read_record(store: record_store.NumberedRecords, identity: str, *,
+                            sources: list[Path] | None = None, path: Path | None = None) -> str:
+                if path == delivery_path:
+                    raise PermissionError(f"Cannot read {delivery_path}.")
+                return read_text(store, identity, sources=sources, path=path)
+
+            with (patch.object(record_store.NumberedRecords, "text", read_record), redirect_stderr(io.StringIO()),
+                  self.assertRaisesRegex(OSError, "Some displayed deliveries could not be read.")):
+                list_page.mark_delivered_seen(root, shown)
+            self.assertEqual(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, shown), shown)
+            list_page.mark_delivered_seen(root, shown)
+            self.assertFalse(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, shown))
+
+    def test_mark_delivered_seen_prunes_keys_that_leave_delivered(self) -> None:
+        root = self.root / "reviews"
+        returning = self.add("Delivery that returns", the_list.ItemState.DELIVERED)
+        kept = self.add("Delivery that stays", the_list.ItemState.DELIVERED)
+        added = self.add("Delivery seen at the next save", the_list.ItemState.DELIVERED)
+        returning_key, kept_key, added_key = (list_page.ListRecord(MORTY.id, item).delivery_key
+                                              for item in (returning, kept, added))
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        list_page.mark_delivered_seen(root, frozenset({returning_key, kept_key}))
+        self.assertEqual(json.loads(seen.read_text()), {scope: sorted([returning_key, kept_key])})
+
+        _ = the_list.update(MORTY.id, returning.id, {"state": the_list.ItemState.WORKING}, source="morty")
+        list_page.mark_delivered_seen(root, frozenset({returning_key, added_key}))
+        self.assertEqual(json.loads(seen.read_text()), {scope: sorted([kept_key, added_key])})
+
+        redelivered = the_list.update(MORTY.id, returning.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertEqual(list_page.ListRecord(MORTY.id, redelivered).delivery_key, returning_key)
+        self.assertEqual(list_page.delivered_seen(root), frozenset({kept_key, added_key}))
+
+    def test_delivered_seen_first_read_saves_the_current_deliveries(self) -> None:
+        root = self.root / "reviews"
+        earlier = self.add("Delivery before the first read", the_list.ItemState.DELIVERED)
+        earlier_key = list_page.ListRecord(MORTY.id, earlier).delivery_key
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        self.assertEqual(list_page.delivered_seen(root), frozenset({earlier_key}))
+        self.assertEqual(json.loads(seen.read_text()), {scope: [earlier_key]})
+        later = self.add("Delivery after the first read", the_list.ItemState.DELIVERED)
+        later_key = list_page.ListRecord(MORTY.id, later).delivery_key
+        self.assertEqual(list_page.delivered_seen(root), frozenset({earlier_key}))
+        self.assertEqual(console.item_news(root, scope, frozenset({earlier_key, later_key})), frozenset({later_key}))
+        with self.subTest(case="an invalid record shows each delivery as new"):
+            _ = seen.write_text("{")
+            self.assertEqual(list_page.delivered_seen(root), frozenset())
+            self.assertEqual(seen.read_text(), "{")
+
+    def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
+        root = self.root / "reviews"
+        first = self.add("Readable delivery", the_list.ItemState.DELIVERED)
+        damaged = self.add("Unreadable delivery", the_list.ItemState.DELIVERED)
+        path = the_list.folder(MORTY.id) / f"{damaged.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(b"missing frontmatter")
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        previous = json.dumps({"other": ["kept"]})
+        _ = seen.write_text(previous)
+
+        try:
+            with self.assertRaisesRegex(OSError, damaged.id):
+                _ = list_page.delivered_seen(root)
+        finally:
+            self.assertEqual(seen.read_text(), previous)
+
+        _ = path.write_bytes(original)
+        keys = frozenset(list_page.ListRecord(MORTY.id, item).delivery_key for item in (first, damaged))
+        self.assertEqual(list_page.delivered_seen(root), keys)
+        self.assertEqual(json.loads(seen.read_text()), {"other": ["kept"], scope: sorted(keys)})
+
+    def test_studio_render_reads_no_seen_record(self) -> None:
+        root = self.root / "reviews"
+        delivery = self.add("Delivery beside the cached page", the_list.ItemState.DELIVERED)
+        list_page.mark_delivered_seen(root, frozenset({list_page.ListRecord(MORTY.id, delivery).delivery_key}))
+        with studio_cache.recorded_reads() as stamps:
+            _ = self.render_card_fixture(root)
+        self.assertEqual([path for path in stamps if path.name == console.SEEN_NAME], [])
 
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
@@ -9584,6 +9703,261 @@ document.body.append(result);
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         self.assertEqual(console.news(root, pages, "changes"), ())
 
+    def test_browser_delivered_mark_tracks_saves_and_live_deliveries(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        item = self.add("First item to deliver")
+        later = self.add("Another item to deliver")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            button = "document.getElementById('filter-show-delivered')"
+            mark = f"{button}?.querySelector('.new-mark')"
+            self.assertIs(self.studio_evaluate(f"Boolean({mark})"), False)
+
+            def deliver_on_open_page(entry: the_list.ListItem, minute: int) -> None:
+                with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=minute)):
+                    _ = the_list.update(MORTY.id, entry.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+                _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+            cases = (
+                ("new delivery", lambda: deliver_on_open_page(item, 2), True, "1"),
+                ("click", lambda: self.studio_click(button), False, "1"),
+                ("reload", lambda: self.open_studio_review_fixture(origin), False, "1"),
+                ("later delivery", lambda: deliver_on_open_page(later, 3), True, "2"),
+            )
+            for action, change, marked, count in cases:
+                with self.subTest(action=action):
+                    change()
+                    self.studio_wait(f"{'!!' if marked else '!'}{mark} && {button}.dataset.filterCount==='{count}'")
+                    if action == "click":
+                        self.assertEqual(self.studio_evaluate(f"{button}.getAttribute('aria-pressed')"), "true")
+
+            def click_during_save(entry: the_list.ListItem) -> None:
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async (path,options)=>{
+  if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
+  window.fetch=fetchPage;
+  const response=await fetchPage(path,options);
+  await new Promise(resolve=>{window.releaseDeliveredReceipt=resolve;});
+  return response;
+ };
+})()""")
+                self.studio_click(button)
+                self.studio_wait("typeof window.releaseDeliveredReceipt==='function'")
+                try:
+                    deliver_on_open_page(entry, 4)
+                    self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='3'")
+                    self.studio_click(button)
+                finally:
+                    _ = self.studio_evaluate("window.releaseDeliveredReceipt()")
+                self.studio_wait(f"!{mark}")
+                self.open_studio_review_fixture(origin)
+                self.studio_wait(f"!{mark} && {button}.dataset.filterCount==='3'")
+
+            def click_the_icon(entry: the_list.ListItem) -> None:
+                _ = self.studio_evaluate("document.getElementById('filter-show-all').click()")
+                deliver_on_open_page(entry, 5)
+                self.studio_wait(f"!!{mark} && {button}.getAttribute('aria-pressed')==='false'")
+                self.studio_click(mark + ".querySelector('svg')")
+                self.studio_wait(f"!{mark} && {button}.getAttribute('aria-pressed')==='true'")
+
+            def retry_refused_save(entry: the_list.ListItem, *, omit_record: bool = False) -> None:
+                deliver_on_open_page(entry, 6)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+                original = seen.read_bytes()
+                seen.unlink()
+                seen.mkdir()
+                try:
+                    self.studio_click(button)
+                    self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
+                finally:
+                    seen.rmdir()
+                    _ = seen.write_bytes(original)
+                if omit_record:
+                    path = the_list.folder(MORTY.id) / f"{entry.id}.md"
+                    record = path.read_bytes()
+                    row = f'document.querySelector(\'[data-list-item][data-number="{entry.number}"]\')'
+                    path.unlink()
+                    try:
+                        _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                        self.studio_wait(f"!{row} && !{mark} && {notice}.hidden")
+                    finally:
+                        _ = path.write_bytes(record)
+                    _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                    self.studio_wait(f"!!{mark} && !{notice}.hidden && {notice}.textContent.includes('Click Delivered to retry.')")
+                self.studio_click(button)
+                self.studio_wait(f"!{mark} && {notice}.hidden")
+
+            def refresh_after_late_save(entry: the_list.ListItem) -> None:
+                deliver_on_open_page(entry, 7)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async (path,options)=>{
+  if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
+  window.fetch=fetchPage;
+  window.completeDeliveredSave=async()=>(
+   await fetchPage(path,{...options,signal:undefined})
+  ).ok;
+  throw new DOMException('The save timed out.','TimeoutError');
+ };
+})()""")
+                self.studio_click(button)
+                self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('The save can still finish.')")
+                self.assertIs(self.studio_evaluate("window.completeDeliveredSave()"), True)
+                _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
+
+            repairs: tuple[tuple[str, Callable[[the_list.ListItem], None]], ...] = (
+                ("click during a save", click_during_save),
+                ("click the New icon", click_the_icon),
+                ("retry a refused save", retry_refused_save),
+                ("refresh after a timed-out save succeeds", refresh_after_late_save),
+                ("retry after a refresh omits the delivery", lambda entry: retry_refused_save(entry, omit_record=True)),
+            )
+            for action, check in repairs:
+                with self.subTest(action=action):
+                    check(self.add(action))
+
+    def save_no_seen_deliveries(self) -> None:
+        """Save a Delivered seen record with no keys, so the deliveries that exist at the first read show as new."""
+        seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+        _ = seen.write_text(json.dumps({list_page.DELIVERED_NEWS_SCOPE: []}))
+
+    def test_browser_delivered_mark_starts_after_the_first_read(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        first = self.add("Delivered before the first Studio read", the_list.ItemState.DELIVERED)
+        later = self.add("Delivered after the first Studio read")
+        first_key = list_page.ListRecord(MORTY.id, first).delivery_key
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}.querySelector('.new-mark')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_wait(f"{button}.dataset.filterCount==='1'")
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
+                later = the_list.update(MORTY.id, later.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+            _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='2'")
+            posted = self.studio_evaluate("""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ let keys;
+ window.fetch=(path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) keys=JSON.parse(options.body).keys;
+  return fetchPage(path,options);
+ };
+ document.getElementById('filter-show-delivered').click();
+ return keys;
+})()""")
+            later_key = list_page.ListRecord(MORTY.id, later).delivery_key
+            self.assertEqual(posted, [later_key])
+            self.studio_wait(f"!{mark}")
+        seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+        self.assertEqual(json.loads(seen.read_text()), {list_page.DELIVERED_NEWS_SCOPE: sorted([first_key, later_key])})
+
+    def test_browser_delivered_mark_follows_the_active_filters(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        bob_id = staff.StaffId("952ff96e-88c7-4662-bad4-b46b1ffce3c2")
+        bob = replace(MORTY, id=bob_id, name="bob", current_session=bob_id, duties=())
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, OWNER, OTHER, bob)]}))
+        question = self.add("Bob's delivered question with an unread reply", the_list.ItemState.DELIVERED,
+                            item_type=the_list.ItemType.QUESTION)
+        ask = self.add("Bob's delivery with an open ask", the_list.ItemState.DELIVERED)
+        delivery = self.add("Dwight's delivered task", the_list.ItemState.DELIVERED)
+        for entry, producer in ((question, bob), (ask, bob), (delivery, DWIGHT)):
+            _ = the_list.update(MORTY.id, entry.id, {"producer": producer.id}, source="morty")
+        _ = the_list.add_ask(MORTY.id, ask.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Check the result.",
+                             why="The result needs Nate's Go.", config=False, requester=MORTY.id, source="morty")
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        _ = list_page.submit(root, urlencode(self.fields(question, "question", words="Does the result fit?")), status)
+        with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", question.id, "--question", "Q1", "--text", "It fits."]), 0)
+        delivered = frozenset(f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (question, ask, delivery))
+        dwight_key = f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"
+        self.save_no_seen_deliveries()
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}.querySelector('.new-mark')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?" + urlencode({"producer": bob.id}))
+            self.assertEqual(self.studio_evaluate(f"[{button}.dataset.filterCount, Boolean({mark})]"), ["0", False])
+            self.studio_click(button)
+            self.studio_wait(f"{button}.getAttribute('aria-pressed')==='true'")
+            self.assertEqual(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, delivered), delivered)
+            _ = self.studio_evaluate("window.listFilterProbe=true")
+            tab = f'[data-filter-row="producer"] [data-filter-value="staff:{DWIGHT.id}"]'
+            self.studio_click(f"document.querySelector({json.dumps(tab)})")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='1'")
+            self.assertIs(self.studio_evaluate("window.listFilterProbe"), True)
+            self.studio_click(button)
+            self.studio_wait(f"!{mark} && {button}.getAttribute('aria-pressed')==='true'")
+            numbers = "[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number)"
+            self.assertEqual(self.studio_evaluate(numbers), [str(delivery.number)])
+            self.assertEqual(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, delivered), delivered - {dwight_key})
+
+    def test_browser_delivered_click_applies_the_pending_search(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        harbor = self.add("Harbor delivery", the_list.ItemState.DELIVERED)
+        orchard = self.add("Orchard delivery", the_list.ItemState.DELIVERED)
+        harbor_key, orchard_key = (f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (harbor, orchard))
+        self.save_no_seen_deliveries()
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}.querySelector('.new-mark')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=delivered")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='2'")
+            self.assertEqual(self.studio_evaluate(f"{button}.getAttribute('aria-pressed')"), "true")
+            posted = self.studio_evaluate("""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ let keys;
+ window.fetch=(path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) keys=JSON.parse(options.body).keys;
+  return fetchPage(path,options);
+ };
+ const search=document.getElementById('list-search');
+ search.value='Harbor';
+ search.dispatchEvent(new Event('input'));
+ document.getElementById('filter-show-delivered').click();
+ return keys;
+})()""")
+            self.assertEqual(posted, [harbor_key])
+            self.studio_wait(f"!{mark} && {button}.dataset.filterCount==='1'")
+            self.open_studio_review_fixture(origin, "?show=delivered&q=Orchard")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='1'")
+        keys = frozenset({harbor_key, orchard_key})
+        self.assertEqual(console.item_news(self.root / "reviews", list_page.DELIVERED_NEWS_SCOPE, keys),
+                         frozenset({orchard_key}))
+
+    def test_browser_delivered_mark_recovers_an_invalid_seen_record(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        delivery = self.add("Delivered while the seen record is invalid", the_list.ItemState.DELIVERED)
+        seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}?.querySelector('.new-mark')"
+        for case, invalid in (("incomplete object", "{"), ("deeply nested array", "[" * 100_000)):
+            with self.subTest(case=case):
+                _ = seen.write_text(invalid)
+                with self.studio_review_server() as origin:
+                    port = urlsplit(origin).port
+                    with closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as request:
+                        request.request("GET", studio_page.PAGE_PATH)
+                        response = request.getresponse()
+                        self.assertEqual(response.status, 200, response.reason)
+                    self.open_studio_review_fixture(origin)
+                    self.studio_wait(f"!!{mark}")
+                    self.studio_click(button)
+                    self.studio_wait(f"!{mark}")
+                self.assertEqual(json.loads(seen.read_text()), {
+                    list_page.DELIVERED_NEWS_SCOPE: [f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"]})
+
     def test_studio_news_keeps_the_seen_list_updates(self) -> None:
         root = self.root / "reviews"
         studio, = (page for page in console.read_pages() if page.identity == "studio")
@@ -9597,6 +9971,19 @@ document.body.append(result);
         self.assertEqual(console.news(root, (studio,), "studio"), ())
         self.assertIn(unread.id, saved.read_text())
         self.assertEqual(console.news(root, (studio,), "review"), ())
+
+        with self.subTest(finding="F005", action="run the navigation test without Chrome"):
+            nav_result = unittest.TestResult()
+            with patch.dict(os.environ, {"PATH": ""}):
+                case = type(self)("test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page")
+                _ = case.run(nav_result)
+                browser_result = unittest.TestResult()
+                browser_case = type(self)("test_browser_delivered_mark_tracks_saves_and_live_deliveries")
+                _ = browser_case.run(browser_result)
+            self.assertTrue(nav_result.wasSuccessful(), nav_result)
+            self.assertEqual(nav_result.skipped, [])
+            self.assertTrue(browser_result.wasSuccessful(), browser_result)
+            self.assertEqual(browser_result.skipped, [(browser_case, "Chrome is required for the Delivered pill checks")])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_unread_excludes_legacy_closed_records(self) -> None:
@@ -15144,7 +15531,7 @@ document.body.append(result);
                     waiting = f'document.querySelector("#filter-show-{chip}")'
                     self.studio_wait(f'{row}.dataset.waitingForAnswer==="true"')
                     self.studio_click('document.querySelector("#filter-show-answering")')
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    self.studio_wait(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}')
 
                     if chip == "needs-me":
                         _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
@@ -15153,7 +15540,7 @@ document.body.append(result);
                     answers = 'document.querySelector("#filter-show-answered")'
                     self.studio_wait(f'{row}.dataset.unreadAnswer==="true"')
                     self.studio_click(answers)
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    self.studio_wait(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}')
                     if not self.studio_evaluate(f'recordIsOpen({row})'):
                         self.studio_click(f'{row}.querySelector(".list-toggle")')
                     self.studio_wait(form)
@@ -15161,7 +15548,7 @@ document.body.append(result);
                     self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
                     self.studio_wait(f'{row}.dataset.unreadAnswer==="false"')
                     self.studio_click(waiting)
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
+                    self.studio_wait(f'!{row}.hidden')
                     saved = the_list.load(MORTY.id, item.id)
                     self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
@@ -15606,6 +15993,19 @@ document.body.append(result);
  check(!row.hidden,'The saved question stays in Working.');
  check(parent.document.activeElement===nav,'The response preserves the console focus');
 """, add_item=False, reduced_motion=True, in_frame=True)
+
+    def test_list_go_box_uses_the_test_kind_for_a_test_unit(self) -> None:
+        parent = replace(OWNER, kind="test_showrunner")
+        unit = replace(OTHER, kind="test_unit", parent=staff.ReportsTo(parent.id), unit_type=staff.UnitDetails("merge"))
+        members = staff.StaffSnapshot((MORTY, parent, unit))
+        _ = (self.root / "staff.json").write_text(members.encode(), encoding="utf-8")
+        item = self.add("Check the test go", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=unit.id, what="Check the test.",
+                             why="The test needs a go.", config=False, requester=MORTY.id, source="morty")
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertIn(f"{unit.name}, a test_unit of {parent.name}", without_role_colors(markup))
+        self.assertNotIn("the merge director of", markup)
 
     def test_go_box_role_text_log_line_and_hidden_boxes(self) -> None:
         merge = staff.StaffRow(staff.StaffId("6c0c0a8e-3c1f-4d8e-9e43-0d51f0a7c2b1"), "unit", "natemerge",

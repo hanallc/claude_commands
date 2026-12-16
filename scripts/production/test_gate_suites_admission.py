@@ -712,7 +712,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                        kind: gate.GateJobKind = gate.GateJobKind.TEST_MODULE) -> gate.RunningGateJob:
             job = start(suite, path, argv, repo, environment, log, kind=kind)
             started[job.process.pid] = job
-            wait_for_file(self.state / ("types-ran" if job.kind is gate.GateJobKind.TYPE_CHECK
+            wait_for_file(self.state / (f"type-{job.process.pid}.started" if job.kind is gate.GateJobKind.TYPE_CHECK
                                         else f"{job.process.pid}.started"))
             concurrent_starts.append({key(active) for active in started.values() if active.process.poll() is None})
             return job
@@ -731,7 +731,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                 sampled.add(pid)
                 measured[pid] = measured_peaks.get(key(job), 12.0)
                 if job.kind is gate.GateJobKind.TYPE_CHECK:
-                    (self.state / "types-sampled").touch()
+                    (self.state / f"type-{pid}.sampled").touch()
                 else:
                     (self.state / f"{pid}.released").touch()
             return {os.getpid(): 24.0 + sum(measured.values()), **measured}
@@ -795,14 +795,38 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
     @gate_suites("types")
     def test_a_types_suite_module_keeps_its_own_reservation_and_peak_record(self) -> None:
         self.record_module_peaks({"types/test_first.py": 100.0})
-        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 5500.0})
-        observed = self.observe_gate({"types/basedpyright": 5500.0}, type_dirs=("scripts",))
+        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 5500.0, "scripts/types": 5600.0})
+        observed = self.observe_gate({"types/basedpyright/scripts/types": 5700.0}, type_dirs=("scripts/types",))
         self.assertTrue(observed.gate.passed, observed.report)
-        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0, "types/basedpyright": 6600.0})
+        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0,
+                                                     "types/basedpyright/scripts/types": 6720.0})
         self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"types/test_first.py": 12.0})
-        self.assertEqual(read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 5500.0})
+        self.assertEqual(read_measures(self.state / "runner/types_peak_mib.json"),
+                         {"scripts": 5500.0, "scripts/types": 5700.0})
         self.assertIn("module: types/test_first.py", observed.report)
+
+    @gate_suites("hooks", "lib")
+    def test_type_groups_respect_the_whole_reservation_and_run_an_oversize_group_alone(self) -> None:
+        directories = ("scripts/hooks", "scripts/lib", "scripts/production")
+        keys = {f"types/basedpyright/{folder}" for folder in directories}
+        whole_key = " ".join(directories)
+        for whole_peak, max_groups in ((5500.0, 1), (11000.0, 2)):
+            with self.subTest(whole_peak=whole_peak):
+                if max_groups == 2:
+                    self.restore_fixture(("hooks", "lib"))
+                peaks_path = self.state / "runner/types_peak_mib.json"
+                gate.save_measures(peaks_path, {whole_key: whole_peak, "scripts/production": 12000.0})
+                observed = self.observe_gate(dict.fromkeys(keys, 300.0), governor_mib=30000, type_dirs=directories)
+                self.assertTrue(observed.gate.passed, observed.report)
+                starts = [active & keys for active in observed.concurrent_starts]
+                self.assertEqual(max(map(len, starts)), max_groups)
+                self.assertIn({"types/basedpyright/scripts/production"}, starts)
+                for active in starts:
+                    if len(active) > 1:
+                        self.assertLessEqual(sum(observed.reservations_mib[key] for key in active), whole_peak * 1.2)
+                self.assertEqual(observed.reservations_mib["types/basedpyright/scripts/production"], 14400.0)
+                self.assertEqual(read_measures(peaks_path), {whole_key: whole_peak, **dict.fromkeys(directories, 300.0)})
 
 
 if __name__ == "__main__":

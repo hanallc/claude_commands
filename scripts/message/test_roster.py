@@ -57,6 +57,7 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.message import process_table
 from scripts.message import roster
 from scripts.accounts import role_map
+from scripts.production.development_roles import TEST_KINDS
 from scripts.message import send
 from scripts.production import unit_lookup
 from scripts.lib import unit_runs
@@ -882,6 +883,16 @@ class RosterTests(unittest.TestCase):
             session=(roster.ClaudeSession(address.removeprefix("session:"))
                      if kind == "claude" and address.startswith("session:") else roster.NoClaudeSession()),
         )
+
+    def test_roster_prints_the_test_kind_for_a_test_unit(self) -> None:
+        runner = fixture_member("test_showrunner", name="i1716-roster-show")
+        unit = fixture_member("test_unit", name="i1716-roster-unit", parent=runner.id)
+        self._write_session("test-unit", "registry-unit", unit.current_session, self.home)
+        result, output, errors = self._run_main(daemon=[])
+        self.assertEqual((result, errors), (0, []))
+        lines = [line.strip() for line in output if unit.name in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(f"test_unit {unit.name} ["), lines[0])
 
     def test_durable_role_roster_uses_holder_reach_after_its_run_folder_is_gone(self) -> None:
         member = designer_fixture(unit_membership("alpha", "unit-one").id,
@@ -2787,6 +2798,25 @@ class RosterTests(unittest.TestCase):
         self.assertIsInstance(decoded.account, roster.AccountAttributionUnavailable)
         self.assertEqual(decoded.registry_name, roster.NoRegistryName())
 
+    def test_roster_prints_test_members_under_their_recorded_kinds(self) -> None:
+        members: list[staff.StaffRow] = []
+        for index, kind in enumerate(TEST_KINDS):
+            identity = staff.StaffId(fixture_runtime_id(kind))
+            members.append(staff.StaffRow(identity, kind, f"fixture-{index}", staff.STAFF_ROOT, current_session=identity))
+        entries = [self._entry(row.name, "freestanding", f"session:{row.current_session}") for row in members]
+        rows = roster._current_owner_entries(entries, staff.StaffSnapshot(tuple(members)))  # pyright: ignore[reportPrivateUsage]
+        restored = roster.RosterSnapshot.decode(roster.RosterSnapshot(roster.Roster(rows, [])).encode()).result
+        with mock.patch.object(roster, "roster", return_value=restored):
+            status, lines, errors = self._run_main()
+            json_status, encoded, json_errors = self._run_main("--json")
+        self.assertEqual((status, errors), (0, []))
+        self.assertEqual((json_status, json_errors), (0, []))
+        result = cast(dict[str, list[dict[str, str]]], json.loads("\n".join(encoded)))
+        self.assertEqual({row["name"]: row["role"] for row in result["entries"]},
+                         {row.name: row.kind for row in members})
+        for row in members:
+            self.assertTrue(any(line.lstrip().startswith(f"{row.kind} {row.name} ") for line in lines), lines)
+
     def test_peer_snapshot_timeout_keeps_the_machine_and_failure_reason(self) -> None:
         with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 20)):
             peer = roster.peer_snapshot(os.environ)
@@ -2828,6 +2858,21 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(authority.documents, session_staff.RowResolver(authority.membership).production_document_facts())
         self.assertEqual(staff_reads.call_count, 1)
         self.assertIn('"$HOME/.claude/scripts/lib/py"', commands[0][-1])
+
+    def test_peer_roster_request_omits_test_account_routes(self) -> None:
+        peer = replace(self._entry("Mac Claude", "freestanding", "session:mac-id"), machine="mac")
+        self.peer_snapshot(roster.Roster([peer], []))
+        current = role_map.read_role_map()
+        configured = replace(current, test=role_map.TestAccounts(claude="claude9", codex="codex9"))
+        with role_map.supplied_role_map(configured):
+            result = roster.roster(os.environ, roster.AllMachines())
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.entries[-1], peer)
+        packed = Path(str(self.ssh_log) + ".stdin").read_text()
+        request = ssh_text.unpack(packed)
+        document = cast(dict[str, dict[str, object]], json.loads(request))
+        self.assertNotIn("test", document["role_map"])
+        self.assertEqual(roster.PeerAuthority.decode(request).accounts, current)
 
     def test_unreachable_peer_is_one_problem_while_local_rows_still_print(self) -> None:
         os.environ["SSH_SNAPSHOT"] = "ssh: connection refused"

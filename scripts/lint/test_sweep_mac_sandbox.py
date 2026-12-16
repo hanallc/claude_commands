@@ -58,12 +58,11 @@ class MacSweepSandboxTests(unittest.TestCase):
                 self.assertEqual(removal_lists.exists(), proved, printed)
                 removed = proved and mode == "remove" and not claimed
                 self.assertEqual(finished.exists(), not removed, printed)
+                self.assertIn(f"sweep parts of {fixed}: 3 listed (", printed)
+                if claimed:
+                    self.assertIn("; kept 3: a Mac claim protects this folder", printed)
                 for key in ("deps", "fingerprint", "older"):
-                    path = parts[key]
-                    self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
-                    self.assertEqual(path.exists(), not removed, printed)
-                    if claimed:
-                        self.assertIn(f"kept {str(path)!r}: a Mac claim protects this folder", printed)
+                    self.assertEqual(parts[key].exists(), not removed, printed)
                 for key in ("examples", "newest", "working", "unit"):
                     self.assertEqual((parts[key] / "output").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual((fixed / "Cargo.toml").read_text(), test_removal_bwrap.CANARY)

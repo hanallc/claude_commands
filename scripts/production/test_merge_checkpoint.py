@@ -486,7 +486,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             owner = request.staff_record.by_id(request.unit.staff_id)
             assert owner is not None
             earlier, current = self.root / "earlier", self.root / "current"
-            owner = replace(owner, name="i1716-test-release", run=staff.OpenRun(current),
+            owner = replace(owner, kind="test_unit", name="i1716-test-release", run=staff.OpenRun(current),
                             ownership=staff.RecordedOwnership(2, "claude", "natedev"))
             request = request._replace(unit=request.unit._replace(name=owner.name),
                                        staff_record=staff.StaffSnapshot((owner,)))
@@ -877,7 +877,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_checkpoint("origin/production^2").process
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"send alpha: phase 2 merged and pushed as {published};", result.stdout)
+        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [
+            f"send alpha: phase 2 published to production as {published}, not on main; "
+            + "wait for the on-main notice before the next step",
+        ])
         self.assertEqual(self.git("rev-parse", "origin/production^2"), checkpoint)
         self.assertEqual(self.git("rev-parse", "HEAD"), published)
 
@@ -1894,6 +1897,9 @@ raise SystemExit(1)
                 if direct_main:
                     self.assertIn("no promotion configured", result.process.stdout)
                     self.assertEqual(self.git("merge-base", "--is-ancestor", sha, "main", cwd=self.origin), "")
+                    main = self.git("rev-parse", "main", cwd=self.origin)
+                    self.assertIn(f"send alpha: phase 2 merged and pushed as {main}; continue with the next step",
+                                  result.process.stdout.splitlines())
                 self.assertIn("ancestry: ok — checkpoint exists and is on origin/alpha-phase\n",
                               result.process.stdout)
                 if outcome == "equal-patch":

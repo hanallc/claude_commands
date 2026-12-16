@@ -37,7 +37,7 @@ from scripts.production import add_showrunner
 from scripts.production import showrunners
 from scripts.production import unit_effort
 from scripts.production import unit_lookup
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.message import sessions
 from scripts.lib import build_folders, unit_runs
 from scripts.herdr import herdr, pane_launch
@@ -57,10 +57,9 @@ CHECK_ALL_FILES = CheckAllFiles()
 NO_RETAINED_RUN = staff.NoRun()
 
 
-def retained_director_run(row: staff.StaffRow, parent: staff.StaffRow, destination: str,
-                          native: str) -> staff.OpenRun | staff.NoRun:
+def retained_director_run(row: staff.StaffRow, parent: staff.StaffRow, native: str) -> staff.OpenRun | staff.NoRun:
     """Allow a test director to keep its bound run through a role change."""
-    if (not all(is_test_role(name) for name in (row.name, parent.name, destination))
+    if (not (is_test_kind(row.kind) and is_test_kind(parent.kind))
             or row.current_session != native or not isinstance(row.run, staff.OpenRun)):
         return staff.NoRun()
     from scripts.direct import phase_reservation
@@ -75,17 +74,16 @@ def retained_director_run(row: staff.StaffRow, parent: staff.StaffRow, destinati
 
 
 @contextmanager
-def retained_director_operation(row: staff.StaffRow | None, parent: staff.StaffRow,
-                                destination: str, native: str) -> Generator[None]:
+def retained_director_operation(row: staff.StaffRow | None, parent: staff.StaffRow, native: str) -> Generator[None]:
     """Hold the proved owner of a bound run during a role change."""
-    if row is None or not isinstance(retained_director_run(row, parent, destination, row.current_session), staff.OpenRun):
+    if row is None or not isinstance(retained_director_run(row, parent, row.current_session), staff.OpenRun):
         yield
         return
     with staff.row_operation(str(row.id)):
         current = staff.authority_snapshot().by_id(row.id)
         if (current is None or (current.name, current.parent, current.kind, current.run, current.ownership)
                 != (row.name, row.parent, row.kind, row.run, row.ownership)
-                or not isinstance(retained_director_run(current, parent, destination, native), staff.OpenRun)):
+                or not isinstance(retained_director_run(current, parent, native), staff.OpenRun)):
             raise Refusal(f"{row.name}: the bound director changed before the role change")
         yield
 
@@ -105,15 +103,14 @@ class BoundCodexDirector(NamedTuple):
 type Director = unit_lookup.LiveClaude | BoundCodexDirector
 
 
-def proved_director(marked: unit_lookup.LabeledSession, row: staff.StaffRow, parent: staff.StaffRow,
-                    destination: str) -> Director:
+def proved_director(marked: unit_lookup.LabeledSession, row: staff.StaffRow, parent: staff.StaffRow) -> Director:
     """Use the base Claude evidence or the bound test director's Codex evidence."""
     if isinstance(marked.claude, unit_lookup.LiveClaude):
         return marked.claude
     if (isinstance(marked.process, session_staff.ProvedCodexPaneProcess)
             and isinstance(marked.identity, unit_lookup.LiveSession)
             and isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.family == "codex"
-            and isinstance(retained_director_run(row, parent, destination, marked.identity.id), staff.OpenRun)
+            and isinstance(retained_director_run(row, parent, marked.identity.id), staff.OpenRun)
             and isinstance(row.home, staff.SessionHome)):
         return BoundCodexDirector(row.name, marked.identity.id, marked.process.pid, row.home.path)
     raise Refusal(f"{row.name}: cannot read the live pane")
@@ -210,7 +207,7 @@ def checked(name: str, child_name: str, doc: Path, *,
         owner = record.by_current_session(fields["session_id"])
         if owner is None:
             raise Refusal(f"{name}: no staff row for the saved promotion session")
-        if (owner.kind == "showrunner" and isinstance(owner.worktree, staff.WorktreeUnfilled)
+        if (base_kind(owner.kind) == "showrunner" and isinstance(owner.worktree, staff.WorktreeUnfilled)
                 and owner.doc == staff.LiveDoc(remote.local_machine(), child.doc.expanduser().resolve())):
             # Promotion clears the location before child registration publishes it.
             worktree = Path(fields["worktree"])
@@ -245,13 +242,13 @@ def checked(name: str, child_name: str, doc: Path, *,
     if marked is None:
         raise Refusal(f"{name} has no live session under {parent.name}")
     try:
-        native = proved_director(marked, selected.row, parent.owner, child_name)
+        native = proved_director(marked, selected.row, parent.owner)
     except Refusal:
-        if not is_test_role(selected.row.name):
+        if not is_test_kind(selected.row.kind):
             raise Refusal(f"{name} has no live session under {parent.name}") from None
         raise
     check_director(name, marked, native, worktree,
-                   retained_run=retained_director_run(selected.row, parent.owner, child_name, native.session_id))
+                   retained_run=retained_director_run(selected.row, parent.owner, native.session_id))
     # Only the unit's herdr tab will end before the same-named destination starts.
     directory = native.home if isinstance(native, BoundCodexDirector) else showrunner_account_directory()
     ending = add_showrunner.EndingUnitTab(marked.place.pane)
@@ -335,7 +332,7 @@ def stop_director(name: str, marked: unit_lookup.LabeledSession, native: Directo
         try:
             panes = client.panes()
             tabs = {pane.get("tab_id", "") for pane in panes if pane["pane_id"] == place.pane}
-            workers = record.find(kind="worker", parent=row.id) if row is not None else []
+            workers = record.children(row.id, "worker") if row is not None else []
             entries = pane_launch.read(pane_launch.record_directory() / f"{client.session}.json")
             evidence = pane_launch.NativePaneEvidence(panes, client.scan_row_panes(record, [dict(pane) for pane in panes]))
             shells: list[tuple[str, dict[str, object]]] = []
@@ -462,7 +459,7 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"{receipt.owner.name}: showrunner is wrapped; cannot complete this promotion")
                 old = staff_sources.member(staff_sources.UnitMember(parent.name, unit_name), record)
                 child_doc = receipt.fields.get("child_doc")
-                if (receipt.owner.kind == "showrunner" and isinstance(child_doc, str)
+                if (base_kind(receipt.owner.kind) == "showrunner" and isinstance(child_doc, str)
                         and receipt.owner.name == child_name
                         and (isinstance(old, staff_sources.NoSuchMember)
                              or isinstance(old.row.worktree, staff.RemovedWorktree))):
@@ -492,16 +489,18 @@ def _main(argv: list[str]) -> int:
     if parent_row is None:
         print(f"promote_showrunner: {promotion.parent.name}: native showrunner identity is missing", file=sys.stderr)
         return 2
-    retained = record.by_current_session(promotion.native.session_id) if is_test_role(child_name) else None
+    retained = record.by_current_session(promotion.native.session_id)
+    if retained is not None and not is_test_kind(retained.kind):
+        retained = None
     with (build_folders.hold_checkout_publication(promotion.worktree),
-          retained_director_operation(retained, parent_row, child_name, promotion.native.session_id)):
+          retained_director_operation(retained, parent_row, promotion.native.session_id)):
         _ = staff_sources.ensure_staff_showrunner(promotion.parent, runtime_id=parent_row.current_session)
         was_pending = pending.exists()
         if not was_pending:
             save_promotion(promotion, target_directory)
         codex = isinstance(promotion.native, BoundCodexDirector)
         try:
-            if codex and was_pending and retained is not None and retained.kind == "showrunner":
+            if codex and was_pending and retained is not None and base_kind(retained.kind) == "showrunner":
                 # The launch receipt recovers the converted director.
                 stopped = True
             else:
@@ -529,7 +528,7 @@ def _main(argv: list[str]) -> int:
         new_member = staff_sources.MemberFound(staff.promote_unit(
             retained.id if retained is not None else native, name=promotion.child.name, parent=parent_row.id,
             doc=document, showrunner_log=promotion.child.log_binding, previous=previous))
-        if retained is not None and retained.kind == "showrunner":
+        if retained is not None and base_kind(retained.kind) == "showrunner":
             new_member = staff_sources.MemberFound(staff_sources.ensure_staff_showrunner(promotion.child))
         try:
             from scripts.production import showrunner_parent

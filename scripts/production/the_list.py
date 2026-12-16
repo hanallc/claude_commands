@@ -57,6 +57,7 @@ from scripts.production import update_registration
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links import question_answers, review_keys as change_keys
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
+from scripts.production.development_roles import base_kind
 
 
 if TYPE_CHECKING:
@@ -525,7 +526,8 @@ class PageFeedback:
 
     @property
     def studio_save_notice(self) -> bool:
-        return ((self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+        return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
+                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -735,6 +737,7 @@ class Ask:
 
 LIST_POST_MAX_BYTES = 100_000
 PAGE_SOURCE = "nate via Studio"
+TOP_PRIORITY_SOURCE = "nate via top-priority"
 # Log lines saved before List 503 name the Studio by its old name. They keep that name.
 PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
 _IMAGE_ANSWER_SOURCE = "nate via Images"
@@ -1284,16 +1287,21 @@ def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dial
 
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
-    if not item.log or isinstance(item.report, ListReport):
+    if isinstance(item.report, ListReport):
         return ""
-    added = item.log[0]
+    return _original_question_link(iter(item.log))
+
+
+def _original_question_link(log: Iterator[ItemChange]) -> str:
+    added = next(log, None)
+    if added is None:
+        return ""
     if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
-            and isinstance(item_filing(item), new_item_dialog.NoCommandFiling)):
+            and isinstance(new_item_dialog.command_filing_source(added.source), new_item_dialog.NoCommandFiling)):
         return ""
     if key := _added_review_link(added):
         return key
-    if not is_page_source(added.source) and len(item.log) > 1:
-        link = item.log[1]
+    if not is_page_source(added.source) and (link := next(log, None)) is not None:
         if (link.time == added.time and link.source == added.source and isinstance(link.what, ReviewLinksChanged)
                 and link.what.action == "Linked reviews" and len(link.what.keys) == 1):
             return link.what.keys[0]
@@ -3126,7 +3134,10 @@ def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
         case _:
             raise ListError("invalid List report")
     if review_key and review_key != report.evidence_key:
+        _line(review_key, "report evidence key")
+        _line(report.evidence_key, "original report evidence key")
         return replace(report, evidence_key=review_key, original_evidence_key=report.evidence_key)
+    _line(report.evidence_key, "report evidence key")
     return report
 
 
@@ -3297,7 +3308,7 @@ def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[
 def _require_active_producers(producers: Iterable[staff.StaffId], record: staff.StaffSnapshot) -> None:
     for identity in dict.fromkeys(producers):
         producer = record.by_id(identity)
-        if producer is None or producer.kind != "producer":
+        if producer is None or base_kind(producer.kind) != "producer":
             raise UnavailableListProducer(f"{identity}: {_NO_CURRENT_PRODUCER_ROW}")
         if producer.awaits_legacy_removal:
             raise RetiredListProducer(f"{producer.name}: retired producer. Choose an active producer.")
@@ -3495,36 +3506,51 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
             on_read_error: Callable[[Path, Exception], None] | None = None,
-            only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ListItem]:
-    """Read the available rows for display."""
+            only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+            tolerate_read_errors: bool = False) -> list[ListItem]:
+    """Read the selected List rows. Use the tolerant mode for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
     store = _store(keeper)
     zone = _kept_zone()
 
-    def read(identity: str) -> ListItem | None:
-        if only_items is not AllItems.INCLUDED and identity not in only_items:
-            return None
-        try:
-            return _load(store, identity, zone)
-        except (OSError, ListError) as error:
-            if on_read_error is not None:
-                on_read_error(store.folder() / f"{identity}.md", error)
-            if isinstance(error, ListError):
-                raise
-            print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
-            return None
-
-    items = store.records(read, sources=sources)
-    visible: list[ListItem] = []
-    for item in items:
-        if item is None:
+    items: list[ListItem] = []
+    for path in issues.source_paths(store.folder(), "L*.md", sources=sources if sources is not None else []):
+        if sources is not None:
+            sources.append(path)
+        identity = path.stem
+        if not store.valid_id(identity) or (only_items is not AllItems.INCLUDED and identity not in only_items):
             continue
-        if isinstance(item.keyless_question_kind, QuestionItemKind):
+        try:
+            item = _load(store, identity, zone)
+        except (OSError, ListError, RecursionError) as error:
+            if not tolerate_read_errors:
+                if isinstance(error, RecursionError):
+                    raise store.invalid(identity, error) from error
+                raise
+            _report_display_read_error(path, error, sources, on_read_error)
+            continue
+        if tolerate_read_errors and isinstance(item.keyless_question_kind, QuestionItemKind):
             print(f"List question conversion for {keeper}/{item.id}: no saved source key.", file=sys.stderr)
         if include_closed or item.state is not ItemState.CLOSED:
-            visible.append(item)
-    return sorted(visible, key=lambda item: item.number)
+            items.append(item)
+    return sorted(items, key=lambda item: item.number)
+
+
+def read_records_for_write(keeper: staff.StaffId) -> list[ListItem]:
+    """Read all List rows for a keeper before a batch write."""
+    return records(keeper, include_closed=True)
+
+
+def _report_display_read_error(path: Path, error: Exception, sources: list[Path] | None,
+                               on_read_error: Callable[[Path, Exception], None] | None) -> None:
+    if isinstance(sources, record_store.RecordReadFailures):
+        sources.unavailable.add(path)
+    if on_read_error is not None:
+        on_read_error(path, error)
+    else:
+        detail = " ".join(str(error).splitlines())
+        print(f"List item {path}: {detail}", file=sys.stderr)
 
 
 class IncompleteListScan(OSError):
@@ -3559,7 +3585,7 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
         return [ScannedListRow(keeper, item) for item in records(
             keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error,
-            only_items=only_items)]
+            only_items=only_items, tolerate_read_errors=True)]
 
     return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
 
@@ -4079,10 +4105,8 @@ def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[st
                     if isinstance(row, ListProjection) and not pending:
                         return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
                 item = _load(store, identity, zone)
-            except (OSError, ListError) as error:
-                on_read_error(store.folder() / path.name, error)
-                if isinstance(error, ListError):
-                    raise
+            except (OSError, ListError, RecursionError) as error:
+                _report_display_read_error(store.folder() / path.name, error, sources, on_read_error)
                 return None
             return ListReviewRow(keeper, item, original_question_link(item))
 
@@ -4479,11 +4503,15 @@ def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Ca
 
 
 def scan_list_records(*, require_root: bool = False,
-                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None) -> tuple[ScannedListRow, ...]:
+                      only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
+                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return ()
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
@@ -4506,17 +4534,20 @@ def scan_list_records(*, require_root: bool = False,
                 continue
             seen.add(physical)
             for row in sorted(path.iterdir()):
-                if row.suffix != ".md" or not store.valid_id(row.stem):
+                if (row.suffix != ".md" or not store.valid_id(row.stem)
+                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
                     continue
                 location = f"{keeper}/{row.stem}"
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
-                except (OSError, ListError) as error:
+                except (OSError, ListError, RecursionError) as error:
+                    if isinstance(error, RecursionError) and not skip_recursive_rows:
+                        raise
                     if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
-    except (OSError, ListError) as error:
+    except (OSError, ListError, RecursionError) as error:
         detail = " ".join(str(error).splitlines())
         raise IncompleteListScan(f"{location}: {detail}") from error
     return tuple(rows)
@@ -4935,7 +4966,7 @@ class ReviewListUnit:
 
 def _review_unit_name(unit: ReviewListUnit, members: staff.StaffSnapshot) -> str:
     row = members.by_id(unit.id)
-    return row.name if row is not None and row.kind == "unit" else ""
+    return row.name if row is not None and base_kind(row.kind) == "unit" else ""
 
 
 def _resolve_unit_change(changes: ItemChanges, members: staff.StaffSnapshot | None) -> ItemChanges:
@@ -5701,6 +5732,69 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
     ))
 
 
+def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
+    def read(first_or_second: str) -> ItemChange:
+        change = _read_log_line(first_or_second.removesuffix("\r"), number,
+                                lambda value: _read_schedule(value, series_run_limit))
+        _validate_log_source(change.source)
+        _validate_time(change.time)
+        return change
+
+    first, _, rest = log.partition("\n")
+    if first.startswith("- {"):
+        entry = _json_fields(cast(object, json.loads(first[2:])))
+        if entry.get("action") == "Added":
+            # The source and evidence determine the route for an Added entry.
+            source = _field_text(entry["source"], "log source")
+            _validate_log_source(source)
+            time = _required_time(_field_text(entry["time"], "log time"))
+            _validate_time(time)
+            fields = _json_fields(entry["fields"])
+            evidence = _field_text(fields.get("evidence", ""), "evidence")
+            yield ItemChange(time, FieldChange("Added", {"evidence": evidence}), source)
+        else:
+            yield read(first)
+    else:
+        yield read(first)
+    if rest:
+        yield read(rest.partition("\n")[0])
+
+
+def scan_exchange_destinations(key: str, *, linked: investigation.ListDestination | NextNumber = NextNumber.AVAILABLE
+                               ) -> tuple[ScannedListRow, ...]:
+    """Read the List. Skip a damaged row only if its saved routes exclude this source."""
+    def unrelated(keeper: staff.StaffId, identity: str) -> bool:
+        try:
+            destination = investigation.ListDestination(keeper, int(identity[1:]))
+            reserved = exchange_reservation(key)
+            if (isinstance(linked, investigation.ListDestination) and same_destination(linked, destination)
+                    or isinstance(reserved, ExchangeDestination) and same_destination(reserved.destination, destination)):
+                return False
+            fields, body = _store(keeper).read(identity)
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if "question_kind" in fields and "question_source_key" not in fields:
+                _ = QuestionItemKind(fields["question_kind"])
+            else:
+                _ = _read_native_question(fields, exchanges)
+            if (int(fields["number"]) != destination.number or key in reviews
+                    or any(exchange.source_key == key for exchange in exchanges)
+                    or fields.get("question_source_key") == key):
+                return False
+            if isinstance(report, ListReport):
+                return key not in (report.evidence_key, report.original_evidence_key)
+            _, log = _item_sections(fields, body)
+            original = _original_question_link(_read_question_route_log(log, destination.number))
+            origin = question_origin_from_link(original)
+            return original != key and (not isinstance(origin, NativeQuestionItem) or origin.source_key != key)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
+
+    return scan_list_records(skip_unreadable=unrelated)
+
+
 class ReservedNewExchangeRow(Enum):
     CREATE = "create a List row at the reserved number"
 
@@ -5721,7 +5815,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     if not exchanges or any(exchange.source_key != key for exchange in exchanges):
         raise ListError("File one exchange source at a time.")
     filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in exchanges)
-    rows = scan_list_records()
+    rows = scan_exchange_destinations(key, linked=linked)
     journal = reservation.parent.parent / ".list-exchange-allocation"
     allocation = _read_exchange_allocation(journal)
     if isinstance(allocation, ExchangeAllocation) and allocation.digest == reservation.name:
@@ -6051,7 +6145,7 @@ def report_route(owner: staff.StaffId, members: staff.StaffSnapshot, *,
     else:
         raise ListError("The List has no active producer.")
     member = members.by_id(owner)
-    unit = member.name if member is not None and member.kind == "unit" else ""
+    unit = member.name if member is not None and base_kind(member.kind) == "unit" else ""
     mapped = producer_map.producer_for(owner, members)
     producer = mapped.producer.id if isinstance(mapped, producer_map.MappedProducer) else keeper_id
     return ReportRoute(keeper_id, producer, unit)
@@ -6164,7 +6258,7 @@ def has_legacy_bug_report(evidence_key: str, scope: str) -> bool:
     """Check whether the List write of a legacy Bug move already succeeded."""
     return any(isinstance(report := entry.item.report, ListReport) and report.kind is ReportKind.BUG
                and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)
-               for entry in display_list_records(include_closed=True))
+               for entry in scan_list_records())
 
 
 def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investigation.ListDestination:
@@ -6708,9 +6802,11 @@ class ReadCurrentPriority(Enum):
 
 def clear_top_priority(keeper: staff.StaffId, identity: str, *,
                        assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
-                       observed: ObservedTopPriority | ReadCurrentPriority = ReadCurrentPriority.AT_COMMAND) -> ListItem:
+                       observed: ObservedTopPriority | ReadCurrentPriority = ReadCurrentPriority.AT_COMMAND,
+                       user_words: str | None = None) -> ListItem:
     """Clear the observed priority while the List assignment stays locked."""
-    with _store(keeper).locked():
+    store = _store(keeper)
+    with store.locked():
         item = load(keeper, identity)
         if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
             raise ListError(f"{item.id} is assigned to another producer")
@@ -6721,8 +6817,15 @@ def clear_top_priority(keeper: staff.StaffId, identity: str, *,
         else:
             producer = staff.authority_snapshot().by_id(item.producer)
             current = producer.top_item if producer is not None else staff.NoTopItem()
+            if user_words is not None and isinstance(current, staff.TopItem) and current.number != item.number:
+                assert producer is not None
+                raise ListError(f"{item.id}: {producer.name} has a different top priority item")
             revision = current.revision if isinstance(current, staff.TopItem) else staff.LegacyTopPriority.UNVERSIONED
             expected = staff.TopItem(item.number, revision)
+        if user_words is not None:
+            notice = _action_words_feedback(item, secrets.token_hex(16), item.producer, user_words,
+                                            label="clear top priority", origin=PageNoticeOrigin.CLI)
+            item = _publish_priority_words(store, item, notice, NoPageRequest.ABSENT)
         try:
             _ = staff.clear_producer_top_item(item.producer, expected)
         except (staff.StaffRefused, staff.StaffNotFound) as error:
@@ -6772,7 +6875,7 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
     store = _store(keeper)
     changed = unchanged = 0
     with store.locked():
-        for item in records(keeper, include_closed=True):
+        for item in read_records_for_write(keeper):
             evidence = _without_checkins_copy(item.evidence)
             cleaned = _without_row_copy(evidence, item.number)
             if cleaned == item.evidence:
@@ -8831,7 +8934,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         scope = assigned_to
     elif assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
-        if assigned_to.kind != "producer":
+        if base_kind(assigned_to.kind) != "producer":
             raise ListError("the assigned producer has no producer staff row")
         if assigned_to.awaits_legacy_removal:
             raise ListError(f"{assigned_to.name}: retired producer. Choose an active producer.")
@@ -9412,7 +9515,7 @@ def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
     """Name the change keys that a List report holds as its evidence."""
     wanted = frozenset(keys)
     reported: set[str] = set()
-    for row in _scan_change_links(wanted):
+    for row in _scan_change_links(wanted, include_report_and_log=True):
         if isinstance(report := row.item.report, ListReport):
             reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
     return frozenset(reported)
@@ -9432,23 +9535,46 @@ def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[
     return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
 
 
-def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
-    """Skip damaged items unless their headers name a key in this write."""
+def _scan_change_links(keys: Collection[str], *, include_report_and_log: bool = False) -> tuple[ScannedListRow, ...]:
+    """Skip a damaged row only if its saved fields exclude the affected keys."""
+    def check_key(key: str) -> str:
+        _line(key, "change key")
+        return "" if key in keys else key
+
     def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
         try:
-            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
-                header = issues.read_numbered_header(stream)
-        except (OSError, ValueError):
-            return True
-        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
-        for value in fields.get("reviews", []):
-            with suppress(ValueError):
-                reviews = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
-                if any(review in keys for review in reviews):
+            store = _store(keeper)
+            data = store.path(identity).read_bytes()
+            if not data.decode("utf-8", errors="ignore").strip():
+                # A file with no readable text holds no List fields.
+                return True
+            fields, body = store.parse_text(identity, data.decode("utf-8", errors="surrogateescape"))
+            number = int(fields["number"])
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            _ = "".join(reviews).encode()
+            if number != int(identity[1:]) or any(key in keys for key in reviews):
+                return False
+            if not include_report_and_log:
+                return True
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if isinstance(report, ListReport):
+                _ = (report.evidence_key + report.original_evidence_key).encode()
+                if report.evidence_key in keys or report.original_evidence_key in keys:
                     return False
-        return True
+            _, log = _item_sections(fields, body)
+            _ = log.encode()
+            for line in log.removesuffix("\n").split("\n"):
+                entry = _read_log_line(line.removesuffix("\r"), number, lambda value: _read_schedule(value, series_run_limit))
+                _validate_log_source(entry.source)
+                _validate_time(entry.time)
+                if _remap_change_log(entry, check_key) != entry:
+                    return False
+            return True
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
 
-    return scan_list_records(skip_unreadable=skip_unreadable)
+    return scan_list_records(skip_unreadable=skip_unreadable, skip_recursive_rows=False)
 
 
 @contextmanager
@@ -9519,7 +9645,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         f"{path.stem.removeprefix(change_keys.CHANGE_LIST_PREFIX)}/{row}"
         for path, rows in names.rows.items() for row in rows
     }
-    records = _scan_change_links(required_keys)
+    records = _scan_change_links(required_keys, include_report_and_log=True)
     linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:
@@ -9829,13 +9955,13 @@ def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, cal
         return
     roles = ["the asker"]
     if producer_may_close:
-        if member.kind == "producer" and item.producer == member.id:
+        if base_kind(member.kind) == "producer" and item.producer == member.id:
             return
         roles.append("the item's producer")
     asker = None if isinstance(prompt.asker, list_exchange.Nate) else members.by_id(prompt.asker)
-    if asker is not None and asker.kind == "unit" and isinstance(asker.parent, staff.ReportsTo):
+    if asker is not None and base_kind(asker.kind) == "unit" and isinstance(asker.parent, staff.ReportsTo):
         parent = members.by_id(asker.parent.id)
-        if parent is not None and parent.kind == "showrunner":
+        if parent is not None and base_kind(parent.kind) == "showrunner":
             if parent.id == member.id:
                 return
             roles.append("the asker's parent showrunner")
@@ -10069,7 +10195,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 _ = _closed_item(item, moment, words, source, schedule)
                 list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
                               else update_registration.WithdrawalListState.OTHER)
-                closer_name = (update_registration.NoCloserName.ABSENT if caller.member.kind == "producer"
+                closer_name = (update_registration.NoCloserName.ABSENT if base_kind(caller.member.kind) == "producer"
                                else caller.member.name)
                 filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source,
                     words, moment, list_state, closer_name=closer_name,
@@ -10163,8 +10289,8 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                     raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
             elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
                 caller = assigned_to.member
-                if caller.kind != "producer" or item.producer != caller.id:
-                    if caller.kind != "producer":
+                if base_kind(caller.kind) != "producer" or item.producer != caller.id:
+                    if base_kind(caller.kind) != "producer":
                         raise ListError("the current session must be a producer")
                     raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
@@ -10176,7 +10302,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             if changed.state is not ItemState.CLOSED:
                 return FieldChange("Updated", {})
             fields: LogFields = {"closing_words": words}
-            if isinstance(assigned_to, ListCloseCaller) and assigned_to.member.kind != "producer":
+            if isinstance(assigned_to, ListCloseCaller) and base_kind(assigned_to.member.kind) != "producer":
                 fields["closer_name"] = assigned_to.member.name
             return FieldChange("Closed", fields)
 
@@ -10226,12 +10352,22 @@ def _record_decision(edit: ListEdit) -> ListEdit:
     return edit
 
 
+def prepare_report_closure(kind: ReportKind, evidence_key: str, *, source: str) -> Callable[[str], None]:
+    """Check the List before preparing to close the open items for a report."""
+    destinations = tuple(entry.destination for entry in scan_list_records()
+                         if entry.item.state is not ItemState.CLOSED and isinstance(report := entry.item.report, ListReport)
+                         and report.kind is kind and report.evidence_key == evidence_key)
+
+    def close_items(words: str) -> None:
+        for destination in destinations:
+            _ = close(destination.keeper, f"L{destination.number}", words, source=source)
+
+    return close_items
+
+
 def close_reports(kind: ReportKind, evidence_key: str, words: str, *, source: str) -> None:
     """Close each open List item that holds this report."""
-    for entry in display_list_records(include_closed=False):
-        report = entry.item.report
-        if isinstance(report, ListReport) and report.kind is kind and report.evidence_key == evidence_key:
-            _ = close(entry.keeper, entry.item.id, words, source=source)
+    prepare_report_closure(kind, evidence_key, source=source)(words)
 
 
 def reopen(keeper: staff.StaffId, identity: str, *, source: str,
@@ -10452,6 +10588,8 @@ def unread_update(item: ListItem) -> UnreadUpdate | NoUnreadUpdate:
 def _own_page_entry(entry: ItemChange) -> bool:
     """Find nate's own page entries. They do not change the unread update."""
     if entry.source == _IMAGE_ANSWER_SOURCE:
+        return True
+    if entry.source == TOP_PRIORITY_SOURCE and isinstance(entry.what, PageFeedback) and entry.what.studio_save_notice:
         return True
     return is_page_source(entry.source) and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
@@ -11169,6 +11307,8 @@ def is_page_source(source: str) -> bool:
 def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
     if origin is PageNoticeOrigin.CLI and action == "unpause":
         return
+    if origin is PageNoticeOrigin.CLI and action == "action-words" and source == TOP_PRIORITY_SOURCE:
+        return
     if not is_page_source(source):
         raise ListError("a Studio request must use the Studio source")
 
@@ -11291,9 +11431,11 @@ def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReaso
 
 
 def _action_words_feedback(item: ListItem, request: str, recipient: staff.StaffId, words: str, *,
-                           label: str = "feedback") -> PageFeedback:
-    message = new_item_dialog.append_feedback(f"Studio: {label} for item {item.number}.", words)
-    return PageFeedback(request + "-words", message, action="action-words", recipient=recipient, form_words=words)
+                           label: str = "feedback", origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE) -> PageFeedback:
+    source = "List command" if origin is PageNoticeOrigin.CLI else "Studio"
+    message = new_item_dialog.append_feedback(f"{source}: {label} for item {item.number}.", words)
+    return PageFeedback(request + "-words", message, state="sent" if origin is PageNoticeOrigin.CLI else "pending",
+                        action="action-words", recipient=recipient, form_words=words, origin=origin)
 
 
 def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRequest:
@@ -11310,10 +11452,12 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
 
 def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
                             notice: PageFeedback, previous: PageFeedback | NoPageRequest) -> ListItem:
+    source = TOP_PRIORITY_SOURCE if notice.origin is PageNoticeOrigin.CLI else PAGE_SOURCE
     if previous is NoPageRequest.ABSENT:
-        log = (*item.log, ItemChange(now(), notice, PAGE_SOURCE))
+        log = (*item.log, ItemChange(now(), notice, source))
     else:
-        log = tuple(replace(entry, what=notice) if is_page_source(entry.source) and entry.what == previous else entry
+        log = tuple(replace(entry, what=notice) if entry.what == previous
+                    and (is_page_source(entry.source) or entry.source == source) else entry
                     for entry in item.log)
     changed = replace(item, log=log)
     try:
@@ -11327,8 +11471,10 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
 
 
 def _prepare_priority_words(store: record_store.NumberedRecords, item: ListItem,
-                            request: str, words: str) -> tuple[ListItem, PageFeedback]:
-    notice = _action_words_feedback(item, request, item.producer, words)
+                            request: str, words: str, *,
+                            origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE) -> tuple[ListItem, PageFeedback]:
+    notice = _action_words_feedback(item, request, item.producer, words, origin=origin,
+                                    label="set top priority" if origin is PageNoticeOrigin.CLI else "feedback")
     key = staff.PriorityRequestKey(change_keys.review_delivery_key(store.path(item.id), item.id, notice.request))
     prepared = replace(notice, priority=PriorityWordsRequest(PriorityWordsSave.PREPARED, key))
     return _publish_priority_words(store, item, prepared, NoPageRequest.ABSENT), prepared
@@ -11354,20 +11500,27 @@ def _settle_priority_words(store: record_store.NumberedRecords, item: ListItem, 
     return settled
 
 
-def save_priority_words(keeper: staff.StaffId, identity: str, request: str, words: str) -> PriorityWordsSubmission:
+def save_priority_words(keeper: staff.StaffId, identity: str, request: str, words: str, *,
+                        assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
+                        origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE) -> PriorityWordsSubmission:
     """Prepare the words before changing priority."""
     store = _store(keeper)
     with store.locked():
         item = load(keeper, identity)
+        if origin is PageNoticeOrigin.CLI and item.state is ItemState.CLOSED:
+            raise ListError(f"{item.id} is Closed. Only an open item can be the top priority item.")
+        if assigned_to is not AllItems.INCLUDED and item.producer != assigned_to:
+            raise ListError(f"{item.id} is assigned to another producer")
         previous = action_words_notice(item, request)
         if isinstance(previous, PageFeedback):
             if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
             settled = _settle_priority_words(store, item, previous, staff.RefuseUnappliedPriority.REQUEST)
             return PriorityWordsSubmission(settled, new_request=False)
-        item, prepared = _prepare_priority_words(store, item, request, words)
+        item, prepared = _prepare_priority_words(store, item, request, words, origin=origin)
         command = (staff.RefuseUnappliedPriority.REQUEST if item.state is ItemState.CLOSED else
-                   staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number)))
+                   staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number),
+                                              keep_revision=origin is PageNoticeOrigin.CLI))
         settled = _settle_priority_words(store, item, prepared, command)
         return PriorityWordsSubmission(settled, new_request=True)
 
@@ -12098,7 +12251,8 @@ def _cli_item_eta(item: ListItem) -> str:
 
 
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
-    return _format_table(records(keeper, include_closed=include_closed), staff.snapshot(), include_parked=include_parked)
+    return _format_table(records(keeper, include_closed=include_closed, tolerate_read_errors=True),
+                         staff.snapshot(), include_parked=include_parked)
 
 
 def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, include_parked: bool,
@@ -12457,7 +12611,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                  None)
     producer_owner = any(row.id == item.owner for row in staff.active(members, "producer"))
     showrunner = ("The item has no assigned showrunner." if owner is None
-                  else f"Its showrunner is {owner.name}." if owner.kind == "showrunner" else f"Its owner is {owner.name}.")
+                  else f"Its showrunner is {owner.name}." if base_kind(owner.kind) == "showrunner" else f"Its owner is {owner.name}.")
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
@@ -12651,9 +12805,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
     _ = withdrawal.add_argument("--reason", required=True, help="why the ask is no longer needed")
-    top = commands.add_parser("top-priority", help="show, set, or clear a producer's top priority item")
+    top = commands.add_parser("top-priority", allow_abbrev=False,
+                              help="show, set, or clear a producer's top priority item")
     _ = top.add_argument("--id", help="the List item ID, such as L1")
     _ = top.add_argument("--clear", action="store_true", help="clear the named top priority item")
+    _ = top.add_argument("--user-words", help="the words nate used to ask for this change")
     tag = commands.add_parser("tag", help="add or remove a tag")
     _ = tag.add_argument("--id", required=True)
     _ = tag.add_argument("--source")
@@ -12764,9 +12920,13 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     if record.by_id(target) is None:
         raise ListError("--target must name a staff id")
     what, why = cast(str, args.what), cast(str, args.why)
-    console_text.require((what, why), "list field", refusal=ListError)
+    key = console_text.draft_key("list-ask", keeper, identity, caller.id, kind, target)
+    context = f"{why}\n\nChoices:\n- Wait: {details.stops}" if isinstance(details, GoRequestDetails) else why
+    console_text.require(context, "question", identity=key, title=what, refusal=ListError,
+                         keep_title=True)
     opened = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
                      requester=caller.id, source=caller.name, details=details)
+    console_text.clear_refusal(key)
     print(f"{identity} {opened.ask_id}")
 
 
@@ -12885,7 +13045,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
-    if isinstance(filer, staff.StaffRow) and filer.kind == "producer" and filer.id != morty:
+    if isinstance(filer, staff.StaffRow) and base_kind(filer.kind) == "producer" and filer.id != morty:
         if changes.get("producer", filer.id) != filer.id:
             raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
         assigned_to = filer.id
@@ -12928,11 +13088,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     name = cast(str, args.command)
     top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
+    top_priority_words = cast(str | None, args.user_words) if name == "top-priority" else None
     if name in ("link", "unlink") and not cast(list[ReviewByShownId | ReviewByKey], args.reviews):
         parser.error("use --review or --review-key")
     if name == "top-priority" and cast(bool, args.clear) and top_priority_id is None:
         parser.error("top-priority --clear requires --id")
     try:
+        if top_priority_id is not None and (top_priority_words is None or not top_priority_words.strip()):
+            raise ListError("top-priority --id needs --user-words: the words nate used to ask for this change.")
         source = cast(str | None, getattr(args, "source", None))
         add_evidence = cast(str | None, getattr(args, "add_evidence", None))
         if name != "update":
@@ -12974,11 +13137,11 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("queue", "move", "start"):
             return _cli_queue(args, record, caller)
         if name == "update":
-            if caller.kind in ("showrunner", "unit"):
+            if base_kind(caller.kind) in ("showrunner", "unit"):
                 _cli_owner_update(args, record, ListOwnerUpdateCaller(caller))
                 return 0
             _check_cli_source_and_evidence(source, add_evidence)
-        if caller.kind != "producer" and name not in ("answer", "ask", "close", "go-result", "go-close-in-tab"):
+        if base_kind(caller.kind) != "producer" and name not in ("answer", "ask", "close", "go-result", "go-close-in-tab"):
             raise ListError("the current session must be a producer")
         if name == "top-priority" and top_priority_id is None:
             _show_saved_top_priority(caller, record)
@@ -13001,7 +13164,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "ask":
             kind = AskKind(cast(str, args.kind))
             details = _cli_go_details(args, kind, record)
-            if caller.kind != "producer" and not isinstance(details, GoRequestDetails):
+            if base_kind(caller.kind) != "producer" and not isinstance(details, GoRequestDetails):
                 raise ListError("the current session must be a producer")
             _cli_open_ask(args, record, keeper, caller, kind, details)
             return 0
@@ -13055,7 +13218,7 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("list", "tags"):
             include_closed = name == "list" and cast(bool, args.all)
             if assigned_to is AllItems.INCLUDED:
-                items = records(keeper, include_closed=include_closed)
+                items = records(keeper, include_closed=include_closed, tolerate_read_errors=True)
                 incomplete = False
             else:
                 read = _producer_records(keeper, assigned_to, include_closed=include_closed)
@@ -13150,13 +13313,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if top_priority_id is not None:
             identity = _cli_item_id(top_priority_id)
+            assert top_priority_words is not None
             if cast(bool, args.clear):
-                item = clear_top_priority(keeper, identity, assigned_to=assigned_to)
+                item = clear_top_priority(keeper, identity, assigned_to=assigned_to, user_words=top_priority_words)
                 producer = record.by_id(item.producer)
                 producer_name = producer.name if producer is not None else item.producer
                 print(f"{producer_name} has no top priority item.")
             else:
-                _print_top_priority(make_top_priority(keeper, identity, assigned_to=assigned_to), record)
+                saved = save_priority_words(keeper, identity, secrets.token_hex(16), top_priority_words,
+                                            assigned_to=assigned_to, origin=PageNoticeOrigin.CLI)
+                if not saved.notice.can_deliver():
+                    raise ListError(f"{identity}: the top priority change did not save")
+                _print_top_priority(load(keeper, identity), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")

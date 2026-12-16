@@ -1,6 +1,7 @@
 """Check scripts/lib/wait.sh: its results, its stop and its memory during a wait."""
 from pathlib import Path
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -169,6 +170,24 @@ os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05
                 wait.send_signal(number)
                 _ = wait.communicate(timeout=SETTLE_LIMIT_S)
                 self.assertEqual(wait.returncode, status)
+
+    def test_a_stop_during_argument_parsing_runs_the_stop_command(self) -> None:
+        startup = self.make_folder() / "stop-during-parse"
+        for number in STOP_SIGNALS:
+            with self.subTest(signal=number.name):
+                name = number.name.removeprefix("SIG")
+                # Send the signal at the first argument shift, before the pause pipe opens.
+                hook = f'if [[ $BASH_COMMAND == "shift 2" ]]; then trap - DEBUG; kill -{name} "$BASHPID"; fi'
+                _ = startup.write_text(f"trap {shlex.quote(hook)} DEBUG\n")
+                result = subprocess.run(
+                    ["bash", "-c", 'export BASH_ENV=$1; shift; exec bash "$@"', "bash", str(startup),
+                     str(waits.WAIT_SHELL), "--interval", "3", "--step", "false",
+                     "--on-stop", 'printf "%s\\n" "$WAIT_END"'],
+                    capture_output=True, text=True, timeout=SETTLE_LIMIT_S, check=False,
+                )
+                self.assertEqual(result.returncode, 128 + number, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"stopped {name}\n")
+                self.assertEqual(result.stderr, "")
 
     def test_a_step_status_ends_the_wait(self) -> None:
         marker = self.make_folder() / "done"

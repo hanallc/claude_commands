@@ -107,6 +107,12 @@ class GateWaitTests(unittest.TestCase):
         self.assertEqual(status, 0)
         launch, = started
         self.assertIn("--wait", launch)
+        self.assertNotIn("--pipe", launch)
+        prefix = f"--setenv={process_stop.GATE_CONTROLLER_ENV}="
+        record, = (Path(word.removeprefix(prefix)) for word in launch if word.startswith(prefix))
+        log = record.with_suffix(".log")
+        self.assertIn(f"--property=StandardOutput=append:{log}", launch)
+        self.assertIn(f"--property=StandardError=append:{log}", launch)
 
     def test_a_resumed_gate_forgets_a_submission_with_its_receipt(self) -> None:
         controller = self.submitted(receipt=True)

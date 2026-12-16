@@ -29,6 +29,7 @@ from scripts.production import staff, the_list, update_registration
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, legacy_producer_fixture, write_staff_launch_accounts,
 )
+from scripts.review_links import list_draft
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
 OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
@@ -196,13 +197,25 @@ class CreateProducerTests(unittest.TestCase):
                 self.assertEqual(sent, [OPENING_TEXT] * (2 if rollout == "malformed-only" else 1))
 
     def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
-        for case, model in (("create", "gpt-test"), ("adopt", "gpt-test"), ("adopt", "gpt-wrong")):
+        cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
+            ("claude", "create", "sonnet"),
+            ("codex", "create", "gpt-test"),
+            ("codex", "adopt", "gpt-test"),
+            ("codex", "adopt", "gpt-wrong"),
+        )
+        for family, case, model in cases:
             name = f"i1716-launch-5-{case}-{model}"
-            with self.subTest(case=case, model=model), producer_first_fixture("codex") as world:
+            with self.subTest(family=family, case=case, model=model), producer_first_fixture(family) as world:
+                if family == "claude":
+                    world.case.select_launch_account("producers", "claude4")
+                else:
+                    world.case.select_launch_account("workers", "codex2")
+                world.case.set_test_accounts()
                 world.folder = world.folder.rename(world.folder.with_name(name))
                 registry = world.case.root / "configuration/models.conf"
+                profile = "claude:sonnet:high" if family == "claude" else "codex:gpt-test:"
                 _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
-                    "roles": {f"producer.{name}.model": "codex:gpt-test:"}}, update=True)
+                    "roles": {f"producer.{name}.model": profile}}, update=True)
 
                 def native_arguments(pid: int) -> list[str]:
                     self.assertEqual(pid, 456)
@@ -242,15 +255,17 @@ class CreateProducerTests(unittest.TestCase):
                 self.assertEqual(code, 0, errors)
                 assert row is not None
                 if case == "create":
-                    self.assertIn(f"staff {row.id}, account codex1, tab {world.pane}", output)
-                self.assertEqual(row.home, staff.SessionHome(world.home))
+                    self.assertIn(f"staff {row.id}, account {world.home.name[1:]}, tab {world.pane}", output)
+                self.assertEqual((row.kind, row.home), ("test_producer", staff.SessionHome(world.home)))
+                home_key = "CLAUDE_CONFIG_DIR" if family == "claude" else "CODEX_HOME"
+                self.assertEqual(world.environment[home_key], str(world.home))
                 publication = pane_record.read("agents")[world.pane]
                 self.assertTrue(publication.get("producer_binding"))
                 captured = expected_snapshot if case == "adopt" else models_registry.launch_snapshot(world.environment)
                 self.assertEqual(captured.path, registry)
                 self.assertEqual(publication.get("profile_revision"), captured.revision)
                 arguments, = world.arguments
-                self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-test")
+                self.assertEqual(arguments[arguments.index("--model") + 1], model)
                 self.assertFalse(any(option.startswith("model_reasoning_effort=") for option in arguments))
                 self.assertEqual(models_registry.producer_launch_settings().kind, "claude")
 
@@ -694,6 +709,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn("new open items belong to the producer", command("retire", row.name, "--to", destination.name)[2])
             self.assertEqual(send.call_args_list[2], send.call_args_list[3])
             self.assertEqual(staff.snapshot().by_path(row.name), row)
+            self.assertEqual(the_list.load(morty.id, during_stop[0].id).producer, destination.id)
             send.side_effect = None
             result = command("retire", row.name, "--to", destination.name)
             self.assertEqual(result[0], 0, result)
@@ -831,6 +847,64 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assertFalse((self.root / "documents/dwight/handoff.md").exists())
         send.assert_called_once()
+
+    def test_retirement_refuses_a_recursive_list_row_before_moving_other_rows(self) -> None:
+        source = self.producer("morty")
+        owner = fixture_member("showrunner", name="show")
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        row = producer_creation.admit_clone("dwight", fixture_runtime_id("clone with damaged work"),
+            staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
+        item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
+        damaged = the_list.add(source.id, "Unreadable work", owner=owner.id, source="fixture", changes={})
+        store = list_draft.list_records(source.id, the_list.ListError)
+        fields, body = store.read(damaged.id)
+        depth = 20_000
+        fields["schedule"] = "[" * depth + "0" + "]" * depth
+        store.write(damaged.id, fields, body)
+        paths = (store.path(item.id), store.path(damaged.id))
+        before = [path.read_bytes() for path in paths]
+
+        with (patch.object(producer_lifecycle, "_machinery_stop") as stop,
+              patch.object(staff, "require_stopped"),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
+            try:
+                status, output, errors = command("retire", row.name)
+            finally:
+                for path, original in zip(paths, before, strict=True):
+                    self.assertTrue(path.read_bytes() == original, f"{path.name} changed")
+            stop.assert_not_called()
+            send.assert_not_called()
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn(damaged.id, errors)
+        self.assertIsNotNone(staff.snapshot().by_id(row.id))
+
+    def test_retirement_checks_for_list_damage_after_shutdown(self) -> None:
+        source = self.producer("morty")
+        owner = fixture_member("showrunner", name="show")
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        row = producer_creation.admit_clone("dwight", fixture_runtime_id("clone with damage during stop"),
+            staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
+        item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
+        damaged = the_list.add(source.id, "Work damaged during stop", owner=owner.id, source="fixture", changes={})
+        store = list_draft.list_records(source.id, the_list.ListError)
+        path = store.path(item.id)
+        before = path.read_bytes()
+
+        def damage_list(_row: staff.StaffRow) -> None:
+            _ = store.path(damaged.id).write_text("missing frontmatter\n", encoding="utf-8")
+
+        with (patch.object(producer_lifecycle, "_machinery_stop", side_effect=damage_list) as stop,
+              patch.object(staff, "require_stopped"),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
+            status, output, errors = command("retire", row.name)
+        stop.assert_called_once_with(row)
+        self.assertEqual(path.read_bytes(), before)
+        send.assert_not_called()
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn(damaged.id, errors)
+        self.assertIsNotNone(staff.snapshot().by_id(row.id))
 
     def test_retirement_retry_checks_creation_ownership_under_the_add_slot(self) -> None:
         row = self.producer("dwight")

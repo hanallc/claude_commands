@@ -26,7 +26,9 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
+from scripts.production import change_record_alert
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
+from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
 from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
@@ -46,6 +48,10 @@ REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
+DELIVERED_SEEN_QUERY = "delivered-seen=1"
+DELIVERED_SEEN_HEADER = "X-Delivered-Seen"
+DELIVERED_SEEN_ATTRIBUTE = "data-delivered-seen"
+DELIVERED_NEWS_SCOPE = "studio-delivered"
 ROW_SEARCH_QUERY = "row-search=1"
 # Closed rows sort after every open row, and their panel ids never meet an open row's id.
 CLOSED_ROW_ORDER = 1_000_000
@@ -412,6 +418,16 @@ class ListRecord(NamedTuple):
     def key(self) -> str:
         return f"{self.keeper}/{self.item.id}"
 
+    @property
+    def delivery_key(self) -> str:
+        entered = self.item.state_entered
+        return delivered_key(self.key, self.item.state, entered.isoformat() if isinstance(entered, datetime) else "")
+
+
+def delivered_key(key: str, state: the_list.ItemState, entered: str) -> str:
+    """Identify one delivery by its item and the time it became Delivered."""
+    return f"{key}/{entered}" if state is the_list.ItemState.DELIVERED and entered else ""
+
 
 class TopPriority(Enum):
     """Whether a List view shows each producer's top priority item."""
@@ -466,6 +482,43 @@ def records(*, include_closed: bool = False, sources: list[Path] | None = None,
 def awaits_check(item: the_list.ListItem) -> bool:
     """A Delivered report waits for Works or Not fixed."""
     return item.state is the_list.ItemState.DELIVERED and isinstance(item.report, the_list.ListReport)
+
+
+def _delivered_item_keys(entries: Iterable[ListRecord]) -> frozenset[str]:
+    """Identify each current delivery by its item and delivery time."""
+    return frozenset(key for entry in entries if (key := entry.delivery_key))
+
+
+def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
+    """Save the current deliveries from the displayed Studio snapshot."""
+    @record_store.shared_record_folders()
+    def update(previous: frozenset[str]) -> frozenset[str]:
+        failures = record_store.RecordReadFailures()
+        read_errors: dict[Path, Exception] = {}
+        scanned = the_list.display_list_records(include_closed=False, sources=failures,
+                                                 on_read_error=read_errors.__setitem__)
+        current = _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+        if failures.unavailable or read_errors:
+            if shown - current:
+                raise OSError("Some displayed deliveries could not be read.") from next(iter(read_errors.values()), None)
+            return previous | shown
+        return (previous | shown) & current
+
+    console.update_seen_items(root, DELIVERED_NEWS_SCOPE, update, recover_invalid=True)
+
+
+def delivered_seen(root: Path) -> frozenset[str]:
+    """Save the first delivery baseline after a complete List scan."""
+    def current() -> frozenset[str]:
+        scanned = the_list.scan_list_records()
+        return _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+
+    return console.seen_items(root, DELIVERED_NEWS_SCOPE, current, recover_invalid=True)
+
+
+def _delivered_news_markup() -> str:
+    return ('<template data-studio-delivery-news><span class="new-mark" role="img" aria-label="New">'
+            + page_frame.icon_svg("sparkle") + '</span></template>')
 
 
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
@@ -1853,7 +1906,8 @@ def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> st
     """Show the staff role and parent in the Go box."""
     if member.kind == "producer" and member.name == "morty":
         return "the " + names.role_label("producer", "List producer")
-    article, role = (UNIT_ROLES[member.unit_type.value] if isinstance(member.unit_type, staff.UnitDetails)
+    article, role = (UNIT_ROLES[member.unit_type.value]
+                     if isinstance(member.unit_type, staff.UnitDetails) and not is_test_kind(member.kind)
                      else ("a", KIND_ROLES.get(member.kind, member.kind)))
     parent = names.members.by_id(member.parent.id) if isinstance(member.parent, staff.ReportsTo) else None
     return article + " " + names.role_label(role, role) + (" of " + names.html(parent.id, parent.name) if parent is not None else "")
@@ -3453,6 +3507,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if delivery := delivered_key(key, item.state, facts["state_entered"]):
+        attributes["delivery-key"] = delivery
     for name, active in (
         ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
         ("asked-after-park", asked_after_park), ("open-ask", open_ask), ("agent-question", agent_question),
@@ -5349,7 +5405,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
            held_unlinks: HeldSequenceUnlinks | None = None, rows_from: StudioRows = StudioRows.RECORDS,
-           source_stamps: dict[Path, record_store.FileStamp] | None = None) -> bytes:
+           source_stamps: dict[Path, record_store.FileStamp] | None = None,
+           request_token: str = "") -> bytes:
     """Render the Studio page."""
     started, read_at = time.perf_counter(), time.time()
     pictures = PictureLinkStore(root)
@@ -5572,6 +5629,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
+               + (f' data-delivery-seen-token="{html.escape(request_token, quote=True)}"' if request_token else '')
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
@@ -5589,12 +5647,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
-                                  status_companion=studio_page.view_switch())
+                                  status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, selection.tags)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + '</div>'
+               + _delivered_news_markup() + '</div>'
+               + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers) + read_status
                + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
@@ -5768,7 +5827,7 @@ DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + VALUE_PICKER_COLORS + TAG_STYLE
          + review_page.QUESTION_COLOR_RULE
          + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE
-         + page_frame.COUNTED_FOLD_STYLE) + '''
+         + page_frame.COUNTED_FOLD_STYLE + page_frame.NEW_MARK_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -8127,6 +8186,7 @@ const tableView=createRecordTable({content:()=>content,
   showListTagSelection(active,[...rows,...closedPending],matches);
   drawOwnerFilter();
   drawTagFilter();
+  selectUnseenDeliveries(rows,active,matches);
   mountTitleControls(tableView.openItem);
   mountOpenTagEditor(tableView.openItem);
   placeUndoNotices();
@@ -8188,11 +8248,81 @@ function sizeListColumns(){
  content.style.setProperty('--list-next-width',room*.36+'px');
 }
 addEventListener('resize',sizeListColumns);
+const seenDeliveries=new Set();
+const pendingDeliveries=new Set();
+const deliverySaveFailures=new Map();
+let visibleUnseenDeliveries=[];
+let savingDeliveredNews=false;
+// The server adds the seen keys to each Studio response, so a seen save leaves the cached Studio page as it is.
+let deliveredSeen=null,deliveryView=null;
+function applyDeliveredSeen(keys){
+ if(!keys) return;
+ try{deliveredSeen=new Set(JSON.parse(keys));}catch(_){return;}
+ if(deliveryView) selectUnseenDeliveries(...deliveryView);
+}
+function selectUnseenDeliveries(rows,active,matches){
+ deliveryView=[rows,active,matches];
+ const delivered={...active,show:'delivered'};
+ visibleUnseenDeliveries=[];
+ for(const row of rows){
+  const key=row.dataset.deliveryKey;
+  if(!key) continue;
+  if(!deliveredSeen || deliveredSeen.has(key)) deliverySaveFailures.delete(key);
+  else if(matches(row,delivered)) visibleUnseenDeliveries.push(key);
+ }
+ drawDeliveredMark();
+}
+function unseenDeliveryKeys(){
+ return visibleUnseenDeliveries.filter(key=>!seenDeliveries.has(key));
+}
+function drawDeliveredMark(){
+ const button=content.querySelector('#filter-show-delivered');
+ const mark=button?.querySelector('.new-mark');
+ const keys=unseenDeliveryKeys();
+ if(keys.length){
+  if(!mark) button?.append(content.querySelector('[data-studio-delivery-news]').content.cloneNode(true));
+ }else mark?.remove();
+ const notice=content.querySelector('#delivered-seen-failure');
+ const failure=keys.find(key=>deliverySaveFailures.has(key));
+ if(notice) showActionFailure(notice,deliverySaveFailures.get(failure) ?? '');
+}
+async function markDeliveredSeen(){
+ const search=content.querySelector('#list-search');
+ search.dispatchEvent(new CustomEvent('filterchange',{bubbles:true,detail:filterControl.getWords(search)}));
+ for(const key of unseenDeliveryKeys()) pendingDeliveries.add(key);
+ if(savingDeliveredNews || !pendingDeliveries.size) return;
+ savingDeliveredNews=true;
+ while(pendingDeliveries.size){
+  const keys=[...pendingDeliveries].filter(key=>!seenDeliveries.has(key));
+  pendingDeliveries.clear();
+  if(!keys.length) break;
+  try{
+   const body=JSON.stringify({token:content.dataset.deliverySeenToken,keys});
+   const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
+    method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:body.length<60000,
+    signal:listRequestSignal(),
+   });
+   if(!response.ok) throw Error();
+   for(const key of keys){
+    seenDeliveries.add(key);
+    deliverySaveFailures.delete(key);
+   }
+  }catch(error){
+   const message=(saveTimeoutWords(error) || saveFailureMessage)+' Click Delivered to retry.';
+   for(const key of keys) deliverySaveFailures.set(key,message);
+  }
+  drawDeliveredMark();
+ }
+ savingDeliveredNews=false;
+}
 function bindListControls(){
+ applyDeliveredSeen(content.getAttribute("''' + DELIVERED_SEEN_ATTRIBUTE + r'''"));
  for(const retry of content.querySelectorAll('[data-retry-list-read]'))
   retry.onclick=()=>void pageRefresh.refresh(true);
  content.querySelector('[data-retry-linked-read]')?.addEventListener('click',()=>void loadListCounts());
  bindFilterPickers();
+ const delivered=content.querySelector('#filter-show-delivered');
+ if(delivered) delivered.onclick=()=>void markDeliveredSeen();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
  if(ownerNames.length){
@@ -9894,6 +10024,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
+ applyDeliveredSeen(response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''"));
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');

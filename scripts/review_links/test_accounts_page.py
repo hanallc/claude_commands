@@ -40,6 +40,7 @@ from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
@@ -62,8 +63,6 @@ LOGIN_CARD_SETTINGS = (
     "login_sitting_machine=natedev\nlogin_sitting_first=2026-11-15T07:00:00-08:00\n"
     "# whole: 1..\nlogin_sitting_interval_days=5\n"
     "# whole: 1..\nlogin_safety_margin_days=3\n"
-    "# whole: 1..\nlogin_peer_read_minutes=60\n"
-    "# whole: 1..\nlogin_peer_read_timeout_seconds=30\n"
     "# whole: 1..\nlogin_card.error_days=2\n"
     "# whole: 1..\nlogin_card.warning_days=6\n"
 )
@@ -806,8 +805,12 @@ class AccountsPageTests(unittest.TestCase):
             self.test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route.__name__,
             self.test_shared_move_form_previews_and_submits_accounts_and_profiles.__name__,
             self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
-            self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
+            self.test_move_form_separates_test_jobs_with_an_unreadable_claude_registry.__name__,
+            self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
+            self.test_roles_shows_the_test_route_without_changing_live_rows.__name__,
+            self.test_roles_shows_a_changed_test_route_before_sessions_move.__name__,
+            self.test_codex_pair_keeps_its_test_worker_account.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
             self.test_pilot_account_selects_its_family_default.__name__,
@@ -830,7 +833,7 @@ class AccountsPageTests(unittest.TestCase):
             _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
             _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
             _ = self.enterContext(patch.object(login_sittings, "login_requests",
-                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)))
+                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest())))
             _ = self.enterContext(patch.object(accounts, "roles_history_file", return_value=scratch / "roles.jsonl"))
         else:
             source_config = Path(__file__).resolve().parents[2] / "config"
@@ -1361,15 +1364,20 @@ window.fetch=(path,options)=>{
                 "move", initiator=moves.MoveInitiator.CONSOLE)
 
     def login_card_reading(self) -> accounts.StatusReading:
-        urgent = login_sittings.LoginEnd("mac", "claude2", AT + timedelta(days=1, hours=2))
+        urgent = login_sittings.LoginEnd("natedev", "claude2", AT + timedelta(days=1, hours=2))
         warning = login_sittings.LoginEnd("natedev", "claude1", AT + timedelta(days=2))
-        default = login_sittings.LoginEnd("mac", "claude1", AT + timedelta(days=6))
-        next_mac = login_sittings.LoginEnd("mac", "claude3", AT + timedelta(days=9))
+        default = login_sittings.LoginEnd("natedev", "claude5", AT + timedelta(days=6))
+        legacy = {"machine": "mac", "label": "claude3", "login_ends_at": (AT + timedelta(days=9)).isoformat()}
         login_sittings.save_state(self.reminder_state, login_sittings.ReminderState(
-            sitting=AT, named={default, warning, urgent}, peer=(default, next_mac, urgent)))
+            sitting=AT, named={default, warning, urgent}))
+        saved = cast(dict[str, object], json.loads(self.reminder_state.read_text(encoding="utf-8")))
+        cast(list[object], saved["named"]).append(legacy)
+        saved["peer"] = [legacy]
+        _ = self.reminder_state.write_text(json.dumps(saved), encoding="utf-8")
         rows = (
             replace(status_row("claude3"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=10))),
-            replace(status_row("claude1"), login_ends_at=agent_accounts.LoginEndKnown(warning.at)),
+            *(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
+              for end in (warning, urgent, default)),
         )
         return accounts.StatusReading(rows, (), (), ZoneInfo("America/Los_Angeles"), AT)
 
@@ -1383,16 +1391,17 @@ window.fetch=(path,options)=>{
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
         self.assertEqual(re.findall(r'<th class="left" scope="col">(.*?)</th>', card),
-                         ["account", "machine", "login ends", "action"])
+                         ["account", "login ends", "action"])
         self.assertEqual(re.findall(r'/login in a [^<]+', card), [
-            "/login in a claude2 session on mac",
-            "/login in a claude1 session on natedev",
-            "/login in a claude1 session on mac",
+            "/login in a claude2 session",
+            "/login in a claude1 session",
+            "/login in a claude5 session",
         ])
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
-        self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
+        self.assertIn('Next request: claude3, Fri 11-20', card)
+        self.assertNotIn("natedev", card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
+        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="30000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
                                        include_upcoming_move_lines=False, account_config=ANY)
 
@@ -1406,19 +1415,16 @@ window.fetch=(path,options)=>{
             ("default", "Sat 11-21 07:00 PST"),
         ])
 
-    def test_login_card_removes_only_the_machine_date_that_changes(self) -> None:
+    def test_login_card_removes_only_the_account_date_that_changes(self) -> None:
         reading = self.login_card_reading()
-        state = login_sittings.load_state(self.reminder_state)
-        state.local = tuple(end for end in state.named if end.machine == "natedev")
-        login_sittings.save_state(self.reminder_state, state)
         original = self.reminder_state.read_bytes()
         for days in (1, 30):
             with self.subTest(days=days):
                 changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
-                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed)))
-                self.assertNotIn("/login in a claude1 session on natedev", card)
-                self.assertIn("/login in a claude1 session on mac", card)
-                self.assertIn("/login in a claude2 session on mac", card)
+                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed, *reading.rows[2:])))
+                self.assertNotIn("/login in a claude1 session", card)
+                self.assertIn("/login in a claude2 session", card)
+                self.assertIn("/login in a claude5 session", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
     def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
@@ -1428,7 +1434,6 @@ window.fetch=(path,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
-        _ = write_config_fixture(conf.path("accounts"), "login_peer_read_timeout_seconds=11\n")
         reading = self.login_card_reading()
         with patch.object(accounts, "read_status", return_value=reading):
             page = accounts_page.page().decode()
@@ -1456,16 +1461,16 @@ window.fetch=(url,options)=>{{
   button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
   check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
   check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
-  requests[0].reply({ok:false,json:async()=>({reason:'The Mac login dates could not be read.'})});
+  requests[0].reply({ok:false,json:async()=>({reason:'The login dates could not be read.'})});
   await paint();
   check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
-  check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
+  check(message.textContent==='The login dates could not be read.','The card shows one short message.');
   check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
   const timeout=AbortSignal.timeout, deadline=new AbortController();
   let timeoutMs;
   AbortSignal.timeout=ms=>{timeoutMs=ms;return deadline.signal;};
   try{button.click();}finally{AbortSignal.timeout=timeout;}
-  check(timeoutMs===13500,'The deadline uses the configured peer and local read limits.');
+  check(timeoutMs===2500,'The deadline uses the configured Accounts page limit.');
   const pending=requests[1];
   check(pending.signal===deadline.signal,'The POST uses the deadline signal.');
   pending.reply({ok:true,json:()=>new Promise((resolve,reject)=>{
@@ -1494,51 +1499,23 @@ window.fetch=(url,options)=>{{
             with self.subTest(ends_in=ends_in):
                 row = replace(status_row("claude4"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=ends_in)))
                 card = accounts_page.logins_board(replace(reading, rows=(*reading.rows, row)))
-                self.assertIn(f"Next request: claude4 on natedev, {requests_on}", card)
+                self.assertIn(f"Next request: claude4, {requests_on}", card)
 
     def test_login_card_uses_account_label_fallback_for_missing_and_invalid_colors(self) -> None:
         reading = self.login_card_reading()
         with patch.object(accounts, "role_colors", return_value={"account.claude2": "invalid"}):
             card = accounts_page.logins_board(reading)
-        self.assertEqual(card.count('<span class="default bold">claude1</span>'), 2)
+        self.assertIn('<span class="default bold">claude1</span>', card)
         self.assertIn('<span class="default bold">claude2</span>', card)
         self.assertNotIn("data-color-text", card)
 
-    def test_mac_login_card_reads_the_local_copy_until_it_is_stale(self) -> None:
-        leader_reading = self.login_card_reading()
-        state = login_sittings.load_state(self.reminder_state)
-        state.local = tuple(login_sittings.LoginEnd("natedev", row.label, row.login_ends_at.at)
-                            for row in leader_reading.rows
-                            if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown))
-        mac_rows = tuple(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
-                         for end in state.peer)
+    def test_mac_login_card_is_hidden_without_reading_reminder_state(self) -> None:
+        reading = self.login_card_reading()
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
               patch.object(machines, "sys", SimpleNamespace(platform="darwin")),
-              patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
-              patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
-            self.assertEqual(remote.local_machine(), "fixture-mac-host")
-            self.assertEqual(remote.this_machine(), "mac")
-            mac_reading = replace(leader_reading, rows=mac_rows)
-            self.assertIn("Login requests unavailable.", accounts_page.logins_board(mac_reading))
-            copy = login_sittings.ReminderStateCopy("natedev", AT, state)
-            self.assertEqual(login_sittings.main(["exchange"], io.StringIO(copy.encode()), io.StringIO(), io.StringIO()), 0)
-            card = accounts_page.logins_board(mac_reading)
-            self.assertEqual(accounts_page.logins_board(replace(mac_reading, rows=())), card)
-            renewed = tuple(replace(row, login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=30)))
-                            if row.label == "claude1" else row for row in mac_rows)
-            renewed_card = accounts_page.logins_board(replace(mac_reading, rows=renewed))
-            self.assertNotIn("/login in a claude1 session on mac", renewed_card)
-            self.assertIn("/login in a claude1 session on natedev", renewed_card)
-            boundary = AT + timedelta(hours=2, seconds=30)
-            boundary_card = accounts_page.logins_board(replace(mac_reading, checked_at=boundary))
-            self.assertIn("Next request: claude3 on mac, Fri 11-20", boundary_card)
-            self.assertIn("/login in a claude1 session on natedev", boundary_card)
-            stale = accounts_page.logins_board(replace(mac_reading, checked_at=boundary + timedelta(seconds=1)))
-            self.assertIn("Login requests unavailable.", stale)
-            self.assertNotIn("<table", stale)
-        self.assertNotIn("Read now", card)
-        leader_card = accounts_page.logins_board(leader_reading)
-        self.assertEqual(card.split("<table", 1)[1], leader_card.split("<table", 1)[1])
+              patch.object(login_sittings, "load_state") as load):
+            self.assertEqual(accounts_page.logins_board(reading), "")
+        load.assert_not_called()
 
     def test_page_reads_quota_clear_state_from_the_fixture_root(self) -> None:
         reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),
@@ -3140,6 +3117,50 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
                 self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
 
+    def test_roles_shows_the_test_route_without_changing_live_rows(self) -> None:
+        live = replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",))
+        test = replace(status_row("claude3"), roles=("test_producer",),
+                       named_sessions_by_role={"test_producer": (accounts.NamedSession("fixture-producer", "busy"),)})
+        reading = accounts.StatusReading((live, test), (), (), timezone.utc, AT,
+                                         first_next_moves=first_moves(claude_move("producers", "claude2")))
+        routes = role_map.test_accounts({"test": {"claude": "claude3", "codex": "codex1"}})
+
+        def role_row(reading: accounts.StatusReading, role: str) -> str:
+            table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        routed = replace(reading, test_routes=routes)
+        test_row = role_row(routed, "test_producer")
+        self.assertIn('<td class="left"><span class="default bold">claude3</span></td>', test_row)
+        self.assertNotIn("no account", test_row)
+        for role in ("producers", "showrunners", "units", "workers"):
+            with self.subTest(role=role):
+                self.assertEqual(role_row(routed, role), role_row(reading, role))
+
+    def test_roles_shows_a_changed_test_route_before_sessions_move(self) -> None:
+        claude = replace(status_row("claude3"), roles=("test_producer",),
+                         named_sessions_by_role={"test_producer": (accounts.NamedSession("claude-producer", "busy"),)})
+        codex = replace(status_row("codex1"), tool="codex", roles=("test_producer", "test_unit"),
+                        role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0), accounts.RoleSessionCounts(1, 0, 0, 0)))
+        reading = accounts.StatusReading((claude, codex), (), (), timezone.utc, AT)
+
+        def row(role: str, route: role_map.TestAccounts) -> str:
+            table = accounts_page.board(replace(reading, test_routes=route)).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        def account_cell(*labels: str) -> str:
+            spans = ", ".join(rf'<span class="default bold"[^>]*>{re.escape(label)}</span>' for label in labels)
+            return f'<td class="left">{spans}</td>'
+
+        self.assertRegex(row("test_producer", role_map.TestAccounts("claude3", "codex1")), account_cell("claude3", "codex1"))
+        changed = role_map.TestAccounts("claude4", "codex2")
+        producer = row("test_producer", changed)
+        self.assertRegex(producer, account_cell("claude4", "codex2"))
+        self.assertNotIn("no account", producer)
+        self.assertRegex(row("test_unit", changed), account_cell("codex2"))
+        self.assertIn('<td class="left"><span class="inactive">no account</span></td>',
+                      row("test_unit", role_map.TestAccounts(claude="claude4")))
+
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
             replace(status_row("claude1"), roles=("units", "producers"),
@@ -3496,6 +3517,28 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(warning(total), "4 not running: 3 paused (tile, 2 names unknown), 1 exited (fix2)")
         self.assertEqual(roles_table.count('<span class="not-running" id="role-not-running-'), 3)
+
+    def test_codex_pair_keeps_its_test_worker_account(self) -> None:
+        home = self.review_root.parent / ".codex1"
+        observed = accounts.LocalRoleSessions({(home, "test_worker"): {"fixture-worker": "busy"}},
+                                              {}, (), (), (), False, frozenset())
+        for working in ("codex1", "codex2"):
+            with self.subTest(working=working):
+                rows = tuple(replace(status_row(label), tool="codex", folder=str(home.with_name(f".{label}")),
+                                     roles=("workers" if label == working else "spare",))
+                             for label in ("codex1", "codex2"))
+                counted, _ = accounts._count_role_sessions(rows, observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+                reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, test_routes=role_map.TestAccounts(codex="codex1"),
+                                                 first_next_moves=accounts.FirstNextMoveEntries())
+                with patch.object(quota_state, "no_worker_mode", return_value=False):
+                    table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[0]
+                tip = f"codex1 and codex2 alternate when available. {working} is working right now."
+                self.assertEqual(table.count(tip), 2)
+                self.assertIn('id="pair-auto-codex1-tip"', table)
+                self.assertIn('id="pair-auto-codex2-tip"', table)
+                test_row, = [row for row in table.split("</tr>") if ">test_worker</span>" in row]
+                self.assertIn('data-account-row="codex1"', test_row)
+                self.assertNotIn("pair-auto-", test_row)
 
     def test_codex_pair_rows_carry_the_tint_and_the_hover_text(self) -> None:
         statusline = Path(os.environ["CONF_DIR"]) / "statusline.conf"
@@ -4351,7 +4394,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
         moved_at = AT - timedelta(minutes=10)
-        map_path = accounts.groups_file()
+        map_path = checked_groups_file(accounts.groups_file())
         map_path.parent.mkdir(parents=True, exist_ok=True)
         _ = map_path.write_text(json.dumps({"showrunners": "claude1"}))
         with patch.object(role_map, "is_role_map_host", return_value=True):
@@ -4592,7 +4635,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         director_id, worker_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
         director = staff.StaffRow(director_id, "unit", "fixture-unit", staff.StaffRoot(),
                                   current_session=director_id, worktree=staff.PresentWorktree("natedev", home))
-        worker = staff.StaffRow(worker_id, "worker", "i1716-fixture-worker", staff.ReportsTo(director_id),
+        worker = staff.StaffRow(worker_id, "worker", "fixture-worker", staff.ReportsTo(director_id),
                                 current_session=worker_id, home=staff.SessionHome(codex),
                                 ownership=staff.RecordedOwnership(1, "codex", "natedev"))
         source = codex / "sessions" / f"rollout-{worker.current_session}.jsonl"
@@ -4636,8 +4679,8 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
             accounts.record_accounts_page_observation()
             restarted = accounts_page.page()
 
-        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: i1716-fixture-worker"', page)
-        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: i1716-fixture-worker"', restarted)
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: fixture-worker"', restarted)
         self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
@@ -6075,17 +6118,17 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         if empty_units:
             rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
-        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
+        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "test_unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
         roster = () if empty_units else (unit,)
         if mixed_showrunners:
-            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
+            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "test_showrunner", "i1716-fixture-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),)
         if mixed_showrunners or live_showrunner:
             roster += (staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")),)
         if pilot_workers:
-            worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
+            worker = staff.StaffRow(staff.StaffId("test-worker"), "test_worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
                                     role=staff.KnownWorkerRole("impl"))
             roster = (unit, worker)
@@ -7254,13 +7297,13 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
         self.assertNotIn(stale.name, markup)
 
-    def test_move_form_classifies_live_workers_with_an_unreadable_claude_registry(self) -> None:
+    def test_move_form_separates_test_jobs_with_an_unreadable_claude_registry(self) -> None:
         director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "fixture-director", staff.StaffRoot(),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
         workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"fixture-{role}",
             staff.ReportsTo(director.id), current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
             for role in ("astra-designer", "astra-reviewer"))
-        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())),
+        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())), kind="test_worker",
                               name=f"i1716-{uuid4().hex}-4-observed-designer",
                               current_session=staff.StaffId(str(uuid4())))
         home = self.review_root.parent / ".claude1"
@@ -7274,13 +7317,17 @@ window.fetch=async(path,options)=>{
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False)):
             markup = accounts_page.page(document_jobs=staff.StaffSnapshot((director, *workers, test_worker)), serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert roles is not None and models is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertIn('id="role-count-test_worker-busy" tabindex="0" aria-label="1: claude1: 1"', test_row)
+        self.assertNotIn(test_worker.name, models[0])
         for role in ("designer", "reviewer"):
             with self.subTest(role=role):
-                self.assertIn(f'data-model-sort="{role}"', markup)
-                count = 2 if role == "designer" else 1
-                self.assertIn(f'aria-label="{count}:', markup)
-                self.assertIn(f"fixture-astra-{role}", markup)
-        self.assertIn(f"fixture-astra-designer, {test_worker.name}", markup)
+                self.assertIn(f'data-model-sort="{role}"', models[0])
+                self.assertIn(f'aria-label="1: fixture-astra-{role}"', models[0])
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])
@@ -7289,24 +7336,71 @@ window.fetch=async(path,options)=>{
                 _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
                 self.assert_document_job_counts_and_names(source)
 
+    def test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line(self) -> None:
+        live = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-live-worker", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        test = replace(live, id=staff.StaffId(str(uuid4())), kind="test_worker",
+                       name="fixture-renamed-test-worker", current_session=staff.StaffId(str(uuid4())),
+                       paused=staff.Paused(AT.isoformat(), "fixture", "fixture hold"))
+        record = staff.StaffSnapshot((live, test))
+        model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
+        root = self.review_root.parent
+        home = root / ".claude1"
+        running = [sessions.SessionRecord(pid=pid, sessionId=member.current_session, name=member.name,
+                    messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
+                   for pid, member in enumerate((live, test), start=100)]
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(sessions, "sessions_dir", return_value=root / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=running),
+              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(accounts.SessionModelReader, "worker", return_value=model),
+              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
+        row = replace(status_row("claude1"), folder=str(home), roles=("workers",))
+        counted, _ = accounts._count_role_sessions((row,), observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+        reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, local_sessions=observed)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(quota_state, "no_worker_mode", return_value=False)):
+            markup = accounts_page.page(document_jobs=record, serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        assert roles is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        live_row, = [line for line in rows if 'aria-label="workers busy sessions' in line]
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertEqual(counted[0].named_sessions_by_role["workers"], (accounts.NamedSession(live.name, "busy"),))
+        self.assertNotIn(test.name, live_row)
+        self.assertIn(test.name, test_row)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert models is not None
+        self.assertIn(f'aria-label="1: {live.name}"', models[0])
+        self.assertNotIn(test.name, models[0])
+
     def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
-        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
+        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "test_showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
-        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "unit"))
 
-        second_director = replace(director, id=staff.StaffId(str(uuid4())), name=f"{prefix}-other-director",
+        live_showrunner = replace(showrunner, id=staff.StaffId(str(uuid4())), name="fixture-live-showrunner",
+                                  kind="showrunner", current_session=staff.StaffId(str(uuid4())))
+        second_director = replace(director, id=staff.StaffId(str(uuid4())), name="fixture-live-director",
+                                  kind="unit", parent=staff.ReportsTo(live_showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "other-unit"))
         staff_file = Path(os.environ["STAFF_FILE"])
-        _ = staff_file.write_text(staff.StaffSnapshot((showrunner, director, second_director)).encode(), encoding="utf-8")
+        owners = (showrunner, director, live_showrunner, second_director)
+        _ = staff_file.write_text(staff.StaffSnapshot(owners).encode(), encoding="utf-8")
         folder = self.review_root.parent / "codex1"
         launch_records = self.review_root.parent / "launch-records"
 
         def worker(name: str, role: staff.WorkerRole, parent: staff.StaffRow = director) -> staff.StaffRow:
-            start = worker_admission.WorkerStartAllowed(f"{prefix}-{name}", parent.id, self.review_root.parent,
+            worker_name = f"{prefix}-{name}" if parent.kind == "test_unit" else f"fixture-{name}"
+            start = worker_admission.WorkerStartAllowed(worker_name, parent.id, self.review_root.parent,
                                                        worker_admission.NewWorkerSlot())
             with patch.object(pane_launch, "record_directory", return_value=launch_records):
                 admitted = worker_admission.publish_created(start, str(uuid4()),
@@ -7341,10 +7435,10 @@ window.fetch=async(path,options)=>{
         peer = bind_job(worker("peer-design", "astra-designer"), "designer")
         completed_jobs = (bind_job(worker("completed-design", "review"), "designer", completed=True),
                           bind_job(worker("completed-review", "review"), "reviewer", completed=True))
-        finished = replace(bind_job(worker("finished", "astra-designer"), "designer"),
+        finished = replace(worker("finished", "astra-designer", second_director),
                            exited=staff.Exited(AT.isoformat(), "fixture", "Job finished."))
-        unbound = worker("unbound", "astra-reviewer")
-        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary,
+        unbound = worker("unbound", "astra-reviewer", second_director)
+        membership = staff.StaffSnapshot((*owners, designer, reviewer, ordinary,
                                           finished, unbound, *completed_jobs))
         for member in completed_jobs:
             self.assertIsInstance(staff.resolve_document_job(membership, member.current_session), staff.ActiveDocumentJob)
@@ -7353,17 +7447,17 @@ window.fetch=async(path,options)=>{
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
         non_job_model = accounts.ObservedSessionModel("gpt-6.2-sol", "medium")
-        states: dict[str, session_state.SessionState] = {
-            member.current_session: "paused" if member == reviewer else "busy"
-            for member in (designer, reviewer, ordinary, finished, unbound, *completed_jobs)}
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
-                          role_counts=(accounts.RoleSessionCounts(6, 0, 1, 0),))
-        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
-                           (unbound, "w1:p4"), (completed_jobs[0], "w1:p5"),
-                           (completed_jobs[1], "w1:p6"), (ordinary, "w1:p7"))
+                          role_counts=(accounts.RoleSessionCounts(3, 0, 0, 0),))
+        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"),
+                           (completed_jobs[0], "w1:p5"), (completed_jobs[1], "w1:p6"),
+                           (finished, "w1:p3"), (unbound, "w1:p4"), (ordinary, "w1:p7"))
+        completed_states: dict[str, session_state.SessionState] = {member.current_session: "busy" for member in completed_jobs}
         observed = accounts.LocalRoleSessions(
-            counts={(folder, "workers"): states},
+            counts={(folder, "workers"): {member.current_session: "busy" for member in (ordinary, finished, unbound)},
+                    (folder, "designer"): {designer.current_session: "busy"},
+                    (folder, "reviewer"): {reviewer.current_session: "paused"}},
             members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
@@ -7412,7 +7506,13 @@ window.fetch=async(path,options)=>{
 
         def read_status(**_options: object) -> accounts.StatusReading:
             local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
-            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(local.counts, {
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            })
+            self.assertEqual(local.document_workers, observed.document_workers)
+            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local, include_test=True)  # pyright: ignore[reportPrivateUsage]
             return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
 
@@ -7461,7 +7561,12 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
         expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
-            observed, document_workers={**observed.document_workers,
+            observed, counts={
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            },
+            document_workers={**observed.document_workers,
                 finished.current_session: accounts.DocumentJobSession("designer", finished.name),
                 unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),
             }))
@@ -7478,9 +7583,10 @@ window.fetch=async(path,options)=>{
 
         live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
         assert live_models is not None
-        worker_names = ", ".join(sorted((designer.name, reviewer.name)))
-        self.assertIn(f'id="model-count-{astra.model}-{astra.effort}-workers" tabindex="0"'
-                      + f' aria-label="2: {worker_names}"', live_models[0])
+        self.assertIn(f'id="model-count-{sol.model}-{sol.effort}-workers" tabindex="0"'
+                      + f' aria-label="1: {ordinary.name}"', live_models[0])
+        for member in (designer, reviewer, *completed_jobs):
+            self.assertNotIn(member.name, live_models[0])
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'data-model-sort="{role}"', live_models[0])
 
@@ -7515,8 +7621,8 @@ window.fetch=async(path,options)=>{
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
                               + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
         self.assertNotIn("held", markup.casefold())
-        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound, *completed_jobs)))
-        self.assertIn(f'aria-label="4: {non_jobs}"', markup)
+        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound)))
+        self.assertIn(f'aria-label="2: {non_jobs}"', markup)
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
         self.assertIn(f"1 paused ({reviewer.name})", available)

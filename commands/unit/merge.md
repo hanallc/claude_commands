@@ -223,6 +223,10 @@ Preserve each completed push receipt when a later promotion step fails.
 
 Report which rows landed, returned, or stayed on hold. Verify promotion separately.
 Read every `send <unit>:` line, including on exit 0. Send each line through the authorized production route.
+For a direct push to main, the line says `merged and pushed as <hash>`.
+For an integration branch, the line reports publication and tells the unit to wait until the merge reaches main.
+Read the later promotion's `on main <hash>` lines and send them to the units.
+When main already contains the merge at completion, send the `on main <hash>` line from that run.
 When one named flaky test holds a merge, send its name and repair item to the order's showrunner under <MergeCheckpoint/>.
 </MergeResults>
 

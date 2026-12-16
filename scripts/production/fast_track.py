@@ -30,7 +30,7 @@ import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import build_folders, cancellation, conf, process_group
+from scripts.lib import build_folders, cancellation, conf, process_supervisor
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
@@ -368,19 +368,16 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
                 save_attempt(path, attempt)
 
 
-def wait_for_check_gate(process: subprocess.Popen[str], tree: Path, terminate: Callable[[], None], *,
+def wait_for_check_gate(process: process_supervisor.ManagedProcess[str], tree: Path, terminate: Callable[[], None], *,
                         deadline: float, state: Path) -> int:
     try:
         status = process.wait(timeout=max(0, deadline - time.monotonic()))
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         with cancellation.defer_cleanup_signals():
             terminate()
-            try:
+            with suppress(subprocess.TimeoutExpired):
                 _ = process.wait(timeout=GATE_CLEANUP_SECONDS)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    process_group.send_process_group(process.pid, signal.SIGKILL)
-                _ = process.wait()
+            process.close()
             recover_check_gate(tree, state)
         if isinstance(error, KeyboardInterrupt):
             raise
@@ -789,7 +786,7 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import change_review, checkpoint_gate, merge_records, production_doc
+    from scripts.production import change_record_alert, change_review, checkpoint_gate, merge_records, production_doc
     from scripts.production import promotion as publication
 
     message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
@@ -856,6 +853,8 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                     _ = reconcile(runner, repo, unit, finish=True, paths=tuple(paths), published_commit=commit, settings_read=settings_read)
                 except (Refused, OSError, ValueError, KeyError) as error:
                     raise PublishedFailure(str(error)) from error
+                # List 2607 plan A: the count runs at the end of each push to main, and alerts the duty holder once.
+                change_record_alert.check(repo)
                 return commit
     _ = reconcile(runner, repo, unit, settings_read=settings_read)
     raise Refused("max_push_attempts exceeded; use the normal path")

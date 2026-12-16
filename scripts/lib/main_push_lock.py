@@ -152,16 +152,21 @@ def held_merge_lock_fds() -> tuple[int, ...]:
     return _MERGE_LOCK_FDS.get()
 
 
-def merge_running(checkout: Path) -> bool:
-    """Whether a process holds any production's merge lock in this repository."""
+def running_merge(checkout: Path) -> str | None:
+    """Return the production of a held merge lock without waiting."""
     for path in common_directory(checkout).glob(f"{MERGE_LOCK_PREFIX}*.lock"):
         with path.open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                return True
+                return path.stem.removeprefix(MERGE_LOCK_PREFIX)
             fcntl.flock(lock, fcntl.LOCK_UN)
-    return False
+    return None
+
+
+def merge_running(checkout: Path) -> bool:
+    """Check if a process holds a merge lock in this repository."""
+    return running_merge(checkout) is not None
 
 
 class LockCommand(argparse.Namespace):
