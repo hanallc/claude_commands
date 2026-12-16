@@ -174,6 +174,13 @@ class ProducerBatchTests(unittest.TestCase):
         with review_hold.pause_lock(STAFF_ID):
             return review_hold.reserve_producer_batch(BATCH_KEY, at)
 
+    def test_producer_notice_uses_the_rounded_promise_after_reservation(self) -> None:
+        message = review_hold.ReviewMessage("impl", FIRST_AT + 1, "Saved report.")
+        _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)
+        _ = self.reserve(FIRST_AT + 61)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 179)[1], ())
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 180)[1], (message,))
+
     def test_early_timer_reschedules_after_a_typed_input_moves_the_time(self) -> None:
         message = review_hold.ReviewMessage("impl", FIRST_AT, "Saved report.")
         _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)

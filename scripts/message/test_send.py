@@ -3696,6 +3696,73 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
             self.assertEqual(len(self.relayed), 2)
 
+    def test_sender_takes_the_lock_before_the_failed_try_returns(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        acquire = file_lock.exclusive_within
+        with (ExitStack() as holder, ThreadPoolExecutor(1) as pool,
+              mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+              mock.patch.object(review_hold, "_start_release")):
+            self.assertTrue(holder.enter_context(review_hold.try_pause_lock(identity)))
+
+            @contextmanager
+            def unlock_on_busy(path: Path, seconds: float) -> Generator[file_lock.LockResult]:
+                with acquire(path, seconds) as result:
+                    if result is file_lock.LockResult.BUSY:
+                        holder.close()
+                        sender = pool.submit(self.send_director, "Second report.", "--key", "second-report")
+                        self.assertEqual(sender.result(TEST_HANG_GUARD_SECS).outcome, "sent")
+                    yield result
+
+            with mock.patch.object(file_lock, "exclusive_within", side_effect=unlock_on_busy):
+                self.assertIsInstance(send.release_director_batch("recipient"), send.DirectorBatchLockBusy)
+        group, direct = self.relayed
+        self.assertIn("First report.", group.text)
+        self.assertEqual(direct.text, "Second report.")
+
+    def test_automatic_pending_releases_the_marked_group_before_the_queue(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        queued = send.Message("session:recipient", "fixture", "Report", "Queued report.", None)
+        send.enqueue(queued, "offline", at)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+              mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}),
+              mock.patch.object(review_hold, "_start_release")):
+            with review_hold.try_pause_lock(identity):
+                self.assertIsInstance(send.release_director_batch("recipient"), send.DirectorBatchLockBusy)
+            self.assertIn("Queued report.", send.pending(None))
+            group, = self.relayed
+            self.assertIn("First report.", group.text)
+            self.assertEqual(send.pending(None), "")
+            self.assertEqual(len(self.relayed), 1)
+
+    def test_late_group_notifies_once_per_message_and_still_delivers(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        for body in ("First report.", "Second report."):
+            self.assertEqual(self.send_director(body).outcome, "kept")
+        timer, = FakeProducerTimers(self.root).active_callbacks()
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=29, seconds=59)) as clock,
+              mock.patch.object(review_hold, "_start_release")):
+            with review_hold.try_pause_lock(identity):
+                self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
+                self.assertEqual(self.relayed, [])
+                clock.return_value = at + timedelta(minutes=30)
+                for _ in range(2):
+                    self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
+                first, second = self.relayed
+                self.assertNotEqual(first.key, second.key)
+                for notice, body in ((first, "First report."), (second, "Second report.")):
+                    self.assertEqual(notice.to, f"uds:{self.root / 'fixture.sock'}")
+                    self.assertIn("recipient", notice.text)
+                    self.assertIn(body, notice.text)
+            self.assertEqual(send.main(timer.callback), send.EXIT["sent"])
+            self.assertEqual(len(self.relayed), 3)
+            self.assertIn("First report.", self.relayed[-1].text)
+            self.assertIn("Second report.", self.relayed[-1].text)
+
     def test_director_unlock_retries_when_process_creation_fails(self) -> None:
         at = self.director_batch()
         key = review_hold.BatchRecipientKey.director("recipient")
@@ -3712,12 +3779,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             with mock.patch.object(review_hold, "_start_release") as wake:
                 with review_hold.try_pause_lock(identity) as acquired:
                     self.assertTrue(acquired)
-                wake.assert_called_once()
-                command = cast(list[str], wake.call_args.args[0])
-                self.assertEqual(send.main(command[2:]), send.EXIT["sent"])
-                with review_hold.try_pause_lock(identity) as acquired:
-                    self.assertTrue(acquired)
-                wake.assert_called_once()
+                wake.assert_not_called()
+                self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
         delivered, = self.relayed
         self.assertIn("Report for a failed unlock callback.", delivered.text)
 

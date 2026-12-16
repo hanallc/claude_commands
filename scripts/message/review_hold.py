@@ -104,6 +104,7 @@ class ReviewMessage:
     key_recipient: str = ""
     once_per_key: bool = False
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
+    release_by: float = field(default=0, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -614,8 +615,9 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
                   item.get("once_per_key", key.startswith("agents-resume:")) is True,
                   str(item.get("message_id", "")))
         sender = item.get("sender_staff_id")
-        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender))
-                        if isinstance(sender, str) and sender else ReviewMessage(*fields))
+        release_by = float(item.get("release_by", 0))
+        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender), release_by=release_by)
+                        if isinstance(sender, str) and sender else ReviewMessage(*fields, release_by=release_by))
     return tuple(messages)
 
 
@@ -648,9 +650,16 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
+def _legacy_message_fields(message: ReviewMessage) -> dict[str, object]:
+    """Keep the original fields for saved receipt hashes."""
+    fields: dict[str, object] = asdict(message)
+    del fields["release_by"]
+    return fields
+
+
 def _identify_review_messages(path: Path, messages: tuple[ReviewMessage, ...]) -> tuple[ReviewMessage, ...]:
     return tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
-        f"{path.parent.name}/{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
+        f"{path.parent.name}/{path.name}:{index}:{json.dumps(_legacy_message_fields(item), sort_keys=True)}".encode()).hexdigest())
         for index, item in enumerate(messages))
 
 
@@ -791,7 +800,14 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
 def try_pause_lock(identity: StaffId) -> Generator[bool]:
     held = False
     try:
-        with _try_file_lock(_pause_lock_path(identity)) as held:
+        path = _pause_lock_path(identity)
+        with _try_file_lock(path) as held:
+            if held:
+                token = _pause_locks.set(_pause_locks.get() | {(os.getpid(), get_ident(), path)})
+                try:
+                    _release_before_sender(identity)
+                finally:
+                    _pause_locks.reset(token)
             yield held
     finally:
         if held:
@@ -825,17 +841,12 @@ def _director_release_marks(identity: StaffId) -> Path:
 
 @contextmanager
 def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_unlock: bool) -> Generator[None]:
-    """Register a busy release and try again in case the holder already unlocked."""
+    """Publish the request before a waiting sender can take the next turn."""
     mark = _director_release_marks(identity) / key.value
-    with ExitStack() as locks:
-        try:
-            _ = locks.enter_context(pause_lock(identity, timeout=0))
-        except DirectorReleaseLockBusy:
-            if not wake_on_unlock:
-                raise
-            mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            mark.touch()
-            _ = locks.enter_context(pause_lock(identity, timeout=0))
+    if wake_on_unlock:
+        mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        mark.touch()
+    with pause_lock(identity, timeout=0):
         with suppress(OSError):
             mark.unlink(missing_ok=True)
         yield
@@ -1018,7 +1029,7 @@ def pause_review_entries(held: tuple[ReviewMessage, ...]) -> tuple[PauseHeldMess
         if message.once_per_key or message.message_id:
             messages.append(PauseHeldMessage.incoming(message))
             continue
-        fields = asdict(message)
+        fields = _legacy_message_fields(message)
         del fields["message_id"]
         digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         occurrences[digest] = occurrences.get(digest, 0) + 1
@@ -1638,6 +1649,26 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
         return any(item.message_id == message.message_id for item in _read_state(key.state_path).saved)
 
 
+def overdue_messages(key: BatchRecipientKey, at: float
+                     ) -> tuple[StaffId | NoDirectorBatchOwner, tuple[ReviewMessage, ...]]:
+    """Read the atomic snapshot without waiting for the conversation lock."""
+    state = _read_state(key.state_path)
+    if not state.messages and not state.reservations:
+        return state.director_owner, ()
+    minutes = (conf.read("send").number("session_batch_minutes") if state.wait is BatchWait.DIRECTOR
+               else producer_batch_minutes())
+    overdue: list[ReviewMessage] = []
+    for group in (state.messages, *(batch.messages for batch in state.reservations)):
+        if not group:
+            continue
+        # Older groups lack a saved promise. Ignore the timer that moves with each retry.
+        release = _release_time(replace(state, messages=group))
+        assert isinstance(release, ProducerReleaseTime)
+        fallback = math.ceil(release.epoch / 60) * 60
+        overdue.extend(item for item in group if at >= (item.release_by or fallback) + minutes * 60)
+    return state.director_owner, tuple(overdue)
+
+
 def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:
     with _locked(key.state_path):
         return _scheduled_release_time(_read_state(key.state_path))
@@ -1696,9 +1727,10 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                 retry = release
             scheduled = _schedule(key, state, retry)
         updated = replace(updated, timer=scheduled.timer, open_timer=scheduled.open_timer)
-        _write_state(path, updated)
         reported = _scheduled_release_time(updated)
         assert isinstance(reported, ProducerReleaseTime)
+        promised = replace(message, release_by=math.ceil(reported.epoch / 60) * 60)
+        _write_state(path, replace(updated, messages=(*pending, promised)))
         return reported
 
 

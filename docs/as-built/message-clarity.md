@@ -94,11 +94,16 @@ A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
-If the conversation lock is busy, the release marks the due group for the next holder.
+The release marks the group before its first attempt to take the conversation lock.
 The next sender checks the marks under the lock and releases due groups before its own message.
-This rule also applies to `deliver-kept`.
+This rule also applies to `deliver-kept` and `send.py pending` without a recipient.
 The unlock callback still starts a release if no sender takes the lock.
 The callback and sender check the same saved group and receipt to prevent duplicate delivery.
+Each message retains the “release by” time that the sender saw.
+After one more `session_batch_minutes` interval, a retry sends the sender one failure notice per late message.
+Producer batches use `producer_batch_minutes` for this interval.
+The notice names the receiver and includes the first words of the message.
+The message ID prevents duplicate notices. The group stays available for delivery when the lock becomes free.
 A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.

@@ -8799,6 +8799,8 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True,
                                              report_limit_stdout=report_limit_stdout)
     identity = staff.StaffId(key.value)
+    if timer_unit:
+        report_overdue_messages(key)
     with review_hold.pause_lock(identity):
         membership = staff.authority_snapshot()
         row = membership.by_id(identity)
@@ -8846,9 +8848,13 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
             if not review_hold.producer_timer_fired(key, unit):
                 return Result("skipped", "the timer has no director group ready to release")
     except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(key)
         result = DirectorBatchLockBusy("failed", str(error))
     else:
         result = release_producer_batch(key, report_limit_stdout=True)
+    if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("pending", "retry", "failed"):
+        report_overdue_messages(key)
     report_group_wait(f"director group timer for {key.value}", result,
                       f"Retry every {review_hold.batch_retry_seconds()} seconds.")
     return result
@@ -9023,6 +9029,35 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
         else:
             complete = False
     return sorted(notices), complete
+
+
+def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
+    """Keep the group and use a separate receipt for each late message."""
+    try:
+        owner, messages = review_hold.overdue_messages(key, now().timestamp())
+        if not messages:
+            return
+        membership = staff.authority_snapshot()
+        if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+            row = (membership.by_current_session(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
+                   if isinstance(owner, review_hold.NoDirectorBatchOwner) else membership.by_id(owner))
+        else:
+            row = membership.by_id(staff.StaffId(key.value))
+        receiver = row.name if row else key.value
+    except (OSError, ValueError, staff.StaffRefused):
+        return
+    for message in messages:
+        recipients, _ = director_notice_recipients((message,), membership)
+        for identity in recipients:
+            preview = " ".join(message.text.split()[:10])[:120]
+            body = f"Delivery to {receiver} missed the release time. I will retry your message. It starts with “{preview}”."
+            receipt = message.message_id or hashlib.sha256(
+                f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
+            notice_key = f"group-delay:{receipt}"
+            with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+                _ = send(Options(RosterLookup(staff_queue_key(identity)), "send.py", "Grouped message delivery failed",
+                                 notice_key, None, LocalThenPeer(), delivery_timeout(), "note", NoUserRecipient(),
+                                 body, None, once_per_key=True))
 
 
 def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch, path: Path, reason: str,
@@ -9464,6 +9499,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return DirectorBatchLockBusy("failed", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
