@@ -133,6 +133,42 @@ def stub_fixture_deferred_delivery() -> Generator[None]:
         yield
 
 
+@contextlib.contextmanager
+def observe_fixture_finishers(queue: Path) -> Generator[None]:
+    """Record when each of the two finisher launchers exits."""
+    launch = detached_runs._finish_launch_arguments  # pyright: ignore[reportPrivateUsage]
+
+    def with_receipt(source: Path, record: Path | None = None, *, watch: bool = False) -> list[str]:
+        arguments = launch(source, record, watch=watch)
+        if not watch and record is None:
+            return arguments
+        receipt = queue / ("watch.exited" if watch else "wake.exited")
+        script = 'receipt=$1; shift; "$@"; status=$?; : > "$receipt"; exit "$status"'
+        return ["/bin/sh", "-c", script, "fixture-finisher", str(receipt), *arguments]
+
+    with patch.object(detached_runs, "_finish_launch_arguments", new=with_receipt):
+        yield
+
+
+def wait_for_fixture_finishers(test: unittest.TestCase, queue: Path) -> None:
+    """Wait for both launchers before the fixture removes their state."""
+    def drained() -> bool:
+        if not ((queue / "watch.exited").is_file() and (queue / "wake.exited").is_file()):
+            return False
+        try:
+            with (queue / ".finish.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return not any(queue.glob("*.json"))
+        except (BlockingIOError, FileNotFoundError):
+            return False
+
+    try:
+        wait_until(drained, queue, timeout=30)
+    except TimeoutError:
+        entries = ", ".join(sorted(path.name for path in queue.iterdir()))
+        test.fail(f"Fixture finishers did not exit and drain {queue} within 30 seconds. Entries: {entries}")
+
+
 def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, log: Path | None,
                                  _source: Path) -> None:
     """Run cleanup with the fixture's sender and pane mocks."""
@@ -383,6 +419,12 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(waiter_fixture.run_and_finish(path), 0)
         return cast(detached_runs.RunRecord, json.loads(path.read_text(encoding="utf-8")))
 
+    def finisher_queue(self) -> Path:
+        queue = self.root / "state/detached-runs"
+        queue.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(wait_for_fixture_finishers, self, queue)
+        return queue
+
     @staticmethod
     def stamp_pin(pin: Path, original: Path) -> None:
         _ = (pin / ".verify-source").write_bytes(os.fsencode(original) + b"\0" + b"a" * 40 + b"\0")
@@ -556,7 +598,8 @@ class DetachedRunsTests(unittest.TestCase):
                 raise OSError("fixture PID write failure")
             write_text_atomic(path, contents)
 
-        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+        with (observe_fixture_finishers(self.finisher_queue()),
+              patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
                                       "VERIFY_SCRIPT_COMMIT": "a" * 40}),
               patch.object(detached_runs, "__file__", str(pinned_supervisor)),
               patch.object(subprocess, "Popen", side_effect=launch),
@@ -1954,17 +1997,21 @@ sys.exit(code)
 
     def test_a_supervisor_holds_a_place_when_start_exits_before_its_pid_write(self) -> None:
         _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=1\n")
-        script = """
+        queue = self.finisher_queue()
+        script = f"""
 import os
 import sys
+from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
+from scripts.agents.test_detached_runs import observe_fixture_finishers
 write_record = detached_runs._write_record
 def publish(path, record):
     if record['pid']:
         os._exit(99)
     write_record(path, record)
-with (patch.object(detached_runs, '_write_record', publish),
+with (observe_fixture_finishers(Path({str(queue)!r})),
+      patch.object(detached_runs, '_write_record', publish),
       patch.object(detached_runs.treekey, 'tree_key', return_value='key-1')):
     detached_runs.main(sys.argv[1:])
 """
