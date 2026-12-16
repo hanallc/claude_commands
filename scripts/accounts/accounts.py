@@ -10278,7 +10278,7 @@ class WorkerModelRecorder:
 
     def observe(self, key: WorkerModelKey) -> None:
         operation_deadline.check()
-        started = _session_started_at(key.pid, key.started)
+        started = session_started_at(key.pid, key.started)
         if isinstance(started, datetime):
             home = Path(key.home)
             model = (self.codex_transcript_model(home, key.identity, started, live=key.strict_codex) if key.family == "codex"
@@ -10441,7 +10441,7 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
         return launch
 
     launch = owner()
-    started = _session_started_at(launch.pid, launch.process.started)
+    started = session_started_at(launch.pid, launch.process.started)
     if not isinstance(started, datetime):
         return set()
     deadline = time.monotonic() + operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
@@ -10556,7 +10556,7 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
     return observed
 
 
-def _session_started_at(pid: int, identity: str) -> datetime | NoRunningSessionStart:
+def session_started_at(pid: int, identity: str) -> datetime | NoRunningSessionStart:
     """Convert the live process start to the clock used by quota readings."""
     if not identity:
         process = process_start.process_start(pid)
@@ -10854,7 +10854,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if directory is not None:
             running_claude_folders.add(directory)
             if include_session_starts:
-                record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
+                record_start(directory, session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
         if owner is not None and development_roles.is_test_kind(owner.kind):
             if include_activity and directory is not None:
@@ -10976,7 +10976,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 directory = codex_directory(process)
                 if (isinstance(directory, Path) and (isinstance(identity, str)
                         or process_start.process_start(process.pid) == process_start.Started(process.started))):
-                    record_start(directory, _session_started_at(process.pid, process.started))
+                    record_start(directory, session_started_at(process.pid, process.started))
         for member in unobserved_workers:
             if process := codex_processes.get(member.current_session):
                 if member.kind == "test_worker" and not codex_process_verified(member.current_session, process):

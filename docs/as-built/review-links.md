@@ -3514,6 +3514,11 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
+Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
+The column shows a count and a progress bar while the command runs.
+Each switch changes when the command reports that member's state.
+A paused member appears grey. A member paused with its parent has a disabled switch.
+
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.

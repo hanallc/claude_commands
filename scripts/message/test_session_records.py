@@ -86,6 +86,30 @@ class SessionRegistryFolderTests(unittest.TestCase):
                              session_records.RunningSessionDiscoveryFailed(
                                  "session registry discovery failed: retry policy denied"))
 
+    def test_registry_uses_start_time_when_update_time_is_absent(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        path = directory / "session.json"
+        record = {"pid": 123, "sessionId": "known", "name": "fixture",
+                  "messagingSocketPath": "", "procStart": "77"}
+        for timestamps, expected in (
+            ({"startedAt": 1}, 1),
+            ({"startedAt": 1, "updatedAt": 2}, 2),
+            ({}, None),
+            ({"startedAt": True}, None),
+            ({"startedAt": 1, "updatedAt": False}, None),
+            ({"startedAt": 1, "updatedAt": None}, None),
+        ):
+            with self.subTest(timestamps=timestamps):
+                _ = path.write_text(json.dumps({**record, **timestamps}))
+                reading = session_records.read_registry(directory=directory, single_scan=True)
+                if expected is None:
+                    self.assertEqual(reading, session_records.RegistryRead((), (path,)))
+                else:
+                    self.assertEqual(reading.unreadable, ())
+                    entry, = reading.entries
+                    self.assertEqual(entry.record["updatedAt"], expected)
+                    self.assertEqual(entry.record["procStart"], "77")
+
     def test_unreadable_record_prevents_proof_of_absence_or_a_complete_pid_list(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory()))
         unreadable = directory / "unfinished.json"
