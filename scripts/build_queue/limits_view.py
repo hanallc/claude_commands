@@ -927,7 +927,7 @@ def mac_state(snapshots: target_availability.Snapshots, zone: tzinfo) -> str:
         return PAGE_WORDS["not_available"]
     if isinstance(state, targets.Unreachable):
         return PAGE_WORDS["unreachable"]
-    return PAGE_WORDS["on"] if isinstance(state, (targets.Free, targets.Running)) else ""
+    return PAGE_WORDS["on"]
 
 
 def mac_row_name(scope: str) -> str:
