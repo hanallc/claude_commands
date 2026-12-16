@@ -1711,6 +1711,11 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The **GitHub access** card shows one line per machine that needs attention.
+Each refresh uses the saved check time for each machine.
+The reader marks a check late when its age exceeds three intervals from `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
+A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
@@ -1803,7 +1808,8 @@ A cached Accounts response carries its render failure to the status line.
 
 The Logins card appears before Accounts. When Moves is present, it appears after Moves.
 On natedev, it lists reported login ends in date order, with one row per account.
-A row clears when its stored end changes. Each row gives the `/login` action.
+Each row shows the account, machine, login end, and `/login` action.
+A row clears when its stored end changes.
 The card uses account colors and formats dates in the user's zone.
 `login_card.error_days` and `login_card.warning_days` set the color limits.
 The card uses the timer's selector for the next sitting or safety request.
@@ -4110,6 +4116,8 @@ The page uses WebGL and loads three.js from cdnjs.
 The status line names each waiting rebuild in the `For you:` row.
 The same row shows the count of other open actions or `Unavailable` when the count fails.
 Each render checks whether the rebuild cache needs a refresh.
+When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
+Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.

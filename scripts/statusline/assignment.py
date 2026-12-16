@@ -7,7 +7,6 @@ except FileNotFoundError:
 
 import json
 import os
-import subprocess
 import sys
 import time
 from contextlib import suppress
@@ -158,7 +157,8 @@ def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources 
             if resolved.is_dir():
                 for parent in (resolved, *resolved.parents):
                     marker = parent / ".git"
-                    sources.watch(marker)
+                    # A Git folder changes its time at each index or ref write; its HEAD changes only with the branch.
+                    sources.watch(marker / "HEAD" if marker.is_dir() and not marker.is_symlink() else marker)
                     if marker.exists() or marker.is_symlink():
                         break
         checkout = git_files.locate(path)
@@ -170,7 +170,7 @@ def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources 
                     try:
                         text = git_files._read_entry(metadata)  # pyright: ignore[reportPrivateUsage]
                         target = text.strip().removeprefix(prefix).strip()
-                        sources.watch(metadata.parent / target)
+                        sources.watch(metadata.parent / target / "HEAD")
                     except (OSError, git_files.GitFilesError):
                         sources.complete = False
             sources.watch(checkout.git_dir / "HEAD")
@@ -251,6 +251,13 @@ def _read_actions(mode: FooterMode, *, members: staff.StaffSnapshot | None = Non
         sources.complete = False
     if mode is not FooterMode.LOCAL_READ_ONLY and not deadline:
         refresh_due = refresh_due or rebuild_row._read_cache(config, time.time).refresh_due  # pyright: ignore[reportPrivateUsage]
+    if refresh_due and mode is FooterMode.LOCAL_REFRESH and sources.complete and 0 < deadline <= time.time():
+        # One refresh runs; until it writes the comparison, each read keeps the count of the last comparison.
+        with suppress(OSError, ValueError, KeyError):
+            interval = rebuild_row.RebuildSettings.read(config).interval
+            if rebuild_row.start_refresh(config):
+                sources.deadline = int(time.time()) + interval
+                return RenderRead(ActionFields(actions_count, waiting_rebuilds, False), sources)
     if refresh_due and mode is not FooterMode.REMOTE_REFRESH:
         actions_count = "unavailable"
         sources.complete = False
@@ -360,18 +367,9 @@ def render_status(*, mode: FooterMode) -> None:
                 if option == "--arg" and name == "pwd"), os.getcwd())
     footer = read_footer(payload, pwd, file, mode=mode)
     if footer.rebuild_refresh_due:
-        from scripts.lib import conf
         from scripts.statusline import rebuild_row
 
-        try:
-            _ = subprocess.Popen(
-                [sys.executable, "-I", str(Path(rebuild_row.__file__).resolve()), "refresh",
-                 "--config", str(conf.path("statusline"))],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError:
-            pass
+        _ = rebuild_row.start_refresh(rebuild_row.DEFAULT_CONFIG)
     if target is not None:
         from scripts.lib import conf
 

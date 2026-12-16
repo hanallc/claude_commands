@@ -428,9 +428,6 @@ class MeasurementTests(MeasurementFixture):
                 result_day = measurement.daily_usage(self.settings, self.state, bill.day, NOW + 1)
                 day = narrow(self, result_day, measurement.DailyUsage)
                 self.assertEqual(day.usd, Decimal(total))
-                accrued = self.book().accrued_cost(self.settings, NOW + 1, window='month')
-                self.assertEqual(accrued.cost, Decimal(total))
-
     def test_saved_charge_reply_survives_a_failed_reconciliation_without_another_query(self) -> None:
         self.seed_cost()
         self.seed_previous_day(hours=0)

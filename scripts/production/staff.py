@@ -3090,9 +3090,9 @@ def find(*, kind: Kind | None = None, parent: StaffId | None = None) -> list[Sta
     return snapshot().find(kind=kind, parent=parent)
 
 
-def serving_merge_unit(production_staff_id: str) -> StaffRow | None:
-    """Find the merge unit of the production or its nearest ancestor."""
-    record = snapshot()
+def serving_merge_unit(production_staff_id: str, record: StaffSnapshot | None = None) -> StaffRow | None:
+    """Find the merge unit of the production or its nearest ancestor, in the given record or the current one."""
+    record = record or snapshot()
     production = record.by_id(StaffId(production_staff_id))
     while production is not None and base_kind(production.kind) == "showrunner":
         unit = next((row for row in record.children(production.id, "unit")

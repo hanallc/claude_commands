@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -18,10 +19,15 @@ from scripts.statusline import render_cache
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
-# A render with no saved rows runs assignment.py: about two seconds when idle, and over five seconds under load.
-RENDER_TIMEOUT_SECONDS = 30
+# The render time limit in statusline.conf, the config file that statusline.sh reads.
+RENDER_TIMEOUT_KEY = "codex.render_timeout"
 # The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
 SAVED_KEYS: dict[tuple[str, str], str] = {}
+# The last footer of each session and folder, with the inputs that made it. A read with the same inputs reuses it.
+LAST_FOOTERS: dict[tuple[str, str], tuple[str, dict[str, object]]] = {}
+# The footer shows times to the minute, and statusline.jq compares stored quota times with the clock.
+# The minute is an input, so a reused footer is never older than its minute.
+FOOTER_SECONDS = 60
 TOOL_NAME = "statusline"
 TOOL: dict[str, object] = {
     "name": TOOL_NAME,
@@ -142,11 +148,22 @@ def styled_row(row: str) -> dict[str, object]:
     return {"type": "text", "props": {"preserveWhitespace": True}, "children": children}
 
 
+def render_timeout() -> int:
+    """Read the render time limit from the config folder of statusline.sh."""
+    folder = Path(os.environ.get("CONF_DIR") or Path(__file__).parents[2] / "config")
+    with (folder / "statusline.conf").open(encoding="utf-8") as config:
+        for line in config:
+            name, separator, value = line.rstrip("\n").partition("=")
+            if separator and name == RENDER_TIMEOUT_KEY and value.isdecimal() and int(value) > 0:
+                return int(value)
+    raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
+
+
 def run_status_line(folder: Path, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
         input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
-        timeout=RENDER_TIMEOUT_SECONDS, check=False,
+        timeout=render_timeout(), check=False,
     )
 
 
@@ -163,8 +180,14 @@ def render(state: dict[str, object]) -> dict[str, object]:
     reader = (payload["session_id"], str(folder))
     rows_file = render_cache.cache_file(payload["session_id"]) if payload["session_id"] else None
     saved = render_cache.fresh_rows(rows_file) if rows_file is not None and reader in SAVED_KEYS else None
+    inputs = ""
     if saved is not None and saved.key == SAVED_KEYS[reader]:
         env["STATUSLINE_FIELDS"] = json.dumps(saved.fields)
+        # List 2924: the same payload, rows and minute give the same footer, so no shell starts.
+        inputs = json.dumps([payload, saved.key, saved.fields, int(time.time()) // FOOTER_SECONDS])
+        last = LAST_FOOTERS.get(reader)
+        if last is not None and last[0] == inputs:
+            return last[1]
     key_read, key_write = os.pipe()
     env["STATUSLINE_KEY_FD"] = str(key_write)
     try:
@@ -177,9 +200,12 @@ def render(state: dict[str, object]) -> dict[str, object]:
         SAVED_KEYS[reader] = key
     if result.returncode:
         return {"type": "text", "children": ["Status line unavailable"]}
-    return {"type": "col", "props": {"gap": 0}, "children": [
+    tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [
         styled_row(row) for row in result.stdout.rstrip("\n").split("\n")
     ]}
+    if inputs:
+        LAST_FOOTERS[reader] = (inputs, tree)
+    return tree
 
 
 def respond(method: str, params: dict[str, object]) -> dict[str, object]:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +139,19 @@ class RegistryTests(unittest.TestCase):
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):
                         self.assertTrue((REPOSITORY / program).is_file(), program)
+
+    def test_each_alert_constant_has_its_own_number_and_a_row(self) -> None:
+        # A module names its alert with a constant such as VAULT_SAVE_ALERT = 78; two modules must not take one number.
+        pattern = re.compile(r"^([A-Z_]+_ALERT) = (\d+)$", re.MULTILINE)
+        owners: dict[int, list[str]] = {}
+        for path in sorted((REPOSITORY / "scripts").rglob("*.py")):
+            for match in pattern.finditer(path.read_text(encoding="utf-8")):
+                owners.setdefault(int(match[2]), []).append(f"{path.relative_to(REPOSITORY)} {match[1]}")
+        rows = {alert.number for alert in registry.alerts()}
+        for number, names in sorted(owners.items()):
+            with self.subTest(alert=number):
+                self.assertEqual(len(names), 1, names)
+                self.assertIn(number, rows, names)
 
 
 if __name__ == "__main__":

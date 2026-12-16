@@ -1391,7 +1391,9 @@ window.fetch=(path,options)=>{
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
         self.assertEqual(re.findall(r'<th class="left" scope="col">(.*?)</th>', card),
-                         ["account", "login ends", "action"])
+                         ["account", "machine", "login ends", "action"])
+        self.assertEqual(re.findall(r'</span></td><td class="left">([^<]+)</td><td class="left"><time ', card),
+                         ["natedev", "natedev", "natedev"])
         self.assertEqual(re.findall(r'/login in a [^<]+', card), [
             "/login in a claude2 session",
             "/login in a claude1 session",
@@ -1399,7 +1401,6 @@ window.fetch=(path,options)=>{
         ])
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
         self.assertIn('Next request: claude3, Fri 11-20', card)
-        self.assertNotIn("natedev", card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="30000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
@@ -1528,8 +1529,8 @@ window.fetch=(url,options)=>{{
     def test_page_shows_both_github_unlocks_above_accounts_in_the_page_zone(self) -> None:
         reading = replace(sort_reading(), zone=ZoneInfo("America/Los_Angeles"))
         observations = (
-            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1))),
-            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3))),
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1)), AT),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3)), AT),
         )
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "github_unlock_notice_days=3\n")
@@ -1538,32 +1539,33 @@ window.fetch=(url,options)=>{{
             page = accounts_page.page().decode()
             _ = write_config_fixture(settings, "github_unlock_notice_days=1\n")
             shorter = accounts_page.page().decode()
-        start = page.index('<h2>GitHub unlock</h2>')
+        start = page.index('<h2>GitHub access</h2>')
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
-        self.assertIn('<th class="right" scope="col">days left</th>', card)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac", "natedev"])
-        self.assertIn('>Mon 11-16 07:00 PST</time></td><td class="right">1</td>', card)
-        self.assertIn('>Wed 11-18 07:00 PST</time></td><td class="right">3</td>', card)
-        self.assertEqual(card.count('<span class="warning">Unlocked</span>'), 1)
-        self.assertIn('<td class="left">Unlocked</td>', card)
-        short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
-        self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
+        self.assertNotIn("<table", card)
+        self.assertEqual(re.findall(r'<p class="([^"]+)"[^>]*>([^:]+):', card),
+                         [("warning", "mac"), ("default", "natedev")])
+        self.assertIn('>Mon 11-16 07:00 PST</time>, in 1 day.', card)
+        self.assertIn('>Wed 11-18 07:00 PST</time>, in 3 days.', card)
+        short_card = shorter.split('<h2>GitHub access</h2>', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(re.findall(r'<p[^>]*>([^:]+):', short_card), ["mac"])
+        self.assertEqual(unlocks.call_args_list, [call(AT, include_stale=True), call(AT, include_stale=True)])
 
-    def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
+    def test_github_access_shows_a_locked_machine_and_omits_unknown_machines(self) -> None:
         observations = (
-            github_unlock.MachineUnlock("mac", github_unlock.Locked()),
-            github_unlock.MachineUnlock("natedev", github_unlock.Unknown()),
-            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2))),
+            github_unlock.MachineUnlock("mac", github_unlock.Locked(), AT),
+            github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), AT),
+            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2)), AT),
         )
         with patch.object(github_unlock, "read_all", return_value=observations):
             card = accounts_page.github_unlock_board(sort_reading(), notice_days=1)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac"])
-        self.assertIn('<span class="error">Locked: run <code>github-warmup</code> at a terminal on mac</span>', card)
+        self.assertEqual(re.findall(r'<p class="([^"]+)"[^>]*>([^:]+):', card), [("error", "mac")])
+        self.assertIn("git and gh cannot reach GitHub. Run <code>github-warmup</code> "
+                      + "at a terminal on mac to enter the passphrase.", card)
 
-    def test_github_unlock_hides_the_card_when_no_machine_has_a_row(self) -> None:
-        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)))
+    def test_github_access_hides_the_card_when_no_machine_has_a_line(self) -> None:
+        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)),
+                                          AT - timedelta(hours=13), late=True)
         for observations in ((), (later,)):
             with self.subTest(observations=observations), patch.object(github_unlock, "read_all", return_value=observations):
                 self.assertEqual(accounts_page.github_unlock_board(sort_reading(), notice_days=7), "")
@@ -1578,8 +1580,31 @@ window.fetch=(url,options)=>{{
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "github_unlock_remote_read_minutes=5\n")
         card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
-        self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
+        self.assertEqual(re.findall(r'<p[^>]*>([^:]+):', card), ["natedev"])
+        self.assertIn('Run <code>github-warmup</code> at a terminal on natedev', card)
+
+    def test_github_access_uses_the_readers_age_limit_for_each_machine(self) -> None:
+        _ = write_config_fixture(conf.path("console"), "status.accounts.age_limit_seconds=24\n")
+        _ = write_config_fixture(conf.path("accounts"), "github_unlock_remote_read_minutes=4\n")
+        state = Path.home() / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        local = github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.COLD,
+            AT - timedelta(minutes=12))
+        peer = replace(local, checked_at=AT - timedelta(minutes=817))
+        _ = (state / "natedev.json").write_text(local.json_line())
+        _ = (state / "mac.json").write_text(peer.json_line())
+
+        card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
+        local_line, peer_line = cast(list[str], re.findall(r"<p[^>]*>(.*?)</p>", card))
+        self.assertIn('Run <code>github-warmup</code> at a terminal on natedev', local_line)
+        self.assertEqual(peer_line, 'mac: not known. The last check was 13 h ago.')
+        self.assertIn('<p class="muted">' + peer_line + '</p>', card)
+
+        later = replace(sort_reading(), checked_at=AT + timedelta(microseconds=1))
+        card = accounts_page.github_unlock_board(later, notice_days=7)
+        self.assertIn('<p class="muted">natedev: not known. The last check was 12 min ago.</p>', card)
+        self.assertNotIn('github-warmup', card)
 
     def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
@@ -4659,7 +4684,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts.SessionModelReader, "_footer", return_value=()),
               patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
-              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "session_started_at", return_value=AT - timedelta(minutes=1)),
               patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
               patch.object(accounts, "account_statuses", return_value=[]),

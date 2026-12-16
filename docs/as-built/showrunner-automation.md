@@ -370,6 +370,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
      A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     Only the first Verify command receives the prepared assignment. Later commands and reruns request their own placement.
      When the first group needs another folder, Verify requests admission from that folder.
      Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
@@ -1256,7 +1257,8 @@ Pane labels do not identify a consultation.
   When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
   Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
   `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
-  A read with no saved rows can take over five seconds under load, so the provider waits up to 30 seconds.
+  `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
+  A read with no saved rows can take over five seconds under load.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
@@ -1732,6 +1734,8 @@ If the prompt closes first, stall-watch checks the saved call's transcript resul
 A result that shows the command ran causes no refusal message.
 Claude Code can deny the prompt before the first watcher tick sees it.
 In that case, no refusal note goes to nate. The priority change still does not happen.
+If the watcher stops after the note push and before it saves the push, the next tick can send nate the same note again.
+If the watcher stops after Escape and before it saves the acknowledgement, it sends the notices only when the transcript shows the refusal.
 
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. Units whose showrunner is not running remain unwatched; notices grant no permission to answer another pane. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 

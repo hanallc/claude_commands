@@ -204,6 +204,7 @@ For other refused probes with an expired or missing token, status omits the prob
 An observation removes a reported date when the same account has a different known end date.
 A missing date keeps the reported date.
 The natedev Accounts page uses the timer's next request selector with local dates.
+Each Logins row shows the account, machine, login end, and action.
 The page hides the Logins card when no login is due.
 **Read now** uses the Accounts POST action.
 The action reads the latest saved usage on natedev under the timer lock.
@@ -613,6 +614,8 @@ The move path creates no ready mark, conductor, follow command, or cancellation 
 
 `TranscriptRefusal`, `ProofRefusal`, and `NoSessionRefusal` distinguish provider evidence from a test assumption and absence.
 Proof evidence stays with its selected session.
+The watcher counts a transcript refusal only if its timestamp is at or after the known start of the current launch.
+If the start time is unknown, the watcher skips the refusal for that pass.
 The watcher saves the first refusal observation and suppresses repeated actions for that entry.
 Known short five-hour resets can wait instead of moving.
 The default wait boundary is strictly less than 20 minutes.
@@ -775,6 +778,8 @@ New requests require a saved SIGKILL result for the leader. Cleanup keeps the fi
 Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
+Any unread pane on the herdr server keeps the request open, also a pane of another session.
+The notice and the fault alert name such a pane apart from the worker: it is not proved to hold the worker.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
 After the worker check, cleanup queues a report for the saved director. It includes canceled passes and paths for continuing detached runs.
@@ -1446,11 +1451,11 @@ Account and role changes preserve these boundaries:
 8. Clear only alerts that precede the observation of a live session.
 9. Preserve shared settings and concurrent edits during local-key filtering.
 
-## GitHub unlock
+## GitHub access
 
-The GitHub unlock table appears above the Accounts table.
-The GitHub unlock, Moves, and Logins cards have the same width.
-It shows the machine, end time in the user's time zone, days left, and state.
+The **GitHub access** card appears above the Accounts table.
+The GitHub access, Moves, and Logins cards have the same width.
+The card has one line for each machine that needs attention.
 The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
@@ -1464,8 +1469,12 @@ If a peer read fails, the timer keeps the last saved observation and reports one
 The page reads the local workstation first and the peer second.
 
 The page ignores files for other names.
-The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
+Each saved check supplies the age for its machine.
+The reader marks a check late when its age exceeds three peer read intervals. The default limit is 15 minutes.
+The server renders the card on each refresh.
+For a late check, the card shows its age and marks access as unknown.
+The **GitHub unlock** card in Settings uses the same limit.
 The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
 The setting accepts 1 to 90 whole days. The default is 30 days.
 Go saves the setting and updates the dates.
@@ -1478,11 +1487,12 @@ The job exits 1 if it cannot read the setting or the reload fails.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.
-The page shows a warning when the unlock has one day or less.
-A locked machine always appears.
-A missing, unreadable, or stale observation shows no row.
-If no machine has a row to show, the page hides the table.
-For a locked row, run `github-warmup` in a terminal on the named machine.
+The card shows the end in the user's time zone and the days left.
+It uses the warning color with one day or less left.
+For a current locked check, the card shows the warm-up instruction in the error color.
+Run `github-warmup` in a terminal on the named machine.
+The card omits missing or unusable checks and warm machines outside the notice period.
+The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
