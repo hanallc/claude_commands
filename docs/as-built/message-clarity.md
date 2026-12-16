@@ -95,7 +95,9 @@ Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
 The release marks the group before its first attempt to take the conversation lock.
-The next sender checks the marks under the lock and releases due groups before its own message.
+The next lock holder checks the marks and releases due groups before it sends a message or changes state.
+Standalone commands such as `staff.py set-hold` and `migrate_legacy.py` pass the locked file to `send.py`.
+They wait for the release to finish and keep the lock throughout the state change.
 This rule also applies to `deliver-kept` and `send.py pending` without a recipient.
 The unlock callback still starts a release if no sender takes the lock.
 The callback and sender check the same saved group and receipt to prevent duplicate delivery.

@@ -25,7 +25,7 @@ from enum import Enum
 from itertools import chain
 from pathlib import Path
 from threading import get_ident
-from time import time
+from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
 from uuid import uuid4
@@ -523,17 +523,6 @@ def _locked(path: Path) -> AbstractContextManager[None]:
     return _file_lock(path.with_suffix(".lock"), fcntl.LOCK_EX)
 
 
-@contextmanager
-def _try_file_lock(path: Path) -> Generator[bool]:
-    with ExitStack() as locks:
-        try:
-            _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
-
-
 def _read_batch_record(path: Path) -> dict[str, object]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -764,6 +753,28 @@ _pause_locks: ContextVar[frozenset[tuple[int, int, Path]]] = ContextVar("pause_l
 
 
 @contextmanager
+def _standalone_lock(path: Path, timeout: float) -> Generator[int | None]:
+    """Keep the descriptor available for a synchronous release in send.py."""
+    with path.open("a") as lock:
+        descriptor = lock.fileno()
+        if timeout == math.inf:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        else:
+            deadline = monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        yield None
+                        return
+                    sleep(min(remaining, file_lock.LOCK_RETRY_SECONDS))
+        yield descriptor
+
+
+@contextmanager
 def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[None]:
     """Serialize deliveries and let a nested send reuse its thread's lock."""
     path = _pause_lock_path(identity)
@@ -776,7 +787,12 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
     held = False
     try:
         with ExitStack() as locks:
-            if timeout == math.inf:
+            descriptor = None
+            if release_marked_group is None and _director_message_lock_wait.get() is None:
+                descriptor = locks.enter_context(_standalone_lock(path, timeout))
+                if descriptor is None:
+                    raise TimeoutError("deadline passed while waiting for the conversation lock")
+            elif timeout == math.inf:
                 _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
             elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
                 error = "deadline passed while waiting for the conversation lock"
@@ -787,7 +803,7 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
             token = _pause_locks.set(active | {owner})
             try:
                 if _director_message_lock_wait.get() is None:
-                    _release_before_sender(identity)
+                    _release_before_sender(identity, descriptor)
                 yield
             finally:
                 _pause_locks.reset(token)
@@ -801,11 +817,13 @@ def try_pause_lock(identity: StaffId) -> Generator[bool]:
     held = False
     try:
         path = _pause_lock_path(identity)
-        with _try_file_lock(path) as held:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with _standalone_lock(path, 0) as descriptor:
+            held = descriptor is not None
             if held:
                 token = _pause_locks.set(_pause_locks.get() | {(os.getpid(), get_ident(), path)})
                 try:
-                    _release_before_sender(identity)
+                    _release_before_sender(identity, descriptor)
                 finally:
                     _pause_locks.reset(token)
             yield held
@@ -856,13 +874,31 @@ def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_
 release_marked_group: Callable[[str], object] | None = None
 
 
-def _release_before_sender(identity: StaffId) -> None:
+def _release_before_sender(identity: StaffId, descriptor: int | None) -> None:
     """Give marked groups the first turn under the new holder's lock."""
-    if release_marked_group is None:
-        return
     for mark in sorted(_director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*")):
-        # The normal release checks the owner and receipt and reuses this thread's lock.
-        _ = release_marked_group(mark.name.removeprefix(DIRECTOR_BATCH_PREFIX))
+        session = mark.name.removeprefix(DIRECTOR_BATCH_PREFIX)
+        if release_marked_group is not None:
+            _ = release_marked_group(session)
+        else:
+            assert descriptor is not None
+            send = Path(__file__).resolve().with_name("send.py")
+            _ = subprocess.run([sys.executable, str(send), "release-under-lock", identity, session],
+                               stdin=descriptor, stdout=subprocess.DEVNULL, check=True)
+
+
+def release_under_lock(identity: StaffId, session: str, descriptor: int) -> None:
+    """Verify the parent's lock and let the normal release reuse it."""
+    path = _pause_lock_path(identity)
+    if not os.path.samestat(os.fstat(descriptor), path.stat()):
+        raise ValueError("the inherited lock belongs to another conversation")
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    token = _pause_locks.set(_pause_locks.get() | {(os.getpid(), get_ident(), path)})
+    try:
+        assert release_marked_group is not None
+        _ = release_marked_group(session)
+    finally:
+        _pause_locks.reset(token)
 
 
 def _after_pause_lock_release(identity: StaffId) -> None:

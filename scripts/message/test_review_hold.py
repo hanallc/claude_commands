@@ -169,6 +169,42 @@ class ProducerBatchTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(review_hold, "time", side_effect=lambda: self.clock))
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
 
+    def test_standalone_holder_releases_the_group_before_it_changes_state(self) -> None:
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sender = self.root / "send.py"
+        _ = sender.write_text(
+            f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+            + """\
+from pathlib import Path
+from scripts.message import review_hold
+
+_, command, identity, session = sys.argv
+assert command == "release-under-lock"
+
+def release(conversation):
+    key = review_hold.BatchRecipientKey.director(conversation)
+    with review_hold.try_director_release_locks(), review_hold.director_release_lock(identity, key, wake_on_unlock=False):
+        (Path.home() / "released").write_text(conversation)
+
+review_hold.release_marked_group = release
+review_hold.release_under_lock(identity, session, sys.stdin.fileno())
+""")
+        with (mock.patch.object(review_hold, "__file__", str(sender)),
+              mock.patch.object(review_hold, "release_marked_group", None),
+              mock.patch.object(review_hold, "_start_release") as wake):
+            with review_hold.try_pause_lock(STAFF_ID) as held:
+                self.assertTrue(held)
+                with (self.assertRaises(review_hold.DirectorReleaseLockBusy),
+                      review_hold.try_director_release_locks(),
+                      review_hold.director_release_lock(STAFF_ID, key, wake_on_unlock=True)):
+                    self.fail("The holder still owns the lock.")
+            wake.reset_mock()
+            with review_hold.pause_lock(STAFF_ID):
+                self.assertEqual((self.root / "released").read_text(), "recipient")
+                with review_hold.try_pause_lock(STAFF_ID) as acquired:
+                    self.assertFalse(acquired)
+            wake.assert_not_called()
+
     def reserve(self, at: float) -> review_hold.ProducerBatch | review_hold.NoProducerBatch:
         self.clock = at
         with review_hold.pause_lock(STAFF_ID):
