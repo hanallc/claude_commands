@@ -6086,7 +6086,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             _ = settings.write_text(broken)
             state = eligibility.state_directory(destination.target)
             state.mkdir(parents=True, exist_ok=True)
-            (state / "failed_probe").touch()
+            _ = (state / "failed_probe").write_text(str(time.time() + 300))
             with mock.patch.object(build_targets, "start_probe_recovery") as start:
                 evidence = self.read_target(fixture, request)
                 assert isinstance(evidence, placement.FreshHostEvidence), evidence

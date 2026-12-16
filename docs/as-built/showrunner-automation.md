@@ -772,7 +772,9 @@ An empty optional time removes that time.
     The command prints the item number and title, state, ETA, owner, and latest status on five lines.
     It prints one line when the producer has no priority or the item is Closed or unavailable.
     If the item now belongs to another producer, the command prints that producer's name or staff ID.
-    Set the top priority item with `top-priority --id <n>` and get the same five lines.
+    Set the item with `top-priority --id <n> --user-words "<nate's words>"` and get the same five lines.
+    Add `--clear` to clear the named item.
+    Set and clear require nate's words and save them in the item log.
     A producer can name only its own item. Morty can name the item of any producer.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
@@ -1248,8 +1250,16 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  Both footers use the same local row reader and `statusline.jq` formatter.
-  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  The provider holds only the standard library and `render_cache.py`, about 14 MB (List 2924).
+  `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
+  The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
+  When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
+  Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
+  `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
+  `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
+  A read with no saved rows can take over five seconds under load.
+  `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
+  The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
   The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
   The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
@@ -1702,6 +1712,29 @@ It can repeat the send under that key if it exits before it saves delivery confi
 The watcher checks for a pending tool call when an idle or done pane no longer shows the prompt.
 The watcher retires the key when the prompt clears or the scan confirms the pane is gone.
 The watcher checks showrunner panes only for permission prompts.
+It checks producer panes only for top priority permission prompts.
+
+The Bash ask rule `"Bash(*the_list.py top-priority*--id*)"` covers top priority changes.
+Nate installs the rule in `permissions.ask` by hand.
+The rule leaves the show command and the List page buttons available.
+The rule applies to Bash calls. It cannot stop calls to the List functions from Python.
+Stall-watch uses the pending Bash call in the transcript to identify a top priority change.
+It checks the executable, the `top-priority` subcommand and the full `--id` option.
+It reads shell substitutions as part of their arguments without running them.
+After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
+It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
+It uses the pane's text style to separate the description from the command.
+It saves a pending attempt before it presses Escape.
+It records the refusal after Herdr acknowledges Escape or the transcript shows a refusal.
+It sends an urgent message to the caller and one note to nate for that call.
+It retries delivery from the saved refusal even if the transcript is unavailable.
+This path replaces the normal permission prompt alerts for that call.
+If the prompt closes first, stall-watch checks the saved call's transcript result for a refusal.
+A result that shows the command ran causes no refusal message.
+Claude Code can deny the prompt before the first watcher tick sees it.
+In that case, no refusal note goes to nate. The priority change still does not happen.
+If the watcher stops after the note push and before it saves the push, the next tick can send nate the same note again.
+If the watcher stops after Escape and before it saves the acknowledgement, it sends the notices only when the transcript shows the refusal.
 
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. Units whose showrunner is not running remain unwatched; notices grant no permission to answer another pane. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 

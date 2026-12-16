@@ -1426,6 +1426,14 @@
       "time": "2026-11-24T14:45:36.778728-05:00"
     }
   },
+  "stall_watch.top_priority_refused": {
+    "typical": {
+      "objections": [],
+      "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. Bob gave GO with the working title.",
+      "sha256": "24670ada6d97eb157892f0f38e2646456ef6c4eb5b1c451d746126969c932b73",
+      "time": "2026-12-16T09:00:00+07:00"
+    }
+  },
   "sweep.disk_floor": {
     "available": {
       "objections": [],

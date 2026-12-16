@@ -399,7 +399,7 @@ class CheckpointGateTests(unittest.TestCase):
                       mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": requested}),
                       mock.patch.object(build_folders, "repo_word", return_value="claude"),
                       mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
-                      mock.patch.object(treekey, "tree_key", return_value="fixture-source"),
+                      mock.patch.object(treekey, "read_tree_key", return_value="fixture-source"),
                       mock.patch.object(first_step, "_placement_grant", side_effect=grant) as place,
                       mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
                       mock.patch.object(checkpoint_gate, "run_gate_step_command",
@@ -467,7 +467,7 @@ class CheckpointGateTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
-                  mock.patch.object(treekey, "tree_key", return_value="fixture-source"),
+                  mock.patch.object(treekey, "read_tree_key", return_value="fixture-source"),
                   mock.patch.object(first_step, "_placement_grant", side_effect=reopen_target) as place,
                   mock.patch.object(admission_client, "cancel_placement", return_value=admission_wire.Ok()),
                   mock.patch.object(checkpoint_gate, "run_gate_step_command", side_effect=run_step)):

@@ -1258,16 +1258,14 @@ class RunningAwsPrices:
 
 @dataclass(frozen=True)
 class RunsOn:
-    """The machines in the route and the recorded reason for a restriction."""
+    """The machines that can take the step and the recorded reason for a restriction."""
 
     targets: tuple[str, ...]
     reason: str = ""
 
     def text(self) -> str:
-        """Name the allowed machines without the reason."""
-        words = " or ".join(self.targets)
-        words += " only" if len(self.targets) == 1 else ""
-        return words
+        """Name the machines that can take the step, without the reason (nate, L2918: no "only")."""
+        return " or ".join(self.targets)
 
 
 def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMacTarget) -> RunsOn:
@@ -1283,9 +1281,19 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
 RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
 
 
+def candidate_runs_on(candidates: Sequence[placement.CandidateEligibility]) -> tuple[str, ...]:
+    """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
+    names = (candidate.destination.target for candidate in candidates
+             if not isinstance(candidate.eligibility, placement.FixedExclusion))
+    return tuple(dict.fromkeys(names))
+
+
 def step_runs_on(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
-                 package: str | admission_records.PackageNotRecorded) -> RunsOn:
-    """The targets that can take a natedev queue step: a route that limits the step first, else the Mac routes."""
+                 package: str | admission_records.PackageNotRecorded, *,
+                 candidates: Sequence[placement.CandidateEligibility] = ()) -> RunsOn:
+    """The targets that can take a queue step: the queue's candidates, else the route and the Mac routes."""
+    if named := candidate_runs_on(candidates):
+        return RunsOn(named, route.reason if isinstance(route, target_config.LocalRequired) else "")
     if isinstance(route, target_config.LocalRequired):
         return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
     if isinstance(route, target_config.PinnedTarget):
@@ -1314,7 +1322,7 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                  package: str | admission_records.PackageNotRecorded, *,
                  candidates: Sequence[placement.CandidateEligibility] = (), waiting_session: str = "") -> TargetNotes:
     """State the route reason once and name any Mac hold."""
-    runs_on = step_runs_on(route, routes, step, folder, package)
+    runs_on = step_runs_on(route, routes, step, folder, package, candidates=candidates)
     route_excludes_mac = isinstance(route, target_config.LocalRequired) or (
         isinstance(route, target_config.PinnedTarget) and not routes.is_mac(route.target))
     owns_hold = mac_hold_owned_by(routes, waiting_session)
@@ -5656,7 +5664,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 unnamed_targets[place] = gate_route.targets
             else:
                 unnamed_targets[place] = targets or step_runs_on(
-                    waiter.route, routes, waiter.step, waiter.folder, waiter.package).targets
+                    waiter.route, routes, waiter.step, waiter.folder, waiter.package,
+                    candidates=waiter.placement_candidates).targets
             continue
         route = waiter.route
         note_routes = mac_routes_by_target.get(route.target, routes) if isinstance(route, target_config.PinnedTarget) else routes

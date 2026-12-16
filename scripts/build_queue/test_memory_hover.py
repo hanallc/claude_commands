@@ -1029,19 +1029,16 @@ class MemoryHoverTests(unittest.TestCase):
         assert waiting_target is not None
         self.assertEqual([(icon.get("class"), icon.get("aria-label"), icon.get("data-machine")) for icon in waiting_target],
                          [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-gpu")])
-        # Each machine name in the hover shows in its machine color.
-        def machines(*names: str) -> str:
-            return " or ".join(f'<span class="machine" data-machine="{name}">{name}</span>' for name in names)
-
-        self.assertIn(f"<dt>Runs on</dt><dd>{machines('mac-linux')}</dd>", rendered[3])
         # The user, 11-30 (List 875): Targets show the Machine column icons, with no "or" words.
-        def target_icons(html: str) -> list[str]:
-            found = re.search(r'<dt class="target-icons">Targets</dt><dd class="target-icons">(.*?)</dd>', html)
+        # nate, 12-16 (L2918): Runs on shows the same icons, never machine names in words.
+        def target_icons(html: str, label: str = "Targets") -> list[str]:
+            found = re.search(rf'<dt class="target-icons">{label}</dt><dd class="target-icons">(.*?)</dd>', html)
             assert found is not None
             self.assertNotIn(" or ", found.group(1))
             return re.findall(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]*role="img" aria-label="([^"]+)">',
                               found.group(1))
 
+        self.assertEqual(target_icons(rendered[3], "Runs on"), ["mac-linux"])
         self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-gpu"])
         self.assertEqual(target_icons(rendered[4]), ["mac", "natedev", "mac-linux", "hana-gpu"])
         self.assertNotIn("Named targets", rendered[3] + rendered[4])
@@ -1200,8 +1197,8 @@ class MemoryHoverTests(unittest.TestCase):
         grid = ElementTree.fromstring(body)
         because = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Because")
         self.assertEqual((because.text, list(because)), ("builder", []))
-        # Runs on names machines, so its words take the machine colors and never a staff color.
-        runs_on = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Runs on")
+        # Can run on names machines, so its words take the machine colors and never a staff color.
+        runs_on = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Can run on")
         self.assertEqual([(span.get("class"), span.text) for span in runs_on.iter("span")], [("machine", "builder")])
         for label, role, color, name in (("Showrunner", "showrunner", "#a379fd", "helper"),
                                          ("Worker", "worker", "#ff0404", "builder")):
@@ -1747,7 +1744,8 @@ document.querySelector('#result').textContent = JSON.stringify({
         preview = ElementTree.fromstring(cast(str, rendered["preview"]))
         self.assertEqual([element.text for element in list(preview)[-2 * len(expected):]],
                          [text for pair in expected for text in pair])
-        self.assertIsNone(preview.find(".//svg"))
+        # The preview has no chart; the only pictures are machine icons (nate, 12-16, L2918).
+        self.assertEqual(len(list(preview.iter("svg"))), len(preview.findall(".//span[@role='img']/svg")))
 
     def test_a_token_wait_is_the_stage_of_its_running_row(self) -> None:
         row = memory_tests.ProgressKeepAsideTests.reservation("nextest", need=4 * GIB)
@@ -2058,7 +2056,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         data = {"read_at": 200, "waiters": [{"name": "cargo-liner check", "since": 100, "need": 5,
             "runs_on": shown.text(), "because": shown.reason}]}
         hover = str(self.page_expression("tipText('wait:fixture-wait-0', data)", data))
-        self.assertIn("Runs on  natedev only", hover)
+        self.assertIn("Can run on  natedev", hover)
         self.assertIn("full gate runs on natedev", hover)
         self.assertNotIn("natedev or mac", hover)
 
@@ -2823,7 +2821,10 @@ document.querySelector('#result').textContent = JSON.stringify(
                 labels = [cell.text for cell in tooltip.findall("dt")]
                 values = ["".join(cell.itertext()) for cell in tooltip.findall("dd")]
                 self.assertEqual(labels, ["trunk · hana nextest", "Showrunner", "Tokens", "Runs on", "Reading age", "In queue cap"])
-                self.assertEqual(values, ["running 2m", "hana", "—", "mac", "10s", "no"])
+                self.assertEqual(values, ["running 2m", "hana", "—", "", "10s", "no"])
+                # nate, 12-16 (L2918): Runs on shows the mac icon, not the word.
+                runs_on = tooltip.findall("dd")[3]
+                self.assertEqual([icon.get("aria-label") for icon in runs_on], ["mac"])
 
     def test_mac_failed_reading_shows_a_short_status_and_unknown_cells(self) -> None:
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
@@ -2852,7 +2853,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                         "other_build_tools_bytes": 0, "ci_bytes": 0, "build_target_bytes": 8.1 * GIB,
                         "build_covered_bytes": 8.1 * GIB, "room_bytes": 0},
                 "waiters": [{"name": "port nextest", "unit": "port", "need": 1.9,
-                "since": 100, "place": index+1, "why": cause, "free": 0, "runs_on": "natedev only", "first_in_line": True,
+                "since": 100, "place": index+1, "why": cause, "free": 0, "runs_on": "natedev", "first_in_line": True,
                 **({"head_room": room} if index == 0 else {})}]}
             with self.subTest(cause=cause):
                 hover = cast(list[str], self.page_expression("tipText('wait:fixture-wait-0', data)", data))
@@ -4202,7 +4203,7 @@ renderWalk = reading => { painted = reading; };
         wait = admission_records.RunLimitWait(1, 1, "claude_commands", "natedev")
         key = "lanes.claude-aws.claude_commands"
         data = {"read_at": 200, "waiters": [{"name": "fixture", "need": 1, "since": 100,
-            "why": memory_feed.wait_why(wait), "runs_on": "natedev only",
+            "why": memory_feed.wait_why(wait), "runs_on": "natedev",
             "because": f"mac-linux: busy · aws: The lane is missing. Set {key} in build_targets.conf."}]}
         html = str(self.page_expression("tooltipHtml('wait:fixture-wait-0', data)", data, walk=True))
         tooltip = ElementTree.fromstring(html)
@@ -4212,7 +4213,8 @@ renderWalk = reading => { painted = reading; };
             index = next(index for index, field in enumerate(fields) if field.tag == "dt" and field.text == label)
             self.assertIsNone(fields[index + 1].text)
             self.assertEqual((fields[index + 2].get("class"), fields[index + 2].text), ("long", value))
-        self.assertIn("mac-linux: busy · AWS: no lane set", [value.text for value in tooltip.findall("dd")])
+        # nate, 12-16 (L2918): the machines show as icons, not names in words.
+        self.assertIn("[mac-linux] busy · [aws] no lane set", test_memory_feed.icons_as_names(html))
         self.assertNotIn("The lane is missing", html)
 
     def test_build_space_wait_shows_the_reason_in_the_chart_and_tooltip(self) -> None:

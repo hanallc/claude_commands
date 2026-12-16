@@ -392,7 +392,8 @@ class PageFeedback:
 
     @property
     def studio_save_notice(self) -> bool:
-        return ((self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+        return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
+                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -559,6 +560,7 @@ class Ask:
 
 
 PAGE_SOURCE = "nate via Studio"
+TOP_PRIORITY_SOURCE = "nate via top-priority"
 
 
 # Log lines saved before List 503 name the Studio by its old name. They keep that name.
@@ -2725,6 +2727,8 @@ def own_page_entry(entry: ItemChange) -> bool:
     """Find nate's own page entries. They do not change the unread update."""
     if entry.source == IMAGE_ANSWER_SOURCE:
         return True
+    if entry.source == TOP_PRIORITY_SOURCE and isinstance(entry.what, PageFeedback) and entry.what.studio_save_notice:
+        return True
     return is_page_source(entry.source) and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
 
@@ -2851,6 +2855,8 @@ def is_page_source(source: str) -> bool:
 
 def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeOrigin.STUDIO, action: str = "") -> None:
     if origin is PageNoticeOrigin.CLI and action == "unpause":
+        return
+    if origin is PageNoticeOrigin.CLI and action == "action-words" and source == TOP_PRIORITY_SOURCE:
         return
     if not is_page_source(source):
         raise ListError("a Studio request must use the Studio source")

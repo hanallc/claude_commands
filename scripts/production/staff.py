@@ -686,6 +686,7 @@ class PriorityRequestOutcome(StrEnum):
 class ApplyPriorityRequest:
     producer: StaffId
     item: TopItem
+    keep_revision: bool = False
 
 
 class RefuseUnappliedPriority(Enum):
@@ -6738,6 +6739,8 @@ def settle_priority_request(key: PriorityRequestKey,
         arguments = ["settle-priority-request"]
         if isinstance(command, ApplyPriorityRequest):
             arguments += [f"--producer={command.producer}", f"--number={command.item.number}"]
+            if command.keep_revision:
+                arguments.append("--keep-revision")
         result = _remote(arguments, input_text=key.value)
         if isinstance(result, str) and result in (PriorityRequestOutcome.SAVED, PriorityRequestOutcome.NOT_SAVED):
             return PriorityRequestOutcome(result)
@@ -6752,7 +6755,9 @@ def settle_priority_request(key: PriorityRequestKey,
         if isinstance(command, ApplyPriorityRequest) and command.item.number > 0:
             row = _row_by_id(rows, command.producer)
             if row is not None and base_kind(row.kind) == "producer" and not row.awaits_legacy_removal:
-                rows[rows.index(row)] = replace(row, top_item=command.item.next_assignment())
+                if not (command.keep_revision and isinstance(row.top_item, TopItem)
+                        and row.top_item.number == command.item.number):
+                    rows[rows.index(row)] = replace(row, top_item=command.item.next_assignment())
                 outcome = PriorityRequestOutcome.SAVED
         proofs[key] = outcome
         return outcome
@@ -7579,6 +7584,7 @@ class _Arguments:
     duty_recipient: str = ""
     duty_holder: StaffId | None = None
     producer: str = ""
+    keep_revision: bool = False
     hold_record: str = ""
     started_at: str = ""
     producer_start: str | None = None
@@ -7759,6 +7765,7 @@ def _parser() -> argparse.ArgumentParser:
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
     _ = priority_request.add_argument("--number", default="")
+    _ = priority_request.add_argument("--keep-revision", action="store_true")
     _ = priority_request.add_argument("--json", action="store_true")
     duty = verbs.add_parser("move-duty", help=argparse.SUPPRESS)
     _ = duty.add_argument("target", metavar="DUTY", choices=tuple(Duty))
@@ -8247,7 +8254,8 @@ def _main(arguments: _Arguments) -> int:
         if arguments.producer or arguments.number:
             if not (_valid_id(arguments.producer) and arguments.number.isascii() and arguments.number.isdecimal()):
                 raise StaffRefused("enter a producer and a List item number")
-            command = ApplyPriorityRequest(StaffId(arguments.producer), TopItem(int(arguments.number)))
+            command = ApplyPriorityRequest(StaffId(arguments.producer), TopItem(int(arguments.number)),
+                                           keep_revision=arguments.keep_revision)
         print(json.dumps(settle_priority_request(key, command)))
         return 0
     if arguments.verb == "seal-design-start":

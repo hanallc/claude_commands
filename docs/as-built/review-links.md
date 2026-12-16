@@ -3449,7 +3449,8 @@ Studio restores the previous display when the save fails and shows the save erro
 Clear needs a signed form from the save reply or the next snapshot.
 If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
-The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
+To clear item L1 from Bash, use `the_list.py top-priority --id L1 --clear --user-words "<nate's words>"`.
+The Bash command saves nate's words in the item log.
 The Studio form signs the producer and the priority revision it displays.
 The List writer checks the signed producer while the item is locked.
 The staff writer checks the item number and revision under its record lock.
@@ -4109,6 +4110,8 @@ The page uses WebGL and loads three.js from cdnjs.
 The status line names each waiting rebuild in the `For you:` row.
 The same row shows the count of other open actions or `Unavailable` when the count fails.
 Each render checks whether the rebuild cache needs a refresh.
+When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
+Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.

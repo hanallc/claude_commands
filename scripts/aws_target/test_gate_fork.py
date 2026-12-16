@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -111,6 +113,59 @@ class ServerTests(unittest.TestCase):
             '/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/cloud-gate-run.service'))
         with self.assertRaises(ValueError):
             _ = gate_fork_server.cgroup_path('1:name=systemd:/\n')
+
+    def serve_requests(self, count: int, child_seconds: float) -> tuple[float, int]:
+        """Queue count requests, serve them and return the serve time and the number of children."""
+        with tempfile.TemporaryDirectory() as folder:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(Path(folder) / 'server.sock'))
+            listener.listen(8)
+            clients: list[socket.socket] = []
+            for _ in range(count):
+                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                client.connect(str(Path(folder) / 'server.sock'))
+                clients.append(client)
+            started_reader, started_writer = os.pipe()
+            request: gate_fork_server.ForkRequest = {
+                'module': gate_fork_server.CONTROLLER_MODULE, 'arguments': [], 'environment': {}, 'folder': folder,
+                'cgroup': '', 'python': sys.executable, 'umask': 0o077}
+
+            def read_request(_connection: socket.socket) -> tuple[gate_fork_server.ForkRequest, list[int]]:
+                return request, [os.dup(started_writer) for _ in range(4)]
+
+            def run_child(_request: gate_fork_server.ForkRequest, _descriptors: list[int]) -> int:
+                _ = os.write(started_writer, b'c')
+                time.sleep(child_seconds)
+                return 0
+
+            identity = gate_fork_server.code_identity()
+            begin = time.monotonic()
+            try:
+                with (mock.patch.object(gate_fork_server, 'read_request', read_request),
+                      mock.patch.object(gate_fork_server, 'run_child', run_child)):
+                    gate_fork_server.serve(listener, identity)
+                elapsed = time.monotonic() - begin
+                os.close(started_writer)
+                children = len(os.read(started_reader, 64))
+            finally:
+                os.close(started_reader)
+                listener.close()
+                for client in clients:
+                    client.close()
+            return elapsed, children
+
+    def test_a_server_with_no_run_and_no_request_ends_at_once(self) -> None:
+        elapsed, children = self.serve_requests(0, 0)
+        self.assertEqual(children, 0)
+        self.assertLess(elapsed, 1)
+
+    def test_the_server_ends_only_after_its_last_run_ends(self) -> None:
+        elapsed, children = self.serve_requests(2, 0.5)
+        self.assertEqual(children, 2)
+        self.assertGreaterEqual(elapsed, 0.5)
+        # The server collected both ended children.
+        with self.assertRaises(ChildProcessError):
+            _ = os.waitpid(-1, os.WNOHANG)
 
     def test_the_server_starts_only_from_its_socket_unit(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):

@@ -914,13 +914,17 @@ def mac_state(snapshots: target_availability.Snapshots, zone: tzinfo) -> str:
     if snapshot is None:
         return ""
     state = snapshot.states[0]
+    if isinstance(state, targets.SwitchedOff):
+        return PAGE_WORDS["off"]
     if isinstance(state, targets.Held):
         if isinstance(state.end, targets.ExpiresAt):
             return PAGE_WORDS["held_until"].format(time=targets.clock(state.end.when, zone))
         return PAGE_WORDS["held"]
     if isinstance(state, targets.StateUnreadable):
         return PAGE_WORDS["not_available"]
-    return PAGE_WORDS["on"] if isinstance(state, (targets.Free, targets.Running)) else ""
+    if isinstance(state, targets.Unreachable):
+        return PAGE_WORDS["unreachable"]
+    return PAGE_WORDS["on"]
 
 
 def mac_row_name(scope: str) -> str:

@@ -3765,13 +3765,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         other_summary = f"{other.id} Bob item\nState: New\nETA: Not asked\nOwner: show\nLatest status: —\n"
         paused_summary = f"{paused.id} Paused work\nState: Working\nETA: —\nOwner: show\nLatest status: —\n"
         undated_summary = f"{undated.id} Undated work\nState: Working\nETA: No ETA yet\nOwner: show\nLatest status: —\n"
+        words = ("--user-words", "Set this item as top priority.")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             cases = (
                 ("no priority", (), "dwight has no top priority item.\n"),
                 ("saved priority", (), first_summary),
-                ("paused priority", ("--id", paused.id), paused_summary),
-                ("undated priority", ("--id", undated.id), undated_summary),
-                ("set priority", ("--id", str(own.number)), own_summary),
+                ("paused priority", ("--id", paused.id, *words), paused_summary),
+                ("undated priority", ("--id", undated.id, *words), undated_summary),
+                ("set priority", ("--id", str(own.number), *words), own_summary),
                 ("read after set", (), own_summary),
             )
             for case, arguments, expected in cases:
@@ -3779,10 +3780,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     if case == "saved priority":
                         _ = the_list.make_top_priority(MORTY.id, first.id)
                     self.assertEqual(self.command("top-priority", *arguments), (0, expected, ""))
-            refused, _, errors = self.command("top-priority", "--id", other.id)
+            refused, _, errors = self.command("top-priority", "--id", other.id, *words)
         self.assertEqual((refused, errors), (1, f"the_list: {other.id} is assigned to another producer\n"))
         with self.subTest(case="morty sets another producer's priority"):
-            self.assertEqual(self.command("top-priority", "--id", other.id), (0, other_summary, ""))
+            self.assertEqual(self.command("top-priority", "--id", other.id, *words), (0, other_summary, ""))
         self.assertEqual(self.top_items(), (own.number, other.number))
         with (self.subTest(case="non-producer reads priority"),
               patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session})):
@@ -3816,14 +3817,54 @@ the_list.fire_scheduled(timedelta(minutes=2))
         first = self.add(changes={"producer": OTHER.id})
         second = self.add("Second item", changes={"producer": OTHER.id})
         _ = the_list.make_top_priority(MORTY.id, first.id)
+        words = ("--user-words", "Clear this top priority item.")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
-            self.assertEqual(self.command("top-priority", "--id", first.id, "--clear"),
+            self.assertEqual(self.command("top-priority", "--id", first.id, "--clear", *words),
                              (0, "dwight has no top priority item.\n", ""))
             self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
             _ = the_list.make_top_priority(MORTY.id, second.id)
-            refused, _, errors = self.command("top-priority", "--id", first.id, "--clear")
+            refused, _, errors = self.command("top-priority", "--id", first.id, "--clear", *words)
             self.assertEqual((refused, errors), (1, f"the_list: {first.id}: dwight has a different top priority item\n"))
         self.assertEqual(self.top_items(), (second.number, staff.NoTopItem()))
+
+    def test_top_priority_command_requires_and_saves_user_words(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        refused = "the_list: top-priority --id needs --user-words: the words nate used to ask for this change.\n"
+        arguments = ("top-priority", "--id", item.id)
+        set_words = "Make this one the top priority."
+        clear_words = "Clear the priority for this one."
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command(*arguments), (1, "", refused))
+            self.assertEqual(self.command(*arguments, "--user-words", " "), (1, "", refused))
+            self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
+            self.assertEqual(self.command(*arguments, "--user-words", set_words)[0], 0)
+            self.assertEqual(self.top_items(), (item.number, staff.NoTopItem()))
+            producer = staff.authority_snapshot().by_id(OTHER.id)
+            assert producer is not None
+            self.assertEqual(self.command(*arguments, "--user-words", set_words)[0], 0)
+            self.assertEqual(staff.authority_snapshot().by_id(OTHER.id), producer)
+            self.assertEqual(self.command(*arguments, "--clear"), (1, "", refused))
+            self.assertEqual(self.top_items(), (item.number, staff.NoTopItem()))
+            self.assertEqual(self.command(*arguments, "--clear", "--user-words", clear_words)[0], 0)
+            self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
+        saved = list_records.load(MORTY.id, item.id)
+        notices = [entry.what for entry in saved.log if isinstance(entry.what, list_records.PageFeedback)
+                   and entry.what.action == "action-words"]
+        self.assertEqual([notice.form_words for notice in notices], [set_words, set_words, clear_words])
+        self.assertTrue(all(notice.studio_save_notice for notice in notices))
+        self.assertEqual(the_list.unread_update(item), the_list.unread_update(saved))
+
+    def test_top_priority_command_rejects_abbreviated_id(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        arguments = ("top-priority", "--user-words", "Change this priority.")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            for options in ((), ("--clear",)):
+                with self.subTest(options=options), redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as failure:
+                        _ = the_list.main([*arguments, "--i", item.id, *options])
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn("unrecognized arguments: --i", errors.getvalue())
+            self.assertEqual(self.top_items(), (staff.NoTopItem(), staff.NoTopItem()))
 
     def test_producer_cli_update_reads_staff_once(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
