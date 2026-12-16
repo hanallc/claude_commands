@@ -865,6 +865,7 @@ def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_
         mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         mark.touch()
     with pause_lock(identity, timeout=0):
+        # The mark requests the lock. The timer handles retries after we take the lock.
         with suppress(OSError):
             mark.unlink(missing_ok=True)
         yield
@@ -883,7 +884,7 @@ def _release_before_sender(identity: StaffId, descriptor: int | None) -> None:
         else:
             assert descriptor is not None
             send = Path(__file__).resolve().with_name("send.py")
-            _ = subprocess.run([sys.executable, str(send), "release-under-lock", identity, session],
+            _ = subprocess.run([sys.executable, str(send), "release-director-batch", session, "--under-lock", identity],
                                stdin=descriptor, stdout=subprocess.DEVNULL, check=True)
 
 

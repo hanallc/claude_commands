@@ -96,10 +96,14 @@ The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
 The release marks the group before its first attempt to take the conversation lock.
 The next lock holder checks the marks and releases due groups before it sends a message or changes state.
-Standalone commands such as `staff.py set-hold` and `migrate_legacy.py` pass the locked file to `send.py`.
-They wait for the release to finish and keep the lock throughout the state change.
+Standalone commands that set a hold or migrate a session pass the locked file to `send.py release-director-batch --under-lock`.
+They wait for the release attempt and keep the lock throughout the state change.
 This rule also applies to `deliver-kept` and `send.py pending` without a recipient.
-The unlock callback still starts a release if no sender takes the lock.
+If no sender takes the lock, the unlock callback starts a release for each waiting group.
+The release removes the mark when it takes the lock.
+If the sender cannot verify the director’s process lifetime, the release returns `retry`.
+The parent continues its state change. Each group keeps its saved messages and receipt.
+Only the timer retries these groups after `director_batch_retry_seconds`. Unlocking the conversation starts no retry.
 The callback and sender check the same saved group and receipt to prevent duplicate delivery.
 Each message retains the “release by” time that the sender saw.
 After one more `session_batch_minutes` interval, a retry sends the sender one failure notice per late message.

@@ -3004,7 +3004,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.run_producer_callback(at + timedelta(minutes=2), timer, expected=send.EXIT["failed"])
             notice, = self.relayed
             self.assertIn("Late report.", notice.text)
-            self.assertIn("recipient", notice.text)
+            self.assertIn("Delivery to Recipient missed the release time.", notice.text)
         self.run_producer_callback(at + timedelta(minutes=3), timer, expected=send.EXIT["sent"])
         self.assertIn("Late report.", self.batch_text(self.relayed[1]))
 
@@ -3728,6 +3728,37 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
             self.assertEqual(len(self.relayed), 2)
 
+    def test_two_groups_retry_only_on_the_timer_after_unlock(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        reports = {"previous": "First report.", "recipient": "Second report."}
+        for session, body in reports.items():
+            _ = review_hold.keep_producer_message(
+                review_hold.BatchRecipientKey.director(session),
+                review_hold.ReviewMessage("fixture", at.timestamp(), body),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=identity)
+        timers = FakeProducerTimers(self.root)
+        due = at + timedelta(minutes=15)
+        with (mock.patch.object(send, "now", return_value=due) as clock,
+              mock.patch.object(review_hold, "_start_release") as wake):
+            with mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(123)):
+                for session in reports:
+                    result = send.release_director_batch(session)
+                    self.assertEqual(result.outcome, "retry")
+                    self.assertIn("process lifetime is unknown", result.detail)
+            with review_hold.pause_lock(identity):
+                self.assertEqual(self.relayed, [])
+            wake.assert_not_called()
+            clock.return_value = due + timedelta(seconds=review_hold.batch_retry_seconds())
+            callbacks = timers.active_callbacks()
+            self.assertEqual(len(callbacks), 2)
+            for timer in callbacks:
+                self.assertIn(send.main(timer.callback), (send.EXIT["sent"], send.EXIT["skipped"]))
+            wake.assert_not_called()
+            self.assertEqual(len(self.relayed), 2)
+            for body in reports.values():
+                self.assertEqual(sum(message.text.count(body) for message in self.relayed), 1)
+
     def test_sender_takes_the_lock_before_the_failed_try_returns(self) -> None:
         at = self.director_batch()
         identity = self.staff_rows["recipient"].id
@@ -3788,7 +3819,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertNotEqual(first.key, second.key)
                 for notice, body in ((first, "First report."), (second, "Second report.")):
                     self.assertEqual(notice.to, f"uds:{self.root / 'fixture.sock'}")
-                    self.assertIn("recipient", notice.text)
+                    self.assertIn("Delivery to Recipient missed the release time.", notice.text)
                     self.assertIn(body, notice.text)
             self.assertEqual(send.main(timer.callback), send.EXIT["sent"])
             self.assertEqual(len(self.relayed), 3)
