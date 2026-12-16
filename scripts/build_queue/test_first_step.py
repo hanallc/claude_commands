@@ -909,7 +909,7 @@ class FirstStepTests(unittest.TestCase):
                   forbid_admission_calls(),
                   self.assertRaisesRegex(first_step.FirstStepRefused,
                       "^The source tree key cannot be read: git status exited 128: fatal: index file corrupt$")):
-                with first_step.admitted_run(GATE_COMMAND, source, targets=("natedev",)):
+                with first_step.admitted_run(GATE_COMMAND, source, targets=gate_names(("natedev",))):
                     self.fail("a gate with no source key was placed")
             acquire.assert_not_called()
 
