@@ -2218,6 +2218,10 @@ def conversation_source(
         reservation = the_list.exchange_reservation(key)
         if isinstance(reservation, the_list.ExchangeDestination):
             destination = reservation.destination
+            # A failed first filing can reserve a number before the List item exists.
+            if reservation.reserved_new_item and not record_store.saved_path_exists(
+                    list_records.item_store(destination.keeper).path(f"L{destination.number}")):
+                return None
         else:
             rows = tuple(row for row in the_list.scan_exchange_destinations(key) if row.item.native_question == origin)
             if not rows and create:

@@ -11014,7 +11014,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         entered = {first: threading.Event(), second: threading.Event()}
         release = {first: threading.Event(), second: threading.Event()}
 
-        def refuse(body: str, _status: change_page.DeliveryStatus) -> review_page.ReviewSave:
+        def refuse(body: str, _status: change_page.DeliveryStatus, *, request: str) -> review_page.ReviewSave:
+            self.assertEqual(request, first_attempt if body == first else second_attempt)
             entered[body].set()
             self.assertTrue(release[body].wait(TEST_HANG_GUARD_SECS))
             raise review_items.ReviewRecordChanged(
@@ -11056,7 +11057,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         entered, release = threading.Event(), threading.Event()
         lost, refused = 'The connection dropped.', 'The card changed.'
 
-        def refuse(body: str, _status: change_page.DeliveryStatus) -> review_page.ReviewSave:
+        def refuse(body: str, _status: change_page.DeliveryStatus, *, request: str) -> review_page.ReviewSave:
+            self.assertEqual(request, attempt if body == first else existing_attempt)
             if body == first:
                 entered.set()
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
