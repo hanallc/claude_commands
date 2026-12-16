@@ -22,7 +22,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from scripts.accounts import accounts
+from scripts.accounts import account_colors
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.git_test_support import fixture_git_environment
@@ -369,7 +369,7 @@ class BranchPageTests(unittest.TestCase):
             "def", "2026-11-16T13:00:00+00:00", branch_page.InactiveUnit())
         page = branch_page.BranchPage(Path(), (row, replace(row, unit="nate")), "private", member.id, Path())
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
-              patch.object(accounts, "role_colors", return_value={"role.unit-director": "#ffaf02"})):
+              patch.object(account_colors, "role_colors", return_value={"role.unit-director": "#ffaf02"})):
             body = branch_page.render(page).decode()
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>Builder</span>')

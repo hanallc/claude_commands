@@ -14,7 +14,7 @@ import time
 import uuid
 
 from scripts.build_hold.override_guard import SharedStateWriteRefused
-from scripts.build_queue import admission_protocol, admission_records, admission_service, person_actions, queue_snapshot
+from scripts.build_queue import admission_protocol, admission_records, person_actions, queue_snapshot
 from scripts.buildlog import store
 from scripts.lib import conf, machines
 from scripts.lint import memory_admit
@@ -42,7 +42,7 @@ def waiting_positions(reading: admission_records.QueueRead) -> dict[int, admissi
     kept = {place.position for place in reading.numbered_held_places(memory_admit.waiter_order)}
     positions: dict[int, admission_records.WaitingStep] = {}
     position = 1
-    for step in admission_service.numbered_waiting_view(reading).view.waiting:
+    for step in memory_admit.numbered_waiting_view(reading).view.waiting:
         while position in kept:
             position += 1
         positions[position] = step

@@ -17,9 +17,9 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
 from typing import Literal, cast
-from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
+from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
@@ -1277,17 +1277,6 @@ KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
 NEW_ITEM_PATH = '/console/review/new-item'
 STUDIO_NEW_ITEM_PATH = '/console/studio/new-item'
 STUDIO_CARD_PATH = '/console/studio/card'
-CONSOLE_PLACE_PREFIX = 'at.'
-
-
-def console_place_query(identity: str, place: str) -> str:
-    return "?" + urlencode({"page": identity, CONSOLE_PLACE_PREFIX + identity: place})
-
-
-def console_place_url(identity: str, place: str) -> str:
-    return "/console/" + console_place_query(identity, place)
-
-
 def render() -> str:
     return render_dialog(NEW_ITEM_PATH)
 

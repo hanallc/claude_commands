@@ -468,6 +468,13 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
+For an unconfirmed agent relay, each retry checks for a receipt without another relay.
+Review uses `delivery_tries` from `review_links.conf`, including the first send.
+Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
+The sender counts an older claim without a count as one send.
+At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.
+Receipt queries do not use a try.
+
 A failed stage write stops the send before its next step.
 A concurrent retry reads the saved stage and receipt.
 A publishing reservation without a receipt or file evidence reports unconfirmed delivery with exit 3.

@@ -20,6 +20,7 @@ import sys
 from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
 
+from scripts.production import list_destination
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
@@ -471,7 +472,7 @@ class NoFiledReviewExchange(StrEnum):
 
 @dataclass(frozen=True)
 class FiledReviewExchange:
-    destination: investigation.ListDestination
+    destination: list_destination.ListDestination
     hides_card: bool
     answer_events: frozenset[int]
     exchange_ids: frozenset[str]
@@ -525,7 +526,7 @@ class ReviewItem:
     body_answer_events: frozenset[int] = frozenset()
     exchange_handoff: FiledReviewExchange | NoFiledReviewExchange = NoFiledReviewExchange.ABSENT
     followup_log_copies: tuple[FollowupLogCopy, ...] = ()
-    moved_report: investigation.ListDestination | investigation.NoListDestination = investigation.NoListDestination.ABSENT
+    moved_report: list_destination.ListDestination | investigation.NoListDestination = investigation.NoListDestination.ABSENT
     question_answer_due: QuestionAnswerStatus | StaffAnswerDue = QuestionAnswerStatus.NO_ANSWER_DUE
 
     def for_you(self, now: datetime) -> bool:
@@ -1474,7 +1475,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
             for path in paths:
                 if sources is not None and not isinstance(sources, ReviewSourceStamps):
                     sources.append(path)
-                with guard_record(path, sources, skip=(FileNotFoundError, investigation.InvestigationError)) as readable:
+                with guard_record(path, sources, skip=(FileNotFoundError, list_destination.InvestigationError)) as readable:
                     if not readable or not path.is_file():
                         continue
                     if (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
@@ -1512,7 +1513,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                         sources.append(reply_proofs.path_for(proof))
                                 content = record_store.RecordText(fields, issue_store.read_numbered_body(stream))
                             except (ValueError, KeyError) as error:
-                                raise investigation.InvestigationError(f'{path}: {error}') from error
+                                raise list_destination.InvestigationError(f'{path}: {error}') from error
                         record = investigation.read_review_record(path, content=content)
                     else:
                         if ReviewState.DONE not in states:
@@ -1523,7 +1524,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                     if (record.owner != identity or investigation_type(record) not in kinds
                             or record.review_presence is investigation.InvestigationReviewPresence.REMOVED
                             and not (isinstance(selection, ExactReviewRecord)
-                                     and isinstance(record.list_destination, investigation.ListDestination))):
+                                     and isinstance(record.list_destination, list_destination.ListDestination))):
                         continue
                     if owner_options is not None:
                         for owner in (record.source_owner, owner_for(identity, members)):
@@ -1543,7 +1544,7 @@ def investigation_review_type(kind: investigation.InvestigationKind) -> ReviewTy
 
 def on_list(item: ReviewItem) -> bool:
     """Check if a verified List row replaces this Review card."""
-    return isinstance(item.moved_report, investigation.ListDestination) or (
+    return isinstance(item.moved_report, list_destination.ListDestination) or (
         isinstance(item.exchange_handoff, FiledReviewExchange) and item.exchange_handoff.hides_card)
 
 

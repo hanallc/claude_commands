@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import override
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.production import owner_move, producer_map, queue_order, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
@@ -46,26 +47,26 @@ class OwnerMoveTests(unittest.TestCase):
         self.folder = root / "lists"
 
     def add(self, title: str, *, owner: staff.StaffId = RUNNER.id, unit: str = "",
-            state: the_list.ItemState = the_list.ItemState.NEW) -> the_list.ListItem:
+            state: list_records.ItemState = list_records.ItemState.NEW) -> list_records.ListItem:
         return the_list.add(MORTY.id, title, owner=owner, source="nate", changes={"unit": unit, "state": state})
 
     def test_the_unit_field_sets_the_owner_and_a_new_item_goes_to_queued(self) -> None:
         moved = self.add("Moved", unit="example")
-        working = self.add("Working", unit="example.", state=the_list.ItemState.WORKING)
+        working = self.add("Working", unit="example.", state=list_records.ItemState.WORKING)
         kept = self.add("Kept")
         unknown = self.add("Unknown", unit="no such unit")
         by_id = self.add("By staff id", unit=FAR_UNIT.id)
-        producer_item = self.add("A producer item", owner=OTHER.id, unit=OWNER.id, state=the_list.ItemState.WORKING)
+        producer_item = self.add("A producer item", owner=OTHER.id, unit=OWNER.id, state=list_records.ItemState.WORKING)
         _ = self.add("A unit item", owner=OWNER.id)
         rows = {row.item.id: (row.holder, row.owner, row.state, row.note)
                 for row in owner_move.owner_proposals(the_list.records(MORTY.id), MEMBERS)}
         self.assertEqual(rows, {
-            moved.id: (RUNNER, OWNER, the_list.ItemState.QUEUED, ""),
-            working.id: (RUNNER, OWNER, the_list.ItemState.WORKING, ""),
-            kept.id: (RUNNER, RUNNER, the_list.ItemState.NEW, ""),
-            unknown.id: (RUNNER, RUNNER, the_list.ItemState.NEW, "unit field 'no such unit' names no active unit"),
-            by_id.id: (RUNNER, FAR_UNIT, the_list.ItemState.QUEUED, ""),
-            producer_item.id: (OTHER, OWNER, the_list.ItemState.WORKING, "")})
+            moved.id: (RUNNER, OWNER, list_records.ItemState.QUEUED, ""),
+            working.id: (RUNNER, OWNER, list_records.ItemState.WORKING, ""),
+            kept.id: (RUNNER, RUNNER, list_records.ItemState.NEW, ""),
+            unknown.id: (RUNNER, RUNNER, list_records.ItemState.NEW, "unit field 'no such unit' names no active unit"),
+            by_id.id: (RUNNER, FAR_UNIT, list_records.ItemState.QUEUED, ""),
+            producer_item.id: (OTHER, OWNER, list_records.ItemState.WORKING, "")})
 
     def test_the_producer_list_reads_the_map_of_the_owner_after_the_move(self) -> None:
         agrees = self.add("Agrees", unit="example")
@@ -94,7 +95,7 @@ class OwnerMoveTests(unittest.TestCase):
         self.assertEqual((Path(os.environ["SHOWRUNNER_STATE_DIR"]) / MORTY.id / "list" / f"{item.id}.md").read_text(),
                          before)
 
-    def corrected(self, *rows: tuple[the_list.ListItem, str, str], dry_run: dict[str, str] | None = None) -> None:
+    def corrected(self, *rows: tuple[list_records.ListItem, str, str], dry_run: dict[str, str] | None = None) -> None:
         """Write a corrected list. The Now cell is the state at the dry run: the item state unless dry_run names it."""
         now = dry_run or {}
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -104,30 +105,30 @@ class OwnerMoveTests(unittest.TestCase):
 
     def test_the_write_applies_the_corrected_list_in_item_order_and_a_rerun_changes_nothing(self) -> None:
         first, second, kept = self.add("First"), self.add("Second"), self.add("Kept")
-        working = self.add("Working", state=the_list.ItemState.WORKING)
-        back = self.add("Back to the queue", state=the_list.ItemState.WORKING)
-        later = self.add("Delivered after the dry run", state=the_list.ItemState.DELIVERED)
+        working = self.add("Working", state=list_records.ItemState.WORKING)
+        back = self.add("Back to the queue", state=list_records.ItemState.WORKING)
+        later = self.add("Delivered after the dry run", state=list_records.ItemState.DELIVERED)
         self.corrected((second, "show/example", "Queued"), (first, "show/example", "Queued"), (kept, "show", "New"),
                        (working, "dwight", "Working"), (back, "show/example", "Queued"), (later, "show/example", "Working"),
                        dry_run={later.id: "Working"})
         kept_line = f"{later.id}: Working at the dry run, Delivered now: state kept\n"
         self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup1.json"),
                          "6 rows read, 5 owners changed, 3 items queued, 1 states kept\n" + kept_line)
-        saved = {item.id: the_list.load(MORTY.id, item.id) for item in (first, second, kept, working, back, later)}
+        saved = {item.id: list_records.load(MORTY.id, item.id) for item in (first, second, kept, working, back, later)}
         self.assertEqual({identity: (item.owner, item.state) for identity, item in saved.items()}, {
-            first.id: (OWNER.id, the_list.ItemState.QUEUED), second.id: (OWNER.id, the_list.ItemState.QUEUED),
-            kept.id: (RUNNER.id, the_list.ItemState.NEW), working.id: (OTHER.id, the_list.ItemState.WORKING),
-            back.id: (OWNER.id, the_list.ItemState.QUEUED), later.id: (OWNER.id, the_list.ItemState.DELIVERED)})
+            first.id: (OWNER.id, list_records.ItemState.QUEUED), second.id: (OWNER.id, list_records.ItemState.QUEUED),
+            kept.id: (RUNNER.id, list_records.ItemState.NEW), working.id: (OTHER.id, list_records.ItemState.WORKING),
+            back.id: (OWNER.id, list_records.ItemState.QUEUED), later.id: (OWNER.id, list_records.ItemState.DELIVERED)})
         self.assertEqual(queue_order.read(OWNER.id), (first.id, second.id, back.id))
         # The write changes no producer field: morty changes each one on a producer's word.
         self.assertEqual({item.producer for item in saved.values()}, {first.producer})
         self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup2.json"),
                          "6 rows read, 0 owners changed, 0 items queued, 1 states kept\n" + kept_line)
-        self.assertEqual([len(the_list.load(MORTY.id, identity).log) for identity in saved],
+        self.assertEqual([len(list_records.load(MORTY.id, identity).log) for identity in saved],
                          [len(item.log) for item in saved.values()])
 
     def test_one_bad_row_refuses_the_write_and_changes_no_record(self) -> None:
-        good, bad, working = self.add("Good"), self.add("Bad"), self.add("Working", state=the_list.ItemState.WORKING)
+        good, bad, working = self.add("Good"), self.add("Bad"), self.add("Working", state=list_records.ItemState.WORKING)
         self.corrected((good, "show/example", "Queued"), (bad, "nobody", "Queued"), (working, "show", "New"))
         with self.assertRaises(owner_move.OwnerMoveRefused) as refused:
             _ = owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup.json")
@@ -136,13 +137,13 @@ class OwnerMoveTests(unittest.TestCase):
             "The write changed no record.",
             f"show.md: {bad.id}: nobody: no active unit or showrunner or producer has this name or staff id.",
             f"show.md: {working.id}: Working cannot become New in the move"])
-        self.assertEqual(the_list.load(MORTY.id, good.id).owner, RUNNER.id)
+        self.assertEqual(list_records.load(MORTY.id, good.id).owner, RUNNER.id)
 
     def test_the_backup_puts_back_each_owner_state_and_queue(self) -> None:
         earlier = self.add("Earlier in the queue", owner=OWNER.id)
         _ = the_list.queue_item(MORTY.id, earlier.id, top=False, source="morty")
         first = self.add("First")
-        working = the_list.update(MORTY.id, self.add("Working", state=the_list.ItemState.WORKING).id,
+        working = the_list.update(MORTY.id, self.add("Working", state=list_records.ItemState.WORKING).id,
                                   {"work_group": "tip-a"}, source="morty")
         self.corrected((first, "show/example", "Queued"), (working, "show/example", "Queued"))
         backup = self.folder / "backup.json"
@@ -152,17 +153,17 @@ class OwnerMoveTests(unittest.TestCase):
             _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
         self.assertEqual(str(refused.exception), f"The write changed no record.\n{backup} exists. Name a new backup file.")
         # A state that changed after the write stays; only the owner of that row goes back.
-        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
+        _ = the_list.update(MORTY.id, first.id, {"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME}),
                              "needs_me_sentence": "Say go."},
                             source="morty")
         self.assertEqual(owner_move.restore(backup),
                          "2 rows read, 2 owners put back, 1 states put back, 2 queues put back, 1 states kept\n"
                          + f"{first.id}: New at the backup, Working now: state kept\n")
-        restored = {item.id: the_list.load(MORTY.id, item.id) for item in (first, working)}
+        restored = {item.id: list_records.load(MORTY.id, item.id) for item in (first, working)}
         self.assertEqual({identity: (item.owner, item.state, item.work_group, item.marks)
                           for identity, item in restored.items()}, {
-            first.id: (RUNNER.id, the_list.ItemState.WORKING, "", {the_list.ItemMark.NEEDS_ME}),
-            working.id: (RUNNER.id, the_list.ItemState.WORKING, "tip-a", set())})
+            first.id: (RUNNER.id, list_records.ItemState.WORKING, "", {list_records.ItemMark.NEEDS_ME}),
+            working.id: (RUNNER.id, list_records.ItemState.WORKING, "tip-a", set())})
         self.assertEqual((queue_order.read(OWNER.id), queue_order.read(RUNNER.id)), ((earlier.id,), ()))
 
 

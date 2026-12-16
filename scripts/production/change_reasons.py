@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from scripts.production import the_list
+from scripts.production import list_records
 
 # Kinds that change nothing, with the words of their reason.
 NO_CHANGE_KINDS = {"Question": "the item was a question", "Proposal": "the item was a proposal",
@@ -16,19 +16,19 @@ NOT_FINISHED = "the work is not finished"
 _NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate removed|removed by|test item)"
                       + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
                       re.IGNORECASE)
-_FINISHED = frozenset({the_list.ItemState.DELIVERED, the_list.ItemState.CLOSED})
-_STARTED = frozenset({the_list.ItemState.WORKING, the_list.ItemState.ANSWERED})
+_FINISHED = frozenset({list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED})
+_STARTED = frozenset({list_records.ItemState.WORKING, list_records.ItemState.ANSWERED})
 
 
-def kind(item: the_list.ListItem) -> str:
+def kind(item: list_records.ListItem) -> str:
     """The item's type, or the type of its report when the item has none."""
     found = item.item_type
-    if isinstance(item.report, the_list.ListReport) and found is the_list.NoItemType.ABSENT:
-        found = the_list.TYPE_BY_REPORT[item.report.kind]
+    if isinstance(item.report, list_records.ListReport) and found is list_records.NoItemType.ABSENT:
+        found = list_records.TYPE_BY_REPORT[item.report.kind]
     return str(found.value)
 
 
-def no_work(item: the_list.ListItem) -> str:
+def no_work(item: list_records.ListItem) -> str:
     """Why a finished item has no change of its own, or empty when it has one."""
     if (reason := NO_CHANGE_KINDS.get(kind(item))) is not None:
         return reason
@@ -37,7 +37,7 @@ def no_work(item: the_list.ListItem) -> str:
     return ""
 
 
-def empty_line(item: the_list.ListItem) -> str:
+def empty_line(item: list_records.ListItem) -> str:
     """The one line of an item with no change row: 'No change: …' when it is finished, else 'No changes yet: …'."""
     if item.state in _FINISHED:
         return f"No change: {no_work(item) or NONE_RECORDED}"

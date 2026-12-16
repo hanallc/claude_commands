@@ -1170,7 +1170,7 @@ The phase stopped at Spec 2. The builds showrunner ruled the `ANON_SHARE` share 
 
 #### As-built
 
-- The build hold audit reads admitted owners from durable grants: `admitted_processes()` (`scripts/build_hold/build_hold.py`) reads `admission_service.read_state(store.root() / "admission")`, which the service writes before it replies and before its next decision pass. An unreadable state raises `OSError`.
+- The build hold audit reads admitted owners from durable grants. `hold_enforcer.admitted_processes()` reads them through `admission_state.read_state`. The service writes this state before a reply and before its next decision pass. An unreadable state raises `OSError`.
 - A pid matches an admission only with the same start time as its grant, so a reused pid is never `admitted`, and an admitted step stays `admitted` when the system is slow.
 
 **Files:**

@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, BinaryIO, Callable, Literal, Protocol, TextIO,
 from urllib.parse import quote
 
 
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state, run_token
@@ -2594,7 +2595,7 @@ class MacFolderReceiptUnavailable(OSError):
 
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
-                        repository: KnownRepository) -> Generator[copies.RemoteFixedFolder]:
+                        repository: KnownRepository) -> Generator[remote_copy_records.RemoteFixedFolder]:
     """Hold the remote folder from source transfer through result transfer."""
     from scripts.copies import copies
 
@@ -2656,7 +2657,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     raise ValueError(f"{error} (SSH exited {status})") from error
                 path = Path(value)
                 scope = request_repository_scope(request, repository)
-                folder = copies.RemoteFixedFolder(request.owner, scope, config.host, value, request.holder_session)
+                folder = remote_copy_records.RemoteFixedFolder(request.owner, scope, config.host, value, request.holder_session)
                 _ = inventory.enter_context(copies.remote_lease(folder))
                 pending = pending_start_path(target, identity, scope_key=controller.claim_scope_key)
                 pending.parent.mkdir(parents=True, exist_ok=True)
@@ -4945,7 +4946,7 @@ def mac_cleanup_lease(saved: claim_state.SavedMacRepository,
 
     scope = mac_cleanup_scope(saved)
     lease = (copies.remote_host_lease(host, exclusive=True) if isinstance(scope, AllMirrors) else
-             copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(scope.name), host,
+             copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(scope.name), host,
                  f"{(mirror_root if mirror_root is not None else mac_mirror_root()).relative}/{scope.name}", "")))
     with lease:
         yield
@@ -5505,27 +5506,23 @@ def request_repository_scope(request: OffloadRequest, repository: KnownRepositor
     return copies.SelectedRepository(repository.name) if isinstance(scope, copies.AllRepositories) else scope
 
 
-def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> copies.RemoteMirror:
+def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> remote_copy_records.RemoteMirror:
     """Name the coordinator lease that excludes historical Mac cleanup."""
-    from scripts.copies import copies
-
     target = request.target or "mac"
     path = (f"{mac_mirror_root().relative}/{repository.name}"
             if eligibility.configured_ssh_target(target).platform == "macos"
             else remote_mirror(repository, target, request.slot))
-    return copies.RemoteMirror(request.owner, request_repository_scope(request, repository),
+    return remote_copy_records.RemoteMirror(request.owner, request_repository_scope(request, repository),
                                config.host, path, request.holder_session)
 
 
 def request_remote_folder(config: OffloadConfig, request: OffloadRequest,
-                          repository: KnownRepository) -> copies.RemoteFolderRegistration:
-    from scripts.copies import copies
-
+                          repository: KnownRepository) -> remote_copy_records.RemoteFolderRegistration:
     scope = request_repository_scope(request, repository)
     path = remote_mirror(repository, request.target, request.slot)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
-        return copies.RemoteFixedFolder(request.owner, scope, config.host, path, request.holder_session)
-    return copies.RemoteMirror(request.owner, scope, config.host, path, request.holder_session)
+        return remote_copy_records.RemoteFixedFolder(request.owner, scope, config.host, path, request.holder_session)
+    return remote_copy_records.RemoteMirror(request.owner, scope, config.host, path, request.holder_session)
 
 
 def cleanup_taken_over_claim(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
