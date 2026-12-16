@@ -934,7 +934,7 @@ class Deployment:
         notification = read_budget_notification_address(self.settings_path)
         parameters = self._parameters(settings, notification)
         book = ledger.CostLedger(self.directory)
-        state = book.read_snapshot() if book.path.exists() else ledger.LedgerEvidence()
+        state = book.read_account_evidence() if book.path.exists() else ledger.LedgerEvidence()
         resources = state.inventories[-1].resources if state.inventories else ()
         if not state.inventories:
             book.record_inventory(ledger.ResourceInventory(now, resources, 'Budget foundation', builder_removed=True))
