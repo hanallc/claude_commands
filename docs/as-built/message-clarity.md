@@ -94,6 +94,26 @@ A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
+The release marks the group before its first attempt to take the conversation lock.
+The next lock holder checks the marks and releases due groups before it sends a message or changes state.
+Standalone commands that set a hold or migrate a session pass the locked file to `send.py release-director-batch --under-lock`.
+They wait for the release attempt and keep the lock throughout the state change.
+This rule also applies to `deliver-kept` and `send.py pending` without a recipient.
+If no sender takes the lock, the unlock callback starts a release for each waiting group.
+The release removes the mark when it takes the lock.
+If the sender cannot verify the director’s process lifetime, the release returns `retry`.
+The parent continues its state change. Each group keeps its saved messages and receipt.
+Only the timer retries these groups after `director_batch_retry_seconds`. Unlocking the conversation starts no retry.
+The callback and sender check the same saved group and receipt to prevent duplicate delivery.
+Each message retains the “release by” time that the sender saw.
+After one more `session_batch_minutes` interval, a retry sends the sender one failure notice per late message.
+Producer batches use `producer_batch_minutes` for this interval.
+Each producer timer retry checks for late messages and returns immediately if the conversation lock is busy.
+The group saves the sender’s staff ID so the notice follows the sender to a new session.
+The notice names the receiver and includes the first words of the message.
+The message ID prevents duplicate notices. The group stays available for delivery when the lock becomes free.
+A crash after delivery acceptance can leave a reservation open.
+If the process crashes before it records acceptance, a retry can send a false failure notice.
 A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.

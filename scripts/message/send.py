@@ -8849,7 +8849,16 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True,
                                              report_limit_stdout=report_limit_stdout)
     identity = staff.StaffId(key.value)
-    with review_hold.pause_lock(identity):
+    if timer_unit:
+        report_overdue_messages(key)
+    with ExitStack() as locks:
+        if timer_unit:
+            try:
+                _ = locks.enter_context(review_hold.pause_lock(identity, timeout=0))
+            except TimeoutError as error:
+                return Result("failed", str(error))
+        else:
+            _ = locks.enter_context(review_hold.pause_lock(identity))
         membership = staff.authority_snapshot()
         row = membership.by_id(identity)
         if row is not None:
@@ -8896,9 +8905,13 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
             if not review_hold.producer_timer_fired(key, unit):
                 return Result("skipped", "the timer has no director group ready to release")
     except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(key)
         result = DirectorBatchLockBusy("failed", str(error))
     else:
         result = release_producer_batch(key, report_limit_stdout=True)
+    if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("pending", "retry", "failed"):
+        report_overdue_messages(key)
     report_group_wait(f"director group timer for {key.value}", result,
                       f"Retry every {review_hold.batch_retry_seconds()} seconds.")
     return result
@@ -9073,6 +9086,35 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
         else:
             complete = False
     return sorted(notices), complete
+
+
+def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
+    """Keep the group and use a separate receipt for each late message."""
+    try:
+        owner, messages = review_hold.overdue_messages(key, now().timestamp())
+        if not messages:
+            return
+        membership = staff.authority_snapshot()
+        if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+            row = (membership.by_current_session(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
+                   if isinstance(owner, review_hold.NoDirectorBatchOwner) else membership.by_id(owner))
+        else:
+            row = membership.by_id(staff.StaffId(key.value))
+        receiver = row.name if row else key.value
+    except (OSError, ValueError, staff.StaffRefused):
+        return
+    for message in messages:
+        recipients, _ = director_notice_recipients((message,), membership)
+        for identity in recipients:
+            preview = " ".join(message.text.split()[:10])[:120]
+            body = f"Delivery to {receiver} missed the release time. I will retry your message. It starts with “{preview}”."
+            receipt = message.message_id or hashlib.sha256(
+                f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
+            notice_key = f"group-delay:{receipt}"
+            with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+                _ = send(Options(RosterLookup(staff_queue_key(identity)), "send.py", "Grouped message delivery failed",
+                                 notice_key, None, LocalThenPeer(), delivery_timeout(), "note", NoUserRecipient(),
+                                 body, None, once_per_key=True))
 
 
 def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch, path: Path, reason: str,
@@ -9514,6 +9556,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return DirectorBatchLockBusy("failed", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
@@ -9955,11 +9999,18 @@ def director_message_is_urgent(message: Message, options: Options) -> bool:
     return options.urgent or message.text.upper().startswith(("URGENT:", "FAULT:", "OUTAGE:", "BLOCKED:"))
 
 
-def batch_message(message: Message, recipient: StableRecipient, started: datetime, *, urgent: bool) -> review_hold.ReviewMessage:
-    return review_hold.ReviewMessage(message.shown_sender, started.timestamp(),
-        delivery_preview(message.text, urgent=urgent), sender_native_id(message.stamp),
-        key=message.key or "", key_recipient=recipient.value if message.key is not None else "",
-        once_per_key=message.once_per_key)
+def batch_message(message: Message, recipient: StableRecipient, started: datetime, membership: staff.StaffSnapshot,
+                  *, urgent: bool) -> review_hold.ReviewMessage:
+    stamp = message.stamp
+    fields = (message.shown_sender, started.timestamp(), delivery_preview(message.text, urgent=urgent),
+              sender_native_id(stamp), message.key or "", recipient.value if message.key is not None else "",
+              message.once_per_key)
+    if isinstance(stamp, (ClaudeSender, CodexSender)):
+        identity = stamp.session_id if isinstance(stamp, ClaudeSender) else stamp.thread_id
+        source = membership.by_current_session(identity)
+        if source is not None:
+            return review_hold.DirectorReviewMessage(*fields, sender_staff_id=source.id)
+    return review_hold.ReviewMessage(*fields)
 
 
 def director_batch_message(message: Message, options: Options, membership: staff.StaffSnapshot,
@@ -10018,7 +10069,7 @@ def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
-                       saved: review_hold.ReviewMessage | None = None
+                       saved: review_hold.ReviewMessage
                        ) -> Result | repeat_guard.Decision | DirectorBatchFallback | None:
     is_director = wait is review_hold.BatchWait.DIRECTOR
     batch_key = (review_hold.BatchRecipientKey.director(str(row.current_session)) if is_director
@@ -10035,7 +10086,6 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
             return Result("pending", prior.reason)
-        saved = saved or batch_message(message, stable, started, urgent=urgent)
         if is_director and not review_hold.director_batch_fits(batch_key, saved):
             _ = release_director_batch(str(row.current_session), force=True, wait_for_message_state=False)
             if not review_hold.director_batch_fits(batch_key, saved):
@@ -10509,7 +10559,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
-                                        urgent=urgent, wait=wait)
+                                        urgent=urgent, wait=wait,
+                                        saved=batch_message(message, producer_recipient, started, membership, urgent=urgent))
             assert isinstance(result, Result)
             address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
                           else SESSION_PREFIX}{director.current_session}"
@@ -10973,6 +11024,9 @@ def main(argv: list[str]) -> int:
             if not isinstance(result, DirectorLimitUndeliverable):
                 print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
+        case ["release-director-batch", session, "--under-lock", identity] | ["release-under-lock", identity, session]:
+            review_hold.release_under_lock(staff.StaffId(identity), session, sys.stdin.fileno())
+            return 0
         case ["release-director-batch", session]:
             result = release_due_director_batches(session)
             print(f"{result.outcome.upper()}: {result.detail}")
@@ -11104,6 +11158,9 @@ def main(argv: list[str]) -> int:
                 print("send.py: failed push JSON: " + json.dumps(record), file=sys.stderr)
             return EXIT[outcome]
     return 0
+
+
+review_hold.release_marked_group = release_director_batch
 
 
 if __name__ == "__main__":
