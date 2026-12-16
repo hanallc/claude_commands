@@ -816,6 +816,72 @@ class MachinePermissionTests(unittest.TestCase):
         _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
         self.assertNotIn("pinned", written, "another run of the member is not pinned while the first lives")
 
+    def outside_run(self, pid: int | None = None) -> wire.PlacementRequest:
+        """A step outside a run, like the Mac cargo-liner install of mac_queue_run.py; its owner is the runner process."""
+        request = replace(self.case.request(names=None), run=wire.NO_RUN, episode=uuid.uuid4().hex)
+        return request if pid is None else replace(request, owner=replace(request.owner, pid=pid))
+
+    def send(self, request: wire.PlacementRequest) -> str:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(named_refusals(self.case.replies(request)), [])
+        return stderr.getvalue()
+
+    def take_outside_run(self) -> tuple[wire.PlacementRequest, str]:
+        """Grant the Mac to builds, then a step outside a run takes it at its assignment."""
+        _ = self.allow()
+        self.as_showrunner()
+        first = self.outside_run()
+        _ = self.send(first)
+        fixture = cast(PlacementFixture, self.case.fixture)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            _ = publish_candidate(fixture, fixture.server.placement_requests[first.episode])
+            reply, = self.case.replies(first)
+        self.assertIsInstance(reply, wire.Assignment, reply)
+        self.assertIn("producer bob pinned this run of builds to mac", stderr.getvalue())
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(fixture.server.machine_permissions[key].run,
+                         wire.RunIdentity(first.owner.pid, first.owner.start_time), "the runner process holds it")
+        return first, key
+
+    def test_a_busy_mac_retry_of_the_same_runner_outside_a_run_stays_pinned(self) -> None:
+        # bob 05:08 +07 Dec 17: the Mac install lost its permission when the busy Mac made it send again.
+        first, key = self.take_outside_run()
+        server = self.case.fixture.server
+        # A busy Mac closes the attempt, and the queue forgets the episode's request (admission_service.py, ended episodes).
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.current_assignments.pop(first.episode, None)
+        server.assignments = {name: saved for name, saved in server.assignments.items()
+                              if saved.assignment.episode != first.episode}
+        _ = self.send(first)
+        self.assertEqual(server.placement_requests[first.episode].constraints.selection, placement.PinnedHost("mac"))
+        self.assertIn(key, server.machine_permissions)
+
+    def test_after_the_runner_outside_a_run_ends_a_new_step_finds_no_permission(self) -> None:
+        first, key = self.take_outside_run()
+        server = self.case.fixture.server
+        later = self.outside_run(first.owner.pid + 1)
+        # The new runner is live; the first runner has ended.
+        with (mock.patch.object(server, "_live", return_value=True),
+              mock.patch.object(server, "_run_alive", return_value=False)):
+            written = self.send(later)
+        self.assertNotIn("pinned", written)
+        self.assertNotEqual(server.placement_requests[later.episode].constraints.selection, placement.PinnedHost("mac"))
+        self.assertNotIn(key, server.machine_permissions, "the ended runner's permission ends")
+
+    def test_a_second_command_of_the_session_in_a_new_process_finds_no_permission(self) -> None:
+        first, key = self.take_outside_run()
+        server = self.case.fixture.server
+        second = self.outside_run(first.owner.pid + 1)
+        with mock.patch.object(server, "_live", return_value=True):
+            written = self.send(second)
+        self.assertNotIn("pinned", written)
+        self.assertNotEqual(server.placement_requests[second.episode].constraints.selection, placement.PinnedHost("mac"))
+        self.assertEqual(server.machine_permissions[key].run, wire.RunIdentity(first.owner.pid, first.owner.start_time),
+                         "one permission serves one command")
+
     def test_a_tree_write_of_a_member_with_a_permission_stays_on_natedev(self) -> None:
         # The caller is a showrunner, not a producer: the rule reads its permission (bob 16:14, E1 blocker 3).
         _ = self.allow()
