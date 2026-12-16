@@ -184,14 +184,25 @@ When no daemon listens on the saved socket, the release reads the thread transcr
 A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
+Send checks the key for earlier delivery before it waits for the conversation lock.
+If the relay reaches its attempt limit without a receipt, Send reports failure and blocks further sends for that key.
+Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
+The transcript record must have a timestamp later than the start of the relay attempt.
+For older receipts without a relay timestamp, Send uses the claim start time.
+For a kept message, Send checks the original key to confirm an uncertain relay.
+The staff receipt identifies the kept copy separately from the initial queue acceptance.
+Send checks the transcript outside the message state lock and confirms only the same saved relay attempt.
 The conversation lock for a staff recipient waits at most the delivery timeout.
-Then the message goes to the queue of the recipient's address as a kept message, with the result "queued". The kept message names the recipient's staff ID.
+If the wait expires, Send checks the key again before it queues a kept message.
+The kept message names the recipient's staff ID and retains its key.
+A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder of the conversation lock reads the mark after it frees the lock, and starts `deliver-kept` when the mark is there.
 The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
 `deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
-It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
-The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
+It checks the original key before it sends a keyed message. An unkeyed message uses the receipt as its once key.
+It removes the queue entry after delivery. It retains the original key and clears the receipt used for an unkeyed message.
+The send keeps the urgent mark and has one sender header.
 After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
 When the director's session is not live, `deliver-kept` sends nothing and writes the mark again after it frees the lock. The next holder's unlock starts the next run.
 A send that only queues the message again keeps the queued copy as a kept message.
@@ -199,7 +210,7 @@ A busy lock ends the run; the holder starts the next run when it frees the lock.
 An idle or busy Claude session gets the message as a normal message at once.
 A paused director gets it with the pause continuation, which takes the queue.
 After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
-After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
+After a crash after the send, the saved delivery stops a second send, and `send.py pending` drops the message.
 A pause message has its own store, so its send fails with the reason.
 A director group that goes to the staff mailbox is a kept message. The next unlock for that director sends it as one plain message.
 An early timer schedules the current release time when necessary.
