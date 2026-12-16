@@ -811,6 +811,8 @@ class StopMoveTests(unittest.TestCase):
 
         def process_live(pid: int, start: str) -> bool:
             self.assertEqual(start, "fixture")
+            if pid in signalled:
+                self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
             return pid not in signalled
 
         def send_signal(pid: int, sent: signal.Signals) -> None:
@@ -818,6 +820,7 @@ class StopMoveTests(unittest.TestCase):
             signal_receipts.append(any(moves.group_admission_target(batch.batch_id, started) == TARGET
                                        for batch in moves.read_move_progress()))
             signalled.append(pid)
+            stopping.set()
 
         def accept_stop(group: accounts.ClaudeGroup, batches: set[str], selections: set[str], *,
                         restore: moves.PendingGroupRestore | None, now: datetime, paused_revision: str = "") -> None:
