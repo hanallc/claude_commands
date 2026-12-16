@@ -187,6 +187,13 @@ class Plan:
     skipped: Counter[str]
 
 
+def _merge_row(item: the_list.ListItem, sha: str, text: MergeText, owner: str) -> OldChange:
+    """A merge row. A check with the same words as the change says NO_CHECK (List 2929 rule 1)."""
+    change = text.change or whole_item_change(item)
+    check = text.check or _words(item.done_when)
+    return OldChange(str(item.number), sha, change, NO_CHECK if not check or check == change else check, owner)
+
+
 def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     """The rows to add, and the count of finished items that get none, by reason.
 
@@ -212,9 +219,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
         if number in linked:
             skipped["has a change row"] += 1
         elif found := merges.get(number):
-            done = _words(item.done_when)
-            rows.extend(OldChange(number, sha, text.change or whole_item_change(item), text.check or done or NO_CHECK, owner)
-                        for sha, (text, owner) in sorted(found.items()))
+            rows.extend(_merge_row(item, sha, text, owner) for sha, (text, owner) in sorted(found.items()))
         elif number in later:
             skipped["only merges from Dec 4 on (add-entries)"] += 1
         elif not every_item and (reason := no_work(item)):
