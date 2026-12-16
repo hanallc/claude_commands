@@ -380,6 +380,20 @@ class EndedFolderTests(unittest.TestCase):
         self.assertIsInstance(self.ended(), int)
         self.assert_kept(REASON.LOOSE_FILE, self.write("git-store/notes.txt"))
 
+    def unreferenced_commit(self) -> str:
+        return tmp_sweep.checked_git(self.folder, "-c", "user.name=test", "-c", "user.email=test@test",
+                                     "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "work").strip()
+
+    def test_stash_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("update-ref", "refs/stash", self.unreferenced_commit())
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_detached_head_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("-c", "core.logAllRefUpdates=false", "checkout", "-q", "--detach", self.unreferenced_commit())
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
     def test_commit_only_on_another_remote_branch_keeps_the_folder(self) -> None:
         self.saved_repo()
         self.git("checkout", "-q", "--detach")
