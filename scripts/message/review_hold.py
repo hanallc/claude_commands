@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Collection, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -852,13 +852,17 @@ def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_
         yield
 
 
+# send.py supplies the release function for processes that deliver messages.
+release_marked_group: Callable[[str], object] | None = None
+
+
 def _release_before_sender(identity: StaffId) -> None:
     """Give marked groups the first turn under the new holder's lock."""
+    if release_marked_group is None:
+        return
     for mark in sorted(_director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*")):
-        from scripts.message import send
-
         # The normal release checks the owner and receipt and reuses this thread's lock.
-        _ = send.release_director_batch(mark.name.removeprefix(DIRECTOR_BATCH_PREFIX))
+        _ = release_marked_group(mark.name.removeprefix(DIRECTOR_BATCH_PREFIX))
 
 
 def _after_pause_lock_release(identity: StaffId) -> None:

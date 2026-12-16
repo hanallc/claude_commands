@@ -11153,5 +11153,8 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+review_hold.release_marked_group = release_director_batch
+
+
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
