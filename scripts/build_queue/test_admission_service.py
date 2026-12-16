@@ -4357,6 +4357,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertFalse(server.mac_berth_pending_file.exists())
 
     def test_off_mac_probe_uses_backoff_pace_and_alerts_once_per_return(self) -> None:
+        from scripts.alerts import switch
         from scripts.build_queue import named_machines
         from scripts.mac_test import claim_state, eligibility, offload
 
@@ -4394,7 +4395,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
             with (mock.patch.object(named_machines, "local_machine", return_value=server.host),
                   mock.patch.object(duty_alert, "recipient", return_value=holder) as route,
-                  mock.patch.object(service.switch, "allowed", wraps=service.switch.allowed) as allowed,
+                  mock.patch.object(switch, "allowed", wraps=switch.allowed) as allowed,
                   mock.patch.object(server.mac_return_alert_send, "send", return_value=True) as send,
                   mock.patch.object(offload, "refresh_cargo_berth", return_value="") as install):
                 probe(failed)
