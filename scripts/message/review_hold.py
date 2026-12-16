@@ -775,7 +775,7 @@ def _standalone_lock(path: Path, timeout: float) -> Generator[int | None]:
 
 
 @contextmanager
-def pause_lock(identity: StaffId, *, timeout: float = math.inf, releasing: Path | None = None) -> Generator[None]:
+def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[None]:
     """Serialize deliveries and let a nested send reuse its thread's lock."""
     path = _pause_lock_path(identity)
     owner = (os.getpid(), get_ident(), path)
@@ -809,7 +809,7 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf, releasing: Path 
                 _pause_locks.reset(token)
     finally:
         if held:
-            _after_pause_lock_release(identity, releasing)
+            _after_pause_lock_release(identity)
 
 
 @contextmanager
@@ -858,16 +858,17 @@ def _director_release_marks(identity: StaffId) -> Path:
 
 
 @contextmanager
-def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_unlock: bool) -> Generator[Path]:
+def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_unlock: bool) -> Generator[None]:
     """Publish the request before a waiting sender can take the next turn."""
     mark = _director_release_marks(identity) / key.value
     if wake_on_unlock:
         mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         mark.touch()
-    with pause_lock(identity, timeout=0, releasing=mark):
+    with pause_lock(identity, timeout=0):
+        # The mark requests the lock. The timer handles retries after we take the lock.
         with suppress(OSError):
             mark.unlink(missing_ok=True)
-        yield mark
+        yield
 
 
 # send.py supplies the release function for processes that deliver messages.
@@ -901,12 +902,9 @@ def release_under_lock(identity: StaffId, session: str, descriptor: int) -> None
         _pause_locks.reset(token)
 
 
-def _after_pause_lock_release(identity: StaffId, releasing: Path | None = None) -> None:
+def _after_pause_lock_release(identity: StaffId) -> None:
     """Start work that waited for this lock."""
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
-        if mark == releasing:
-            # A failed release must not start itself again on every attempt.
-            continue
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
             _start_release(_release_command(key))

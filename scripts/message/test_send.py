@@ -41,7 +41,7 @@ from functools import partial
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, TextIO, TypedDict, Unpack, cast, final, override
+from typing import BinaryIO, Literal, TextIO, cast, final, override
 from unittest import mock
 from uuid import uuid4
 
@@ -245,11 +245,6 @@ def relay_mismatches(state: Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
     return [send.as_dict(send.loads(line)) for line in path.read_text().splitlines()]
-
-
-class PauseLockOptions(TypedDict, total=False):
-    timeout: float
-    releasing: Path | None
 
 
 class RelayAccountTests(unittest.TestCase):
@@ -1768,7 +1763,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         pause_lock = review_hold.pause_lock
         conversation = staff.StaffId(review_hold.BatchRecipientKey.director(row.current_session).value)
 
-        def checked_pause_lock(member: staff.StaffId, **options: Unpack[PauseLockOptions]) -> AbstractContextManager[None]:
+        def checked_pause_lock(member: staff.StaffId, **options: float) -> AbstractContextManager[None]:
             self.assertIn(member, (row.id, conversation))
             with send.delivery_turn(identity, once=True) as can_send:
                 self.assertFalse(can_send)
@@ -3733,29 +3728,36 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
             self.assertEqual(len(self.relayed), 2)
 
-    def test_retry_keeps_one_group_mark_until_the_next_unlock(self) -> None:
+    def test_two_groups_retry_only_on_the_timer_after_unlock(self) -> None:
         at = self.director_batch()
         identity = self.staff_rows["recipient"].id
-        self.assertEqual(self.send_director("First report.").outcome, "kept")
-        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+        reports = {"previous": "First report.", "recipient": "Second report."}
+        for session, body in reports.items():
+            _ = review_hold.keep_producer_message(
+                review_hold.BatchRecipientKey.director(session),
+                review_hold.ReviewMessage("fixture", at.timestamp(), body),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=identity)
+        timers = FakeProducerTimers(self.root)
+        due = at + timedelta(minutes=15)
+        with (mock.patch.object(send, "now", return_value=due) as clock,
               mock.patch.object(review_hold, "_start_release") as wake):
+            with mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(123)):
+                for session in reports:
+                    result = send.release_director_batch(session)
+                    self.assertEqual(result.outcome, "retry")
+                    self.assertIn("process lifetime is unknown", result.detail)
             with review_hold.pause_lock(identity):
-                with (mock.patch.object(review_hold, "director_batch_generation",
-                                        return_value=review_hold.NoDirectorBatchGeneration.UNPROVED),
-                      mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(123))):
-                    for _ in range(2):
-                        result = send.release_director_batch("recipient")
-                        self.assertEqual(result.outcome, "retry")
-                        self.assertIn("process lifetime is unknown", result.detail)
-                wake.assert_not_called()
                 self.assertEqual(self.relayed, [])
-            wake.assert_called_once()
-            command = cast(list[str], wake.call_args.args[0])
-            self.assertEqual(send.main(command[2:]), send.EXIT["sent"])
-            self.assertEqual(send.main(command[2:]), send.EXIT["skipped"])
-            wake.assert_called_once()
-        group, = self.relayed
-        self.assertIn("First report.", group.text)
+            wake.assert_not_called()
+            clock.return_value = due + timedelta(seconds=review_hold.batch_retry_seconds())
+            callbacks = timers.active_callbacks()
+            self.assertEqual(len(callbacks), 2)
+            for timer in callbacks:
+                self.assertIn(send.main(timer.callback), (send.EXIT["sent"], send.EXIT["skipped"]))
+            wake.assert_not_called()
+            self.assertEqual(len(self.relayed), 2)
+            for body in reports.values():
+                self.assertEqual(sum(message.text.count(body) for message in self.relayed), 1)
 
     def test_sender_takes_the_lock_before_the_failed_try_returns(self) -> None:
         at = self.director_batch()
@@ -7077,7 +7079,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             body = f"Report after input during the pause lock wait {index}."
 
             @contextmanager
-            def type_during_lock(identity: staff.StaffId, **options: Unpack[PauseLockOptions]) -> Generator[None]:
+            def type_during_lock(identity: staff.StaffId, **options: float) -> Generator[None]:
                 self.assertEqual(identity, row.id)
                 review_hold.record_user_prompt(key, typed.timestamp())
                 clock.return_value = typed

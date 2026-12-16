@@ -9363,31 +9363,6 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                            retired: staff.StaffRow | None = None, schedule: bool = True,
                            report_limit_stdout: bool = False, wait_for_message_state: bool = True) -> Result:
     """Release the group to the director's current conversation."""
-    marks: list[Path] = []
-    try:
-        with (review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped),
-              ExitStack() as locks):
-            def take_lock(identity: staff.StaffId, key: review_hold.BatchRecipientKey) -> None:
-                lock = review_hold.director_release_lock(identity, key, wake_on_unlock=not stopped)
-                marks.append(locks.enter_context(lock))
-
-            result = _release_director_batch(session, take_lock, force=force, stopped=stopped, retired=retired,
-                                             schedule=schedule, report_limit_stdout=report_limit_stdout)
-            if result.outcome == "retry" and marks and not stopped:
-                # The conversation lock comes first when the director has a staff record.
-                marks[0].touch()
-            return result
-    except review_hold.DirectorReleaseLockBusy as error:
-        with review_hold.try_director_release_locks():
-            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
-        return DirectorBatchLockBusy("failed", str(error))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
-        return Result("failed", str(error))
-
-
-def _release_director_batch(session: str, take_lock: Callable[[staff.StaffId, review_hold.BatchRecipientKey], None],
-                            *, force: bool, stopped: bool, retired: staff.StaffRow | None, schedule: bool,
-                            report_limit_stdout: bool) -> Result:
     try:
         schedule = schedule and not stopped
         key = review_hold.BatchRecipientKey.director(session)
@@ -9396,7 +9371,8 @@ def _release_director_batch(session: str, take_lock: Callable[[staff.StaffId, re
         attempted: set[str] = set()
         if not key.state_path.exists():
             return released
-        with ExitStack() as completion:
+        with (review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped),
+              ExitStack() as locks, ExitStack() as completion):
             operation_deadline.check()
             review_hold.scan_director_batches().require_complete()
             caller_deadline = worker_lifecycle.effective_deadline()
@@ -9416,13 +9392,14 @@ def _release_director_batch(session: str, take_lock: Callable[[staff.StaffId, re
             if row is not None:
                 if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
                     return Result("retry", "the director who owns the group is uncertain")
-                take_lock(row.id, key)
+                _ = locks.enter_context(review_hold.director_release_lock(row.id, key, wake_on_unlock=not stopped))
                 membership = staff.authority_snapshot()
                 current = membership.by_id(row.id)
                 if current is None or current.kind != row.kind or current.awaits_legacy_removal:
                     return Result("retry", "the director changed during group release")
                 row = current
-            take_lock(staff.StaffId(key.value), key)
+            _ = locks.enter_context(review_hold.director_release_lock(staff.StaffId(key.value), key,
+                                                                      wake_on_unlock=not stopped))
             at = now().timestamp()
             hold = review_hold.director_pause(row, directory=STATE) if row is not None else review_hold.NoDirectorPause()
             review_hold.record_resumed_producer_batches(key, at, STATE, schedule=schedule)
@@ -9578,6 +9555,12 @@ def _release_director_batch(session: str, take_lock: Callable[[staff.StaffId, re
                     return blocked or released
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
+    except review_hold.DirectorReleaseLockBusy as error:
+        with review_hold.try_director_release_locks():
+            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
+        return DirectorBatchLockBusy("failed", str(error))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
+        return Result("failed", str(error))
 
 
 def director_group_sessions(session: str, *, timer: bool = False) -> tuple[str, ...]:
