@@ -883,7 +883,7 @@ def _release_before_sender(identity: StaffId, descriptor: int | None) -> None:
         else:
             assert descriptor is not None
             send = Path(__file__).resolve().with_name("send.py")
-            _ = subprocess.run([sys.executable, str(send), "release-under-lock", identity, session],
+            _ = subprocess.run([sys.executable, str(send), "release-director-batch", session, "--under-lock", identity],
                                stdin=descriptor, stdout=subprocess.DEVNULL, check=True)
 
 

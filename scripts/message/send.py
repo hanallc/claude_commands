@@ -11024,7 +11024,7 @@ def main(argv: list[str]) -> int:
             if not isinstance(result, DirectorLimitUndeliverable):
                 print(f"{result.outcome.upper()}: {result.detail}")
             return EXIT[result.outcome]
-        case ["release-under-lock", identity, session]:
+        case ["release-director-batch", session, "--under-lock", identity] | ["release-under-lock", identity, session]:
             review_hold.release_under_lock(staff.StaffId(identity), session, sys.stdin.fileno())
             return 0
         case ["release-director-batch", session]:

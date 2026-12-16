@@ -178,8 +178,8 @@ class ProducerBatchTests(unittest.TestCase):
 from pathlib import Path
 from scripts.message import review_hold
 
-_, command, identity, session = sys.argv
-assert command == "release-under-lock"
+_, command, session, option, identity = sys.argv
+assert command == "release-director-batch" and option == "--under-lock"
 
 def release(conversation):
     key = review_hold.BatchRecipientKey.director(conversation)

@@ -3004,7 +3004,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.run_producer_callback(at + timedelta(minutes=2), timer, expected=send.EXIT["failed"])
             notice, = self.relayed
             self.assertIn("Late report.", notice.text)
-            self.assertIn("recipient", notice.text)
+            self.assertIn("Delivery to Recipient missed the release time.", notice.text)
         self.run_producer_callback(at + timedelta(minutes=3), timer, expected=send.EXIT["sent"])
         self.assertIn("Late report.", self.batch_text(self.relayed[1]))
 
@@ -3788,7 +3788,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertNotEqual(first.key, second.key)
                 for notice, body in ((first, "First report."), (second, "Second report.")):
                     self.assertEqual(notice.to, f"uds:{self.root / 'fixture.sock'}")
-                    self.assertIn("recipient", notice.text)
+                    self.assertIn("Delivery to Recipient missed the release time.", notice.text)
                     self.assertIn(body, notice.text)
             self.assertEqual(send.main(timer.callback), send.EXIT["sent"])
             self.assertEqual(len(self.relayed), 3)
