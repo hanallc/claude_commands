@@ -204,6 +204,7 @@ For other refused probes with an expired or missing token, status omits the prob
 An observation removes a reported date when the same account has a different known end date.
 A missing date keeps the reported date.
 The natedev Accounts page uses the timer's next request selector with local dates.
+Each Logins row shows the account, machine, login end, and action.
 The page hides the Logins card when no login is due.
 **Read now** uses the Accounts POST action.
 The action reads the latest saved usage on natedev under the timer lock.

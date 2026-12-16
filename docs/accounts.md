@@ -28,6 +28,7 @@ For the selected account, follow these steps.
 
 A new login appears after natedev's next usage read.
 In `config/agent_notes.conf`, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+The Logins card shows the account, machine, login end, and action for each reported date.
 A renewed login leaves the Logins card. The page hides the card when no login is due.
 
 A token refresh does not extend the server end date.
