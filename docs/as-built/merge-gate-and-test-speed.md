@@ -1354,6 +1354,8 @@ A claim waits only for an unfinished group of its own destination and branch.
 A claim with no destination skips each destination with an unfinished group and takes the next one.
 When every destination has an unfinished group, the claim refuses with the group to run first.
 `add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
+The notice says `row <label> added` for a new row and `row <label> replaced` for a changed replacement.
+A replacement sends no notice when the commits, batch, invocation, destination, branch, policy, bump flag, and normalized item match.
 When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
 When a group publishes to the merge branch of a production, the merge unit of that production gets an urgent notice to run the CI and land of that branch.
 This notice has its own key, so it does not replace an unread notice about waiting rows.

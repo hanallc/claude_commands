@@ -455,10 +455,16 @@ def _free(row: LineItem) -> None:
         raise Refusal(f"Group {group_id} claims {row['label']}.")
 
 
+class _AddResult(StrEnum):
+    ADDED = "added"
+    REPLACED = "replaced"
+    UNCHANGED = "unchanged"
+
+
 def add(label: str, *, batch: str = "", commits: list[str] | None = None, first: bool = False,
         before: str | None = None, item: str = "", invocation: str = "", destination: str = "",
         branch: str = "", policy: str = "", bump: bool = False, replace: bool = False,
-        approved_by: str | None = None) -> None:
+        approved_by: str | None = None) -> _AddResult:
     check_label(label)
     commits = [] if commits is None else commits
     request = None
@@ -505,8 +511,8 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
         if pending is not None and pending["label"] == label:
             raise Refusal(f"The bump claim already owns {label}.")
         previous = position(items, label) if replace else None
-        if previous is not None:
-            replaced = items[previous]
+        replaced = items[previous] if previous is not None else None
+        if replaced is not None:
             _free(replaced)
             same_commit = _row_commits(replaced, require_all=False) == set(commits)
             row["held_on"] = [hold for hold in replaced.get("held_on", [])
@@ -519,17 +525,21 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
         if item:
             found = _find_list_item(item)
             row["item"] = _item_reference(found.destination) if found is not None else item
-            if previous is None and _open_blocking(found):
+            if replaced is None and _open_blocking(found):
                 fixes: list[LineItem] = []
                 others: list[LineItem] = []
                 for entry in items:
                     (fixes if _open_blocking(_find_list_item(entry.get("item", ""))) else others).append(entry)
                 items[:] = [*fixes, row, *others]
-                return
-        if previous is None:
+                return _AddResult.ADDED
+        if replaced is None:
             insert(items, row, first=first, before=before)
-        else:
-            _remove_request(items, items[previous], "replace", (row,))
+            return _AddResult.ADDED
+        unchanged = (replaced["commits"] == row["commits"] and replaced["batch"] == row["batch"]
+                     and replaced.get("invocation", "") == invocation and _target(replaced) == _target(row)
+                     and replaced.get("bump", False) == bump and replaced.get("item", "") == row.get("item", ""))
+        _remove_request(items, replaced, "replace", (row,))
+        return _AddResult.UNCHANGED if unchanged else _AddResult.REPLACED
 
 
 def move(label: str, *, first: bool, before: str | None) -> None:
@@ -1786,10 +1796,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         match args.command:
             case "add":
-                add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before,
-                    item=args.item, invocation=args.invocation, destination=args.destination, branch=args.branch,
-                    policy=args.policy, bump=args.bump, replace=args.replace, approved_by=args.approved_by)
-                wake_merge_units({args.destination}, f"row {args.label} added")
+                result = add(args.label, batch=args.batch, commits=args.commit or [], first=args.first,
+                             before=args.before, item=args.item, invocation=args.invocation,
+                             destination=args.destination, branch=args.branch, policy=args.policy, bump=args.bump,
+                             replace=args.replace, approved_by=args.approved_by)
+                if result is not _AddResult.UNCHANGED:
+                    wake_merge_units({args.destination}, f"row {args.label} {result}")
             case "approve":
                 if args.commit is None or len(args.commit) != 1:
                     raise Refusal("Give one commit to approve.")

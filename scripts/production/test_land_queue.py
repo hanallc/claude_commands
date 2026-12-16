@@ -706,6 +706,30 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.run_line("add", *self._row_args("unit-1 l1", "1" * 40)), (0, "", ""))
         self.assertEqual(self.wakes, [(RUNNER.id, self._wake("row unit-1 l1 added", "example"))])
 
+    def test_a_changed_replacement_wakes_the_merge_unit_once(self) -> None:
+        self._private_list()
+        self.merge_units.update({"example": RUNNER})
+        label = "unit-1 l1"
+        self.assertEqual(self.run_line("add", *self._row_args(label, "1" * 40)), (0, "", ""))
+        self.wakes.clear()
+
+        self.assertEqual(self.run_line("add", *self._row_args(label, "2" * 40), "--replace"), (0, "", ""))
+
+        self.assertEqual(self.wakes, [(RUNNER.id, self._wake(f"row {label} replaced", "example"))])
+
+    def test_a_repeat_replacement_with_the_same_normalized_item_sends_no_wake(self) -> None:
+        self._private_list()
+        self.merge_units.update({"example": RUNNER})
+        label = "unit-1 l1"
+        self.assertEqual(self.run_line("add", *self._row_args(label, "1" * 40)), (0, "", ""))
+        replacement = self._row_args(label, "2" * 40)
+        self.assertEqual(self.run_line("add", *replacement, "--replace"), (0, "", ""))
+        self.wakes.clear()
+
+        self.assertEqual(self.run_line("add", *replacement, "--replace", "--item", "1"), (0, "", ""))
+
+        self.assertEqual(self.wakes, [])
+
     def test_a_group_end_wakes_the_merge_unit_of_another_destination(self) -> None:
         """sdlc Dec 13: the end of one unit's group woke only that unit; rows of another unit waited."""
         self._private_list()
@@ -954,8 +978,8 @@ class LandQueueTests(unittest.TestCase):
     def test_refused_bump_returns_its_row_and_releases_the_slot(self) -> None:
         self._private_list()
         label, commit = "first l1", "a" * 40
-        land_queue.add(label, invocation=self._invocation(label, commit, "L1") + " --shrink",
-                       destination="example", branch="production", policy="full", bump=True)
+        _ = land_queue.add(label, invocation=self._invocation(label, commit, "L1") + " --shrink",
+                           destination="example", branch="production", policy="full", bump=True)
         self._approve(label, commit)
         self._add_approved("second l1", "b" * 40, bump=True)
         command = shlex.split(land_queue.take_bump())
@@ -1026,8 +1050,8 @@ class LandQueueTests(unittest.TestCase):
     def test_bump_recovery_keeps_the_hold_on_an_already_restored_request(self) -> None:
         self._private_list()
         label, commit = "unit l1", "a" * 40
-        land_queue.add(label, invocation=self._invocation(label, commit, "L1") + " --shrink",
-                       destination="example", branch="production", policy="full", bump=True)
+        _ = land_queue.add(label, invocation=self._invocation(label, commit, "L1") + " --shrink",
+                           destination="example", branch="production", policy="full", bump=True)
         self._approve(label, commit)
         original = self._rows()[label]
         command = shlex.split(land_queue.take_bump())
@@ -1247,8 +1271,8 @@ class LandQueueTests(unittest.TestCase):
                     if action == "withdraw":
                         land_queue.withdraw(label)
                     elif action == "replace":
-                        land_queue.add(label, invocation=self._invocation(label, "b" * 40, "L1"),
-                                       destination="example", branch="production", policy="full", replace=True)
+                        _ = land_queue.add(label, invocation=self._invocation(label, "b" * 40, "L1"),
+                                           destination="example", branch="production", policy="full", replace=True)
                     else:
                         land_queue.migrate(label, invocation=self._invocation(label, commit, "L1"),
                                            destination="example", branch="production", policy="full")
