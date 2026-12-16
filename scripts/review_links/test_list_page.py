@@ -13538,7 +13538,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         fields = self.fields(item, "question", words="What changed in <List>?")
         asked_at = NOW - timedelta(days=1)
         answered_at = NOW - timedelta(minutes=25)
-        answer_logged_at = answered_at
+        answer_logged_at = answered_at + timedelta(minutes=1)
         asked_time = f'<time datetime="{asked_at.isoformat()}">Nov 15 13:00 EST</time>'
         answer_time = f'<time datetime="{answered_at.isoformat()}">Nov 16 12:35 EST</time>'
         question_clock = Mock(wraps=datetime)

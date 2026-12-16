@@ -1333,7 +1333,7 @@ def save_message(
     recipient: staff.StaffId | None = None, notify: bool = False,
     check: Callable[[ListItem], object] | None = None,
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
-    outbound_words: str = "", log_source: str = "",
+    outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
     locked_store: _LockedListStore | None = None,
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
@@ -1373,7 +1373,7 @@ def save_message(
         key = local_id or f"message/{request}"
         moment = now()
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
-        message = list_exchange.Message(key, sender, words, moment, reply_to, request, action,
+        message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
                                         intent, local_id, recipient if opened else None)
         changed = _project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
         if outbound_words and intent is not None:
@@ -11953,7 +11953,8 @@ class ListQuestionStore:
                     (message for message in conversation.messages if message.local_question == question_id), None)) is not None:
                 saved = save_message(
                     self.keeper, item, sender=answerer.member.id, action=list_exchange.ConversationAction.REPLY,
-                    words=answer.text, reply_to=target.id, request=f"reply/{question_id}", log_source=answerer.member.name, locked_store=locked)
+                    words=answer.text, reply_to=target.id, request=f"reply/{question_id}", log_source=answerer.member.name,
+                    answered_at=datetime.fromisoformat(answer.answered_at), locked_store=locked)
                 if saved is not None:
                     console_text.clear_refusal(key)
                     return
