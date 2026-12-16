@@ -14,6 +14,7 @@ from typing import cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import hana_placement as hana, hana_placement_adapter as adapter, ledger
@@ -231,7 +232,7 @@ class HanaGpuPlacementTests(CostFixture):
                 gpu_size_trial.confirm_assigned_gpu_service(claim_id)
                 self.assertTrue(gpu_size_trial.assigned_gpu_cleanup_pending(claim_id))
                 if confirm_cleanup:
-                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
+                    receipt = gpu_trial_records.cleanup_receipt(self.trials / claim_id)
                     receipt.parent.mkdir(parents=True)
                     _ = receipt.write_text(json.dumps({'trial': claim_id}))
             if isinstance(code, TypeError):
@@ -256,7 +257,7 @@ class HanaGpuPlacementTests(CostFixture):
         with (mock.patch.object(treekey, 'tree_key', return_value='source'),
                 mock.patch.object(copies, 'capture_source', return_value='captured'),
                 mock.patch.object(gpu_size_trial, 'run_nextest', new=run),
-                mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials),
+                mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.trials),
                 mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(
                     self.assignment, reference, str(sidecar))),
                 mock.patch.object(admission_client, 'report_execution', new=report),
@@ -270,17 +271,15 @@ class HanaGpuPlacementTests(CostFixture):
         return status, stdout.getvalue(), stderr.getvalue(), reports[0]
 
     def test_returns_the_pass_or_fail_status_and_output(self) -> None:
-        from scripts.aws_target import gpu_size_trial
-
         for code in (0, 100):
             with self.subTest(code=code):
                 status, stdout, stderr, report = self.run_fake_gpu(code)
                 self.assertEqual((status, stdout, stderr), (code, 'output\n', 'diagnostics\n'))
                 self.assertEqual(report.outcome, placement.AttemptCompleted(code))
                 self.assertEqual(report.path, placement.DispatchPathSettled())
-                with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials):
+                with mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.trials):
                     folder = self.trials / execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
-                    receipt = gpu_size_trial.cleanup_receipt(folder)
+                    receipt = gpu_trial_records.cleanup_receipt(folder)
                     receipt.unlink()
                     receipt.parent.rmdir()
 
@@ -346,8 +345,8 @@ class HanaGpuPlacementTests(CostFixture):
                     'g4dn.2xlarge': Decimal('0.24'), 'g6.2xlarge': Decimal('0.25')}
                 self.assertEqual(gpu_size_trial.hana_nextest_limits(request).spot_max_usd_per_hour, caps)
                 claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
-                with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials):
-                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim)
+                with mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.trials):
+                    receipt = gpu_trial_records.cleanup_receipt(self.trials / claim)
                     receipt.unlink()
                     receipt.parent.rmdir()
                 _ = self.grants.write_text(grants)
@@ -385,8 +384,8 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual(cargo_requests, [
                     gpu_size_trial.HanaGpuRequest(arguments, ('c7a.4xlarge',), step=gpu_size_trial.CargoStep(verb))])
                 claim_id = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
-                with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials):
-                    receipt = gpu_size_trial.cleanup_receipt(self.trials / claim_id)
+                with mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.trials):
+                    receipt = gpu_trial_records.cleanup_receipt(self.trials / claim_id)
                     receipt.unlink()
                     receipt.parent.rmdir()
         self.assertEqual(self.candidate(kind='lint', command=('cargo', 'mend')).eligibility,
@@ -425,7 +424,6 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(report.path, placement.DispatchPathSettled())
 
     def test_capacity_taken_after_assignment_returns_to_the_gpu_wait(self) -> None:
-        from scripts.aws_target import gpu_size_trial
         from scripts.direct.runner_result import UsableRunnerResult, read_result
 
         owner = self.assignment.owner
@@ -444,7 +442,7 @@ class HanaGpuPlacementTests(CostFixture):
                 _ = write_config_fixture(self.root / 'build_targets.conf',
                     f'lanes.hana-gpu.hana={total_limit}\nlanes.hana-gpu.hana.gpu_tests={test_limit}\n')
                 requests: list[object] = []
-                with mock.patch.object(gpu_size_trial, 'live_gpu_claims', return_value=(held,)):
+                with mock.patch.object(gpu_trial_records, 'live_gpu_claims', return_value=(held,)):
                     status, _, stderr, report = self.run_fake_gpu(0, requests=requests)
                 self.assertEqual(requests, [])
                 self.assertIn(detail, stderr)
@@ -536,7 +534,7 @@ class HanaGpuPlacementTests(CostFixture):
         orphan_cases = ('another trial closed', 'another trial open')
         with control_lock(worker_lock):
             pass
-        with (mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=self.trials),
+        with (mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.trials),
                 mock.patch.object(cloud_gate, 'start_reconcile_service', new=start)):
             for case, rows, start_count in cases:
                 starts.clear()
@@ -572,7 +570,6 @@ class HanaGpuPlacementTests(CostFixture):
                         self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
 
     def test_refused_service_start_releases_its_slot(self) -> None:
-        from scripts.aws_target import gpu_size_trial
         from scripts.direct.runner_result import UsableRunnerResult, read_result
 
         for refuse_release, expected in (
@@ -612,7 +609,7 @@ class HanaGpuPlacementTests(CostFixture):
             self.assertEqual(report.path, placement.DispatchPathSettled())
 
         with (self.subTest(case='unexpected error with failed cleanup check'),
-                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                mock.patch.object(gpu_trial_records, 'assigned_gpu_cleanup_confirmed',
                     side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
             self.assignment = replace(self.assignment, attempt='failed-cleanup-check')
             claim_id = placement.assigned_claim_reference(self.assignment).claim_id
@@ -627,7 +624,7 @@ class HanaGpuPlacementTests(CostFixture):
             path.unlink()
 
         with (self.subTest(case='completed step with failed cleanup check'),
-                mock.patch.object(gpu_size_trial, 'assigned_gpu_cleanup_confirmed',
+                mock.patch.object(gpu_trial_records, 'assigned_gpu_cleanup_confirmed',
                     side_effect=RecursionError('fixture cleanup check error')) as check_cleanup):
             self.assignment = replace(self.assignment, attempt='completed-with-failed-cleanup-check')
             claim_id = placement.assigned_claim_reference(self.assignment).claim_id

@@ -37,33 +37,14 @@ from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, cast, ove
 from urllib.parse import unquote, urlsplit
 
 
+from scripts.copies.remote_copy_records import (
+    HolderNotRecorded, ORDINARY_COPY_REMOVAL, OrdinaryCopyRemoval, RemoteFixedFolder,
+    RemoteFolderRegistration, RemoteMirror, RemoteRemoval, config_settings, decode_remote_mirror, load_config,
+    read_remote_registration, registered_lease_session, remote_holder_process_fields, remote_key,
+    remote_lease_path, remote_mirrors, remote_record_path, remote_registrations, retirement_mirror_request,
+)
 from scripts.agents import worker_lifecycle
 from scripts.copies import remote_copy_records
-from scripts.copies.remote_copy_records import (
-    CopiesConfiguration as CopiesConfiguration,
-    HolderNotRecorded as HolderNotRecorded,
-    ORDINARY_COPY_REMOVAL as ORDINARY_COPY_REMOVAL,
-    OrdinaryCopyRemoval as OrdinaryCopyRemoval,
-    RemoteFixedFolder as RemoteFixedFolder,
-    RemoteFolderRegistration as RemoteFolderRegistration,
-    RemoteMirror as RemoteMirror,
-    RemoteRemoval as RemoteRemoval,
-    config_settings as config_settings,
-    decode_remote_mirror as decode_remote_mirror,
-    decode_remote_registration as decode_remote_registration,
-    held_remote_mirrors as held_remote_mirrors,
-    load_config as load_config,
-    read_remote_mirror as read_remote_mirror,
-    read_remote_registration as read_remote_registration,
-    registered_lease_session as registered_lease_session,
-    remote_holder_process_fields as remote_holder_process_fields,
-    remote_key as remote_key,
-    remote_lease_path as remote_lease_path,
-    remote_mirrors as remote_mirrors,
-    remote_record_path as remote_record_path,
-    remote_registrations as remote_registrations,
-    retirement_mirror_request as retirement_mirror_request,
-)
 from scripts.lib import (
     build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start, process_supervisor,
 )
@@ -2745,10 +2726,6 @@ class UnavailableMirrorLease:
 
 
 MirrorLeaseState = HeldMirrorLease | IdleMirrorLease | UnavailableMirrorLease
-
-
-def remote_registry() -> Path:
-    return remote_copy_records.remote_registry()
 
 
 def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:

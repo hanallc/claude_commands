@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 import uuid
 
+from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
@@ -1067,7 +1068,7 @@ class FailedPinTests(unittest.TestCase):
             delivered.set()
             return True
 
-        with mock.patch.object(service, "send_admission_alert", send), redirect_stderr(io.StringIO()):
+        with mock.patch.object(admission_alerts, "send_admission_alert", send), redirect_stderr(io.StringIO()):
             _ = fixture.server.handle_request(wire.ClaimFailure("before", assignment, "blocked"))
             self.assertIn("unit-id", fixture.server.machine_permissions, "before the end the run keeps its pin")
             fixture.clock.advance(120)
@@ -1096,7 +1097,7 @@ class FailedPinTests(unittest.TestCase):
             delivered.set()
             return True
 
-        with mock.patch.object(service, "send_admission_alert", send), redirect_stderr(io.StringIO()):
+        with mock.patch.object(admission_alerts, "send_admission_alert", send), redirect_stderr(io.StringIO()):
             fixture.clock.advance(120)
             authorized = authorize_mac(fixture, request)
             _ = fixture.server.handle_request(wire.ExecutionReport("declined", authorized.assignment, authorized.claim,
@@ -1121,7 +1122,7 @@ class FailedPinTests(unittest.TestCase):
             sent.append(f"{recipient}: {message}")
             return True
 
-        with mock.patch.object(service, "send_admission_alert", send), redirect_stderr(io.StringIO()):
+        with mock.patch.object(admission_alerts, "send_admission_alert", send), redirect_stderr(io.StringIO()):
             fixture.clock.advance(120)
             authorized = authorize_mac(fixture, request)
             _ = fixture.server.handle_request(wire.ExecutionReport("declined", authorized.assignment, authorized.claim,
@@ -1159,7 +1160,7 @@ class MachineAskTests(unittest.TestCase):
             self.delivered.set()
             return True
 
-        _ = self.enterContext(mock.patch.object(service, "send_admission_alert", send))
+        _ = self.enterContext(mock.patch.object(admission_alerts, "send_admission_alert", send))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         return case
 

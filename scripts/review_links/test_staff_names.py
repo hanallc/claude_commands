@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.accounts import account_colors, accounts
+from scripts.accounts import account_colors
 from scripts.production import staff
 from scripts.review_links import staff_names
 
@@ -39,8 +39,8 @@ class StaffNameTests(unittest.TestCase):
         self.assertEqual(names.role_label("unlisted", "<Role>"), "&lt;Role&gt;")
         with patch.object(account_colors, "role_colors", return_value={"role.worker": "invalid"}):
             uncolored = staff_names.StaffNames(staff.StaffSnapshot(()))
-        self.assertIsInstance(uncolored.label_color("unlisted"), accounts.NoAccountColor)
-        no_color = accounts.NoAccountColor()
+        self.assertIsInstance(uncolored.label_color("unlisted"), account_colors.NoAccountColor)
+        no_color = account_colors.NoAccountColor()
         with patch.object(account_colors, "role_color", return_value=no_color):
             self.assertIs(uncolored.label_color("worker"), no_color)
         self.assertEqual(uncolored.role_label("worker", "Worker"), "Worker")
@@ -59,7 +59,7 @@ class StaffNameTests(unittest.TestCase):
                 color = account_colors.staff_role_color(row, names.colors)
                 self.assertIsInstance(color, account_colors.StaffRoleColor)
                 assert isinstance(color, account_colors.StaffRoleColor)
-                self.assertEqual(color.key, accounts.ROLE_COLOR_KEYS[group])
+                self.assertEqual(color.key, account_colors.ROLE_COLOR_KEYS[group])
                 self.assertIn(f'data-color-text="{color.key}" style="color:{color.css}"', names.html(row.id, row.name))
             self.assertEqual(names.html("nate"), "nate")
             # A unit with no staff entry gets the same span as a registered unit, from the one copy of the markup.

@@ -1,6 +1,7 @@
 """In-process service decisions, persistence and owner events."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import execution_identity
 from scripts.lib import test_phase
@@ -349,7 +350,7 @@ class PlacementStatusTests(unittest.TestCase):
             _ = run_steps(fixture, run, ("check", 0), ("lint", 1))
             fixture.end_run(run)
             _ = fixture.run_pass()
-            kept, = service.read_state(fixture.state_dir).held_places
+            kept, = admission_state.read_state(fixture.state_dir).held_places
             self.assertEqual(kept.failed_step, "lint")
             fixture.restart()
             self.assertEqual(fixture.server.held_places, (kept,))
@@ -1181,7 +1182,7 @@ class PlacementStatusTests(unittest.TestCase):
 
     @staticmethod
     def encode_status_state(fixture: AdmissionFixture) -> str:
-        state = {name: cast(object, getattr(fixture.server, name)) for name in service.ServiceState.__dataclass_fields__}
+        state = {name: cast(object, getattr(fixture.server, name)) for name in admission_state.ServiceState.__dataclass_fields__}
         state["pending_guest_cleanup_actions"] = tuple(sorted(fixture.server.pending_guest_cleanup_actions))
         return wire.encode_record(state)
 
@@ -1733,7 +1734,7 @@ class PlacementStatusTests(unittest.TestCase):
             _ = fixture.run_pass()
             self.assertNotIn(assignment.episode, fixture.server.current_assignments)
             self.assertEqual(fixture.proc.owner_start(request.owner.pid), service.LiveOwnerIdentity(request.owner.start_time))
-            saved = service.read_state(fixture.state_dir).assignments[key]
+            saved = admission_state.read_state(fixture.state_dir).assignments[key]
             self.assertEqual(saved.state, placement.ClosedAssignment("completed"))
             self.assertEqual(saved.terminal_report, report)
             self.assertEqual(saved.remote_start_hold, records.RemoteStartHoldEnded())
@@ -2382,14 +2383,14 @@ class GuestPlacementProbeTests(unittest.TestCase):
                 _ = fixture.run_pass()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
                 self.assertEqual(done.call_count, 2)
-                self.assertEqual(service.read_state(fixture.state_dir).pending_guest_cleanup_actions, (key,))
+                self.assertEqual(admission_state.read_state(fixture.state_dir).pending_guest_cleanup_actions, (key,))
             fixture.restart()
             _ = fixture.run_pass()
             _ = fixture.server.alerts.submit(lambda: None).result(timeout=5)
             self.assertEqual(actions.get(record.key).status, "done")
             _ = fixture.run_pass()
             _ = fixture.run_pass()
-            self.assertEqual(service.read_state(fixture.state_dir).pending_guest_cleanup_actions, ())
+            self.assertEqual(admission_state.read_state(fixture.state_dir).pending_guest_cleanup_actions, ())
 
     def test_guest_reconcile_keeps_its_last_start_across_a_restart(self) -> None:
         self.assert_guest_reconcile_across_restart(clock_moves_back=False)
@@ -2422,7 +2423,7 @@ class GuestPlacementProbeTests(unittest.TestCase):
             self.assertEqual(worker.probe_next(), key)
             start.assert_called_once()
             attempt = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-            self.assertEqual(service.read_state(fixture.state_dir).guest_reconcile_starts, {attempt: fixture.clock.now()})
+            self.assertEqual(admission_state.read_state(fixture.state_dir).guest_reconcile_starts, {attempt: fixture.clock.now()})
             if clock_moves_back:
                 fixture.clock.epoch -= 1
             else:
@@ -2546,7 +2547,7 @@ class GuestPlacementProbeTests(unittest.TestCase):
             pressure=records.MemoryPressure(99, condition="full"), processes=fixture.proc.processes()))
 
         def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-            if service.is_mac_linux_guest(key.destination):
+            if admission_state.is_mac_linux_guest(key.destination):
                 return fixture.read_host_evidence(key)
             return fixture.read_provider(key)
 
@@ -2857,7 +2858,7 @@ class EndedPlacementPruneTests(unittest.TestCase):
                     saved = next(saved for saved in server.assignments.values()
                                  if saved.assignment.episode == closing.episode)
                     self.assertEqual(saved.state, placement.ClosedAssignment("cancelled"))
-                state = service.read_state(fixture.state_dir)
+                state = admission_state.read_state(fixture.state_dir)
                 self.assertNotIn(ended.episode, state.placement_requests)
                 self.assertFalse(any(saved.assignment.episode == ended.episode for saved in state.assignments.values()))
                 self.assertEqual(fixture.connect(wire.BuildHistoryRequest()).replies(),
@@ -2954,7 +2955,7 @@ class EndedPlacementPruneTests(unittest.TestCase):
             kept = {"live-owner", "current", "recent"}
             self.assertEqual(set(server.placement_requests), kept)
             self.assertEqual({saved.assignment.episode for saved in server.assignments.values()}, kept)
-            self.assertEqual(set(service.read_state(fixture.state_dir).placement_requests), kept)
+            self.assertEqual(set(admission_state.read_state(fixture.state_dir).placement_requests), kept)
 
 
 class ProcessTextTests(unittest.TestCase):
@@ -3036,13 +3037,13 @@ class StateCheckTests(unittest.TestCase):
             "pid": 101, "start_time": "10", "since": 100.0, "step": "nextest",
             "folder": "", "unit": "", "session_id": "", "session_name": "",
         }
-        left = service.PendingLeft(identity, "fixture-step", "cancelled", 120.0, landing_merge=True)
-        state = service.ServiceState({}, {}, {}, records.ReadyToStart(), lifecycle_outbox=(left,))
+        left = admission_state.PendingLeft(identity, "fixture-step", "cancelled", 120.0, landing_merge=True)
+        state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart(), lifecycle_outbox=(left,))
         stored = cast(dict[str, object], json.loads(wire.encode_record(state)))
         outbox = cast(list[object], stored["lifecycle_outbox"])
         outbox.insert(0, {"kind": "PendingLandingPass", "identity": identity,
                           "land_episode": "fixture-land", "passed_at": 115.0, "landing_merge": False})
-        self.assertEqual(service.parse_service_state(json.dumps(stored)), state)
+        self.assertEqual(admission_state.parse_service_state(json.dumps(stored)), state)
 
     def test_stored_reservation_without_trace_sampling_uses_the_scope(self) -> None:
         with AdmissionFixture() as fixture:
@@ -3053,7 +3054,7 @@ class StateCheckTests(unittest.TestCase):
             reservations = cast(dict[str, dict[str, object]], stored["reservations"])
             del reservations[request.episode]["trace_sampling"]
             write_text_atomic(state_path, json.dumps(stored))
-            record = service.read_state(fixture.state_dir).reservations[request.episode]
+            record = admission_state.read_state(fixture.state_dir).reservations[request.episode]
             self.assertEqual(record.trace_sampling, wire.ScopeTraceSampling())
             self.assertEqual(record, fixture.server.reservations[request.episode])
 
@@ -3082,18 +3083,18 @@ class StateCheckTests(unittest.TestCase):
                 with mock.patch.object(codec, "snapshot_fields", side_effect=fields_before_gate_targets):
                     self.assertEqual(wire.parse_request(new_message), old)
 
-            old_state = service.ServiceState({}, {}, {}, records.ReadyToStart(),
+            old_state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart(),
                 placement_requests={placement_call.episode: placement_call})
             new_call = replace(placement_call, identity=replace(placement_call.identity, gate_targets=targets))
             new_state = replace(old_state, placement_requests={placement_call.episode: new_call})
             path = fixture.state_dir / "state.json"
             legacy_state = wire.encode_record(old_state).replace(',"gate_targets":null', "")
             write_text_atomic(path, legacy_state)
-            self.assertEqual(service.read_state(fixture.state_dir), old_state)
+            self.assertEqual(admission_state.read_state(fixture.state_dir), old_state)
             write_text_atomic(path, wire.encode_record(new_state))
-            self.assertEqual(service.read_state(fixture.state_dir), new_state)
+            self.assertEqual(admission_state.read_state(fixture.state_dir), new_state)
             with mock.patch.object(codec, "snapshot_fields", side_effect=fields_before_gate_targets):
-                self.assertEqual(service.read_state(fixture.state_dir), old_state)
+                self.assertEqual(admission_state.read_state(fixture.state_dir), old_state)
 
     def test_state_check_reads_current_state_and_refuses_an_old_placement_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -3101,7 +3102,7 @@ class StateCheckTests(unittest.TestCase):
             output = io.StringIO()
             with redirect_stderr(output), mock.patch("sys.stdout", io.StringIO()):
                 self.assertEqual(service.state_check(root), 0)
-                state = service.ServiceState({}, {}, {}, records.ReadyToStart())
+                state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart())
                 write_text_atomic(root / "state.json", wire.encode_record(state))
                 self.assertEqual(service.state_check(root), 0)
                 stored = cast(dict[str, object], json.loads((root / "state.json").read_text()))
@@ -3118,16 +3119,16 @@ class StateCheckTests(unittest.TestCase):
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
-            old = service.ServiceState({}, {}, {}, records.ReadyToStart(),
+            old = admission_state.ServiceState({}, {}, {}, records.ReadyToStart(),
                 placement_requests={request.episode: request})
             state = fixture.state_dir / "state.json"
             write_text_atomic(state, wire.encode_record(old))
-            self.assertEqual(service.read_state(fixture.state_dir), old)
+            self.assertEqual(admission_state.read_state(fixture.state_dir), old)
             facts = records.VerifyCall("test", "verify test sample --no-cache", 1, 1)
             request = replace(request, identity=replace(request.identity, verify=facts))
             current = replace(old, placement_requests={request.episode: request})
             write_text_atomic(state, wire.encode_record(current))
-            self.assertEqual(service.read_state(fixture.state_dir), current)
+            self.assertEqual(admission_state.read_state(fixture.state_dir), current)
 
             current_fields = codec.snapshot_fields
 
@@ -3138,7 +3139,7 @@ class StateCheckTests(unittest.TestCase):
                 return fields
 
             with mock.patch.object(codec, "snapshot_fields", side_effect=fields_before_verify):
-                self.assertEqual(service.read_state(fixture.state_dir), old)
+                self.assertEqual(admission_state.read_state(fixture.state_dir), old)
 
 
 class MacProbe:
@@ -5172,7 +5173,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             cached = placement.FreshHostEvidence(key, admission.clock.now(), "", placement.AllowedHost())
             server.host_observations[key] = cached
             admission.clock.advance(1)
-            server.mac_outages[key.destination.target] = service.MacOutageFence(admission.clock.now(),
+            server.mac_outages[key.destination.target] = admission_state.MacOutageFence(admission.clock.now(),
                 recovery_observed=True)
             self.assertEqual(server.host_evidence(key), cached)
             self.assertNotIn(key, server.host_readers)
@@ -5971,7 +5972,7 @@ class ReplyPublicationTests(unittest.TestCase):
             pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "pin-tail", leaving, line.revision, wire.QueueDrop(sixth, "before")))
             assert isinstance(pinned, wire.QueueMoved)
-            self.assertEqual(fixture.server.queue_pins, (service.QueuePin(leaving, service.QueueRowAnchor(fifth)),))
+            self.assertEqual(fixture.server.queue_pins, (admission_state.QueuePin(leaving, admission_state.QueueRowAnchor(fifth)),))
 
             fixture.end_owner(requests[-1].owner)
             _ = fixture.run_pass()
@@ -6010,7 +6011,7 @@ class ReplyPublicationTests(unittest.TestCase):
                 "stale-changed-pin", moving, line.revision, wire.QueueDrop(neighbor, "after")))
             assert isinstance(reply, wire.QueueMoved)
             self.assertEqual([row.row_id for row in reply.line.members], [second, pinned, neighbor, moving, last])
-            self.assertEqual(fixture.server.queue_pins, (*pins, service.QueuePin(moving, service.QueueRowAnchor(neighbor))))
+            self.assertEqual(fixture.server.queue_pins, (*pins, admission_state.QueuePin(moving, admission_state.QueueRowAnchor(neighbor))))
 
     def test_a_stale_drop_applies_after_a_change_in_the_order_of_common_rows(self) -> None:
         from scripts.build_queue.test_queue_order import move_line
@@ -6847,7 +6848,7 @@ class ReplyPublicationTests(unittest.TestCase):
             server = fixture.server
 
             def assert_full_state() -> None:
-                expected = service.ServiceState(server.reservations, server.places, server.ledger,
+                expected = admission_state.ServiceState(server.reservations, server.places, server.ledger,
                     server.spacing, server.priority, server.build_history_generation,
                     server.run_places, server.caller_versions,
                     (*server.lifecycle_outbox, *(job.entry for job in server.source_alert_jobs)))
@@ -6901,7 +6902,7 @@ class ReplyPublicationTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             server = fixture.server
             for index in range(3):
-                server.ledger[f"fixture-{index}"] = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+                server.ledger[f"fixture-{index}"] = admission_state.ReplayEntry(wire.Ok(), fixture.clock.now())
             server.persist()
             encode = wire.encode_record
             seen: list[object] = []
@@ -6910,11 +6911,11 @@ class ReplyPublicationTests(unittest.TestCase):
                 seen.append(value)
                 return encode(value)
 
-            added = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            added = admission_state.ReplayEntry(wire.Ok(), fixture.clock.now())
             server.ledger["fixture-new"] = added
             with mock.patch.object(wire, "encode_record", side_effect=observe):
                 server.persist()
-            self.assertEqual([value for value in seen if isinstance(value, service.ReplayEntry)], [added])
+            self.assertEqual([value for value in seen if isinstance(value, admission_state.ReplayEntry)], [added])
             self.assertFalse([value for value in seen if isinstance(value, dict) and "fixture-new" in value])
             saved = cast(dict[str, dict[str, object]], json.loads((fixture.state_dir / "state.json").read_text()))
             self.assertEqual(saved["ledger"], json.loads(encode(dict(server.ledger))))
@@ -6986,20 +6987,20 @@ class RunnerAuthorizationTests(unittest.TestCase):
                         elif operation == "registration":
                             fixture.server.writes.register(record)
                         elif operation == "persist":
-                            fixture.server.lifecycle_outbox = (service.PendingLeft(
+                            fixture.server.lifecycle_outbox = (admission_state.PendingLeft(
                                 gate.queue_life_identity(record.queue_waiter), "cancelled-waiter", "cancelled",
                                 fixture.clock.now()),)
                             fixture.server.persist()
                             self.assertEqual(fixture.server.lifecycle_outbox, ())
                             fixture.server.persist()
-                            self.assertEqual(service.read_state(fixture.state_dir).lifecycle_outbox, ())
+                            self.assertEqual(admission_state.read_state(fixture.state_dir).lifecycle_outbox, ())
                             cancelled = [row for row in step_estimator.anonymous_history_rows(
                                 fixture.state_dir / "queue_times.jsonl") if row.get("kind") == "left"]
                             self.assertEqual([(row.get("reason"), row.get("ended_at")) for row in cancelled],
                                              [("cancelled", fixture.clock.now())])
                         elif operation == "admission":
                             accepted = only_admitted(fixture.server.handle_request(next_request))
-                            self.assertEqual(service.read_state(fixture.state_dir).reservations[
+                            self.assertEqual(admission_state.read_state(fixture.state_dir).reservations[
                                 next_request.episode].reservation_id, accepted.reservation)
                         elif operation == "cancellation":
                             assert isinstance(peer, SocketPeer)
@@ -7012,7 +7013,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                             ending = (wire.ReleaseRequest("guard-release", grant.reservation, 0)
                                       if operation == "release" else wire.TokenWaitRequest("guard-token", grant.reservation))
                             self.assertEqual(fixture.server.handle_request(ending), [wire.Ok()])
-                            self.assertNotIn(request.episode, service.read_state(fixture.state_dir).reservations)
+                            self.assertNotIn(request.episode, admission_state.read_state(fixture.state_dir).reservations)
                         elif operation == "priority":
                             self.assertEqual(fixture.completed_queue_change(
                                 wire.PriorityClearRequest("guard-priority", "fixture", why="clear words")), [wire.Ok()])
@@ -7021,21 +7022,21 @@ class RunnerAuthorizationTests(unittest.TestCase):
                                 request.episode, fixture.server.persist, fixture.fault, fixture.server.places,
                                 service.ServiceStateWrites(fixture.state_dir))
                             boundary.save(service.reservation_row(record), intent)
-                            self.assertEqual(service.read_state(fixture.state_dir).reservations[
+                            self.assertEqual(admission_state.read_state(fixture.state_dir).reservations[
                                 request.episode].finalization, intent)
                         elif operation == "finalization save":
                             intents.save(service.reservation_row(record), intent)
-                            self.assertEqual(service.read_state(fixture.state_dir).reservations[
+                            self.assertEqual(admission_state.read_state(fixture.state_dir).reservations[
                                 request.episode].finalization, intent)
                         elif operation == "finalization publish":
                             intents.published(service.reservation_row(record))
-                            self.assertEqual(service.read_state(fixture.state_dir).build_history_generation, 1)
+                            self.assertEqual(admission_state.read_state(fixture.state_dir).build_history_generation, 1)
                         elif operation == "finalization clear":
                             intents.clear(service.reservation_row(record))
                             # clear changes memory only; the caller's next save writes the removal.
-                            self.assertIn(request.episode, service.read_state(fixture.state_dir).reservations)
+                            self.assertIn(request.episode, admission_state.read_state(fixture.state_dir).reservations)
                             fixture.server.persist()
-                            self.assertNotIn(request.episode, service.read_state(fixture.state_dir).reservations)
+                            self.assertNotIn(request.episode, admission_state.read_state(fixture.state_dir).reservations)
                         else:
                             with mock.patch.object(service, "SystemProc", return_value=fixture.proc):
                                 service.export_priority(fixture.state_dir)
@@ -7134,7 +7135,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.BuildHistoryReply)
             start = records.process_start_time(os.getpid())
             self.assertEqual(fixture.server.caller_versions[records.run_owner(os.getpid(), str(start))], "allowed-version")
-            self.assertEqual(service.read_state(fixture.state_dir).caller_versions, fixture.server.caller_versions)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions, fixture.server.caller_versions)
 
     def test_ci_estimates_reject_incomplete_label_templates(self) -> None:
         with AdmissionFixture() as fixture:
@@ -7727,7 +7728,7 @@ class AdmissionCallerPersistenceTests(unittest.TestCase):
                 expected = {f"{request.owner.pid}-{request.owner.start_time}": request.code_version
                             for request in requests}
                 self.assertEqual(fixture.server.caller_versions, expected)
-                self.assertEqual(service.read_state(fixture.state_dir).caller_versions, expected)
+                self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions, expected)
 
 
 class PendingPriorityTests(unittest.TestCase):
@@ -7762,7 +7763,7 @@ class PendingPriorityTests(unittest.TestCase):
                 self.assertTrue(server.stopped)
                 self.assertEqual(connection.sending, b"")
                 self.assertEqual(list(server.queue_changes), [queued])
-                saved = service.read_state(fixture.state_dir)
+                saved = admission_state.read_state(fixture.state_dir)
                 self.assertEqual(saved.ledger[first.request_id].reply, wire.Ok())
                 self.assertNotIn(later.request_id, saved.ledger)
                 self.assertIsInstance(saved.priority, records.QueuePriority)
@@ -7906,7 +7907,7 @@ class PendingPriorityTests(unittest.TestCase):
                 assert isinstance(viewed, wire.ViewReply)
                 self.assertIsInstance(viewed.reading.explanation.priority, records.NoQueuePriority)
                 with fixture.loop_turn():
-                    self.assertIsInstance(service.read_state(fixture.state_dir).priority, records.NoQueuePriority)
+                    self.assertIsInstance(admission_state.read_state(fixture.state_dir).priority, records.NoQueuePriority)
             finally:
                 finish.set()
 
@@ -7944,7 +7945,7 @@ class PendingPriorityTests(unittest.TestCase):
                     pending = self.connect(fixture, request)
                     self.assertTrue(entered.wait())
                     with fixture.loop_turn():
-                        saved = service.read_state(fixture.state_dir)
+                        saved = admission_state.read_state(fixture.state_dir)
                         assert not isinstance(saved.priority, records.NoQueuePriority)
                         self.assertEqual(saved.priority.entries[0]["unit"], "original")
                         self.assertNotIn(request.request_id, saved.ledger)
@@ -7985,7 +7986,7 @@ class PendingPriorityTests(unittest.TestCase):
             with mock.patch.object(gate, "priority_labels", side_effect=unreadable_roster):
                 self.assertEqual(fixture.completed_queue_change(request), [wire.Refused("roster unreadable")])
             self.assertIsInstance(fixture.completed_queue_change(wire.ViewRequest())[0], wire.ViewReply)
-            self.assertNotIn(request.request_id, service.read_state(fixture.state_dir).ledger)
+            self.assertNotIn(request.request_id, admission_state.read_state(fixture.state_dir).ledger)
             with mock.patch.object(gate, "priority_labels", return_value={
                     "worker": UnitLabels("worker", unit="chosen")}):
                 self.assertEqual(fixture.completed_queue_change(request), [wire.Ok()])
@@ -8011,7 +8012,7 @@ class PendingPriorityTests(unittest.TestCase):
                     self.assertEqual(self.reply(following), wire.Refused("unknown unit missing; the queue priority did not change"))
                 self.assertIsInstance(self.reply(self.connect(fixture, wire.ViewRequest())), wire.ViewReply)
                 with fixture.loop_turn():
-                    saved = service.read_state(fixture.state_dir)
+                    saved = admission_state.read_state(fixture.state_dir)
                     self.assertNotIn(request.request_id, saved.ledger)
                     self.assertNotIn(clear.request_id, saved.ledger)
                 self.assertEqual(self.reply(self.connect(fixture, request)), wire.Ok())
@@ -8031,7 +8032,7 @@ class PendingPriorityTests(unittest.TestCase):
             with mock.patch.object(store, "read_last_whole_row_end", side_effect=OSError("history unreadable")) as read:
                 _ = fixture.run_pass()
                 read.assert_not_called()
-            saved = service.read_state(fixture.state_dir)
+            saved = admission_state.read_state(fixture.state_dir)
             self.assertEqual(saved.bumps, person_actions.BumpProgress(offset=offset))
             self.assertIsInstance(saved.priority, records.NoQueuePriority)
 
@@ -8262,7 +8263,7 @@ class ReadingAlertTests(unittest.TestCase):
                 health_sent.set()
                 return True
 
-            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+            with mock.patch.object(admission_alerts, "send_admission_alert", side_effect=send):
                 try:
                     request = fixture.request(need=GIB)
                     refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
@@ -8295,7 +8296,7 @@ class ReadingAlertTests(unittest.TestCase):
                 sent.append((recipient, message))
                 return True
 
-            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+            with mock.patch.object(admission_alerts, "send_admission_alert", side_effect=send):
                 self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
                 fixture.clock.advance(1)
                 _ = fixture.run_pass()
@@ -8875,7 +8876,7 @@ class AwsGateReportingTests(unittest.TestCase):
             self.assertEqual(memory_feed.aws_first_lines(row),
                              ("Waits for an AWS slot.", "natedev take Claude gates only while AWS is off."))
             full = replace(row, placement_candidates=(
-                placement.CandidateEligibility(scaler.destination, service.CLOUD_SLOTS_FULL),
+                placement.CandidateEligibility(scaler.destination, admission_state.CLOUD_SLOTS_FULL),
                 placement.CandidateEligibility(local.destination, placement.TemporaryExclusion(AWS_FIRST_REASON)),
                 placement.CandidateEligibility(mac_linux_candidate().destination,
                                                placement.TemporaryExclusion(AWS_FIRST_REASON)),
@@ -9044,7 +9045,7 @@ class AwsGateReportingTests(unittest.TestCase):
             fixture.hold_starts()
             for _index in range(3):
                 request = self.gate_request(fixture, candidates, named=True)
-                _ = publish_candidate(fixture, request, service.CLOUD_SLOTS_FULL)
+                _ = publish_candidate(fixture, request, admission_state.CLOUD_SLOTS_FULL)
                 waiting, = fixture.connect(request).replies()
                 assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
                 self.assertEqual(waiting.wait.snapshot.aws_gate_refusal, records.AwsGateLimitReached(1, 1))
@@ -9109,14 +9110,14 @@ class AwsGateReportingTests(unittest.TestCase):
             fixture.hold_starts()
             local = local_candidate(fixture)
             # The request still carries the full scaler's earlier refusal.
-            request = self.gate_request(fixture, (replace(full, eligibility=service.CLOUD_SLOTS_FULL), limited, local),
+            request = self.gate_request(fixture, (replace(full, eligibility=admission_state.CLOUD_SLOTS_FULL), limited, local),
                                         named=True)
             spending = placement.TemporaryExclusion("The AWS daily spending limit is full")
             _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
                 candidates=(limited, full, local))), spending)
             reply, = fixture.server.handle_request(request)
             assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
-            self.assertIn(placement.CandidateEligibility(full.destination, service.CLOUD_SLOTS_FULL), reply.eligibility)
+            self.assertIn(placement.CandidateEligibility(full.destination, admission_state.CLOUD_SLOTS_FULL), reply.eligibility)
             self.assertIn(placement.CandidateEligibility(limited.destination, spending), reply.eligibility)
             self.assertEqual(records.aws_gate_state_text(reply.wait.snapshot.aws_gate_refusal), "")
 
@@ -9136,7 +9137,7 @@ class AwsGateReportingTests(unittest.TestCase):
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("blocked"))
             for scaler in (first, second):
                 _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints,
-                    candidates=(scaler,))), service.CLOUD_SLOTS_FULL)
+                    candidates=(scaler,))), admission_state.CLOUD_SLOTS_FULL)
             settings = fixture.root / "build_targets.conf"
             with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read:
                 reply, = fixture.server.handle_request(request)
@@ -9553,7 +9554,7 @@ class CloudAdmissionTests(unittest.TestCase):
                     fixture.restart()
                     older = replace(self.cloud_request(fixture), since=group.started_at - 30)
                     self.assertIsInstance(fixture.server.handle_request(older)[0], wire.Wait)
-                    pending = service.read_state(fixture.state_dir).pending_cloud_groups[group.key]
+                    pending = admission_state.read_state(fixture.state_dir).pending_cloud_groups[group.key]
                     self.assertEqual(pending.unit, "urgent")
                     self.assertIsInstance(fixture.server.handle_request(first)[0], wire.Wait)
                     second = self.cloud_request(fixture, group=group)
@@ -9640,7 +9641,7 @@ class CloudAdmissionTests(unittest.TestCase):
             _ = fixture.run_pass()
             episodes = {request.episode for request in requests}
             self.assertEqual(set(fixture.server.reservations), episodes)
-            saved = wire.parse_record(fixture.state_text(), service.ServiceState)
+            saved = wire.parse_record(fixture.state_text(), admission_state.ServiceState)
             self.assertEqual(set(saved.reservations), episodes)
             self.assertEqual(len({record.admitted_at for record in saved.reservations.values()}), 1)
             self.assertFalse(saved.pending_cloud_groups)
@@ -10909,7 +10910,7 @@ class RoomAndSlotTests(unittest.TestCase):
             fixture.allow_next_start()
             _ = fixture.run_pass()
             self.assertIn(head.episode, fixture.server.waiters)
-            self.assertEqual(service.read_state(fixture.state_dir).reservations[prep.episode].need, 9 * GIB)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).reservations[prep.episode].need, 9 * GIB)
 
             fixture.release(grant)
             _ = fixture.run_pass()
@@ -11437,13 +11438,13 @@ class QueueLifecycleTests(unittest.TestCase):
             self.assertFalse({"room", "loan", "fit"} & row.keys())
 
     def test_outbox_admission_loads_with_and_without_telemetry(self) -> None:
-        current = service.PendingAdmission("episode", "measured", True, 1.0, gate.PassedRows(1, 0, 0, 0, 0, 0),
-                                           service.AdmissionFit(11, 3, "loan"))
-        state = service.ServiceState({}, {}, {}, records.ReadyToStart(), lifecycle_outbox=(current,))
+        current = admission_state.PendingAdmission("episode", "measured", True, 1.0, gate.PassedRows(1, 0, 0, 0, 0, 0),
+                                           admission_state.AdmissionFit(11, 3, "loan"))
+        state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart(), lifecycle_outbox=(current,))
         saved = cast(dict[str, object], codec.snapshot_value(state))
         entries = cast(list[dict[str, object]], saved["lifecycle_outbox"])
         entries.append({key: value for key, value in entries[0].items() if key not in ("passed", "memory_fit")})
-        loaded = service.parse_service_state(json.dumps(saved))
+        loaded = admission_state.parse_service_state(json.dumps(saved))
         self.assertEqual(loaded.lifecycle_outbox, (current,
             replace(current, passed=gate.PassedNotRecorded(), memory_fit=None)))
 
@@ -11869,7 +11870,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(saved.queue_waiter.get("session_name"), expected)
 
     def test_service_names_an_empty_admission(self) -> None:
-        with AdmissionFixture() as fixture, mock.patch.object(service, "deliver_source_refusal"):
+        with AdmissionFixture() as fixture, mock.patch.object(admission_alerts, "deliver_source_refusal"):
             request = fixture.request(need=GIB)
             request = replace(request, identity=replace(request.identity, session_id="", name=""))
             self.assertEqual(fixture.connect(request).replies(), [
@@ -11903,7 +11904,7 @@ class ServiceTests(unittest.TestCase):
                       mock.patch("scripts.accounts.outage_alerts._path", return_value=ledger),
                       mock.patch.object(outage_alerts, "claim", side_effect=claim),
                       mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear),
-                      mock.patch.object(service, "send_admission_alert") as send):
+                      mock.patch.object(admission_alerts, "send_admission_alert") as send):
                     def unlock() -> None:
                         released.set()
                         fcntl.flock(lock, fcntl.LOCK_UN)
@@ -11946,7 +11947,7 @@ class ServiceTests(unittest.TestCase):
                 cleared.set()
                 return result
 
-            with (mock.patch.object(service, "send_admission_alert", return_value=True),
+            with (mock.patch.object(admission_alerts, "send_admission_alert", return_value=True),
                   mock.patch.object(outage_alerts, "delivered", side_effect=deliver),
                   mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear)):
                 self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
@@ -11955,7 +11956,7 @@ class ServiceTests(unittest.TestCase):
                 fixture.clock.advance(5)
                 _ = only_admitted(fixture.server.handle_request(runner))
                 self.assertTrue(cleared.wait(3))
-                key = service.SourceLocation(repository.key, str(checkout)).alert_key("", refusal.argv[0])
+                key = admission_alerts.SourceLocation(repository.key, str(checkout)).alert_key("", refusal.argv[0])
                 self.assertIsInstance(outage_alerts.claim(key), outage_alerts.AlertClaim)
 
     def test_named_gate_clears_a_cargo_refusal_from_the_same_checkout(self) -> None:
@@ -11977,7 +11978,7 @@ class ServiceTests(unittest.TestCase):
                 profile=records.ProgramProfile("gate", str(alias), str(alias),
                     records.HistoryPeakSizing(GIB, records.FirstProgramPeak(GIB), fixture.clock.now())))
 
-            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+            with mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send:
                 self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 send.assert_called_once()
@@ -12011,7 +12012,7 @@ class ServiceTests(unittest.TestCase):
 
                 with (mock.patch.object(repository, "repository_key",
                                         return_value=lookup_key or store.UNKNOWN_IDENTITY) as lookup,
-                      mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                      mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send,
                       mock.patch.object(outage_alerts, "clear_prefix", wraps=outage_alerts.clear_prefix) as clear):
                     if lookup_key is not None:
                         expected_name = "fixture" if lookup_key == origin else str(alias)
@@ -12048,11 +12049,11 @@ class ServiceTests(unittest.TestCase):
                 origin = "https://example.test/team/fixture"
                 _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet"], check=True)
                 _ = subprocess.run(["git", "-C", str(checkout), "config", "remote.origin.url", origin], check=True)
-                source = service.SourceLocation(store.UNKNOWN_IDENTITY, str(checkout))
+                source = admission_alerts.SourceLocation(store.UNKNOWN_IDENTITY, str(checkout))
                 location = hashlib.sha256(json.dumps((source.repository, source.folder)).encode()).hexdigest()
                 cause = hashlib.sha256(json.dumps(("", "cargo")).encode()).hexdigest()
                 old_key = f"source-refused:{location}:{cause}"
-                alert = service.SourceAlert(old_key, service.source_refusal_message(source,
+                alert = admission_state.SourceAlert(old_key, admission_alerts.source_refusal_message(source,
                     observed_at=fixture.clock.now(), machine="fixture", command="cargo", process="cargo",
                     parent="unavailable"))
                 if delivered_before_restart:
@@ -12061,8 +12062,8 @@ class ServiceTests(unittest.TestCase):
                     outage_alerts.delivered(claim, sent_at=fixture.clock.now())
                 if saved_clear:
                     fixture.clock.advance(5)
-                outbox = (service.SourceAlertClear(alert.prefix, fixture.clock.now()), alert) if saved_clear else (alert,)
-                saved = replace(service.read_state(fixture.state_dir), lifecycle_outbox=outbox)
+                outbox = (admission_state.SourceAlertClear(alert.prefix, fixture.clock.now()), alert) if saved_clear else (alert,)
+                saved = replace(admission_state.read_state(fixture.state_dir), lifecycle_outbox=outbox)
                 _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
                 admission_thread = threading.current_thread()
 
@@ -12071,7 +12072,7 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(folder, str(checkout))
                     return "fixture"
 
-                with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+                with (mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send,
                       mock.patch.object(repository, "repo_name", side_effect=repo_name) as name_lookup):
                     fixture.restart()
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
@@ -12118,7 +12119,7 @@ class ServiceTests(unittest.TestCase):
 
             request = use_repository(fixture.request(need=GIB), "first-repository")
             refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
-            with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+            with (mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send,
                   mock.patch.object(outage_alerts, "clear_prefix", wraps=outage_alerts.clear_prefix) as clear):
                 self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
@@ -12162,14 +12163,14 @@ class ServiceTests(unittest.TestCase):
                 deliver_claim(claim, sent_at=sent_at)
                 delivered.set()
 
-            with (mock.patch.object(service, "send_admission_alert", side_effect=send),
+            with (mock.patch.object(admission_alerts, "send_admission_alert", side_effect=send),
                   mock.patch.object(outage_alerts, "delivered", side_effect=deliver)):
                 self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
                 self.assertTrue(delivered.wait(3))
                 message = sent.get_nowait()
             self.assertIn("Command: sh.\n", message)
-            self.assertEqual(service.source_command_text(("python3", "/fixture/build.py")), "python3")
-            self.assertEqual(service.source_command_text("sh -s /fixture/synthetic-private.sh"), "sh")
+            self.assertEqual(admission_alerts.source_command_text(("python3", "/fixture/build.py")), "python3")
+            self.assertEqual(admission_alerts.source_command_text("sh -s /fixture/synthetic-private.sh"), "sh")
             self.assertIn(f"Process: {request.owner.pid} curl. Parent: {parent.pid} bash.\n", message)
             for text in ("fixture-command-key", "fixture-header-key", "fixture-process-key", "fixture-parent-key",
                          "--api-key", "X-Api-Key", "/fixture/synthetic-private.sh"):
@@ -12180,7 +12181,7 @@ class ServiceTests(unittest.TestCase):
             fixture.clock.epoch = time.time()
             release = threading.Event()
             _ = fixture.server.alerts.submit(lambda: release.wait(3))
-            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+            with mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send:
                 try:
                     for _ in range(2):
                         request = fixture.request(need=GIB)
@@ -12215,7 +12216,7 @@ class ServiceTests(unittest.TestCase):
                 entered.set()
                 self.assertTrue(release.wait(3))
 
-            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+            with mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send:
                 _ = prior_sender.submit(pause)
                 try:
                     self.assertTrue(entered.wait(3))
@@ -12242,7 +12243,7 @@ class ServiceTests(unittest.TestCase):
         for key, value in cases:
             with (self.subTest(key=key), AdmissionFixture(private=True) as fixture,
                   mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                  mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send):
                 request = fixture.request(need=GIB)
                 request = replace(request, identity=replace(request.identity, name="", session_id=""))
                 _ = (fixture.proc.path / str(request.owner.pid) / "environ").write_text(f"{key}={value}\0")
@@ -12258,7 +12259,7 @@ class ServiceTests(unittest.TestCase):
         for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             with (self.subTest(key=key), AdmissionFixture(private=True) as fixture,
                   mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                  mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send):
                 value = "fixture-private-session-id"
                 environment = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "BUILDLOG_OWNER_STAFF_ID": "",
                                "CLAUDE_SESSION_NAME": "", "CLAUDE_SESSION_FOLDER": ""}
@@ -12279,14 +12280,14 @@ class ServiceTests(unittest.TestCase):
             request = fixture.request(need=GIB)
             source = service.source_location(request)
             value = "fixture-private-session-id"
-            alert = service.SourceAlert(source.alert_key(value, request.argv[0]),
+            alert = admission_state.SourceAlert(source.alert_key(value, request.argv[0]),
                 f"Build queue refused a run with no named source.\nGiven: session id {value!r} (resolves to nothing).\n"
                 + f"Repository: {source.repository}. Folder: {source.folder}.\n")
-            saved = service.read_state(fixture.state_dir)
+            saved = admission_state.read_state(fixture.state_dir)
             saved = replace(saved, lifecycle_outbox=(alert,))
             _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
 
-            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+            with mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send:
                 fixture.restart()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 send.assert_called_once()
@@ -12313,7 +12314,7 @@ class ServiceTests(unittest.TestCase):
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
             with (mock.patch.object(outage_alerts, "clear_prefix", side_effect=clear) as clear_calls,
-                  mock.patch.object(service, "send_admission_alert", return_value=True) as send):
+                  mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send):
                 refuse()
                 send.assert_called_once()
                 fixture.clock.advance(5)
@@ -12344,7 +12345,7 @@ class ServiceTests(unittest.TestCase):
                 recorded.set()
                 self.assertTrue(release.wait(3))
 
-            with (mock.patch.object(service, "send_admission_alert", return_value=True) as send,
+            with (mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send,
                   mock.patch.object(outage_alerts, "delivered", side_effect=deliver)):
                 try:
                     self.assertIsInstance(fixture.server.handle_request(refusal)[0], wire.Refused)
@@ -12352,7 +12353,7 @@ class ServiceTests(unittest.TestCase):
                     fixture.clock.advance(5)
                     _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
                     self.assertIsInstance(fixture.server.handle_request(again)[0], wire.Refused)
-                    saved = service.read_state(fixture.state_dir)
+                    saved = admission_state.read_state(fixture.state_dir)
                     send.assert_called_once()
                 finally:
                     release.set()
@@ -12364,10 +12365,10 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(send.call_count, 2)
                 self.assertEqual(send.call_args_list[0], send.call_args_list[1])
                 pending = [entry for entry in saved.lifecycle_outbox
-                           if isinstance(entry, (service.SourceAlert, service.SourceAlertClear))]
+                           if isinstance(entry, (admission_state.SourceAlert, admission_state.SourceAlertClear))]
                 first, clear, later = pending
-                self.assertIsInstance(first, service.SourceAlert)
-                self.assertIsInstance(clear, service.SourceAlertClear)
+                self.assertIsInstance(first, admission_state.SourceAlert)
+                self.assertIsInstance(clear, admission_state.SourceAlertClear)
                 self.assertEqual(first, later)
 
     def test_failed_refusal_and_its_clear_do_not_block_another_folder(self) -> None:
@@ -12388,7 +12389,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertIsInstance(fixture.connect(request).replies()[0], wire.Refused)
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
-            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+            with mock.patch.object(admission_alerts, "send_admission_alert", side_effect=send):
                 refuse(fixture.root)
                 self.assertTrue(any(f"Folder: {fixture.root}.\n" in message for message in sent))
                 fixture.clock.advance(5)
@@ -12422,8 +12423,8 @@ class ServiceTests(unittest.TestCase):
             assert isinstance(claimed, outage_alerts.AlertClaim)
             outage_alerts.delivered(claimed)
             fixture.clock.advance(5)
-            saved = service.read_state(fixture.state_dir)
-            saved.ledger[source.alert_prefix] = service.ReplayEntry(wire.Ok(), fixture.clock.now())
+            saved = admission_state.read_state(fixture.state_dir)
+            saved.ledger[source.alert_prefix] = admission_state.ReplayEntry(wire.Ok(), fixture.clock.now())
             _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(saved))
 
             fixture.restart()
@@ -12445,7 +12446,7 @@ class ServiceTests(unittest.TestCase):
                 refusal = replace(request, identity=replace(request.identity, name="", session_id=""))
                 self.assertIsInstance(fixture.connect(refusal).replies()[0], wire.Refused)
 
-            with mock.patch.object(service, "send_admission_alert", return_value=True) as send:
+            with mock.patch.object(admission_alerts, "send_admission_alert", return_value=True) as send:
                 refuse()
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                 send.assert_called_once()
@@ -12493,7 +12494,7 @@ class ServiceTests(unittest.TestCase):
                     + "and no session name. Run it from a named session, or set CLAUDE_SESSION_NAME.")])
                 _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
 
-            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+            with mock.patch.object(admission_alerts, "send_admission_alert", side_effect=send):
                 causes = (("missing-session", "cargo"), ("another-session", "cargo"), ("missing-session", "rustc"))
 
                 def refuse_causes() -> None:
@@ -12522,7 +12523,7 @@ class ServiceTests(unittest.TestCase):
                                 current_session=staff.StaffId("4dbdb78e-a83b-4248-b8f9-ff278dcbc60c"))
         with AdmissionFixture() as fixture, \
                 mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))), \
-                mock.patch.object(service, "send_admission_alert") as send:
+                mock.patch.object(admission_alerts, "send_admission_alert") as send:
             request = fixture.request(need=GIB)
             request = replace(request, identity=replace(request.identity, session_id=member.current_session, name=""))
             _ = only_admitted(fixture.connect(request).replies())
@@ -12534,7 +12535,7 @@ class ServiceTests(unittest.TestCase):
         for name, session in (("terminal", ""), ("nightly", ""), ("manual session", "missing-session")):
             with self.subTest(name=name), AdmissionFixture() as fixture, \
                     mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())), \
-                    mock.patch.object(service, "send_admission_alert") as send:
+                    mock.patch.object(admission_alerts, "send_admission_alert") as send:
                 request = fixture.request(need=GIB)
                 request = replace(request, identity=replace(request.identity, session_id=session, name=name))
                 _ = only_admitted(fixture.connect(request).replies())
@@ -12547,7 +12548,7 @@ class ServiceTests(unittest.TestCase):
             request = fixture.request(need=GIB)
             _ = only_admitted(fixture.connect(request).replies())
             record = fixture.server.reservations[request.episode]
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             state.reservations[request.episode] = replace(record, queue_waiter={**record.queue_waiter, "session_name": ""})
             _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(state))
             fixture.restart()
@@ -12555,7 +12556,7 @@ class ServiceTests(unittest.TestCase):
             assert isinstance(reply, wire.ViewReply)
             row, = [step for step in reply.reading.view.running if step.pid == request.owner.pid]
             self.assertEqual(row.session_name, "unregistered session")
-            saved = service.read_state(fixture.state_dir).reservations[request.episode]
+            saved = admission_state.read_state(fixture.state_dir).reservations[request.episode]
             self.assertEqual(saved.queue_waiter.get("session_name"), row.session_name)
 
     def test_restore_uses_one_staff_snapshot_for_all_saved_callers(self) -> None:
@@ -12567,7 +12568,7 @@ class ServiceTests(unittest.TestCase):
                 request = fixture.request(need=GIB)
                 _ = only_admitted(fixture.connect(request).replies())
                 fixture.clock.advance(5)
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             for episode, record in state.reservations.items():
                 state.reservations[episode] = replace(record, queue_waiter={
                     **record.queue_waiter, "session_name": "", "session_id": director.current_session})
@@ -12582,7 +12583,7 @@ class ServiceTests(unittest.TestCase):
         from scripts.build_hold.owning_session import NoOwningSession
         from scripts.build_queue.placement_test_support import placement_request
 
-        with AdmissionFixture() as fixture, mock.patch.object(service, "deliver_source_refusal"):
+        with AdmissionFixture() as fixture, mock.patch.object(admission_alerts, "deliver_source_refusal"):
             request = replace(placement_request(fixture, session=NoOwningSession()),
                               identity=wire.Identity("", "", "", ""))
             self.assertEqual(fixture.server.handle_request(request), [
@@ -12846,7 +12847,7 @@ class ServiceTests(unittest.TestCase):
             def admit_and_change_labels(waiters: list[service.WaitingAdmission], config: records.MemoryConfig,
                                         share_percent: int, *,
                                         cargo_folder: placement.CargoFolder | placement.NoCargoFolder,
-                                        verify_slots: Mapping[str, service.VerifyRunSlot], slots_used: int,
+                                        verify_slots: Mapping[str, admission_state.VerifyRunSlot], slots_used: int,
                                         room: int | None = None, loan: int | None = None) -> None:
                 admit(waiters, config, share_percent, cargo_folder=cargo_folder, verify_slots=verify_slots,
                       slots_used=slots_used, room=room, loan=loan)
@@ -13002,7 +13003,7 @@ class ServiceTests(unittest.TestCase):
                     (fixture.proc.path / str(request.owner.pid) / "stat").unlink()
                     if stage != "memory reading":
                         fixture.server.reservations[request.episode] = replace(
-                            fixture.server.reservations[request.episode], ending=service.OwnerExited())
+                            fixture.server.reservations[request.episode], ending=admission_state.OwnerExited())
                         fixture.server.persist()
                     lifetime = fixture.proc.lifetime
                     captures = 0
@@ -13240,8 +13241,8 @@ class ServiceTests(unittest.TestCase):
                 with (mock.patch.object(service, "write_text_atomic", wraps=write_text_atomic) as write,
                       mock.patch.object(fixture.server.progress_history, "prune",
                                         wraps=fixture.server.progress_history.prune) as swept):
-                    with mock.patch.object(service.ReplayEntry, "__eq__", autospec=True,
-                                           side_effect=service.ReplayEntry.__eq__) as compared:
+                    with mock.patch.object(admission_state.ReplayEntry, "__eq__", autospec=True,
+                                           side_effect=admission_state.ReplayEntry.__eq__) as compared:
                         for _ in range(20):
                             fixture.clock.advance(1)
                             _ = fixture.server.run_pass()
@@ -13658,7 +13659,7 @@ class ServiceTests(unittest.TestCase):
                     row_for_request = fixture.server._row  # pyright: ignore[reportPrivateUsage]
 
                     def legacy_row(submitted: wire.AdmitRequest | wire.LaunchRequest,
-                                   saved: service.WaiterPlace | records.NoWaiter, *,
+                                   saved: admission_state.WaiterPlace | records.NoWaiter, *,
                                    landing: service.LandingTest | service.OrdinaryTest = service.ORDINARY_TEST) -> records.Waiter:
                         row = row_for_request(submitted, saved, landing=landing)
                         if submitted.episode == request.episode:
@@ -13810,7 +13811,7 @@ class ServiceTests(unittest.TestCase):
                     fixture.fault.stage = boundary
                     with self.assertRaises(InjectedCrash):
                         _ = fixture.server.handle_request(release)
-                    saved = wire.parse_record(fixture.state_text(), service.ServiceState)
+                    saved = wire.parse_record(fixture.state_text(), admission_state.ServiceState)
                     self.assertIsInstance(saved.reservations[request.episode].finalization, dict)
                     self.assertFalse(list(fixture.state_dir.glob("*.reservation")))
                     self.assertFalse(fixture.history())
@@ -13818,7 +13819,7 @@ class ServiceTests(unittest.TestCase):
                     def stop_after_durable_release(stage: str) -> None:
                         if stage != boundary:
                             return
-                        saved = wire.parse_record(fixture.state_text(), service.ServiceState)
+                        saved = wire.parse_record(fixture.state_text(), admission_state.ServiceState)
                         if boundary == "after_state_write" and release.request_id not in saved.ledger:
                             return
                         raise InjectedCrash(boundary)
@@ -13826,7 +13827,7 @@ class ServiceTests(unittest.TestCase):
                         with self.assertRaises(InjectedCrash):
                             _ = fixture.server.handle_request(release)
                     if boundary == "after_state_write":
-                        saved = wire.parse_record(fixture.state_text(), service.ServiceState)
+                        saved = wire.parse_record(fixture.state_text(), admission_state.ServiceState)
                         self.assertEqual(saved.ledger[release.request_id].reply, wire.Ok())
                         self.assertFalse(saved.reservations)
                         self.assertEqual(len(fixture.history()), 1)
@@ -13857,7 +13858,7 @@ class ServiceTests(unittest.TestCase):
             # One save holds the ending and the finalization intent; one holds the removal and the reply.
             self.assertEqual(fixture.fault.seen.count("after_state_write"), 2)
             self.assertEqual(len(fixture.history()), 1)
-            self.assertFalse(service.read_state(fixture.state_dir).reservations)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).reservations)
 
     def test_release_stopped_before_its_intent_save_finishes_from_the_repeated_release(self) -> None:
         with AdmissionFixture() as fixture:
@@ -13875,9 +13876,9 @@ class ServiceTests(unittest.TestCase):
             with mock.patch.object(service.StateIntents, "save", side_effect=StopBeforeIntent("before the intent save")):
                 with self.assertRaises(StopBeforeIntent):
                     _ = fixture.server.handle_request(release)
-            saved = wire.parse_record(fixture.state_text(), service.ServiceState).reservations[request.episode]
-            self.assertIsInstance(saved.ending, service.NotEnding)
-            self.assertIsInstance(saved.finalization, service.NoFinalizationIntent)
+            saved = wire.parse_record(fixture.state_text(), admission_state.ServiceState).reservations[request.episode]
+            self.assertIsInstance(saved.ending, admission_state.NotEnding)
+            self.assertIsInstance(saved.finalization, admission_state.NoFinalizationIntent)
             self.assertFalse(fixture.history())
             fixture.restart()
             # The live caller repeats the same release, so its status reaches history.
@@ -13918,7 +13919,7 @@ class ServiceTests(unittest.TestCase):
             release = wire.ReleaseRequest("end", grant.reservation, 137)
             with self.assertRaises(InjectedCrash):
                 _ = fixture.server.handle_request(release)
-            saved = service.read_state(fixture.state_dir).reservations[request.episode].finalization
+            saved = admission_state.read_state(fixture.state_dir).reservations[request.episode].finalization
             assert isinstance(saved, dict)
             self.assertEqual(saved.get("history_start"), offset)
             with mock.patch.object(store, "whole_rows", wraps=store.whole_rows) as scan:
@@ -14125,7 +14126,7 @@ class ServiceTests(unittest.TestCase):
                     fixture.end_owner(younger.owner)
                 self.assertIn(older.episode, set(server.waiters))
                 self.assertTrue(any(place.episode == older.episode and place.since == older.since
-                                    for place in service.read_state(fixture.state_dir).places.values()))
+                                    for place in admission_state.read_state(fixture.state_dir).places.values()))
                 self.assertEqual(confirm.call_args_list.count(mock.call(older.owner.pid)), 1)
 
     def test_removing_a_dead_waiter_closes_its_connection(self) -> None:
@@ -14184,7 +14185,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(reused, [descriptor])
             self.assertIn(younger.episode, set(server.waiters))
             self.assertEqual(server.watchers[descriptor], service.OwnerWatch(younger.owner))
-            saved = service.read_state(fixture.state_dir)
+            saved = admission_state.read_state(fixture.state_dir)
             self.assertIn(younger.episode, {place.episode for place in saved.places.values()})
             self.assertIsInstance(replacement.replies()[0], wire.Wait)
 
@@ -14248,7 +14249,7 @@ class ServiceTests(unittest.TestCase):
             self.assertIsInstance(fixture.server.handle_request(request)[0], wire.LaunchAdmitted)
             self.assertFalse(fixture.server.waiters)
             self.assertFalse(fixture.server.reservations)
-            self.assertEqual(wire.parse_record(fixture.state_text(), service.ServiceState).reservations, {})
+            self.assertEqual(wire.parse_record(fixture.state_text(), admission_state.ServiceState).reservations, {})
             fixture.hold_starts()
             held, = fixture.server.handle_request(replace(request, episode="held-launch"))
             self.assertIsInstance(held, wire.Wait)
@@ -14430,7 +14431,7 @@ class ServiceTests(unittest.TestCase):
                 if peer_reads:
                     self.assertFalse(select.select([peer.socket], [], [], 0)[0])
                 self.assertIn(request.episode, server.waiters)
-                self.assertEqual(len(service.read_state(fixture.state_dir).places), 1)
+                self.assertEqual(len(admission_state.read_state(fixture.state_dir).places), 1)
 
     def test_source_watch_stops_during_repeated_unusable_configuration_passes(self) -> None:
         with AdmissionFixture() as fixture:
@@ -14566,7 +14567,7 @@ class CutoverServiceTests(unittest.TestCase):
                 with stop_history_append(store, tail):
                     with self.assertRaisesRegex(OSError, "injected stop"):
                         _ = fixture.server.handle_request(release)
-                saved = service.read_state(fixture.state_dir).reservations[request.episode]
+                saved = admission_state.read_state(fixture.state_dir).reservations[request.episode]
                 self.assertIsInstance(saved.finalization, dict)
                 fixture.restart()
                 self.assertEqual(fixture.server.handle_request(replace(release, status=0)), [wire.Ok()])
@@ -14798,7 +14799,7 @@ class CutoverServiceTests(unittest.TestCase):
             state["priority"] = old
             _ = path.write_text(json.dumps(state))
             before = path.read_bytes()
-            restored = service.read_state(fixture.state_dir)
+            restored = admission_state.read_state(fixture.state_dir)
             self.assertEqual(restored.priority, priority)
             self.assertEqual(path.read_bytes(), before)
             fixture.restart()
@@ -14837,7 +14838,7 @@ class CutoverServiceTests(unittest.TestCase):
                     "initial", "present", "urgent", "director")), [wire.Ok()])
             priority = fixture.server.priority
             self.assertIsInstance(priority, records.QueuePriority)
-            self.assertEqual(service.read_state(fixture.state_dir).priority, priority)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).priority, priority)
             request = wire.PrioritySetRequest("retired", "present", "other words", "director")
             envelope = cast(dict[str, object], json.loads(wire.encode_request(request)))
             data = cast(dict[str, object], envelope["data"])
@@ -14851,7 +14852,7 @@ class CutoverServiceTests(unittest.TestCase):
                     reply, = fixture.connect(wire.ViewRequest()).replies()
                     assert isinstance(reply, wire.ViewReply)
                     self.assertEqual(reply.reading.explanation.priority, priority)
-                    self.assertEqual(service.read_state(fixture.state_dir).priority, priority)
+                    self.assertEqual(admission_state.read_state(fixture.state_dir).priority, priority)
 
     def test_waiter_keeps_source_basis_scope_and_typed_width_in_state_and_views(self) -> None:
         for source, runs in (("measured", 7), ("buildlog", 12), ("pooled", 31), ("fallback", 0)):
@@ -14958,7 +14959,7 @@ class CutoverServiceTests(unittest.TestCase):
             def crash_after_removal(stage: str) -> None:
                 if stage != "after_state_write":
                     return
-                saved = wire.parse_record(fixture.state_text(), service.ServiceState)
+                saved = wire.parse_record(fixture.state_text(), admission_state.ServiceState)
                 if not saved.reservations and request.episode in saved.ledger:
                     raise InjectedCrash("reservation removed before replay end")
             with mock.patch.object(fixture.server, "fault", side_effect=crash_after_removal):
@@ -15170,7 +15171,7 @@ class CutoverServiceTests(unittest.TestCase):
                 self.assertLess(fixture.clock.now(), stale.profile.estimated_at)
             history, = fixture.history()
             self.assertEqual(history["anon_peak_bytes"], 16 * GIB)
-            self.assertGreater(service.read_state(fixture.state_dir).build_history_generation, generation.value)
+            self.assertGreater(admission_state.read_state(fixture.state_dir).build_history_generation, generation.value)
             self.assertFalse(fixture.server.waiters)
             fixture.free(18 * GIB)
             reply, = fixture.server.handle_request(stale)
@@ -15263,9 +15264,9 @@ class CutoverServiceTests(unittest.TestCase):
             history, = fixture.history()
             self.assertEqual(history["reservation_id"], grant.reservation)
             stale = self.build_history_request(fixture)
-            before = service.read_state(fixture.state_dir).build_history_generation
+            before = admission_state.read_state(fixture.state_dir).build_history_generation
             fixture.restart()
-            self.assertGreater(service.read_state(fixture.state_dir).build_history_generation, before)
+            self.assertGreater(admission_state.read_state(fixture.state_dir).build_history_generation, before)
             self.assertEqual(len(fixture.history()), 1)
             fixture.free(18 * GIB)
             reply, = fixture.server.handle_request(stale)
@@ -15319,9 +15320,9 @@ class CutoverServiceTests(unittest.TestCase):
                 fixture.fault.stage = "after_finalization_intent"
                 with self.assertRaises(InjectedCrash):
                     _ = fixture.server.handle_request(wire.ReleaseRequest("pending-failed-peak", grant.reservation, 137))
-                saved = service.read_state(fixture.state_dir).reservations[owner.episode]
+                saved = admission_state.read_state(fixture.state_dir).reservations[owner.episode]
                 intent = saved.finalization
-                assert not isinstance(intent, service.NoFinalizationIntent)
+                assert not isinstance(intent, admission_state.NoFinalizationIntent)
                 self.assertEqual(datetime.fromisoformat(intent["ended_at"]).timestamp(), 1010)
                 self.assertEqual(fixture.history(), [])
 
@@ -15355,7 +15356,7 @@ class CutoverServiceTests(unittest.TestCase):
                             self.assertIsInstance((reply.reason.cause if isinstance(reply.reason, records.HeadAdmissionStatus) else reply.reason), records.EstimateExpired)
                             self.assertNotIn(stale.episode, fixture.server.reservations,
                                 "a failed history append must prevent stale admission")
-                            retained = service.read_state(fixture.state_dir).reservations[owner.episode]
+                            retained = admission_state.read_state(fixture.state_dir).reservations[owner.episode]
                             self.assertEqual(retained.finalization, intent)
                             self.assertEqual(fixture.history(), [])
                             self.assertGreaterEqual(append.call_count, 2,
@@ -15431,7 +15432,7 @@ class CutoverServiceTests(unittest.TestCase):
                  mock.patch.object(gate, "finalize_reservation", side_effect=OSError("history append failed")):
                 with self.assertRaisesRegex(ValueError, grant.reservation):
                     service.export_priority(fixture.state_dir)
-            saved = service.read_state(fixture.state_dir)
+            saved = admission_state.read_state(fixture.state_dir)
             self.assertIn(request.episode, saved.reservations)
             self.assertIsInstance(saved.reservations[request.episode].finalization, dict)
             self.assertEqual(fixture.history(), [])
@@ -15439,7 +15440,7 @@ class CutoverServiceTests(unittest.TestCase):
 
     def test_service_drain_ignores_unknown_state_fields(self) -> None:
         from scripts.build_queue.admission_test_support import TestProcesses
-        state = service.ServiceState({}, {}, {}, records.ReadyToStart())
+        state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart())
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             proc = TestProcesses(directory / "proc")
@@ -15448,7 +15449,7 @@ class CutoverServiceTests(unittest.TestCase):
             _ = (directory / "state.json").write_text(wire.encode_record(record))
             self.assertEqual(service.drain_check(
                 directory, service=True, include_gate_callers=False, proc=proc), 0)
-            self.assertEqual(service.read_state(directory), state)
+            self.assertEqual(admission_state.read_state(directory), state)
 
     def service_drain_with_process(self, script: str, *, default_folder: bool) -> tuple[int, str]:
         from scripts.build_queue.admission_test_support import TestProcesses
@@ -15456,7 +15457,7 @@ class CutoverServiceTests(unittest.TestCase):
             root = Path(temporary)
             directory = root / "admission"
             directory.mkdir()
-            state = service.ServiceState({}, {}, {}, records.ReadyToStart())
+            state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart())
             _ = (directory / "state.json").write_text(wire.encode_record(state))
             proc = TestProcesses(root / "proc")
             try:
@@ -15667,7 +15668,7 @@ class CutoverServiceTests(unittest.TestCase):
                 assert isinstance(view, wire.ViewReply)
                 self.assertEqual([step.pid for step in view.reading.view.waiting],
                     [chosen.owner.pid, newest.owner.pid, older.owner.pid])
-                state = service.read_state(fixture.state_dir)
+                state = admission_state.read_state(fixture.state_dir)
                 before = {key: (place.since, place.priority_since)
                     for key, place in state.places.items()}
                 for waiting in fixture.server.waiters.values():
@@ -15922,7 +15923,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertEqual(reply.assignment.destination, mac.destination)
             self.assertNotIn(peer.episode, fixture.server.reservations)
             self.assertEqual(list(fixture.server.verify_run_slots.values()),
-                             [service.VerifyRunSlot("fixture", wire.Owner(first.owner.pid, first.owner.start_time))])
+                             [admission_state.VerifyRunSlot("fixture", wire.Owner(first.owner.pid, first.owner.start_time))])
 
         with PlacementFixture() as fixture:
             self.configure(fixture, 1)
@@ -15936,7 +15937,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             slot, = fixture.server.verify_run_slots.values()
             self.assertEqual(slot.owner, wire.Owner(peer.owner.pid, peer.owner.start_time))
             self.assertEqual(slot.repository, "fixture")
-            self.assertEqual(slot.use, service.PendingVerifyGrants(frozenset({local.grant.reservation})))
+            self.assertEqual(slot.use, admission_state.PendingVerifyGrants(frozenset({local.grant.reservation})))
 
     def test_a_zero_local_lane_sends_the_run_to_another_place(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
@@ -16209,7 +16210,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertIn(request.episode, fixture.server.reservations)
             self.assertIn(request.episode, fixture.server.current_assignments)
             slot, = fixture.server.verify_run_slots.values()
-            self.assertEqual(slot.use, service.PendingVerifyGrants(frozenset({grant.grant.reservation})))
+            self.assertEqual(slot.use, admission_state.PendingVerifyGrants(frozenset({grant.grant.reservation})))
 
             sidecar.rmdir()
             self.assertEqual(fixture.connect(cancel).replies(), [wire.Ok()])
@@ -16268,8 +16269,8 @@ class VerifyRunSlotTests(unittest.TestCase):
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
             granted = self.grant(fixture, peer)
             self.assertEqual(list(fixture.server.verify_run_slots.values()),
-                             [service.VerifyRunSlot("fixture", wire.Owner(peer.owner.pid, peer.owner.start_time),
-                                service.PendingVerifyGrants(frozenset({granted.grant.reservation})))])
+                             [admission_state.VerifyRunSlot("fixture", wire.Owner(peer.owner.pid, peer.owner.start_time),
+                                admission_state.PendingVerifyGrants(frozenset({granted.grant.reservation})))])
 
     def test_verify_grants_share_one_run_slot_until_exit_including_after_restart(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture
@@ -16279,7 +16280,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             first = self.verify_step(fixture)
             owner = wire.Owner(first.owner.pid, first.owner.start_time)
             fixture.release(self.grant(fixture, first).grant)
-            slot = service.VerifyRunSlot("fixture", owner)
+            slot = admission_state.VerifyRunSlot("fixture", owner)
             self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
             fixture.restart()
             self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
@@ -16348,14 +16349,14 @@ class VerifyRunSlotTests(unittest.TestCase):
                     claim = binding.claim
                 authorization, = fixture.server.handle_request(consume_permission("verify-remote", assignment, claim))
                 self.assertIsInstance(authorization, wire.FirstAuthorization)
-                old_slot = service.VerifyRunSlot("fixture", original)
-                self.assertNotIn(old_slot.key, service.read_state(fixture.state_dir).verify_run_slots)
+                old_slot = admission_state.VerifyRunSlot("fixture", original)
+                self.assertNotIn(old_slot.key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 fixture.restart()
                 self.assertNotIn(old_slot.key, fixture.server.verify_run_slots)
                 self.assertIn(remote.episode, fixture.server.current_assignments)
                 peer_grant = self.grant(fixture, peer)
                 peer_owner = wire.Owner(peer.owner.pid, peer.owner.start_time)
-                peer_slot = service.VerifyRunSlot("fixture", peer_owner)
+                peer_slot = admission_state.VerifyRunSlot("fixture", peer_owner)
                 self.assertIn(peer_slot.key, fixture.server.verify_run_slots)
 
                 report = wire.ExecutionReport("verify-remote-completed", assignment, claim,
@@ -16405,7 +16406,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             peer = self.verify_step(fixture)
             fixture.allow_next_start()
             self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
-            self.assertIn(service.VerifyRunSlot("fixture", outer).key, fixture.server.verify_run_slots)
+            self.assertIn(admission_state.VerifyRunSlot("fixture", outer).key, fixture.server.verify_run_slots)
             _ = (scope / "cgroup.procs").write_text("")
             _ = fixture.run_pass()
             self.assertNotIn(local.episode, fixture.server.reservations)
@@ -16426,11 +16427,11 @@ class VerifyRunSlotTests(unittest.TestCase):
                 local = replace(self.verify_step(fixture, owner=child), run=run)
                 remote = self.verify_step(fixture, owner=owner, episode="verify-remote")
                 remote = replace(remote, constraints=placement_request(fixture).constraints)
-                key = service.VerifyRunSlot("fixture", owner).key
+                key = admission_state.VerifyRunSlot("fixture", owner).key
                 if remote_starts_first:
                     authorized = authorize_mac(fixture, remote)
                     self.assertFalse(fixture.server.verify_run_slots)
-                    self.assertEqual(set(service.read_state(fixture.state_dir).remote_verify_slots.values()), {key})
+                    self.assertEqual(set(admission_state.read_state(fixture.state_dir).remote_verify_slots.values()), {key})
                     fixture.restart()
                     grant = self.grant(fixture, local)
                 else:
@@ -16451,9 +16452,9 @@ class VerifyRunSlotTests(unittest.TestCase):
                     _ = fixture.server.handle_request(report)
                     self.assertNotIn(remote.episode, fixture.server.current_assignments)
                 fixture.release(grant.grant)
-                self.assertIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                self.assertIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 fixture.release(sibling.grant)
-                self.assertEqual(key in service.read_state(fixture.state_dir).verify_run_slots, remote_ends_first)
+                self.assertEqual(key in admission_state.read_state(fixture.state_dir).verify_run_slots, remote_ends_first)
                 if not remote_ends_first:
                     self.assertIn(remote.episode, fixture.server.current_assignments)
                     _ = self.grant(fixture, peer)
@@ -16471,7 +16472,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                 write_process(fixture.proc.path, child.pid, parent=parent.pid, start=child.start_time)
                 remote = self.verify_step(fixture, owner=child, episode="verify-child-remote")
                 remote = replace(remote, run=wire.NO_RUN, constraints=placement_request(fixture).constraints)
-                key = service.VerifyRunSlot("fixture", parent).key
+                key = admission_state.VerifyRunSlot("fixture", parent).key
                 if remote_starts_first:
                     authorized = authorize_mac(fixture, remote)
                     self.assertFalse(fixture.server.verify_run_slots)
@@ -16482,7 +16483,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                     authorized = authorize_mac(fixture, remote)
 
                 attempt = execution_identity.attempt_key(remote.episode, authorized.assignment.attempt)
-                self.assertEqual(service.read_state(fixture.state_dir).remote_verify_slots.get(attempt), key)
+                self.assertEqual(admission_state.read_state(fixture.state_dir).remote_verify_slots.get(attempt), key)
                 fixture.restart()
                 self.assertIn(key, fixture.server.verify_run_slots)
                 peer = self.verify_step(fixture)
@@ -16495,7 +16496,7 @@ class VerifyRunSlotTests(unittest.TestCase):
 
                 fixture.release(grant.grant)
                 self.assertIn(remote.episode, fixture.server.current_assignments)
-                self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                self.assertNotIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 _ = self.grant(fixture, peer)
 
     def test_remote_first_releases_the_parent_slot_after_restart_and_lineage_loss(self) -> None:
@@ -16515,16 +16516,16 @@ class VerifyRunSlotTests(unittest.TestCase):
                 remote = replace(remote, run=wire.NO_RUN, constraints=placement_request(fixture).constraints)
                 authorized = authorize_mac(fixture, remote)
                 attempt = execution_identity.attempt_key(remote.episode, authorized.assignment.attempt)
-                key = service.VerifyRunSlot("fixture", parent).key
+                key = admission_state.VerifyRunSlot("fixture", parent).key
                 if parent_used_slot:
                     first = self.verify_step(fixture, owner=parent, episode="verify-first-local")
                     fixture.release(self.grant(fixture, first).grant)
                 self.assertFalse(fixture.server.verify_run_slots)
-                binding = service.read_state(fixture.state_dir).remote_verify_slots[attempt]
+                binding = admission_state.read_state(fixture.state_dir).remote_verify_slots[attempt]
                 if parent_used_slot:
                     self.assertEqual(binding, key)
                 else:
-                    assert isinstance(binding, service.RemoteVerifyLineage)
+                    assert isinstance(binding, admission_state.RemoteVerifyLineage)
                     self.assertIn(key, binding.slot_keys)
 
                 fixture.restart()
@@ -16538,7 +16539,7 @@ class VerifyRunSlotTests(unittest.TestCase):
 
                 fixture.release(grant.grant)
                 self.assertIn(remote.episode, fixture.server.current_assignments)
-                self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                self.assertNotIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 self.assertEqual(fixture.server.remote_verify_slots.get(attempt), key)
                 _ = self.grant(fixture, peer)
 
@@ -16561,7 +16562,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                 assert isinstance(local.local, wire.LocalAdmissionContext)
                 local = replace(local, local=replace(local.local, sidecar=str(sidecar)))
                 _ = self.grant(fixture, local)
-                key = service.VerifyRunSlot("fixture", outer).key
+                key = admission_state.VerifyRunSlot("fixture", outer).key
                 self.assertIn(key, fixture.server.verify_run_slots)
                 _ = sidecar.write_text(f"{scope}\n")
                 fixture.end_owner(child)
@@ -16573,7 +16574,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                         fixture.proc.kill(outer)
                         _ = fixture.run_pass()
                     self.assertIn(local.episode, fixture.server.reservations)
-                    self.assertIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                    self.assertIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                     fixture.restart()
                     self.assertIn(key, fixture.server.verify_run_slots)
                 else:
@@ -16594,7 +16595,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                     _ = fixture.run_pass()
                 else:
                     fixture.end_owner(outer)
-                self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                self.assertNotIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 _ = self.grant(fixture, peer)
 
     def test_remote_step_releases_the_slot_of_the_resolved_submitter(self) -> None:
@@ -16608,13 +16609,13 @@ class VerifyRunSlotTests(unittest.TestCase):
                 run = fixture.run_owner() if inherit else wire.NO_RUN
                 local = replace(local, run=run)
                 fixture.release(self.grant(fixture, local).grant)
-                key = service.VerifyRunSlot("fixture", owner).key
+                key = admission_state.VerifyRunSlot("fixture", owner).key
                 self.assertIn(key, fixture.server.verify_run_slots)
 
                 remote = self.verify_step(fixture, owner=owner, episode="verify-remote")
                 remote = replace(remote, run=run, constraints=placement_request(fixture).constraints)
                 _ = authorize_mac(fixture, remote)
-                self.assertNotIn(key, service.read_state(fixture.state_dir).verify_run_slots)
+                self.assertNotIn(key, admission_state.read_state(fixture.state_dir).verify_run_slots)
                 _ = self.grant(fixture, self.verify_step(fixture))
 
     def test_restart_releases_a_slot_when_the_verify_owner_died_during_the_outage(self) -> None:
@@ -16625,7 +16626,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             first = self.verify_step(fixture)
             owner = wire.Owner(first.owner.pid, first.owner.start_time)
             fixture.release(self.grant(fixture, first).grant)
-            self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.assertEqual(list(fixture.server.verify_run_slots.values()), [admission_state.VerifyRunSlot("fixture", owner)])
             fixture.server.close()
             fixture.proc.kill(owner)
             fixture.restart()
@@ -16642,9 +16643,9 @@ class VerifyRunSlotTests(unittest.TestCase):
             fixture.release(self.grant(fixture, local).grant)
             owners = (wire.Owner(local.owner.pid, local.owner.start_time),
                       wire.Owner(waiting.owner.pid, waiting.owner.start_time))
-            granted, preflight = (service.VerifyRunSlot("fixture", owner) for owner in owners)
+            granted, preflight = (admission_state.VerifyRunSlot("fixture", owner) for owner in owners)
             fixture.server.close()
-            state = wire.parse_record(fixture.state_text(), service.ServiceState)
+            state = wire.parse_record(fixture.state_text(), admission_state.ServiceState)
             state = replace(state, verify_run_slots={slot.run_key: slot for slot in (granted, preflight)})
             _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(state))
             fixture.restart()
@@ -16658,7 +16659,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             local = self.verify_step(fixture)
             _ = self.grant(fixture, local)
             owner = wire.Owner(local.owner.pid, local.owner.start_time)
-            slot = service.VerifyRunSlot("fixture", owner)
+            slot = admission_state.VerifyRunSlot("fixture", owner)
             raw = cast(dict[str, object], json.loads(fixture.state_text()))
             reservations = cast(dict[str, dict[str, object]], raw["reservations"])
             grant = reservations[local.episode]
@@ -16666,13 +16667,13 @@ class VerifyRunSlotTests(unittest.TestCase):
             slots = cast(dict[str, dict[str, object]], raw["verify_run_slots"])
             slots[slot.key]["remote_attempts"] = ["remote-attempt"]
             for key, expected, uses_slot in (
-                (None, service.VerifySlotNotRecorded(), True),
-                ("", service.NoVerifySlot(), False),
-                (slot.key, service.VerifySlotGrant(slot.key), True),
+                (None, admission_state.VerifySlotNotRecorded(), True),
+                ("", admission_state.NoVerifySlot(), False),
+                (slot.key, admission_state.VerifySlotGrant(slot.key), True),
             ):
                 with self.subTest(key=key):
                     grant["verify_slot_key"] = key
-                    state = service.parse_service_state(json.dumps(raw))
+                    state = admission_state.parse_service_state(json.dumps(raw))
                     record = state.reservations[local.episode]
                     self.assertEqual(record.verify_slot, expected)
                     self.assertEqual(service.reservation_uses_verify_slot(record, slot), uses_slot)
@@ -16727,7 +16728,7 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(fixture.queue_pids(), [request.owner.pid, other.owner.pid])
             self.assertEqual(fixture.server.waiters[request.episode].request,
                              replace(request, identity=replace(request.identity, item=records.MISSING_ITEM)))
-            self.assertFalse(service.read_state(fixture.state_dir).run_places)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).run_places)
             fixture.free(60 * GIB)
             _ = fixture.server.run_pass()
             granted = only_admitted(peer.replies())
@@ -16763,7 +16764,7 @@ class RunPlaceTests(unittest.TestCase):
 
             def disconnect_after_save(connection: service.Connection, reply: wire.Reply) -> None:
                 if connection.request == older and isinstance(reply, wire.Admitted):
-                    saved = service.read_state(fixture.state_dir)
+                    saved = admission_state.read_state(fixture.state_dir)
                     self.assertEqual(saved.ledger[older.episode].reply, reply)
                     self.assertEqual(saved.reservations[older.episode].reservation_id, reply.reservation)
                     dropped.append(reply)
@@ -16823,14 +16824,14 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(row["since"], second.since)
             assert "order_since" in row
             self.assertEqual(row["order_since"], first.since)
-            place = next(place for place in service.read_state(fixture.state_dir).places.values()
+            place = next(place for place in admission_state.read_state(fixture.state_dir).places.values()
                          if place.owner == second.owner)
             self.assertEqual(place.since, second.since)
             self.assertNotEqual(first.owner, second.owner)
             fixture.end_run(run)
             self.assertEqual(fixture.queue_pids(), [*(peer.owner.pid for peer in peers), second.owner.pid])
             self.assertEqual(fixture.server.waiters[second.episode].row["since"], second.since)
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             self.assertFalse(state.run_places)
             restored = next(place for place in state.places.values() if place.owner == second.owner)
             self.assertEqual(restored.since, second.since)
@@ -16935,7 +16936,7 @@ class RunPlaceTests(unittest.TestCase):
             first = fixture.request(run=run)
             _ = fixture.finish_step(first, end_owner=True)
             fixture.clock.advance(2)
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             self.assertEqual(list(state.run_places.values()), [run_place_of(run, first)])
             self.assertFalse(state.reservations)
             self.assertFalse(state.places)
@@ -16954,7 +16955,7 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(row["order_since"], first.since)
             fixture.end_run(run)
             self.assertEqual(fixture.queue_pids(), [other.owner.pid, second.owner.pid])
-            self.assertFalse(service.read_state(fixture.state_dir).run_places)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).run_places)
 
     def test_returning_run_sorts_by_its_first_wait_start(self) -> None:
         with AdmissionFixture() as fixture:
@@ -16963,7 +16964,7 @@ class RunPlaceTests(unittest.TestCase):
             _ = fixture.finish_step(first, end_owner=True)
             fixture.allow_next_start()
             fixture.restart()
-            saved, = service.read_state(fixture.state_dir).run_places.values()
+            saved, = admission_state.read_state(fixture.state_dir).run_places.values()
             fixture.hold_starts()
             peers = [fixture.request(step="gate", owner=fixture.fixture_owner(pid, "4000"))
                      for pid in (700001, 700002)]
@@ -17049,7 +17050,7 @@ class RunPlaceTests(unittest.TestCase):
                 self.assertEqual(fixture.queue_pids(), [new.owner.pid, follower.owner.pid,
                                                         *(request.owner.pid for request in before)])
                 self.assertEqual(self.reading(fixture).view.move_line, followed.line)
-                self.assertEqual(service.read_state(fixture.state_dir).queue_pins, pins)
+                self.assertEqual(admission_state.read_state(fixture.state_dir).queue_pins, pins)
 
     def test_replacement_gate_saves_its_move_id_with_the_inherited_arrival(self) -> None:
         with AdmissionFixture() as fixture:
@@ -17072,7 +17073,7 @@ class RunPlaceTests(unittest.TestCase):
             fixture.allow_next_start()
             _ = fixture.server.run_pass()
             _ = only_admitted(peer.replies())
-            saved = service.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)]
+            saved = admission_state.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)]
             self.assertEqual((saved.since, saved.move_id, saved.repository), (old.since, move_id, "fixture"))
 
     def test_returning_gate_uses_its_current_units_priority(self) -> None:
@@ -17081,7 +17082,7 @@ class RunPlaceTests(unittest.TestCase):
             first = fixture.request(run=run, step="gate")
             first = replace(first, identity=replace(first.identity, unit="former"))
             _ = fixture.finish_step(first)
-            saved, = service.read_state(fixture.state_dir).run_places.values()
+            saved, = admission_state.read_state(fixture.state_dir).run_places.values()
             self.assertEqual(saved.unit, "former")
             fixture.hold_starts()
             priority = ("former", "peer", "current")
@@ -17137,7 +17138,7 @@ class RunPlaceTests(unittest.TestCase):
             _ = place.pop("move_id", None)
             _ = place.pop("repository", None)
             _ = (fixture.state_dir / "state.json").write_text(json.dumps(saved))
-            restored, = service.read_state(fixture.state_dir).run_places.values()
+            restored, = admission_state.read_state(fixture.state_dir).run_places.values()
             self.assertEqual(restored.move_id, "")
             self.assertEqual(restored.repository, "")
 
@@ -17146,7 +17147,7 @@ class RunPlaceTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()
             _ = fixture.finish_step(fixture.request(run=run, step="gate"), end_owner=True)
-            place, = service.read_state(fixture.state_dir).run_places.values()
+            place, = admission_state.read_state(fixture.state_dir).run_places.values()
             self.assertTrue(place.move_id)
             self.assertEqual(place.repository, "fixture")
             baseline = fixture.root / "baseline"
@@ -17159,8 +17160,8 @@ import sys
 from pathlib import Path
 import scripts.build_queue
 scripts.build_queue.__path__ = [sys.argv[1], *scripts.build_queue.__path__]
-from scripts.build_queue import admission_service, admission_protocol
-place, = admission_service.read_state(Path(sys.argv[2])).run_places.values()
+from scripts.build_queue import admission_service as historical_service, admission_protocol
+place, = historical_service.read_state(Path(sys.argv[2])).run_places.values()
 assert type(place) is admission_protocol.RunPlace
 assert place.run.pid == int(sys.argv[3])
 assert not hasattr(place, 'move_id')
@@ -17176,9 +17177,9 @@ assert not hasattr(place, 'repository')
             run = fixture.run_owner()
             first = fixture.request(run=run)
             _ = fixture.finish_step(first, end_owner=True)
-            self.assertTrue(service.read_state(fixture.state_dir).run_places)
+            self.assertTrue(admission_state.read_state(fixture.state_dir).run_places)
             fixture.end_run(run)
-            self.assertFalse(service.read_state(fixture.state_dir).run_places)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).run_places)
             self.assertFalse(fixture.server.reservations)
             fixture.clock.advance(1)
             fixture.free(0)
@@ -17218,12 +17219,12 @@ assert not hasattr(place, 'repository')
                 self.assertEqual(record.queue_waiter["since"], request.since)
                 replay = only_admitted(fixture.server.handle_request(request))
                 self.assertEqual(replay, granted)
-            self.assertEqual(len(service.read_state(fixture.state_dir).run_places), 1)
+            self.assertEqual(len(admission_state.read_state(fixture.state_dir).run_places), 1)
             _ = fixture.server.handle_request(wire.ReleaseRequest("release-one", one.reservation, 0))
             self.assertEqual(set(fixture.server.reservations), {second.episode})
             _ = fixture.server.handle_request(wire.ReleaseRequest("release-two", two.reservation, 0))
             self.assertFalse(fixture.server.reservations)
-            self.assertEqual(len(service.read_state(fixture.state_dir).run_places), 1)
+            self.assertEqual(len(admission_state.read_state(fixture.state_dir).run_places), 1)
 
     def test_reconnect_and_token_reacquire_use_the_child_arrival_key(self) -> None:
         with AdmissionFixture() as fixture:
@@ -17242,7 +17243,7 @@ assert not hasattr(place, 'repository')
             fixture.restart()
             _ = fixture.server.handle_request(again)
             _ = fixture.server.handle_request(again)
-            places = [place for place in service.read_state(fixture.state_dir).places.values()
+            places = [place for place in admission_state.read_state(fixture.state_dir).places.values()
                       if place.owner == second.owner]
             self.assertEqual(len(places), 1)
             self.assertEqual(places[0].since, second.since)
@@ -17279,7 +17280,7 @@ assert not hasattr(place, 'repository')
                 assert "order_since" in row
                 self.assertEqual(row["order_since"], request.since)
             self.assertEqual(fixture.queue_pids(), [ordinary.owner.pid, *(request.owner.pid for request in requests)])
-            self.assertEqual(list(service.read_state(fixture.state_dir).run_places.values()),
+            self.assertEqual(list(admission_state.read_state(fixture.state_dir).run_places.values()),
                              [run_place_of(run, first)])
 
     def test_restart_drops_a_run_that_ended_while_the_service_was_stopped(self) -> None:
@@ -17301,7 +17302,7 @@ assert not hasattr(place, 'repository')
             for request in (second, peer, first):
                 _ = fixture.server.handle_request(request)
             self.assertEqual(fixture.queue_pids(), [first.owner.pid, peer.owner.pid, second.owner.pid])
-            self.assertFalse(service.read_state(fixture.state_dir).run_places)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).run_places)
 
     def test_run_types_round_trip_in_admit_and_service_state(self) -> None:
         with AdmissionFixture() as fixture:
@@ -17314,14 +17315,14 @@ assert not hasattr(place, 'repository')
                     message = replace(request, run=identity)
                     self.assertEqual(wire.parse_request(wire.encode_request(message)), message)
             _ = fixture.server.handle_request(request)
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             self.assertEqual(list(state.run_places.values()), [run_place_of(run, request)])
-            self.assertEqual(wire.parse_record(wire.encode_record(state), service.ServiceState), state)
+            self.assertEqual(wire.parse_record(wire.encode_record(state), admission_state.ServiceState), state)
             for value, schema in ((run, wire.RunIdentity), (wire.NoRun(), wire.NoRun),
                                   (run_place_of(run, request), wire.RunPlace)):
                 self.assertEqual(codec.parse_snapshot_value(codec.snapshot_value(value), schema), value)
             fixture.restart()
-            self.assertEqual(service.read_state(fixture.state_dir), state)
+            self.assertEqual(admission_state.read_state(fixture.state_dir), state)
 
     def test_phase_ten_state_upgrade_preserves_pending_work_priority_and_replay(self) -> None:
         with AdmissionFixture() as fixture:
@@ -17332,8 +17333,8 @@ assert not hasattr(place, 'repository')
             fixture.fault.stage = "after_finalization_intent"
             with self.assertRaises(InjectedCrash):
                 _ = fixture.server.handle_request(wire.ReleaseRequest("pending-release", grant.reservation, 137))
-            saved = service.read_state(fixture.state_dir)
-            self.assertNotIsInstance(saved.reservations[request.episode].finalization, service.NoFinalizationIntent)
+            saved = admission_state.read_state(fixture.state_dir)
+            self.assertNotIsInstance(saved.reservations[request.episode].finalization, admission_state.NoFinalizationIntent)
             priority = records.QueuePriority(({"unit": "queue", "why": "the user", "set_at": fixture.clock.now(),
                 "set_by": "director"},))
             expected = replace(saved, priority=priority, build_history_generation=7)
@@ -17342,7 +17343,7 @@ assert not hasattr(place, 'repository')
             path = fixture.state_dir / "state.json"
             _ = path.write_text(wire.encode_record(old))
             before = path.read_text()
-            restored = service.read_state(fixture.state_dir)
+            restored = admission_state.read_state(fixture.state_dir)
             self.assertEqual(restored, expected)
             self.assertEqual(path.read_text(), before)
             self.assertEqual(restored.ledger[request.episode].reply, grant)
@@ -17469,7 +17470,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
                 for grant in (expected, saved_grant):
                     self.assertEqual(fixture.server.handle_request(
                         wire.ReleaseRequest(f"release-{grant.reservation}", grant.reservation, 0)), [wire.Ok()])
-            self.assertFalse(service.read_state(fixture.state_dir).reservations)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).reservations)
 
     def test_watch_errors_keep_cleanup_available_and_retry_configuration_recovery(self) -> None:
         for operation in ("is_dir", "add_watch"):
@@ -17526,7 +17527,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
             with mock.patch.object(fixture.proc, "owner_start", side_effect=current_start):
                 fixture.server.persist()
             self.assertFalse(fixture.server.reservations)
-            self.assertEqual(service.read_state(fixture.state_dir).caller_versions,
+            self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions,
                              {f"{live.owner.pid}-{live.owner.start_time}": live.code_version})
 
     def test_release_keeps_unrelated_running_evidence_and_defers_admission_until_the_pass(self) -> None:
@@ -17755,7 +17756,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
                     self.assertEqual(record.queue_waiter["since"], request.since)
             fixture.end_owner(request.owner)
             self.assertFalse(fixture.server.reservations)
-            self.assertFalse(service.read_state(fixture.state_dir).reservations)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).reservations)
 
     def test_unusable_startup_serves_refusal_and_recovers_on_the_next_pass(self) -> None:
         for bad in (None, "invalid"):
@@ -17788,13 +17789,13 @@ class AdmissionConfigurationTests(unittest.TestCase):
             fixture.hold_starts()
             request = fixture.request()
             _ = fixture.server.handle_request(request)
-            place, = service.read_state(fixture.state_dir).places.values()
+            place, = admission_state.read_state(fixture.state_dir).places.values()
             config = fixture.root / "build_admission.conf"
             write_memory_config(config, estimate_refresh_seconds="invalid")
             fixture.free(60 * GIB)
             _ = fixture.server.run_pass()
             self.assertFalse(fixture.server.reservations)
-            saved_place, = service.read_state(fixture.state_dir).places.values()
+            saved_place, = admission_state.read_state(fixture.state_dir).places.values()
             self.assertEqual(saved_place, place)
             reply, = fixture.server.handle_request(wire.ViewRequest())
             self.assertIn("estimate_refresh_seconds", wire.encode_reply(reply))
@@ -17844,7 +17845,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
                 self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release-bad-config", granted.reservation, 137)), [wire.Ok()])
                 fixture.server.persist()
             self.assertNotIn(request.episode, fixture.server.reservations)
-            self.assertFalse(service.read_state(fixture.state_dir).reservations)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).reservations)
             row, = fixture.history()
             self.assertEqual(row["anon_peak_bytes"], 7 * GIB)
             self.assertEqual(row["status"], 137)
@@ -17864,11 +17865,11 @@ class AdmissionConfigurationTests(unittest.TestCase):
             _ = fixture.server.handle_request(child)
             config = fixture.root / "build_admission.conf"
             self.assertEqual(fixture.queue_pids(), [child.owner.pid, peer.owner.pid])
-            saved = service.read_state(fixture.state_dir)
+            saved = admission_state.read_state(fixture.state_dir)
             valid_configuration = config.read_text()
             write_memory_config(config, estimate_refresh_seconds="invalid")
             fixture.restart()
-            restored = service.read_state(fixture.state_dir)
+            restored = admission_state.read_state(fixture.state_dir)
             self.assertEqual(restored.places, saved.places)
             self.assertEqual(restored.run_places, saved.run_places)
             _ = fixture.server.handle_request(child)
@@ -17876,7 +17877,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
             self.assertEqual(fixture.server.waiters[child.episode].row["since"], child.since)
             self.assertEqual(fixture.server.waiters[peer.episode].row["since"], peer.since)
             fixture.end_run(run)
-            self.assertFalse(service.read_state(fixture.state_dir).run_places)
+            self.assertFalse(admission_state.read_state(fixture.state_dir).run_places)
             _ = config.write_text(valid_configuration)
             _ = fixture.server.run_pass()
             self.assertEqual(fixture.queue_pids(), [peer.owner.pid, child.owner.pid])
@@ -17960,7 +17961,7 @@ class CiJobStartPlaceTests(unittest.TestCase):
             for request in (older, ci):
                 _ = fixture.server.handle_request(request)
             fixture.server.persist()
-            saved = [place for place in service.read_state(fixture.state_dir).places.values() if place.owner == ci.owner]
+            saved = [place for place in admission_state.read_state(fixture.state_dir).places.values() if place.owner == ci.owner]
             self.assertEqual([place.ci_job_start for place in saved], [records.JobStart(now - 900)])
             fixture.restart()
             ranked = fixture.server._ranked_waiters()  # pyright: ignore[reportPrivateUsage]
@@ -18711,7 +18712,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 if directory.resolve() == run.scope and fixture.clock.monotonic() == start + 4:
                     fixture.clock.advance(release_time - 4)
                     self.append(run.log, "    Summary [  2.01s] 1 test run: 1 passed")
-                    ending = service.ReleaseStatus("sample-after-release", 0)
+                    ending = admission_state.ReleaseStatus("sample-after-release", 0)
                     run.reader.release_trace(record, ending, fixture.clock.now())
                     fixture.clock.advance(8 - release_time)
                 return read_scope(directory)

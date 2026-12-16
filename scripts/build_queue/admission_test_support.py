@@ -1,6 +1,7 @@
 """One private admission server, fake clock and fault boundary for service tests."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
@@ -474,7 +475,7 @@ class LoopAccess:
 
 
 # A test that runs the sender process with its own command patches this back over the fixture's stand-in.
-real_run_admission_sender = service.run_admission_sender
+real_run_admission_sender = admission_alerts.run_admission_sender
 
 
 def refuse_real_sender(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -858,7 +859,7 @@ class AdmissionFixture(ExitStack):
             self.allow_next_start()
             return grant
 
-    def caller_reservations(self) -> dict[str, service.ReservationRecord]:
+    def caller_reservations(self) -> dict[str, admission_state.ReservationRecord]:
         """Return caller reservations without the occupied-host scenery."""
         with self.loop_turn():
             return {episode: record for episode, record in self.server.reservations.items()

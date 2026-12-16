@@ -45,33 +45,19 @@ from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
 
+from scripts.aws_target import config as aws_config
+from scripts.aws_target.gpu_trial_records import (
+    assigned_gpu_controller_lock, idle_gpu_worker, imported_module_code, open_regular_input,
+    read_assigned_gpu_bookings, cleanup_receipt, gpu_attempt_id, gpu_box, gpu_claim_paths, gpu_execution_lock,
+    host_trial_folder, mapping, online_gpu_attempt_id, read_json, string_list, trial_lock_directory,
+    CLOSURE_CACHE,
+)
 from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
-from scripts.aws_target.gpu_trial_records import (
-    assigned_gpu_controller_lock, idle_gpu_worker, imported_module_code, open_regular_input,
-    read_assigned_gpu_bookings,
-)
-from scripts.aws_target.gpu_trial_records import assigned_gpu_cleanup_confirmed as assigned_gpu_cleanup_confirmed
-from scripts.aws_target.gpu_trial_records import cleanup_receipt as cleanup_receipt
-from scripts.aws_target.gpu_trial_records import gpu_attempt_id as gpu_attempt_id
-from scripts.aws_target.gpu_trial_records import gpu_box as gpu_box
-from scripts.aws_target.gpu_trial_records import gpu_claim_owner_ended as gpu_claim_owner_ended
-from scripts.aws_target.gpu_trial_records import gpu_claim_paths as gpu_claim_paths
-from scripts.aws_target.gpu_trial_records import gpu_execution_lock as gpu_execution_lock
-from scripts.aws_target.gpu_trial_records import host_trial_folder as host_trial_folder
-from scripts.aws_target.gpu_trial_records import live_gpu_claims as live_gpu_claims
-from scripts.aws_target.gpu_trial_records import mapping as mapping
-from scripts.aws_target.gpu_trial_records import online_gpu_attempt_id as online_gpu_attempt_id
-from scripts.aws_target.gpu_trial_records import read_json as read_json
-from scripts.aws_target.gpu_trial_records import read_live_gpu_claims as read_live_gpu_claims
-from scripts.aws_target.gpu_trial_records import settled_gpu_attempt_never_booked as settled_gpu_attempt_never_booked
-from scripts.aws_target.gpu_trial_records import string_list as string_list
-from scripts.aws_target.gpu_trial_records import trial_lock_directory as trial_lock_directory
-from scripts.aws_target.gpu_trial_records import CLOSURE_CACHE as CLOSURE_CACHE
 from scripts.aws_target.gate_box import BOX_CURL_RETRY, MEMORY_USED_AWK
 from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
@@ -759,10 +745,6 @@ def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool 
     return tools
 
 
-def trial_root() -> Path:
-    return gpu_trial_records.gpu_trial_root()
-
-
 def _trial_entry(folder: Path, path: Path) -> Path:
     folder, path = folder.absolute(), path.absolute()
     if (path == folder or not path.is_relative_to(folder) or path.name == '..'
@@ -821,7 +803,7 @@ def trial_lock(folder: Path, *, exclusive: bool = False) -> Generator[None]:
 def held_trial(folder: Path) -> Generator[None]:
     folder = host_trial_folder(folder)
     with ExitStack() as held:
-        with control_lock(trial_root()):
+        with control_lock(aws_config.gpu_trial_root()):
             if not folder.is_dir() or folder.is_symlink():
                 raise ValueError('The trial folder is absent or is a directory link')
             _ = held.enter_context(trial_lock(folder))
@@ -832,7 +814,7 @@ def held_trial(folder: Path) -> Generator[None]:
 def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = UNPINNED) -> Generator[None]:
     """Reserve a trial folder and check the existing claims before preparation."""
     folder = host_trial_folder(folder)
-    root = trial_root()
+    root = aws_config.gpu_trial_root()
     with ExitStack() as held:
         with control_lock(root):
             if folder.exists() or folder.is_symlink():
@@ -1926,7 +1908,7 @@ def stop_assigned_gpu_service(trial: str) -> int:
     command = ['systemctl', '--user']
     if not assigned_gpu_cleanup_pending(trial):
         command.append('--no-block')
-    elif assigned_gpu_cleanup_confirmed(trial):
+    elif gpu_trial_records.assigned_gpu_cleanup_confirmed(trial):
         return 0
     unit = gpu_service_name(trial) + '.service'
     stopped = subprocess.run([*command, 'stop', unit], stderr=subprocess.PIPE, text=True, check=False,
@@ -3646,7 +3628,7 @@ class GpuTrialWorker:
                                    ) -> EligibleHanaGpuOffer | NoEligibleHanaGpuOffer:
         paths = gpu_claim_paths()
         with claim_state.locked(paths.lock):
-            claims = live_gpu_claims(paths)
+            claims = gpu_trial_records.live_gpu_claims(paths)
             for held in claims:
                 record = held.record
                 if record['claim_id'] == trial and 'remote_host' in record and 'gpu_region' in record:
@@ -5756,7 +5738,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
     if isinstance(launch, StandaloneHanaGpuLaunch):
         # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
         require_hana_gpu_setup(request)
-    folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
+    folder = aws_config.gpu_trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False, region=request.region):
         with redirect_stdout(sys.stderr):
             prepare_locked(repo, commit, folder, request)
@@ -5784,7 +5766,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
         cleanup_pending = False
         if isinstance(launch, AssignedHanaGpuLaunch):
             status = start_service(folder, directory, settings, service, assigned=True)
-            if not assigned_gpu_cleanup_confirmed(launch.trial):
+            if not gpu_trial_records.assigned_gpu_cleanup_confirmed(launch.trial):
                 cleanup_pending = assigned_gpu_cleanup_pending(launch.trial)
                 if not cleanup_pending:
                     remove_unstarted_inputs()

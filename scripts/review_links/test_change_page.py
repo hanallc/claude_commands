@@ -1,6 +1,7 @@
 """Test page publication, HTTP forms, verdict calls and checkpoint routing."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, rewriting_reader, using_console_reviewer
 from scripts.console_text import check as console_text
 from scripts.notify import review
@@ -816,13 +817,13 @@ class ChangePageTests(unittest.TestCase):
         command = ["answer-question", "--item", key, "--question", first, "--text", answers[0]]
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertEqual(change_page.main(command), 0)
-        before_retry = the_list.load(target.keeper, list_id)
+        before_retry = list_records.load(target.keeper, list_id)
         self.assertEqual(len(before_retry.filed_exchanges), 3)
         with patch.object(review, "review_question") as review_reply:
             self.assertFalse(change_page.answer_item(key, answers[0], first, status))
         review_reply.assert_not_called()
 
-        stored = the_list.load(target.keeper, list_id)
+        stored = list_records.load(target.keeper, list_id)
         filed = [(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                  if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
         self.assertEqual(filed, [(prompts[i], answers[i]) for i in (1, 2, 0)])
@@ -1673,7 +1674,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
                           for pair in item.source.record.item.get("followups", [])],
                          [(reply_id, reply_words, answer)])
-        stored = the_list.load(target.keeper, f"L{target.number}")
+        stored = list_records.load(target.keeper, f"L{target.number}")
         self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                           if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(reply_words, answer)])
         detail = list_page.render_item_detail(self.root, list_page.ListRecord(target.keeper, stored), status=status,
@@ -4785,8 +4786,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(row, before)
         keeper = fixture_member("producer", name="morty")
         report, = the_list.records(keeper.id)
-        self.assertEqual(report.report, the_list.ListReport(
-            the_list.ReportKind.CHANGE, "page-owner/C1", "Make <this> proof clearer"))
+        self.assertEqual(report.report, list_records.ListReport(
+            list_records.ReportKind.CHANGE, "page-owner/C1", "Make <this> proof clearer"))
         self.assertEqual([entry.words for entry in log],
                          ["feedback: Make <this> proof clearer", f"moved to List item {report.number}"])
         self.assertEqual([recipient for recipient, _, _ in self.messages], ["page-owner"])

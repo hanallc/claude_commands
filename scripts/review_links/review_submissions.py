@@ -25,6 +25,7 @@ from functools import cache
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
 
+from scripts.production import list_destination
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
@@ -3045,7 +3046,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             saved, = destinations
             return _complete_receipt(folder, saved, saved, record, first_send=browser_draft or (
                 (legacy_draft or not request_exists) and isinstance(hint, NoRequestFile)))
-    except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure,
+    except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure,
             update_registration.InputError, record_store.RecordAllocationRefused, Refusal,
             _UnreadableOwnerDocument) as error:
         raise SubmissionError(str(error)) from error
@@ -3342,7 +3343,7 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()
-    except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
+    except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
     record = members if members is not None else staff.snapshot()
     file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],

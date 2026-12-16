@@ -43,6 +43,7 @@ if __name__ == "__main__":
 
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
+from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code
 
@@ -1000,7 +1001,7 @@ class RunningAwsPrices:
             saved, request = match
             command_kind = hana_command_machine_kind(request.constraints)
             claim = placement.assigned_claim_reference(saved.assignment)
-            trial = gpu_trial_records.gpu_trial_root() / claim.claim_id
+            trial = aws_config.gpu_trial_root() / claim.claim_id
             fields = self.gpu_trials.get(claim.claim_id)
             if fields is None:
                 fields = self.gpu_trial_fields(trial, claim.claim_id, command_kind, zone)
@@ -6049,7 +6050,7 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
         message = admission_alerts.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
             command=command, process=process, parent=parent)
         admission_alerts.start_source_refusal_alert(
-            admission_alerts.SourceAlert(source.alert_key("", script.program), message))
+            admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
 def main(argv: Sequence[str]) -> int:

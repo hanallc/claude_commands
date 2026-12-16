@@ -17,6 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
+from scripts.production import list_records
 from scripts.lib.user_zone import user_zone
 from scripts.production import producer_map, staff, the_list
 from scripts.review_links import change_page, list_page, page_frame, review_actions, staff_names, studio_page
@@ -184,17 +185,17 @@ def chart_html(columns: Iterable[Column], names: staff_names.StaffNames, open_id
 class QueueContext:
     """What one queue render reads besides the rows."""
 
-    records: Mapping[str, the_list.ListSummary]
+    records: Mapping[str, list_records.ListSummary]
     names: staff_names.StaffNames
     members: staff.StaffSnapshot
     secret: str
     today: datetime
 
 
-def _pills(row: QueueItem, item: the_list.ListSummary, today: datetime) -> str:
+def _pills(row: QueueItem, item: list_records.ListSummary, today: datetime) -> str:
     pills: list[str] = []
-    if (word := row["mark"]) is not None and word in the_list.ItemMark:
-        mark = the_list.ItemMark(word)
+    if (word := row["mark"]) is not None and word in list_records.ItemMark:
+        mark = list_records.ItemMark(word)
         pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{mark.value}</span>')
     if item.has_unread_reply:
         pills.append('<span class="list-state state-working">New answer</span>')
@@ -255,10 +256,10 @@ def queue_html(person: staff.StaffRow, queue: OwnerQueue, context: QueueContext,
     return (f'<div class="org-queue" data-org-owner="{html.escape(person.id, quote=True)}">{head}{parts}</div>')
 
 
-def queues(items: Iterable[the_list.ListItem], owners: Iterable[str],
+def queues(items: Iterable[list_records.ListItem], owners: Iterable[str],
            members: staff.StaffSnapshot) -> dict[str, OwnerQueue]:
     """Read each owner's queue in the Phase 1 read format."""
-    mine: dict[str, list[the_list.ListItem]] = {}
+    mine: dict[str, list[list_records.ListItem]] = {}
     for item in items:
         mine.setdefault(str(item.owner), []).append(item)
     found: dict[str, OwnerQueue] = {}
@@ -274,13 +275,13 @@ def fragment(root: Path, open_id: str) -> str:
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     summaries = sorted((row.summary for row in the_list.list_projections().rows), key=the_list.order)
-    owners = {str(row.owner) for row in summaries if row.state is not the_list.ItemState.CLOSED}
-    open_rows = {(str(row.owner), row.id): row for row in summaries if row.state is not the_list.ItemState.CLOSED
-                 and row.kind is not the_list.ItemType.QUESTION}
+    owners = {str(row.owner) for row in summaries if row.state is not list_records.ItemState.CLOSED}
+    open_rows = {(str(row.owner), row.id): row for row in summaries if row.state is not list_records.ItemState.CLOSED
+                 and row.kind is not list_records.ItemType.QUESTION}
     counts: dict[str, int] = {}
-    selected: dict[str, the_list.ListSummary] = {}
+    selected: dict[str, list_records.ListSummary] = {}
     for (owner, identity), row in open_rows.items():
-        if row.state not in (the_list.ItemState.WORKING, the_list.ItemState.QUEUED, the_list.ItemState.NEW):
+        if row.state not in (list_records.ItemState.WORKING, list_records.ItemState.QUEUED, list_records.ItemState.NEW):
             continue
         counts[owner] = counts.get(owner, 0) + 1
         if owner == open_id:
@@ -297,7 +298,7 @@ def fragment(root: Path, open_id: str) -> str:
     return body
 
 
-def _start_words(keeper: staff.StaffId, item: the_list.ListItem, dated: bool) -> str:
+def _start_words(keeper: staff.StaffId, item: list_records.ListItem, dated: bool) -> str:
     if dated:
         return f"Studio: nate started item {item.number} from your queue."
     return (f"Studio: nate started item {item.number} from your queue. No ETA yet."
@@ -311,26 +312,26 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     keeper, identity, action, words = address.keeper, address.identity, fields["action"][0], fields["words"][0]
     if action == "queue-move":
         if words and not _ITEM_ID.fullmatch(words):
-            raise the_list.ListError("Move the item onto a row of this queue.")
+            raise list_records.ListError("Move the item onto a row of this queue.")
         if words:
             the_list.move_before(keeper, identity, words)
         else:
-            _ = the_list.queue_item(keeper, identity, top=False, source=the_list.PAGE_SOURCE)
+            _ = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE)
         return change_page.NoMessageDelivery()
     if action in ("queue-bottom", "queue-top"):
-        _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=the_list.PAGE_SOURCE)
+        _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE)
         return change_page.NoMessageDelivery()
     if action != "queue-start":
-        raise the_list.ListError("Use a button of the queue view.")
-    item = the_list.load(keeper, identity)
-    undated = item.eta is the_list.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
-    changes: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_ETA_YET} if undated else {}
-    started = the_list.start_item(keeper, identity, changes, source=the_list.PAGE_SOURCE)
-    if isinstance(started.owner, the_list.UnassignedOwner):
+        raise list_records.ListError("Use a button of the queue view.")
+    item = list_records.load(keeper, identity)
+    undated = item.eta is list_records.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
+    changes: the_list.ItemChanges = {"eta": list_records.EtaStatus.NO_ETA_YET} if undated else {}
+    started = the_list.start_item(keeper, identity, changes, source=list_records.PAGE_SOURCE)
+    if isinstance(started.owner, list_records.UnassignedOwner):
         return change_page.NoMessageDelivery()
-    feedback = the_list.save_feedback(keeper, identity, the_list.PageFeedback(
+    feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
         address.request, _start_words(keeper, started, not undated), recipient=started.owner,
-        origin=the_list.PageNoticeOrigin.STUDIO))
+        origin=list_records.PageNoticeOrigin.STUDIO))
     if feedback.state != "pending":
         return change_page.NoMessageDelivery()
     return review_actions.ListFeedbackDelivery(keeper, identity, address.request)

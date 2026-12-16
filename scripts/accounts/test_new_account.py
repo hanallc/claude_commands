@@ -15,6 +15,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 
+from scripts.accounts import account_colors
 from scripts.accounts.home_test_support import clear_notes_directory_cache, scratch_account_home, scratch_accounts_config
 from scripts.accounts import accounts, new_account
 from scripts.lib import conf_reads, main_publish
@@ -539,10 +540,10 @@ class NewAccountTests(unittest.TestCase):
         for prefix in ("account", "role"):
             for index, name in enumerate(palette):
                 with self.subTest(prefix=prefix, name=name):
-                    occupied = [accounts.account_color(color) for color in palette[:index + 1]]
-                    self.assertTrue(all(isinstance(color, accounts.AccountColor) for color in occupied))
+                    occupied = [account_colors.account_color(color) for color in palette[:index + 1]]
+                    self.assertTrue(all(isinstance(color, account_colors.AccountColor) for color in occupied))
                     text = "".join(f"{prefix}.fixture{number}={color.css.upper()} # occupied\n"
-                                   for number, color in enumerate(occupied) if isinstance(color, accounts.AccountColor))
+                                   for number, color in enumerate(occupied) if isinstance(color, account_colors.AccountColor))
                     _ = self.colors.write_text(text)
                     step = new_account.statusline_color_step(new_account.parse_account("claude", "claude5"))
                     expected = (palette[index + 1] if index + 1 < len(palette)

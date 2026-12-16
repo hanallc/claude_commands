@@ -1,6 +1,11 @@
 """Check feed configuration and publication with private queue readings."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
+from scripts.build_targets import execution_transport
+from scripts.copies import remote_copy_records
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, chrome_page_dom, shared_chrome
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
@@ -43,7 +48,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import outage_alerts
 from scripts.aws_target import gpu_trial_records
-from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, gpu_size_trial, ledger
+from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, ledger
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
 from scripts.build_hold import build_hold
@@ -60,7 +65,7 @@ from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC, TimerFixture
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
-from scripts.build_targets import build_targets, mac_linux, target_config, targets
+from scripts.build_targets import build_targets, target_config, targets
 from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
@@ -106,7 +111,7 @@ STEVIE_OUTPUT = memory_feed.stevie_output
 STEVE_JOURNAL = memory_feed.steve_journal
 SCHEDULE_REFRESH = scheduled_runs.ScheduledRuns.refresh
 FIXTURE_GUEST_REPORT_SECONDS = 2
-FIXTURE_GUEST_START_LIMIT = mac_linux.TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
+FIXTURE_GUEST_START_LIMIT = execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
 FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
 UNIT_LABELS_FOR = unit_labels.unit_labels_for
 STEVIE = Path("/fixture/bin/stevie")
@@ -1373,8 +1378,8 @@ class MemoryFeedTests(unittest.TestCase):
             "program": "/bin/check", "parent_pid": 310, "parent_command": "/bin/check"}})
         reading = queue_view.MacBuildReading(250, (nightly, retry, other))
 
-        def inline_thread(*, target: Callable[[admission_service.SourceAlert], None],
-                          args: tuple[admission_service.SourceAlert], name: str, daemon: bool) -> mock.Mock:
+        def inline_thread(*, target: Callable[[admission_state.SourceAlert], None],
+                          args: tuple[admission_state.SourceAlert], name: str, daemon: bool) -> mock.Mock:
             self.assertEqual(name, "admission-source-refusal")
             self.assertTrue(daemon)
             return mock.Mock(start=lambda: target(*args))
@@ -1393,7 +1398,7 @@ class MemoryFeedTests(unittest.TestCase):
             self.assertNotIn("fixture-key", messages[0])
             self.assertIn("Parent: 310 check.", messages[1])
             self.assertEqual(outage_alerts.clear_prefix(
-                admission_service.SourceLocation("hana", "/Mac/hana").alert_prefix, time.time() + 1), 2)
+                admission_alerts.SourceLocation("hana", "/Mac/hana").alert_prefix, time.time() + 1), 2)
 
     def configure(self, *, seconds: float = 0.125) -> None:
         _ = write_config_fixture(self.configuration,
@@ -2405,7 +2410,7 @@ document.getElementById("result").textContent =
             placement.PlacementConstraints(source, command, folder, "", session, ()),
             identity=wire.Identity(step.session_id, step.session_name, step.step, folder),
             run=wire.RunIdentity(run.pid, run.start_time))
-        state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
+        state = admission_state.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
             placement_requests={assignment.episode: request}, assignments={"current": saved},
             current_assignments={assignment.episode: "current"})
 
@@ -2576,7 +2581,7 @@ document.getElementById("result").textContent =
             placement.PlacementConstraints(source, (), folder, "", session, ()),
             identity=wire.Identity(step.session_id, step.session_name, step.step, folder),
             run=wire.RunIdentity(run.pid, run.start_time))
-        state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
+        state = admission_state.ServiceState({}, {}, {}, admission_records.ReadyToStart(),
             placement_requests={assignment.episode: request}, assignments={"current": saved},
             current_assignments={assignment.episode: "current"})
         admission = store.root() / "admission"
@@ -2670,7 +2675,7 @@ document.getElementById("result").textContent =
             ("check", " --box-type g6.2xlarge", 1, 1, check, "g6.2xlarge", "cpu", "🌸", False),
         )
         admission = store.root() / "admission"
-        state = admission_service.read_state(admission)
+        state = admission_state.read_state(admission)
         request, = state.placement_requests.values()
         saved, = state.assignments.values()
         for verb, options, position, total, command, machine_name, kind, badge, has_run_id in cases:
@@ -2715,7 +2720,7 @@ document.getElementById("result").textContent =
     def test_hana_starts_of_the_same_verify_call_keep_their_badges(self) -> None:
         _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
         admission = store.root() / "admission"
-        state = admission_service.read_state(admission)
+        state = admission_state.read_state(admission)
         request, = state.placement_requests.values()
         saved, = state.assignments.values()
         verify = admission_records.VerifyCall("test", "verify test --target hana-gpu", 1, 1)
@@ -2785,7 +2790,7 @@ document.getElementById("result").textContent =
         box.mkdir(parents=True)
         _ = (trial / "online.json").write_text(json.dumps(
             {"trial": claim.claim_id, "types": [size], "selected_attempt": attempt}))
-        read_json = gpu_size_trial.read_json
+        read_json = gpu_trial_records.read_json
 
         def read_selection(path: Path) -> dict[str, object]:
             self.assertNotEqual(path, trial / "request.json")
@@ -2810,7 +2815,7 @@ document.getElementById("result").textContent =
 
     def test_running_gpu_trial_names_the_input_wait_until_the_lock_is_taken(self) -> None:
         reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
-        trial = gpu_size_trial.trial_root() / claim.claim_id
+        trial = aws_config.gpu_trial_root() / claim.claim_id
         trial.mkdir(parents=True)
         waiter = trial / "input-wait.json"
         region, key = "eu-south-2", "shared-input"
@@ -2863,7 +2868,7 @@ document.getElementById("result").textContent =
     def test_running_gpu_trial_names_the_latest_capacity_round_until_launch(self) -> None:
         reading, claim, _ = self.running_ssh_fixture("hana-gpu", "hana-gpu", "nextest")
         now = int(reading.explanation.now)
-        trial = gpu_size_trial.trial_root() / claim.claim_id
+        trial = aws_config.gpu_trial_root() / claim.claim_id
         size, attempt, region = "g6.2xlarge", "a" * 64, "eu-south-2"
         box = trial / "boxes" / size / attempt
         box.mkdir(parents=True)
@@ -3005,10 +3010,10 @@ document.getElementById("result").textContent =
         sidecar = str(folder / "reservation.cgroup")
         waiter: admission_records.Waiter = {"pid": cloud.owner.pid, "start_time": cloud.owner.start_time,
             "need": 0, "since": cloud.since}
-        reservation = admission_service.ReservationRecord("legacy", "legacy", cloud.owner, 0, "fixture",
+        reservation = admission_state.ReservationRecord("legacy", "legacy", cloud.owner, 0, "fixture",
             cloud.identity.step, cloud.identity.folder, "", sidecar, admission_records.NoTestWidth(),
             admission_records.NoCallRecord(), "legacy", waiter, place=cloud.place)
-        state = admission_service.ServiceState({"legacy": reservation}, {}, {}, admission_records.ReadyToStart())
+        state = admission_state.ServiceState({"legacy": reservation}, {}, {}, admission_records.ReadyToStart())
         admission = store.root() / "admission"
         admission.mkdir(parents=True, exist_ok=True)
         _ = (admission / "state.json").write_text(wire.encode_record(state))
@@ -4410,7 +4415,6 @@ process.stdout.write(JSON.stringify({
         self.assertNotEqual(memory_feed.feed_step_labels(impostor, {}, frozenset({"hana-linux-1"})).owner_text, "hana CI")
 
     def test_mac_unit_requires_a_claim_and_uses_its_staff_record(self) -> None:
-        from scripts.copies import remote_copy_records
         from scripts.mac_test import claim_state, floor_claims
 
         build = queue_view.MacBuild(100, "/Users/nate/rust/hana", 200_000,
@@ -4428,7 +4432,6 @@ process.stdout.write(JSON.stringify({
             self.assertEqual(result.get(100, unit_labels.UnitLabels("")).unit, "trunk" if claims else "—")
 
     def test_mac_remote_claim_matches_its_session_and_repository(self) -> None:
-        from scripts.copies import remote_copy_records
         from scripts.mac_test import claim_state
 
         build = queue_view.MacBuild(100, "/Users/nate/.local/state/mac-test/mirror/hana", 200_000,
@@ -4470,7 +4473,6 @@ process.stdout.write(JSON.stringify({
     def mac_clone_units(self, build: queue_view.MacBuild, *, host: str = "mac", count: int = 1,
                         mirror: bool = False) -> dict[int, unit_labels.UnitLabels]:
         """Resolve a manual clone against private claims and mirror records."""
-        from scripts.copies import remote_copy_records
         from scripts.mac_test import claim_state, floor_claims
 
         claims: list[claim_state.HeldClaim] = []
@@ -6837,7 +6839,7 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(snapshot.inputs.ordered[1][1].get("verify"), facts)
             self.assertEqual(snapshot.inputs.reservations[0].get("queue_waiter", {}).get("verify"),
                              replace(facts, position=2))
-            state = admission_service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             self.assertEqual(state.reservations[first.episode].queue_waiter.get("verify"), replace(facts, position=2))
             reply, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(reply, wire.ViewReply)
@@ -8067,10 +8069,10 @@ const refresh = createPageRefresh(tick);
             with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
                 _ = land_queue.add("delta 1", invocation=f"delta 1 {'d' * 40} --started __STARTED__",
                                    destination="sdlc", branch="main", policy="all", item=f"{keeper.id}/L2467")
-            land_queue.hold_rows(["delta 1"], [land_queue.ListDestination(keeper.id, 2467)])
+            land_queue.hold_rows(["delta 1"], [list_destination.ListDestination(keeper.id, 2467)])
             group, active = self.running_bisect_fixture()
             reading, _ = self.running_bisect_reading(group, active)
-            folder = the_list.folder(keeper.id)
+            folder = list_records.folder(keeper.id)
             with (mock.patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as glob,
                   mock.patch.object(Path, "iterdir", autospec=True, side_effect=Path.iterdir) as iterdir,
                   mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
@@ -8100,7 +8102,7 @@ const refresh = createPageRefresh(tick);
                 with mock.patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()):
                     land_queue.add(f"{unit} 1", invocation=f"{unit} 1 {commit} --started __STARTED__",
                                    destination="sdlc", branch="main", policy="all", item=reference)
-            land_queue.hold_rows(["gamma 1"], [land_queue.ListDestination(producer.id, item.number)])
+            land_queue.hold_rows(["gamma 1"], [list_destination.ListDestination(producer.id, item.number)])
             page = self.feed_json(reservation_reading())
 
         self.assertEqual([row["key"] for row in page["waiters"] if str(row["key"]).startswith("land-")], [])
@@ -10854,7 +10856,6 @@ def write_browser_fixture(folder: Path) -> None:
                 (42846, "/Users/nate/.local/state/mac-test/mirror/cargo-liner", "cargo nextest run --jobs=6", "cargo-liner", 0.3, 983, "handler"))))
         mac_reading = queue_view.MacBuildReading(base.explanation.now - 5, mac_builds)
         from scripts.mac_test import claim_state
-        from scripts.copies import remote_copy_records
         mac_claim: claim_state.RemoteJobClaim = {"claim_id": "fixture", "episode": "fixture", "attempt": "fixture",
             "submitting_session": "claim-owner", "pid": 900, "proc_start": "start", "what": "nextest hana",
             "worktree": mac_builds[1].folder, "since": "2026-11-12T18:00:00+00:00", "remote_host": "mac", "repo_name": "hana"}

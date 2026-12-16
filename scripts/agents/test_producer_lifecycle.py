@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
@@ -583,7 +584,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn(f"unit show/{cleaner.name} ({cleaner.id})", errors)
             self.assertIn(f"agents retire {row.id} --to {list_recipient.name} --duty-to", errors)
             self.assertEqual(staff.snapshot(), before)
-            self.assertEqual(the_list.load(keeper.id, item.id), item)
+            self.assertEqual(list_records.load(keeper.id, item.id), item)
             stop.assert_not_called()
             code, output, errors = command(*arguments, "--duty-to", cleaner.name)
             self.assertEqual((code, output, errors), (0, "dwight: retired\n", ""))
@@ -591,7 +592,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         record = staff.snapshot()
         self.assertIsNone(record.by_id(row.id))
         self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
-        self.assertEqual(the_list.load(keeper.id, item.id).producer, list_recipient.id)
+        self.assertEqual(list_records.load(keeper.id, item.id).producer, list_recipient.id)
 
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")
@@ -607,7 +608,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         admission.parent.mkdir(exist_ok=True)
         _ = admission.write_text("{}")
         self.assertIn(f"Run agents resume {row.name} first", command("retire", row.name)[2])
-        self.assertEqual(the_list.load(morty.id, opened.id), opened)
+        self.assertEqual(list_records.load(morty.id, opened.id), opened)
         self.assertEqual(staff.snapshot().by_path(row.name), row)
         admission.unlink()
         with patch.object(update_registration, "question_records_for_document", return_value=[object()]):
@@ -627,8 +628,8 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(roster, "peer_roster", return_value=roster.Roster([peer], []))):
             self.assertIn("live destination producer", command("retire", row.name, "--to", destination.name)[2])
 
-        during_stop: list[the_list.ListItem] = []
-        after_move: list[the_list.ListItem] = []
+        during_stop: list[list_records.ListItem] = []
+        after_move: list[list_records.ListItem] = []
 
         def stop_with_assignment(_row: staff.StaffRow, _client: herdr.Herdr) -> bool:
             if stop.call_count == 1:
@@ -666,12 +667,12 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             self.assertEqual(send.call_args_list[0], send.call_args_list[1])
             self.assertEqual(staff.snapshot().by_path(row.name), row)
-            self.assertEqual(the_list.load(morty.id, opened.id), opened)
+            self.assertEqual(list_records.load(morty.id, opened.id), opened)
             stop.assert_not_called()
             handoff = self.root / "documents/dwight/handoff.md"
             _ = handoff.write_text("Open work. Review the scope.\n")
             self.assertIn("conversation did not stop", command("retire", row.name, "--to", destination.name)[2])
-            self.assertEqual(the_list.load(morty.id, opened.id), opened)
+            self.assertEqual(list_records.load(morty.id, opened.id), opened)
             self.assertEqual(send.call_count, 2)
             self.assertEqual(staff.snapshot().by_path(row.name), row)
             retain_producer_pane(row)
@@ -691,15 +692,15 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn(f"retirement belongs to session {row.current_session}", errors)
             self.assertIn(f"Current session is {replacement}", errors)
             stop.assert_called_once()
-            self.assertEqual(the_list.load(morty.id, opened.id), opened)
+            self.assertEqual(list_records.load(morty.id, opened.id), opened)
             _ = staff.update_current_session(replacement, row.current_session)
 
             scan.return_value = herdr.RowPaneScan({row.id: [pane]}, [])
             send.side_effect = RuntimeError("fixture refused the List notice")
             self.assertIn("refused the List notice", command("retire", row.name, "--to", destination.name)[2])
-            before_retry = the_list.load(morty.id, opened.id)
+            before_retry = list_records.load(morty.id, opened.id)
             self.assertEqual(len(before_retry.log), len(opened.log) + 1)
-            self.assertEqual(the_list.load(morty.id, during_stop[0].id), during_stop[0])
+            self.assertEqual(list_records.load(morty.id, during_stop[0].id), during_stop[0])
             close_tab.assert_called_once_with("producer-pane", target=row.current_session, terminal="terminal")
             forget.assert_called_once_with([row.id])
 
@@ -709,11 +710,11 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn("new open items belong to the producer", command("retire", row.name, "--to", destination.name)[2])
             self.assertEqual(send.call_args_list[2], send.call_args_list[3])
             self.assertEqual(staff.snapshot().by_path(row.name), row)
-            self.assertEqual(the_list.load(morty.id, during_stop[0].id).producer, destination.id)
+            self.assertEqual(list_records.load(morty.id, during_stop[0].id).producer, destination.id)
             send.side_effect = None
             result = command("retire", row.name, "--to", destination.name)
             self.assertEqual(result[0], 0, result)
-            self.assertEqual(the_list.load(morty.id, opened.id), before_retry)
+            self.assertEqual(list_records.load(morty.id, opened.id), before_retry)
             self.assertEqual(stop.call_count, 4)
             self.assertEqual(close_tab.call_count, 1)
             self.assertEqual(send.call_count, 6)
@@ -725,12 +726,12 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsInstance(sessions.staff_recipient(row.name, retired), sessions.StaffNameMissing)
         self.assertNotIn(row.name, {member.name for member in retired.find(kind="producer")})
         self.assertTrue(handoff.is_file())
-        moved = the_list.load(morty.id, opened.id)
+        moved = list_records.load(morty.id, opened.id)
         self.assertEqual((moved.producer, moved.log[-1].source), (destination.id, "agents retire"))
         for late in (*during_stop, *after_move):
-            moved_late = the_list.load(morty.id, late.id)
+            moved_late = list_records.load(morty.id, late.id)
             self.assertEqual((moved_late.producer, moved_late.log[-1].source), (destination.id, "agents retire"))
-        self.assertEqual(the_list.load(morty.id, closed.id), closed)
+        self.assertEqual(list_records.load(morty.id, closed.id), closed)
         self.assertIn("Closed work", the_list.table(morty.id, include_closed=True))
 
 
@@ -842,7 +843,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
             self.assertEqual(command("retire", row.name, "--to", destination.name), (0, "dwight: retired\n", ""))
 
-        moved = the_list.load(source.id, item.id)
+        moved = list_records.load(source.id, item.id)
         self.assertEqual((moved.producer, moved.log[-1].source), (destination.id, "agents retire"))
         self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assertFalse((self.root / "documents/dwight/handoff.md").exists())
@@ -857,7 +858,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
         item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
         damaged = the_list.add(source.id, "Unreadable work", owner=owner.id, source="fixture", changes={})
-        store = list_draft.list_records(source.id, the_list.ListError)
+        store = list_draft.list_records(source.id, list_records.ListError)
         fields, body = store.read(damaged.id)
         depth = 20_000
         fields["schedule"] = "[" * depth + "0" + "]" * depth
@@ -888,7 +889,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
         item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
         damaged = the_list.add(source.id, "Work damaged during stop", owner=owner.id, source="fixture", changes={})
-        store = list_draft.list_records(source.id, the_list.ListError)
+        store = list_draft.list_records(source.id, list_records.ListError)
         path = store.path(item.id)
         before = path.read_bytes()
 

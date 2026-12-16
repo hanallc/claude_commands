@@ -3506,14 +3506,13 @@ fi
         self.assertFalse(claim.path.exists())
 
     def test_floor_query_leaves_interrupted_retirement_for_a_writer(self) -> None:
-        from scripts.copies import copies
         from scripts.mac_test import floor_claims
 
         claim, saved = self.interrupt_retirement()
         output = io.StringIO()
         with (mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()),
               mock.patch.object(mac_test, "state_paths", return_value=self.paths),
-              mock.patch.object(copies, "held_remote_mirrors", return_value=()), redirect_stdout(output)):
+              mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=()), redirect_stdout(output)):
             self.assertEqual(floor_claims.serve(), 0)
         self.assertEqual(cast(object, json.loads(output.getvalue())), {
             "repositories": ["hana"], "mirrors": [],
@@ -3557,7 +3556,6 @@ fi
         self.assertEqual(start.call_args_list, [mock.call(self.paths), mock.call(self.paths)])
 
     def test_floor_reader_protects_a_retired_mirror_until_reconciliation(self) -> None:
-        from scripts.copies import copies
         from scripts.mac_test import eligibility, floor_claims, offload
 
         path, _ = self.saved_mirror_claim()
@@ -3581,7 +3579,7 @@ fi
             output = io.StringIO()
             with (mock.patch.object(mac_test, "state_paths", return_value=self.paths),
                   mock.patch.object(mac_test, "read_lost_mac_fences", side_effect=fences_under_lock),
-                  mock.patch.object(copies, "held_remote_mirrors", return_value=()), redirect_stdout(output)):
+                  mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=()), redirect_stdout(output)):
                 self.assertEqual(floor_claims.serve(), 0)
             return cast(object, json.loads(output.getvalue()))
 
@@ -3668,7 +3666,7 @@ fi
              mock.patch.object(copies, "remote_lease", wraps=copies.remote_lease) as lease, \
              self.watch_mirror(mac_test.MacActive(2, 2)) as check:
             _ = self.watch_once()
-        self.assertEqual(lease.call_args, mock.call(copies.RemoteMirror(
+        self.assertEqual(lease.call_args, mock.call(remote_copy_records.RemoteMirror(
             "", copies.SelectedRepository("hana"), "claim-mac", self.original_root + "/hana", "")))
         self.assertTrue(path.exists())
         self.assertTrue(fence.exists())
@@ -4314,8 +4312,6 @@ fi
         self.assertEqual(self.read_claim(), changed)
 
     def test_idle_watcher_releases_a_later_claim_after_a_lease_open_error(self) -> None:
-        from scripts.copies import copies
-
         expired = mac_test.timestamp(self.now - timedelta(minutes=20))
         records = self.write_repository_claims(idle_since=expired)
         oldest = self.paths.claims / "cargo-liner.json"
@@ -4324,7 +4320,7 @@ fi
                                          "remote_host": "blocked-mac"}))
         before = oldest.read_bytes()
         registry = self.root / "mirror-registry"
-        lease = registry / (copies.remote_key("blocked-mac", "") + ".host-lease")
+        lease = registry / (remote_copy_records.remote_key("blocked-mac", "") + ".host-lease")
         lease.mkdir(parents=True)
         with mock.patch.object(remote_copy_records, "remote_registry", return_value=registry), \
              mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \

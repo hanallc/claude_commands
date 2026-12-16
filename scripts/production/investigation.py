@@ -20,13 +20,13 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast, override
 
+from scripts.production.list_destination import InvestigationError, ListDestination
 from scripts.console_text import check as console_text
 from scripts.notify import review
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, new_item_answer, record_store, staff
-from scripts.production.list_destination import InvestigationError as InvestigationError, ListDestination as ListDestination
 from scripts.production.issues import Issue, header_fields, located_numbered_note
 from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import ReviewLog

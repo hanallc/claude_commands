@@ -11,6 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import public_items
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
@@ -93,7 +94,7 @@ class PublicItemsTests(ScriptRepositoryTestCase):
     def ask(self, mode: Approval, what: str) -> str:
         keeper = self.keeper.id
         item = the_list.add(keeper, "Approve a public name", owner=keeper, source="nate", changes={})
-        kind = the_list.AskKind.GO if mode is Approval.OTHER_ASK else the_list.AskKind.APPROVAL
+        kind = list_records.AskKind.GO if mode is Approval.OTHER_ASK else list_records.AskKind.APPROVAL
         ask = the_list.add_ask(keeper, item.id, kind=kind, target=keeper, what=what,
                                why="The library adds public names.", config=False, requester=keeper, source="morty")
         if mode is Approval.WITHDRAWN:
@@ -284,5 +285,5 @@ class PublicItemsTests(ScriptRepositoryTestCase):
         read_time = perf_counter() - start
         assert found is not None
         _, item, ask = found
-        self.assertIn(the_list.GoGiven(ask), [change.what for change in item.log])
+        self.assertIn(list_records.GoGiven(ask), [change.what for change in item.log])
         print(f"50-commit check took {check_time:.4f} s. Studio ledger and one answered List ask took {read_time:.4f} s.")

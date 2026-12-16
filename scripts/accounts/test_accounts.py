@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.accounts import account_colors
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -13553,10 +13554,10 @@ class SharedStatusDocumentTests(unittest.TestCase):
         from scripts.production import staff
 
         row = staff.StaffRow(staff.StaffId("producer"), "producer", "morty", staff.StaffRoot(), current_session=staff.StaffId("producer"))
-        self.assertEqual(accounts.staff_role_color(row, {"role.producer": "pink"}),
-                         accounts.StaffRoleColor(accounts.ROLE_COLOR_KEYS["producers"], "#ff87af"))
-        self.assertIsInstance(accounts.staff_role_color(row, {}), accounts.NoAccountColor)
-        self.assertIsInstance(accounts.staff_role_color(row, {"role.producer": "invalid"}), accounts.NoAccountColor)
+        self.assertEqual(account_colors.staff_role_color(row, {"role.producer": "pink"}),
+                         account_colors.StaffRoleColor(account_colors.ROLE_COLOR_KEYS["producers"], "#ff87af"))
+        self.assertIsInstance(account_colors.staff_role_color(row, {}), account_colors.NoAccountColor)
+        self.assertIsInstance(account_colors.staff_role_color(row, {"role.producer": "invalid"}), account_colors.NoAccountColor)
 
     at: datetime = datetime(2026, 10, 16, 18, tzinfo=timezone.utc)
 
@@ -13599,11 +13600,11 @@ class SharedStatusDocumentTests(unittest.TestCase):
                     else:
                         self.assertNotIn("color", item)
                         self.assertNotIn("color", span)
-                    color = accounts.account_color(span.get("color", ""))
+                    color = account_colors.account_color(span.get("color", ""))
                     if css:
-                        self.assertEqual(color, accounts.AccountColor(escape, css))
+                        self.assertEqual(color, account_colors.AccountColor(escape, css))
                     else:
-                        self.assertIsInstance(color, accounts.NoAccountColor)
+                        self.assertIsInstance(color, account_colors.NoAccountColor)
                     with patch.object(sys.stdout, "isatty", return_value=True):
                         terminal = accounts.render_status_table(reading)
                     with patch.object(sys.stdout, "isatty", return_value=False):

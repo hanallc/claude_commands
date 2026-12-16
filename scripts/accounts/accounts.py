@@ -47,6 +47,8 @@ SCRIPTS = REPOSITORY_ROOT / "scripts"
 # Direct CLI and imported callers share the picker's domain variants.
 _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 
+from scripts.accounts import account_colors
+from scripts.accounts.account_colors import AccountColor, ROLE_COLOR_KEYS, account_color
 from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
@@ -59,17 +61,6 @@ from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.whoami import note_file, run_out  # noqa: E402
 from scripts.whoami import usage_store  # noqa: E402
-from scripts.accounts.account_colors import (
-    ACCOUNT_COLOR_NAMES as ACCOUNT_COLOR_NAMES,
-    AccountColor as AccountColor,
-    NoAccountColor as NoAccountColor,
-    ROLE_COLOR_KEYS as ROLE_COLOR_KEYS,
-    StaffRoleColor as StaffRoleColor,
-    account_color as account_color,
-    role_color as role_color,
-    role_colors as role_colors,
-    staff_role_color as staff_role_color,
-)
 from scripts.accounts import refusals, status_note  # noqa: E402
 from scripts.accounts import claude_login as claude_login_cli  # noqa: E402
 from scripts.accounts import moves, worker_names, role_map, session_state  # noqa: E402
@@ -8266,7 +8257,7 @@ def status_board(reading: StatusReading, *, account_config: conf.ConfigRead | Re
                  thresholds: QuotaThresholds | conf.UnavailableValue | None = None) -> Board:
     """The accounts board: one line per role of each account, then the total line."""
     account_config = read_account_settings(account_config)
-    return _status_board(reading, account_config=account_config, colors=role_colors() if colors is None else colors,
+    return _status_board(reading, account_config=account_config, colors=account_colors.role_colors() if colors is None else colors,
                          include_empty_total=include_empty_total, thresholds=thresholds)
 
 
@@ -8416,7 +8407,7 @@ def _status_board(reading: StatusReading, *, account_config: conf.ConfigRead, co
 
 def render_status_json(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
     account_config = read_account_settings(account_config)
-    colors = role_colors()
+    colors = account_colors.role_colors()
     accounts: list[StatusAccountDocument] = []
     for row in reading.rows:
         item = StatusAccountDocument(label=row.label, tool=row.tool, roles=list(row.roles), selected_roles=list(row.selected_roles),

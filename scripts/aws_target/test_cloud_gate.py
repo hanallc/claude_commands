@@ -1,6 +1,7 @@
 """Exercise durable cloud gates with private files and a fake AWS transport."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
 from collections.abc import Callable, Generator, Iterable, Sequence
@@ -7766,7 +7767,7 @@ print('200', end='')
                                       mock.patch.object(change_review, 'missing', return_value=[]),
                                       mock.patch.object(change_review, 'unit_producer', return_value=None),
                                       # List 2607: the merge of phase l1 names L1, so L1 is on the fixture List.
-                                      mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(the_list.ScannedListRow, object())}),
+                                      mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(list_records.ScannedListRow, object())}),
                                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                                       mock.patch.object(copies, 'standing', return_value=nullcontext(repo)),
                                       mock.patch.object(gate, '_sweep_nightly_build_folders')):

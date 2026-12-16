@@ -14,8 +14,7 @@ from pathlib import Path
 from types import CodeType
 from typing import cast
 
-from scripts.aws_target import ledger
-from scripts.aws_target.config import gpu_trial_root as gpu_trial_root
+from scripts.aws_target import config as aws_config, ledger
 from scripts.build_targets import target_config
 from scripts.lib import process_start
 from scripts.mac_test import claim_state
@@ -72,7 +71,7 @@ def string_list(value: object) -> tuple[str, ...]:
 
 def host_trial_folder(folder: Path) -> Path:
     """Require a canonical direct child of the host trial root."""
-    root = gpu_trial_root().absolute()
+    root = aws_config.gpu_trial_root().absolute()
     if any(part.is_symlink() for part in (root, *root.parents)) or root.resolve() != root:
         raise ValueError('The GPU trial root must be canonical and contain no directory links')
     path = folder.expanduser().absolute()
@@ -94,7 +93,7 @@ def cleanup_receipt(folder: Path) -> Path:
 
 
 def gpu_execution_lock(directory: Path, trial: str) -> Path:
-    return trial_lock_directory(gpu_trial_root() / trial) / 'execution' if re.fullmatch(r'[0-9a-f]{32}', trial) else directory
+    return trial_lock_directory(aws_config.gpu_trial_root() / trial) / 'execution' if re.fullmatch(r'[0-9a-f]{32}', trial) else directory
 
 
 def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
@@ -190,7 +189,7 @@ def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
         lock_path = assigned_gpu_controller_lock(directory, trial)
         with idle_gpu_worker(lock_path):
             try:
-                if read_json(cleanup_receipt(gpu_trial_root() / trial)) == {'trial': trial}:
+                if read_json(cleanup_receipt(aws_config.gpu_trial_root() / trial)) == {'trial': trial}:
                     return True
             except (OSError, ValueError):
                 pass

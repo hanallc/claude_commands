@@ -19,6 +19,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.build_queue import admission_state
 from scripts.aws_target import cloud_gate_run
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OutsideDailyLimit, command_daily_limit
 from scripts.build_hold.owning_session import NoOwningSession
@@ -210,7 +211,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                             self.assertIsInstance(permission, expected)
 
                         def released() -> bool:
-                            state = service.read_state(fixture.state_dir)
+                            state = admission_state.read_state(fixture.state_dir)
                             return (episode not in state.current_assignments
                                     and episode not in state.reservations
                                     and isinstance(state.assignments[attempt].state, placement.ClosedAssignment))

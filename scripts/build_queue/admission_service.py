@@ -36,6 +36,23 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.build_queue import admission_alerts
+from scripts.build_queue import admission_state
+from scripts.build_queue.admission_alerts import (
+    ALERT_SEND, SourceLocation, source_alert_prefix, source_command_text, source_program,
+    source_refusal_message,
+)
+from scripts.build_queue.admission_state import (
+    AdmissionFit, CLOUD_SLOTS_FULL, CallerRelease, ClientReplayEntry, FirstStepHandOff,
+    GUEST_CLEANUP_UNCONFIRMED, GUEST_SETTLEMENT_REQUESTED, LiveGrant, LocalGrantReturned, MacOutageFence,
+    NoFinalizationIntent, NoLostLaunch, NoQueueUndoAnchor, NoVerifySlot, NotEnding, OrderNotStarted,
+    OwnerExited, PendingAdmission, PendingCloudGroup, PendingLeft, PendingVerifyGrants, QueueAnchor,
+    QueueHeadAnchor, QueuePin, QueuePins, QueueRowAnchor, ReleaseStatus, RemoteVerifyLineage, ReplayEntry,
+    ReservationEnding, ReservationRecord, ServiceState, SourceAlert, SourceAlertClear, TokenNotLeft,
+    TokenWaiting, UsedVerifySlot, VerifyRunSlot, VerifySlotGrant, WaiterPlace, is_mac_linux_guest,
+    parse_service_state,
+)
+from scripts.lint.memory_admit import numbered_waiting_view
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
@@ -49,67 +66,6 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
 from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
-from scripts.build_queue.admission_alerts import (
-    ALERT_SEND as ALERT_SEND,
-    SOURCE_ALERT as SOURCE_ALERT,
-    SourceLocation as SourceLocation,
-    deliver_source_refusal as deliver_source_refusal,
-    run_admission_sender as run_admission_sender,
-    send_admission_alert as send_admission_alert,
-    source_alert_prefix as source_alert_prefix,
-    source_command_text as source_command_text,
-    source_observed_program as source_observed_program,
-    source_program as source_program,
-    source_refusal_delivery_message as source_refusal_delivery_message,
-    source_refusal_message as source_refusal_message,
-    start_source_refusal_alert as start_source_refusal_alert,
-)
-from scripts.build_queue.admission_state import (
-    AdmissionFit as AdmissionFit,
-    CLOUD_SLOTS_FULL as CLOUD_SLOTS_FULL,
-    CallerRelease as CallerRelease,
-    ClientReplayEntry as ClientReplayEntry,
-    FirstStepHandOff as FirstStepHandOff,
-    GUEST_CLEANUP_UNCONFIRMED as GUEST_CLEANUP_UNCONFIRMED,
-    GUEST_SETTLEMENT_REQUESTED as GUEST_SETTLEMENT_REQUESTED,
-    LiveGrant as LiveGrant,
-    LocalGrantReturned as LocalGrantReturned,
-    MacOutageFence as MacOutageFence,
-    NoFinalizationIntent as NoFinalizationIntent,
-    NoLostLaunch as NoLostLaunch,
-    NoQueueUndoAnchor as NoQueueUndoAnchor,
-    NoVerifySlot as NoVerifySlot,
-    NotEnding as NotEnding,
-    OrderNotStarted as OrderNotStarted,
-    OwnerExited as OwnerExited,
-    PendingAdmission as PendingAdmission,
-    PendingCloudGroup as PendingCloudGroup,
-    PendingLeft as PendingLeft,
-    PendingVerifyGrants as PendingVerifyGrants,
-    QueueAnchor as QueueAnchor,
-    QueueHeadAnchor as QueueHeadAnchor,
-    QueuePin as QueuePin,
-    QueuePins as QueuePins,
-    QueueRowAnchor as QueueRowAnchor,
-    ReleaseStatus as ReleaseStatus,
-    RemoteVerifyLineage as RemoteVerifyLineage,
-    ReplayEntry as ReplayEntry,
-    ReservationEnding as ReservationEnding,
-    ReservationRecord as ReservationRecord,
-    ServiceState as ServiceState,
-    SourceAlert as SourceAlert,
-    SourceAlertClear as SourceAlertClear,
-    TokenNotLeft as TokenNotLeft,
-    TokenWaiting as TokenWaiting,
-    UsedVerifySlot as UsedVerifySlot,
-    VerifyRunSlot as VerifyRunSlot,
-    VerifySlotGrant as VerifySlotGrant,
-    VerifySlotNotRecorded as VerifySlotNotRecorded,
-    WaiterPlace as WaiterPlace,
-    is_mac_linux_guest as is_mac_linux_guest,
-    parse_service_state as parse_service_state,
-    read_state as read_state,
-)
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
@@ -128,7 +84,6 @@ from scripts.build_targets.execution_transport import ExecutionTransport, HanaGp
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
-from scripts.lint.memory_admit import numbered_waiting_view as numbered_waiting_view
 from scripts.message.address import SESSION_PREFIX, STAFF_PREFIX
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
@@ -558,11 +513,11 @@ class AdmissionAlertSend:
         token = ALERT_SEND.set(self)
         try:
             if self.urgent:
-                return send_admission_alert(recipient, message, once_key=once_key, urgent=True)
+                return admission_alerts.send_admission_alert(recipient, message, once_key=once_key, urgent=True)
             # A plain alert keeps the calls that the alert tests patch.
             if once_key:
-                return send_admission_alert(recipient, message, once_key=once_key)
-            return send_admission_alert(recipient, message)
+                return admission_alerts.send_admission_alert(recipient, message, once_key=once_key)
+            return admission_alerts.send_admission_alert(recipient, message)
         finally:
             ALERT_SEND.reset(token)
 
@@ -3887,7 +3842,7 @@ class AdmissionServer:
             if job.future is not None:
                 continue
             if isinstance(pending, SourceAlert):
-                action = partial(deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
+                action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
             else:
                 action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
             future = self.alerts.submit(action)
@@ -12504,7 +12459,7 @@ def saved_guest_attempts(directory: Path) -> tuple[SavedGuestAttempt, ...]:
     from scripts.build_targets.mac_linux import SavedGuestAttempt
 
     return tuple(SavedGuestAttempt(attempt=row, holds_slot=_holds_consumed_guest_slot(row))
-                 for row in read_state(directory).assignments.values()
+                 for row in admission_state.read_state(directory).assignments.values()
                  if is_mac_linux_guest(row.assignment.destination))
 
 
@@ -12512,7 +12467,7 @@ def saved_guest_slots(directory: Path) -> tuple[tuple[float, str], ...]:
     """Read the consume time and name of each slot that still holds the guest."""
     from scripts.build_targets.mac_linux import guest_row_id
 
-    saved = read_state(directory)
+    saved = admission_state.read_state(directory)
     slots: list[tuple[float, str]] = []
     for row in saved.assignments.values():
         if _holds_consumed_guest_slot(row) and isinstance(permission := row.permission, placement.PermissionConsumed):
@@ -12529,7 +12484,7 @@ def state_check(directory: Path) -> int:
         print("state-check: no state.json")
         return 0
     try:
-        _ = read_state(directory)
+        _ = admission_state.read_state(directory)
     except ValueError as error:
         print(f"state-check: {error}", file=sys.stderr)
         return 2
@@ -12568,7 +12523,7 @@ def drain_check(directory: Path, *, service: bool, include_gate_callers: bool, p
     versions: dict[str, str] = {}
     if service:
         try:
-            state = read_state(directory)
+            state = admission_state.read_state(directory)
         except FileNotFoundError:
             state = ServiceState({}, {}, {}, records.ReadyToStart())
         versions = state.caller_versions
@@ -12624,7 +12579,7 @@ def export_priority(directory: Path) -> None:
     if drain_check(directory, service=True, include_gate_callers=True, proc=SystemProc()):
         raise ValueError("service is not drained; priority was not exported")
     try:
-        state = read_state(directory)
+        state = admission_state.read_state(directory)
     except FileNotFoundError:
         return
     for record in state.reservations.values():

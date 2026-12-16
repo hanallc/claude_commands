@@ -25,6 +25,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import execution_identity
 from scripts.accounts import outage_alerts
 from scripts.message import send_result
@@ -405,7 +406,7 @@ print("placement image", flush=True)
                 fixture.fault.stage = "after_state_write"
                 with self.assertRaisesRegex(InjectedCrash, "after_state_write"):
                     fixture.release(grant)
-                self.assertIsInstance(fixture.server.reservations[outer.episode].ending, service.ReleaseStatus)
+                self.assertIsInstance(fixture.server.reservations[outer.episode].ending, admission_state.ReleaseStatus)
                 self.assertIsInstance(client.outer_reservation(match_cpu_pool=True), client.NoOuterReservation)
                 self.assertEqual(client.admit(nested, lambda _wait: None, lambda: nested), wire.Refused("fixture admission"))
             acquire.assert_called_once()
@@ -2938,7 +2939,7 @@ print("placement image", flush=True)
                 self.assertEqual([connection.request for connection in connections], [request] * 3)
                 self.assertEqual([connection for connection, _reply in grants], connections[1:])
                 self.assertEqual([reply for _connection, reply in grants], [result, result])
-                saved = service.read_state(fixture.state_dir)
+                saved = admission_state.read_state(fixture.state_dir)
                 self.assertEqual(saved.ledger[request.episode].reply, result)
                 self.assertEqual(request.episode in saved.reservations, kind == "admit")
 
@@ -2983,7 +2984,7 @@ print("placement image", flush=True)
                 result = client.admit(older, lambda _reply: None, lambda: older)
             self.assertIsInstance(result, wire.Admitted)
             self.assertEqual(attempts, [1, 3])
-            self.assertEqual(service.read_state(fixture.state_dir).ledger[older.episode].reply, result)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).ledger[older.episode].reply, result)
 
     def test_a_buffered_wait_keeps_the_live_resend_at_the_head(self) -> None:
         with AdmissionFixture() as fixture:
@@ -3041,7 +3042,7 @@ print("placement image", flush=True)
                 result = client.admit(older, allow_grant, lambda: older)
             self.assertIsInstance(result, wire.Admitted)
             self.assertEqual(grants, connections[1:])
-            self.assertEqual(service.read_state(fixture.state_dir).ledger[older.episode].reply, result)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).ledger[older.episode].reply, result)
 
     def test_a_ready_grant_wins_over_a_wait_on_the_other_socket(self) -> None:
         with AdmissionFixture() as fixture:
@@ -3410,7 +3411,7 @@ print("placement image", flush=True)
 
         def answer(resend: wire.Request) -> wire.Reply:
             self.assertEqual(resend, request)
-            self.assertEqual(service.read_state(fixture.state_dir).ledger[request.episode].reply, grant)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).ledger[request.episode].reply, grant)
             replay, = server.handle_request(resend)
             self.assertEqual(replay, grant)
             return replay
@@ -4883,7 +4884,7 @@ print("placement image", flush=True)
                 self.assertEqual(order_times, [older.since, older.since])
                 self.assertEqual(fixture.queue_pids(), [younger.owner.pid])
                 self.assertEqual(set(server.reservations), {older.episode})
-                saved = service.read_state(fixture.state_dir)
+                saved = admission_state.read_state(fixture.state_dir)
                 self.assertEqual(saved.ledger[older.episode].reply, result)
                 self.assertEqual(saved.reservations[older.episode].queue_waiter.get("order_since"), older.since)
 

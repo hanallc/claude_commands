@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
+from scripts.production import list_records
 from scripts.accounts.status_note import StatusNote
 from scripts.lib import atomic_file, conf, file_lock
 
@@ -292,20 +293,18 @@ class BrainList:
         return the_list.producer_id(members, "morty"), the_list.producer_id(members, "brain")
 
     def find(self, number: int) -> OpenBug | ClosedBug | NoBug:
-        from scripts.production import the_list
-
         keeper, _ = self._ids()
         try:
-            item = the_list.load(keeper, f"L{number}")
+            item = list_records.load(keeper, f"L{number}")
         except (OSError, ValueError):
             return NoBug()
-        return ClosedBug(number) if item.state is the_list.ItemState.CLOSED else OpenBug(number)
+        return ClosedBug(number) if item.state is list_records.ItemState.CLOSED else OpenBug(number)
 
     def add(self, title: str, evidence: str, related: ClosedBug | NoBug) -> int:
         from scripts.production import the_list
 
         keeper, brain = self._ids()
-        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence, "item_type": the_list.ItemType.BUG}
+        changes: the_list.ItemChanges = {"producer": brain, "evidence": evidence, "item_type": list_records.ItemType.BUG}
         if isinstance(related, ClosedBug):
             changes["related_to"] = (related.number,)
         return the_list.add(keeper, title, owner=brain, source=SOURCE,
@@ -313,11 +312,9 @@ class BrainList:
 
     def listed(self, number: int) -> ListedBug | None:
         """Read the title and unit of one List bug; an unreadable item gives None."""
-        from scripts.production import the_list
-
         try:
             keeper, _ = self._ids()
-            item = the_list.load(keeper, f"L{number}")
+            item = list_records.load(keeper, f"L{number}")
         except (OSError, ValueError):
             return None
         return ListedBug(keeper, item.title, item.unit)

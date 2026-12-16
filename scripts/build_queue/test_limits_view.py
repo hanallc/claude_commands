@@ -408,7 +408,7 @@ class BuildLimitsTests(unittest.TestCase):
                 routes = limits_view.aws_routes()
                 self.assertTrue(all(claim.path.exists() for claim in claims))
                 with claim_state.locked(paths.lock):
-                    kept = gpu_size_trial.live_gpu_claims(paths)
+                    kept = gpu_trial_records.live_gpu_claims(paths)
             self.assertEqual(cleanup.call_args_list,
                              [mock.call(f"{pid:032x}", holder_ended=True) for pid in (3, 4, 3, 4)])
             self.assertEqual([claim.record["pid"] for claim in kept], [1, 4, 5])
@@ -455,7 +455,7 @@ class BuildLimitsTests(unittest.TestCase):
                     with claim_state.shared_lock(paths.lock):
                         after_update = limits_view.aws_routes()
                     with claim_state.locked(paths.lock):
-                        kept, = gpu_size_trial.live_gpu_claims(paths)
+                        kept, = gpu_trial_records.live_gpu_claims(paths)
 
                 self.assertEqual(kept.record["claim_id"], claim_id)
                 assert isinstance(during_update, limits_view.AwsRoutes)

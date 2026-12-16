@@ -20,9 +20,9 @@ import threading
 import time
 from typing import TYPE_CHECKING, Protocol
 
+from scripts.build_queue.admission_state import SourceAlert
 from scripts.accounts import outage_alerts
 from scripts.alerts import switch
-from scripts.build_queue.admission_state import SourceAlert as SourceAlert
 from scripts.buildlog import repository, store
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone

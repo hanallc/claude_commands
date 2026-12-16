@@ -110,7 +110,7 @@ The New item dialog uses the console dialog frame.
 Select **Close**, press Esc, or select the backdrop to close the dialog.
 
 Staff names and explicit role labels use the current role colors from the Accounts reader.
-The reader gets the colors from `statusline.conf` through `accounts.role_colors()` and `accounts.role_color()`.
+The reader gets the colors from `statusline.conf` through `account_colors.role_colors()` and `account_colors.role_color()`.
 `staff_names.StaffNames` shares one staff snapshot and one color reading across each server render.
 It resolves fixed IDs, session IDs, and unambiguous staff names.
 The shared renderer escapes unknown names and free text without a role color.
@@ -2152,7 +2152,7 @@ A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
-Each process keeps the List items it decodes (`the_list.load`), by path.
+Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
 One render reads the state root and finds each List folder and its link target once (`record_store.shared_record_folders`).
@@ -3863,7 +3863,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
-  `console.place_query` builds the query from the console's place key.
+  `console_paths.console_place_query` builds the query from the console's place key.
 - The server serves the copy, so the user never needs the source path.
 
 A card with an image shows these parts in order.

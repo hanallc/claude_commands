@@ -444,7 +444,7 @@ with open(source / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
 from scripts.aws_target import ledger
 from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement
-from scripts.build_queue.step_estimator import gpu_trial_root
+from scripts.aws_target.config import gpu_trial_root
 from scripts.build_targets import target_config
 from scripts.copies import copies
 ''' + support.BUILD_TARGETS_STATUS + r'''

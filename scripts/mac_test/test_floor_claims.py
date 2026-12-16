@@ -11,8 +11,8 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.copies import remote_copy_records
 from scripts.buildlog import store
-from scripts.copies import copies
 from scripts.mac_test import floor_claims, mac_test
 
 
@@ -37,7 +37,7 @@ class FloorClaimReplyTests(unittest.TestCase):
         with (mock.patch.object(mac_test, "state_paths", return_value=mac_test.StatePaths(root)),
               mock.patch.object(mac_test, "read_claims", return_value=claims),
               mock.patch.object(mac_test, "read_lost_mac_fences", return_value=()),
-              mock.patch.object(copies, "held_remote_mirrors", return_value=(mirror,)),
+              mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=(mirror,)),
               mock.patch.object(os, "kill", side_effect=(None, ProcessLookupError)),
               redirect_stdout(output)):
             self.assertEqual(floor_claims.serve(), 0)

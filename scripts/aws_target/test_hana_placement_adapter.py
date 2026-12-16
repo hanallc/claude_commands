@@ -9,7 +9,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from scripts.aws_target import gpu_trial_records
+from scripts.aws_target import config as aws_config
 from scripts.aws_target import gpu_size_trial, hana_placement_adapter as adapter, ledger, test_hana_placement
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.gate_pin import Pinned, gate_pin
@@ -185,7 +185,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         book = ledger.CostLedger(fixture.account_dir)
         book.record_inventory(ledger.ResourceInventory(int(datetime.now(UTC).timestamp()), (), 'fixture', builder_removed=True))
         controller = fixture.account_dir / 'gpu-size-trial'
-        with mock.patch.object(gpu_trial_records, 'gpu_trial_root', return_value=fixture.trials):
+        with mock.patch.object(aws_config, 'gpu_trial_root', return_value=fixture.trials):
             self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
             with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
                 with control_lock(controller):

@@ -1,6 +1,7 @@
 """Exercise the staff contract with isolated state and an actual fake SSH process."""
 from __future__ import annotations
 
+from scripts.copies import remote_copy_records
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker, fixture_runtime_id, legacy_producer_fixture
 
 import fcntl
@@ -2570,15 +2571,15 @@ class StaffTests(StaffCommandTestCase):
                                        "staff@example.invalid", {"work.txt": "merged\n"})
         origin = staff.RetiredUnitOrigin("natedev", seed.checkout, staff.OriginBranchAbsent())
         with self.subTest(publication="live owner on the other workstation"):
-            mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/peer", "fixture")
+            mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/peer", "fixture")
             with mock.patch.object(remote, "local_machine", return_value="mac"):
                 copies.precheck_copy_owner(unit.id)
                 copies.register_remote(mirror)
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
             copies.unregister_remote(mirror.host, mirror.path)
 
         with self.subTest(publication="authority does not respond"):
-            mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/offline", "fixture")
+            mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/offline", "fixture")
             failure = staff.StaffUnreadable("natedev not reached\nfixture detail")
             with (mock.patch.object(staff, "authority_snapshot", side_effect=failure) as read,
                   redirect_stderr(io.StringIO()) as errors):
@@ -2587,12 +2588,12 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(read.call_count, 2)
             self.assertEqual(len(errors.getvalue().splitlines()), 1)
             self.assertIn("natedev not reached fixture detail", errors.getvalue())
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
             copies.unregister_remote(mirror.host, mirror.path)
 
         for releases in (False, True):
             with self.subTest(publication="busy slot", releases=releases):
-                mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
+                mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
                                              f"models/busy-{releases}", "fixture")
                 lock_path = self.staff_file.parent / "rows" / f"{unit.id}.lock"
                 lock_path.parent.mkdir(exist_ok=True)
@@ -2627,11 +2628,11 @@ class StaffTests(StaffCommandTestCase):
                           mock.patch.object(copies, "write_text_atomic", side_effect=write_mirror)):
                         copies.register_remote(mirror)
                     read.assert_called_once()
-                self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(mirror)), mirror)
+                self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(mirror)), mirror)
                 copies.unregister_remote(mirror.host, mirror.path)
 
         with self.subTest(publication="retirement unregisters another mirror during the slot wait"):
-            publishing = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
+            publishing = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac",
                                              "models/publishing", "fixture")
             retiring = replace(publishing, path="models/retiring")
             with copies.remote_lease(retiring):
@@ -2653,7 +2654,7 @@ class StaffTests(StaffCommandTestCase):
                         retirement.submit(unregister).result(timeout=5)
                     except TimeoutError:
                         self.fail("retirement could not unregister its mirror before releasing the staff slot")
-                    self.assertFalse(copies.remote_record_path(retiring).exists())
+                    self.assertFalse(remote_copy_records.remote_record_path(retiring).exists())
                     fcntl.flock(slot, fcntl.LOCK_UN)
                     acquire(handle, deadline=deadline)
 
@@ -2661,7 +2662,7 @@ class StaffTests(StaffCommandTestCase):
                       mock.patch.object(worker_lifecycle, "acquire_flock", side_effect=wait_for_slot) as wait):
                     copies.register_remote(publishing)
                 wait.assert_called_once()
-            self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(publishing)), publishing)
+            self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(publishing)), publishing)
             copies.unregister_remote(publishing.host, publishing.path)
 
         before = self.staff_file.read_bytes()
@@ -2697,7 +2698,7 @@ class StaffTests(StaffCommandTestCase):
             staff.finish_unit_retirement(unit.id, "0" * 32)
             self.assertEqual(staff.authority_snapshot().retirement_cleanup[unit.id], receipt)
 
-        mirror = copies.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/mirror", "fixture")
+        mirror = remote_copy_records.RemoteMirror(unit.id, copies.SelectedRepository("models"), "mac", "models/mirror", "fixture")
         with self.assertRaisesRegex(copies.CopyError, "copy cleanup pending"):
             copies.register_remote(mirror)
         self.assertEqual(copies.owned_remote_mirrors(unit.id), [])

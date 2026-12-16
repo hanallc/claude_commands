@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.production import list_records
 from scripts.lib import conf, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import change_review
@@ -146,7 +147,7 @@ def _require_listed(kind: DeliveryKind, source: str, items: tuple[str, ...]) -> 
 
     try:
         listed = the_list.change_item_records()
-    except (the_list.ListError, OSError) as error:
+    except (list_records.ListError, OSError) as error:
         raise MergeRecordRefused(f"{kind} {source[:10]}: the List cannot be read ({error}); nothing was pushed") from error
     # Opus read tip 2c, point 8: a host with no List items refuses too; a skipped check made a stray item.
     if not listed:

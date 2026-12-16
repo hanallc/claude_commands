@@ -19,13 +19,11 @@ from io import BytesIO
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
+from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
 from scripts.review_links import page_frame, reply_proofs, reply_tokens
-from scripts.review_links.console_paths import CONSOLE_PLACE_PREFIX as CONSOLE_PLACE_PREFIX
-from scripts.review_links.console_paths import console_place_query as console_place_query
-from scripts.review_links.console_paths import console_place_url as console_place_url
 
 
 MAX_REQUEST_ID_LENGTH = 210

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from scripts.aws_target import config as aws_config
 from scripts.buildlog import repository
 from scripts.lib import test_phase
 
@@ -3810,7 +3811,7 @@ class ProgramProfileTests(MemoryQueueFixture):
         for rows, expected in cases:
             with self.subTest(rows=len(rows)):
                 _ = history.write_text("".join(json.dumps(row) + "\n" for row in rows))
-                with (patch.object(step_estimator, "gpu_trial_root", return_value=trials),
+                with (patch.object(aws_config, "gpu_trial_root", return_value=trials),
                       patch.object(store, "host_name", return_value="host"),
                       patch.object(step_estimator, "git_identity", side_effect=AssertionError("the trial inferred a cargo identity"))):
                     result = step_estimator.step_estimate(["build"], str(trials / "new/source"), profile, NOW, self.root,
@@ -5849,7 +5850,7 @@ class QueueLeaveTests(unittest.TestCase):
         capture = self.root / "capture-width.py"
         _ = capture.write_text("import json\nimport os\nfrom pathlib import Path\n"
             + "from scripts.build_queue.admission_records import RequestedTestWidth\n"
-            + "from scripts.build_queue.admission_service import read_state\n"
+            + "from scripts.build_queue.admission_state import read_state\n"
             + f"record, = read_state(Path({str(self.admission.state_dir)!r})).reservations.values()\n"
             + "reservation_id = os.environ['BUILDLOG_RESERVED_STEP'].split('\\t', 1)[0]\n"
             + "assert record.reservation_id == reservation_id\n"
