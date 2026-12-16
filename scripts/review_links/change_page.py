@@ -4725,14 +4725,6 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         current = read_current()
         slots = status.slots(page, row)
         question = reply_target(current, slots)
-        if (isinstance(question, OpenQuestion) and isinstance(slots.question, OpenQuestion)
-                and slots.question.question_id == question_id and not slots.earlier_questions
-                and not current.item.get("followups")):
-            saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
-                                            prompt=question.text)
-            if saved_reply is not None:
-                console_text.clear_refusal(review_key)
-                return saved_reply
         latest_slot = isinstance(slots.question, OpenQuestion) and slots.question.question_id == question_id
         pending = current.item.get("followup")
         finish_slot = latest_slot and pending is None
@@ -4740,6 +4732,13 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         if changed:
             if question.text != selected.text:
                 raise update_registration.RegistrationFailure("reply", "The selected Question changed.")
+            # Only the first tracked Ask can start an import. All tracked replies use an existing conversation.
+            allow_import = latest_slot and not slots.earlier_questions and not current.item.get("followups")
+            saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
+                                            prompt=question.text, allow_import=allow_import)
+            if saved_reply is not None:
+                console_text.clear_refusal(review_key)
+                return saved_reply
             events = review_events.decode(current.item.get("review_log", ""))
             asks = native_asks(events)
             proof = delivered_ask(current, slots)

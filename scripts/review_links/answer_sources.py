@@ -2207,6 +2207,7 @@ def saved_question_conversation(record: update_registration.QuestionRecord, sour
 def conversation_source(
     record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
     destination: investigation.ListDestination | None = None, create: bool = False,
+    allow_import: bool = True,
 ) -> ConversationSource | None:
     """Verify that a source Question and a List item describe one conversation."""
     origin = _native_question_origin(record)
@@ -2231,6 +2232,8 @@ def conversation_source(
     saved = the_list.question_item_exchanges(item)
     if item.conversation is not None:
         return ConversationSource(destination, saved, item.conversation)
+    if not allow_import:
+        return None
     conflicts: list[tuple[str, int]] = []
     verified = ExchangeVerifier(record, user_zone(), members, saved).resolve(key, (destination,), conflicts)
     if conflicts:
@@ -2246,9 +2249,9 @@ def conversation_source(
 
 
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
-                      words: str, question_id: str, prompt: str) -> bool | None:
+                      words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
     """Accept a reply after its original command verifies the source and target."""
-    source = conversation_source(record, members)
+    source = conversation_source(record, members, allow_import=allow_import)
     if source is None:
         return None
     request = f"source-reply/{question_id}"

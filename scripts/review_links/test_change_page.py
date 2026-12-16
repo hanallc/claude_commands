@@ -886,6 +886,37 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(logged.get("review_ask", ""), reference if record_reference else "")
         return question.question_id, delivery
 
+    def test_tracked_reply_reaches_the_second_imported_followup(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        members = staff.snapshot()
+        first, delivery = self.ask_for_reply_recovery(key, status, "Which layout fits?", record_reference=True)
+        path = delivery.page.review_list
+        record = update_registration.read_question_record(path)
+        update_registration.record_followup_reply(record.item, "The wide layout.", str(record.owner))
+        assert "followups" in record.item
+        record.item["followups"][-1]["question_id"] = first
+        update_registration.write_question_record(record)
+        answer_sources.file_saved_question(record, members)
+        second, _ = self.ask_for_reply_recovery(key, status, "Who checked it?", record_reference=True)
+        current = update_registration.read_question_record(path)
+        source = answer_sources.conversation_source(current, members)
+        assert source is not None
+        keeper = source.destination.keeper
+        item_id = f"L{source.destination.number}"
+        saved = the_list.save_message(keeper, item_id, sender=list_exchange.Nate.USER,
+                                      action=list_exchange.ConversationAction.ASK, words="Where is the preview?",
+                                      request="local", recipient=current.owner, source=source.exchanges)
+        assert saved is not None
+        self.assertTrue(change_page.answer_item(key, "Bob checked it.", second, status))
+        self.assertFalse(change_page.answer_item(key, "Bob checked it.", second, status))
+        conversation = the_list.load(keeper, item_id).conversation
+        assert conversation is not None
+        replies = conversation.replies()
+        self.assertCountEqual([(ask.words, replies[ask.id].words) for ask in conversation.messages if ask.id in replies],
+                         [("Which layout fits?", "The wide layout."), ("Who checked it?", "Bob checked it.")])
+        self.assertEqual(update_registration.read_question_record(path).item, current.item)
+
     def test_an_answer_reads_the_ask_log_and_not_the_whole_message_log(self) -> None:
         key = self.file_user_question()
         status = change_page.DeliveryStatus(self.root)

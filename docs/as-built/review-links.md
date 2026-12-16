@@ -2332,8 +2332,8 @@ If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
-An item with an open Go or approval ask and an open agent question shows under Needs me and Question.
-All counts that item once.
+For an item with a saved conversation, the saved turn and origin determine the Show filter.
+An open Go or approval can show Needs me in the State column without adding another filter.
 New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 The List shows New answer on each row in Answered.
@@ -2350,8 +2350,8 @@ The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its search and sort values unchanged.
 The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
-An open Go or approval ask puts the item under Needs me until an unread reply puts it under Answered.
-An item with an open ask and an open agent question appears under Needs me and Question.
+For items without a saved conversation, an open Go or approval puts the item under Needs me until an unread reply takes priority.
+Only these items can appear under both Needs me and Question.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
 A closed item with an unread linked reply stays in Answered even if an agent question is open.
 A closed item returns to Closed after Mark read clears its replies.
