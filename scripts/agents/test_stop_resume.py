@@ -7941,7 +7941,7 @@ class StopResumeTests(unittest.TestCase):
         self.process.side_effect = process
         _ = shutdown_failures.prepare(identity, shutdown_failures.RestartFailureNotice(
             account=account_label, generation="previous", session="alpha", reference="alpha"))
-        with (patch.object(accounts, "_session_started_at", return_value=began),
+        with (patch.object(accounts, "session_started_at", return_value=began),
               patch.object(stop_resume, "resume", return_value=up),
               patch.object(stop_resume, "_resume_liveness", return_value=live),
               patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START)):
@@ -7956,7 +7956,7 @@ class StopResumeTests(unittest.TestCase):
                                                         session="alpha", reference="alpha")
         required = conf.read(self.root / "configuration" / "shutdown.conf").number("stay_seconds")
         began = datetime.now(timezone.utc) - timedelta(seconds=required / 2)
-        with (patch.object(accounts, "_session_started_at", return_value=began),
+        with (patch.object(accounts, "session_started_at", return_value=began),
               patch.object(stop_resume, "_send_move_push", return_value=True) as push):
             self.assertTrue(stop_resume.send_restart_failure(identity, notice))
             self.assertIsInstance(stop_resume.resume("alpha", why="maintenance"), stop_resume.ClaudeUp)
@@ -8015,7 +8015,7 @@ class StopResumeTests(unittest.TestCase):
                 self.process.side_effect = process
                 began = datetime.now(timezone.utc) - timedelta(seconds=self.clock.elapsed)
                 self.detach.reset_mock()
-                with (patch.object(accounts, "_session_started_at", return_value=began),
+                with (patch.object(accounts, "session_started_at", return_value=began),
                       patch.object(stop_resume, "running_on_account",
                                    return_value=stop_resume.LiveMoveSource(up, 456, generation))):
                     stop_resume.observe_restart_stay(identity, up.pane_id, "claude")

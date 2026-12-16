@@ -5359,7 +5359,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel,
               patch.object(send, "now", return_value=now),
               patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(self.root / ".claude2")),
-              patch.object(accounts, "_session_started_at", return_value=now - stay * 2),
+              patch.object(accounts, "session_started_at", return_value=now - stay * 2),
               patch.object(sessions, "process_liveness", return_value=sessions.LiveSessionProcess(990100))):
             self.assertTrue(stop_resume.send_restart_failure(identity, notice))
             self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": "retry"}))
@@ -5398,7 +5398,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(send, "run", return_value=(0, "pushover: sent\n", "")),
               patch.object(send, "now", return_value=now),
               patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(self.root / ".claude2")),
-              patch.object(accounts, "_session_started_at", return_value=now - stay / 4),
+              patch.object(accounts, "session_started_at", return_value=now - stay / 4),
               patch.object(sessions, "process_liveness", return_value=sessions.LiveSessionProcess(990100)),
               patch.object(stop_resume, "_detach") as detach,
               patch.object(stop_resume, "monotonic", side_effect=lambda: elapsed)):
