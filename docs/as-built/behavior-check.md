@@ -29,7 +29,15 @@ It accepts moves within a crate and renames to a type name ending in `Error` wit
 
 Name each declaration in a Studio Approval ask's What.
 Use backticks around `crate kind name` or `crate kind Parent::name`.
-The check requires Nate's saved Studio Go or an entry in `scripts/lib/public_items_start.toml`.
+The check requires Nate's saved Studio Go, a typed yes record, or an entry in `scripts/lib/public_items_start.toml`.
+A typed yes comes from the dwight tab: dwight shows the names, Nate types a clear yes, and dwight runs
+`~/.claude/scripts/lib/py ~/.claude/scripts/review_links/public_yes.py record --names-file <file>`.
+The names file holds one name a line in the check form. `--at <ISO time with zone>` selects a past yes, and `--session` selects another session.
+The tool refuses a question, a part yes (for example "but" or "rename"), no yes word, a prompt not in the prompt record, and assistant text before the yes that does not show each name.
+A refusal makes no record and tells dwight to ask Nate again.
+Each record in `typed-yes` under the review root keeps the session, the time, Nate's exact words and the names.
+The check verifies each record again against the session record and the prompt record, so a changed or hand-written record approves nothing.
+Known limit: an agent can write the session record, and the prompt record covers only the prompt words, so the shown text before the yes is not chained.
 A `pub use` can use an approval for a declaration of the same name and a different kind in the same crate.
 Known limit: a session that holds the Studio page token can submit a Go as Nate.
 Review of the start file is the guard for changes to the start approvals.
