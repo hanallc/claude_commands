@@ -501,6 +501,8 @@ BatchSubmission = PreparedBatchSubmission | SubmittingBatch
 class PendingDelivery(TypedDict):
     started: str
     limit_seconds: float
+    relay_tries: NotRequired[int]
+    relay_failed: NotRequired[Literal[True]]
     accepted_before: NotRequired[str]
     owner_pid: NotRequired[int]
     owner_start: NotRequired[str]
@@ -2597,6 +2599,29 @@ class RepeatUnconfirmed(RepeatPending):
     """Publication can have happened even when its evidence no longer exists."""
 
 
+class RelayTriesExhausted(RepeatPending):
+    """The saved relay claim blocks all further sends."""
+
+
+RELAY_FAILED = "The relay exhausted its delivery attempts without a receipt. Delivery failed."
+
+
+def count_unconfirmed_relay(pending: PendingDelivery, *, review_delivery: bool, first: bool = False) -> bool:
+    """Count the original send and subsequent receipt checks under the key lock."""
+    tries = 1 if first else pending.get("relay_tries", 1) + 1
+    pending["relay_tries"] = tries
+    limit = (conf.read("review_links").whole("delivery_tries") if review_delivery
+             else 1 + conf.read("detached_runs").whole("result_push_retries"))
+    if tries < limit:
+        return False
+    claim = pending.get("postmaster")
+    assert claim is not None
+    pending["postmaster"] = ResolvedPostmaster(stage="resolved", outcome="failed", entry_id=claim["entry_id"],
+        owner_pid=claim["owner_pid"], owner_start=claim["owner_start"])
+    pending["relay_failed"] = True
+    return True
+
+
 class BatchSubmissionUnconfirmed(RepeatUnconfirmed):
     """The batch owner stopped after submission started."""
 
@@ -2925,6 +2950,7 @@ def director_relay_limit_reached(pending: PendingDelivery) -> bool:
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                      review_delivery: bool = False,
+                     receipt_query: bool = False,
                      director_batch: bool = False,
                      director_receipt_found: bool | None = None,
                      director_timeout: float | None = None,
@@ -2936,6 +2962,8 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return ClaimGranted()
     if "postmaster" not in pending:
         return ClaimGranted()
+    if pending.get("relay_failed"):
+        return RelayTriesExhausted(RELAY_FAILED)
     reservation = pending["postmaster"]
     accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
     if director_receipt_found is not None and not accepted:
@@ -2973,6 +3001,10 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             state["last"][recipient] = pending["started"]
             state["once_accepted"] = True
             return RepeatAccepted("the transcript contains the relay receipt")
+        if (reservation["stage"] == "relay-unconfirmed" and not receipt_query and not director_batch
+                and "batch_submission" not in state and (owner_released or "relay_tries" in pending)
+                and count_unconfirmed_relay(pending, review_delivery=review_delivery)):
+            return RelayTriesExhausted(RELAY_FAILED)
         if not owner_released:
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
                     if review_delivery and reservation["stage"] == "relay-unconfirmed"
@@ -3266,7 +3298,7 @@ def finish_postmaster_claim(message: Message, entry_id: str,
 
 
 def complete_postmaster_fallback(message: Message, recipient: StableRecipient, entry_id: str,
-                                 at: datetime, result: Result) -> bool:
+                                 at: datetime, result: Result) -> bool | RelayTriesExhausted:
     """Record the relay result before releasing ownership."""
     if message.key is None:
         return True
@@ -3284,6 +3316,9 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             if reservation["stage"] != "relay-unconfirmed":
                 marker["postmaster"] = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=entry_id,
                     owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
+            if (not message.review_batch
+                    and count_unconfirmed_relay(marker, review_delivery=message.review_delivery, first=True)):
+                return RelayTriesExhausted(RELAY_FAILED)
             return True
         if result.outcome == "failed" or isinstance(result, RefusedRelayRequest):
             release_postmaster_claim(state, message.to, marker)
@@ -6392,6 +6427,8 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
         return Result("pending", f"Cannot verify the Codex pane delivery record: {error}")
     if isinstance(reservation, RepeatAccepted):
         return reservation.skipped()
+    if isinstance(reservation, RelayTriesExhausted):
+        return Result("failed", reservation.reason)
     if isinstance(reservation, RepeatPending):
         return Result("pending", reservation.reason)
     confirmation_error = ""
@@ -7627,9 +7664,10 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                     and release_stopped_director_claims(key, state, pending, director[0], director[1], director_kind)):
                 return ClaimGranted()
             prior = postmaster_claim(states, key, address, director_batch=director_batch or director is not None,
+                                     receipt_query=receipt_query,
                                      director_receipt_found=receipt_found, director_timeout=director_timeout,
                                      scan_transcript=director is None)
-            if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
+            if isinstance(prior, (RepeatAccepted, RelayTriesExhausted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
                 return prior
             if isinstance(prior, RepeatPending):
                 status = prior
@@ -7782,6 +7820,8 @@ def send_once(options: Options, key: str) -> Result:
         return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
+    if isinstance(prior, RelayTriesExhausted):
+        return Result("failed", prior.reason)
     if isinstance(prior, RepeatPending):
         return Result("pending", prior.reason)
     return _send_once_attempt(options, key)
@@ -10307,6 +10347,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                                   else Result("pending", claim_result.reason))
         else:
             new_message_result = claim_result.skipped(review_delivery=options.review_delivery)
+    elif isinstance(claim_result, RelayTriesExhausted):
+        new_message_result = Result("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatUnconfirmed):
         new_message_result = UnconfirmedPostmasterDelivery("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatCodexPanePending):
@@ -10417,7 +10459,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     attempt = replace(attempt, direct_relay_claim=DirectRelayClaim(
                         postmaster_identity.key, postmaster_identity.to, entry_id))
                 relayed = relay_and_queue(attempt, timeout)
-                if not complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed):
+                completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed)
+                if isinstance(completed, RelayTriesExhausted):
+                    claim_result = completed
+                    return Result("failed", completed.reason)
+                if not completed:
                     claim_result = RepeatPending("a later send took the key")
                 elif postmaster_identity.key is not None and relayed.outcome in ("sent", "queued"):
                     return RecordedDeliveryAcceptance(*relayed)
@@ -10455,7 +10501,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     raise
                 if not isinstance(reservation, ClaimGranted):
                     claim_result = reservation
-                    if isinstance(reservation, RepeatUnconfirmed):
+                    if isinstance(reservation, RelayTriesExhausted):
+                        result = Result("failed", reservation.reason)
+                    elif isinstance(reservation, RepeatUnconfirmed):
                         result = UnconfirmedPostmasterDelivery("failed", reservation.reason)
                     elif isinstance(reservation, RepeatAccepted):
                         result = reservation.skipped(review_delivery=options.review_delivery)
