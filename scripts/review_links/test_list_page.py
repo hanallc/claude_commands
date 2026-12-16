@@ -15525,9 +15525,13 @@ document.body.append(result);
                     form = f'recordDetails({row}).querySelector("[data-feedback-form]")'
                     self.studio_click(f'{row}.querySelector(".list-toggle")')
                     self.studio_wait(form)
-                    _ = self.studio_evaluate(f"""{form}.elements.words.value='Does the check pass?';
- {form}.elements.words.dispatchEvent(new Event('input'));""")
-                    self.studio_click(f'{form}.querySelector(\'[value="question"]\')')
+                    # Submit the setup question without measuring its button position.
+                    _ = self.studio_evaluate(f"""(()=>{{
+ const form={form};
+ form.elements.words.value='Does the check pass?';
+ form.elements.words.dispatchEvent(new Event('input'));
+ form.querySelector('[value="question"]').click();
+}})()""")
                     waiting = f'document.querySelector("#filter-show-{chip}")'
                     self.studio_wait(f'{row}.dataset.waitingForAnswer==="true"')
                     self.studio_click('document.querySelector("#filter-show-answering")')
