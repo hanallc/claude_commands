@@ -4071,10 +4071,15 @@ raise SystemExit(stall_watch.main())
         self.assertFalse(self.prompt_state().exists())
         self.assertEqual(len(self.prompt_notices()), 1)
 
-    def test_a_finished_run_after_a_prompt_alert_retires_the_alert(self) -> None:
+    def test_a_finished_run_keeps_its_prompt_alert_until_the_prompt_clears(self) -> None:
         self.alerted_at_a_prompt()
         self.states["unit-one"] = "run-finished"
         self.assertEqual(self.tick(START + 120).returncode, 0)
+        self.assertEqual(self.prompt_followups()[1:], [])
+        self.assertTrue(self.prompt_state().exists())
+
+        self.panes["unit-one"].update(agent_status="idle", pane=PANE)
+        self.assertEqual(self.tick(START + 180).returncode, 0)
         self.assertEqual(self.prompt_followups()[1:], [RETIRE])
         self.assertFalse(self.prompt_state().exists())
         self.assertEqual(len(self.prompt_notices()), 1)
