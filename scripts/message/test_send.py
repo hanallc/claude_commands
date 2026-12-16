@@ -3728,6 +3728,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
             self.assertEqual(len(self.relayed), 2)
 
+    def test_retry_keeps_one_group_mark_until_the_next_unlock(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+              mock.patch.object(review_hold, "_start_release") as wake):
+            with review_hold.pause_lock(identity):
+                with (mock.patch.object(review_hold, "director_batch_generation",
+                                        return_value=review_hold.NoDirectorBatchGeneration.UNPROVED),
+                      mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(123))):
+                    for _ in range(2):
+                        result = send.release_director_batch("recipient")
+                        self.assertEqual(result.outcome, "retry")
+                        self.assertIn("process lifetime is unknown", result.detail)
+                wake.assert_not_called()
+                self.assertEqual(self.relayed, [])
+            wake.assert_called_once()
+            command = cast(list[str], wake.call_args.args[0])
+            self.assertEqual(send.main(command[2:]), send.EXIT["sent"])
+            self.assertEqual(send.main(command[2:]), send.EXIT["skipped"])
+            wake.assert_called_once()
+        group, = self.relayed
+        self.assertIn("First report.", group.text)
+
     def test_sender_takes_the_lock_before_the_failed_try_returns(self) -> None:
         at = self.director_batch()
         identity = self.staff_rows["recipient"].id

@@ -99,7 +99,8 @@ The next lock holder checks the marks and releases due groups before it sends a 
 Standalone commands that set a hold or migrate a session pass the locked file to `send.py release-director-batch --under-lock`.
 They wait for the release attempt and keep the lock throughout the state change.
 If the sender cannot verify the director’s process lifetime, the release returns `retry`.
-The parent still changes state. The group keeps its mark for another release attempt at the next unlock.
+The release restores one mark for the group before it returns. The parent still changes state.
+When the parent releases the lock, it starts another attempt. A release that takes its own lock does not restart itself.
 This rule also applies to `deliver-kept` and `send.py pending` without a recipient.
 The unlock callback still starts a release if no sender takes the lock.
 The callback and sender check the same saved group and receipt to prevent duplicate delivery.
