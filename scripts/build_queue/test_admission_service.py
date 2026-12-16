@@ -4334,6 +4334,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
             with (mock.patch.object(named_machines, "local_machine", return_value=server.host),
                   mock.patch.object(duty_alert, "recipient", return_value=holder) as route,
+                  mock.patch.object(service.switch, "allowed", wraps=service.switch.allowed) as allowed,
                   mock.patch.object(server.mac_return_alert_send, "send", return_value=True) as send,
                   mock.patch.object(offload, "refresh_cargo_berth", return_value="") as install):
                 probe(failed)
@@ -4341,9 +4342,10 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 before_next_probe()
                 probe(answered)
                 send.assert_called_once()
+                allowed.assert_any_call(76)
                 route.assert_called_once_with(staff.Duty.MACHINE_OUTAGE_ALERTS)
                 self.assertEqual(send.call_args.args, (
-                    holder.address, service.MAC_RETURN_TITLE + "\nAsk nate if the Mac switch goes on."))
+                    holder.address, "Mac back, switch off\nAsk nate if the Mac switch goes on."))
                 before_next_probe()
                 probe(answered)
                 self.assertEqual(send.call_count, 1)

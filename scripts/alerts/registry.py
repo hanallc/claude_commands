@@ -257,7 +257,7 @@ SECTIONS: tuple[Section, ...] = (
               (_seconds("build_targets", "excluded_notice_seconds"),
                _seconds("build_targets", "excluded_notice_seconds.mac", "Mac ")),
               "Phone · machine-outage-alerts duty", _fixed("Once per outage"), "Machine answers", MACHINE_WATCH),
-        Alert(76, "The Mac answers again while its switch is off", "The Mac answers after a failed probe",
+        Alert(76, "Mac back, switch off", "The Mac answers again while its switch is off",
               (_seconds("mac_test", "unreachable_backoff_s", "Probe every "),), "Session · machine-outage-alerts duty",
               _fixed("Once per return"), "Mac stops answering or its switch goes on", ADMISSION),
         Alert(2, "Mac held but idle", "A unit block holds the Mac with no work",
