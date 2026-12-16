@@ -5226,9 +5226,15 @@ def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | No
     grace = kill_grace()
     inherited: ClaudeFolderDescriptors = {}
     if isinstance(env, session_folder.ClaudeLaunchEnvironment) and env.pass_fds:
-        inherited["pass_fds"] = env.pass_fds
+        # Exclude every descriptor for the message lock, including duplicates.
+        try:
+            shared = (STATE / ".lock").stat()
+        except FileNotFoundError:
+            inherited["pass_fds"] = env.pass_fds
+        else:
+            inherited["pass_fds"] = tuple(fd for fd in env.pass_fds if not os.path.samestat(os.fstat(fd), shared))
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1",
+                          close_fds=True, text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1",
                           **inherited) as process:
         try:
             out, err = process.communicate(stdin, timeout=timeout)

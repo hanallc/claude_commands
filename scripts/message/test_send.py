@@ -13984,6 +13984,78 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             for descriptor in owners:
                 os.close(descriptor)
 
+    def test_relay_excludes_duplicate_message_lock_descriptors_and_keeps_the_folder(self) -> None:
+        shared = send.STATE / ".lock"
+        folder = self.root / "folder.lock"
+        flock = fcntl.flock
+        copies: list[int] = []
+
+        def duplicate(stream: TextIO, operation: int) -> None:
+            flock(stream, operation)
+            if operation == fcntl.LOCK_EX:
+                self.assertFalse(os.get_inheritable(stream.fileno()))
+                copies.append(os.dup(stream.fileno()))
+
+        program = """
+import os, sys
+leaked, folder = map(int, sys.argv[1:3])
+assert os.path.samefile(folder, sys.argv[3])
+try:
+    os.fstat(leaked)
+except OSError:
+    pass
+else:
+    raise AssertionError("the relay inherited the message lock")
+"""
+        try:
+            with folder.open("a") as hold, ExitStack() as stack:
+                with mock.patch.object(fcntl, "flock", side_effect=duplicate):
+                    _ = stack.enter_context(send.locked())
+                leaked, = copies
+                env = session_folder.ClaudeLaunchEnvironment(os.environ, (leaked, hold.fileno()))
+                command = [sys.executable, "-I", "-S", "-c", program, str(leaked), str(hold.fileno()), str(folder)]
+                code, _, error = send.run(command, "", TEST_HANG_GUARD_SECS, env)
+                self.assertEqual(code, 0, error)
+            with file_lock.exclusive(shared, wait=False) as acquired:
+                self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+        finally:
+            for descriptor in copies:
+                os.close(descriptor)
+
+    def test_standalone_release_inherits_only_the_conversation_lock(self) -> None:
+        identity = self.staff_rows["recipient"].id
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sender = self.root / "send.py"
+        shared = send.STATE / ".lock"
+        pause = review_hold.kept_marker(identity).with_suffix("")
+        with shared.open("a") as message_lock:
+            os.set_inheritable(message_lock.fileno(), True)
+            fcntl.flock(message_lock, fcntl.LOCK_EX)
+            _ = sender.write_text(f"""
+import os
+assert os.path.samefile(0, {str(pause)!r})
+try:
+    os.fstat({message_lock.fileno()})
+except OSError:
+    pass
+else:
+    raise AssertionError("the release inherited the message lock")
+os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
+""")
+            with (mock.patch.object(review_hold, "__file__", str(sender)),
+                  mock.patch.object(review_hold, "release_marked_group", None),
+                  mock.patch.object(review_hold, "_start_release") as wake):
+                with review_hold.try_pause_lock(identity) as held:
+                    self.assertTrue(held)
+                    with (self.assertRaises(review_hold.DirectorReleaseLockBusy),
+                          review_hold.try_director_release_locks(),
+                          review_hold.director_release_lock(identity, key, wake_on_unlock=True)):
+                        self.fail("The conversation lock was busy.")
+                wake.reset_mock()
+                with review_hold.pause_lock(identity):
+                    self.assertFalse((pause.with_suffix(".releases") / key.value).exists())
+                wake.assert_not_called()
+
     def test_kept_drain_never_waits_for_message_state_under_the_pause_lock(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")

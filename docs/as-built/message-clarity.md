@@ -123,6 +123,9 @@ The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 It tries the shared lock without a wait while it holds those locks.
 Send checks staff records and relay transcripts outside the shared lock.
+The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
+A standalone release receives only the conversation lock on standard input.
+Send explicitly unlocks shared state before it closes the file.
 The group saves the sender’s staff ID so the notice follows the sender to a new session.
 The notice names the receiver and includes the first words of the message.
 The message ID prevents duplicate notices. The group stays available for delivery when the lock becomes free.

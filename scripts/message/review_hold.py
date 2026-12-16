@@ -137,7 +137,11 @@ def lock_message_state(directory: Path) -> Generator[None]:
         return
     with path.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        try:
+            yield
+        finally:
+            # A duplicate descriptor can outlive this context.
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 REVIEW_ASK_LOG = "review-asks.jsonl"
@@ -891,9 +895,11 @@ def _release_before_sender(identity: StaffId, descriptor: int | None) -> None:
             _ = release_marked_group(session)
         else:
             assert descriptor is not None
+            if not os.path.samestat(os.fstat(descriptor), _pause_lock_path(identity).stat()):
+                raise ValueError("the descriptor does not hold this conversation lock")
             send = Path(__file__).resolve().with_name("send.py")
             _ = subprocess.run([sys.executable, str(send), "release-director-batch", session, "--under-lock", identity],
-                               stdin=descriptor, stdout=subprocess.DEVNULL, check=True)
+                               stdin=descriptor, stdout=subprocess.DEVNULL, close_fds=True, check=True)
 
 
 def release_under_lock(identity: StaffId, session: str, descriptor: int) -> None:
@@ -1577,7 +1583,7 @@ def _start_release(command: list[str]) -> None:
                 except BlockingIOError:
                     return
                 descriptor = owner.fileno()
-            _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command], stdin=descriptor,
+            _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command], stdin=descriptor, close_fds=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
         print(f"producer batch release: {error}", file=sys.stderr)
