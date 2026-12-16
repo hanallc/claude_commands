@@ -139,6 +139,24 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertIs(fresh.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
             self.assertIs(case.cache.read(""), fresh)
 
+    def test_refresh_stops_when_the_cache_drops_the_page_then_its_slot(self) -> None:
+        case = self.fixture()
+        _ = case.cache.read("show=answered")
+        case.inputs.reviews = "changed"
+
+        def evict_during_check() -> studio_cache.StudioInputs:
+            with patch.object(studio_cache, "render_byte_limit", return_value=1):
+                _ = case.cache.read("show=parked")
+            _ = case.cache.read("show=working")
+            # Fail on a retry before a regression can hang the test.
+            _ = self.enterContext(patch.object(studio_cache, "Future", side_effect=[object(), AssertionError("retry")]))
+            return case.inputs.read()
+
+        case.cache.warm_inputs = evict_during_check
+        with patch.object(studio_cache, "query_slots", return_value=2):
+            case.cache.check_once()
+        self.assertEqual(case.renderer.queries, ["show=answered", "show=parked", "show=working"])
+
     def test_page_larger_than_the_byte_limit_is_served_and_not_retained(self) -> None:
         case = self.fixture()
         with patch.object(studio_cache, "render_byte_limit", return_value=1):
@@ -249,7 +267,7 @@ class StudioPageCacheTests(unittest.TestCase):
         page = case.cache._page  # pyright: ignore[reportPrivateUsage]
         warm = case.cache._warm_once  # pyright: ignore[reportPrivateUsage]
 
-        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage:  # pyright: ignore[reportPrivateUsage]
+        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage | None:  # pyright: ignore[reportPrivateUsage]
             with patch.object(time, "monotonic", return_value=301.0):
                 warm()
                 return page(query, slot, cause)

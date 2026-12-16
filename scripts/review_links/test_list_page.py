@@ -9668,6 +9668,12 @@ document.body.append(result);
             self.assertEqual(list_page.delivered_seen(root), frozenset())
             self.assertEqual(seen.read_text(), "{")
 
+    def test_delivered_seen_skips_unrelated_files_on_the_first_scan(self) -> None:
+        delivery = self.add("Current delivery", the_list.ItemState.DELIVERED)
+        _ = (the_list.folder(MORTY.id) / "Lnotes.md").write_text("Notes")
+        key = list_page.ListRecord(MORTY.id, delivery).delivery_key
+        self.assertEqual(list_page.delivered_seen(self.root / "reviews"), frozenset({key}))
+
     def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
         root = self.root / "reviews"
         first = self.add("Readable delivery", the_list.ItemState.DELIVERED)

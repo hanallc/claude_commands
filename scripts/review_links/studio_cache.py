@@ -682,7 +682,9 @@ class StudioPageCache:
         query = self.normalize_query(query)
         with self._lock:
             slot = self._read_slot(query)
-        return self._page(query, slot, "read")
+        page = self._page(query, slot, "read")
+        assert page is not None
+        return page
 
     def _read_slot(self, query: str) -> _QuerySlot:
         """Record a read while the caller holds the lock."""
@@ -775,7 +777,7 @@ class StudioPageCache:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
         return page.matches(self.inputs(), record_store.file_stamp)
 
-    def _page(self, query: str, slot: _QuerySlot, cause: str) -> StudioPage:
+    def _page(self, query: str, slot: _QuerySlot, cause: str) -> StudioPage | None:
         """Serve a current page, wait for a render in progress, or render. Each page is checked once.
 
         A background render of a current page does not hold back a read: the read gets the kept page.
@@ -800,8 +802,8 @@ class StudioPageCache:
             with self._lock:
                 # The slot can expire or be dropped during the page check.
                 if self._slots.get(query) is not slot:
-                    if cause == "change" and kept is not None:
-                        return kept
+                    if cause != "read":
+                        return None
                     continue
                 claimed = slot.rendering is None and slot.page is kept
                 if claimed:

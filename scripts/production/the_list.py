@@ -4204,6 +4204,8 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
         physical = record_store.folder_identity(store.folder())
 
         def read(identity: str) -> T | None:
+            if not store.valid_id(identity):
+                return None
             path = physical / f"{identity}.md"
             current: ListProjection | None = None
             try:
