@@ -256,6 +256,18 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(len(scan.rows), 1)
         self.assertNotIn(kept[0], cache)
 
+    def test_projection_repair_decodes_only_the_new_projection(self) -> None:
+        item = self.add("Old title")
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(path.read_text().replace("Old title", "New title"))
+        with patch.object(the_list, "_studio_display_item",
+                          wraps=the_list._studio_display_item) as decode:  # pyright: ignore[reportPrivateUsage]
+            scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        row, = scan.rows
+        self.assertEqual(row.summary.title, "New title")
+        decode.assert_called_once()
+
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
         with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):

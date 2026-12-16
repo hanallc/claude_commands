@@ -5231,10 +5231,10 @@ def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
     """Derive the Studio row from the full List record during publication."""
     entry = ListRecord(keeper, item)
     numbers, tags = prose_references(entry)
+    names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
     pictures: dict[str, None] = {}
     if any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, item.next_step)):
         moment = datetime.now(UTC)
-        names = staff_names.StaffNames(staff.StaffSnapshot(()))
         log = item_log(entry, moment, names, frozenset())
         for source in sorted(item_link_sources(item, log.url_candidates, item.next_step), key=lambda source: source.time):
             for link in item_url_matches(source.text):
@@ -5256,7 +5256,7 @@ def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
     replies = [(identity.source_key, identity.exchange_id, moment.isoformat(), words.get(identity, ""))
                if isinstance(identity, the_list.ReturnedAnswerId) else ("", identity, moment.isoformat(), "")
                for identity, moment in times.items()]
-    progress = item_progress(item, staff_names.StaffNames(staff.StaffSnapshot(())), schedule_display(item))
+    progress = item_progress(item, names, schedule_display(item))
     facts: the_list.StudioRowFacts = {
         "revision": revision,
         "unread_at": item.unread_at.isoformat() if isinstance(item.unread_at, datetime) else "",

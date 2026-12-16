@@ -3840,7 +3840,8 @@ def _projection_path(folder: Path, identity: str) -> Path:
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
-                          zone: str, limit: int, source_stamps: dict[Path, record_store.FileStamp] | None
+                          zone: str, limit: int, source_stamps: dict[Path, record_store.FileStamp] | None, *,
+                          repair: bool = False
                           ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
     stamp = record_store.file_stamp(path)
     if source_stamps is not None:
@@ -3854,7 +3855,10 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         # Record the index read even when the decoded row is in memory.
         with entry.open("rb") as stream:
             index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
-            data = _load_list_projection(store, path, index_stamp, stream, limit)
+            revision = (stamp, allowance_stamp, zone) if repair else None
+            data = _load_list_projection(store, path, index_stamp, stream, limit, repair_revision=revision)
+        if data is UnindexedListRevision.MISSING:
+            return data, True
         pending = (tuple(data.stamp) != stamp
                    or tuple(data.allowance_stamp) not in (record_store.MISSING_STAMP, allowance_stamp))
         if data.zone != zone:
@@ -3883,13 +3887,20 @@ def _projection_cache_limit() -> int:
 
 
 def _load_list_projection(store: record_store.NumberedRecords, path: Path,
-                          index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int) -> ValidatedListProjection:
+                          index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int, *,
+                          repair_revision: tuple[record_store.FileStamp, record_store.FileStamp, str] | None
+                          ) -> ValidatedListProjection | UnindexedListRevision:
     kept = _decoded_projections.get(path)
     if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
         return kept[1]
     data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
     if data["version"] != _LIST_PROJECTION_VERSION:
         raise ValueError("List projection version changed")
+    if repair_revision is not None:
+        stamp, allowance_stamp, zone = repair_revision
+        if (tuple(data["stamp"]) != stamp or data["zone"] != zone
+                or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance_stamp)):
+            return UnindexedListRevision.MISSING
     keeper = store.owner
     fields = data["fields"]
     owner = fields["owner"]
@@ -4101,7 +4112,7 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
         if seen is not None:
             seen.add(path)
         try:
-            row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
+            row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps, repair=repair)
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
