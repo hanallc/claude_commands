@@ -157,7 +157,8 @@ def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources 
             if resolved.is_dir():
                 for parent in (resolved, *resolved.parents):
                     marker = parent / ".git"
-                    sources.watch(marker)
+                    # A Git folder changes its time at each index or ref write; its HEAD changes only with the branch.
+                    sources.watch(marker / "HEAD" if marker.is_dir() and not marker.is_symlink() else marker)
                     if marker.exists() or marker.is_symlink():
                         break
         checkout = git_files.locate(path)
@@ -169,7 +170,7 @@ def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources 
                     try:
                         text = git_files._read_entry(metadata)  # pyright: ignore[reportPrivateUsage]
                         target = text.strip().removeprefix(prefix).strip()
-                        sources.watch(metadata.parent / target)
+                        sources.watch(metadata.parent / target / "HEAD")
                     except (OSError, git_files.GitFilesError):
                         sources.complete = False
             sources.watch(checkout.git_dir / "HEAD")
