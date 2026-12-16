@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_record_alert
+from scripts.production import change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
@@ -2520,6 +2520,7 @@ SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link
                    + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
                    + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
+WHOLE_ITEM_ON_MAIN = '<span class="link-main">—</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
 START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
 DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
@@ -2748,6 +2749,13 @@ def change_verdict_cell(state: review_items.ReviewState,
     return '<div class="change-verdicts">' + ''.join(buttons) + text + '</div>'
 
 
+def on_main_cell(merged: str, main: change_review.MainReader) -> str:
+    """Say if the row's merge is on main. A whole-item row has no merge, so it shows a dash (List 2929)."""
+    if merged == old_changes.WHOLE_ITEM:
+        return WHOLE_ITEM_ON_MAIN
+    return '<span class="link-main">on main</span>' if main.on_main(merged) else NOT_ON_MAIN
+
+
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
                         unread: frozenset[str], members: staff.StaffSnapshot) -> str:
     if not changes.items:
@@ -2772,8 +2780,7 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         is_closed = backfill_closed or works
         closed += is_closed
         # List 2607: read from main; a change added before its push shows not yet until main has the merge.
-        on_main = ('<span class="link-main">on main</span>' if main.on_main(source.row.get('Merged', ''))
-                   else NOT_ON_MAIN) + NO_ETA
+        on_main = on_main_cell(source.row.get('Merged', ''), main) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
         fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
         fields = (html.escape(json.dumps(review_page.linked_change_fields(change, target, browser)), quote=True)

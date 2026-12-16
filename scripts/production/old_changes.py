@@ -42,7 +42,8 @@ NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate remo
                      re.IGNORECASE)
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
 # "item N" alone also names other numbers, such as a Hanadocs backlog item, so only "List item N" counts.
-_MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:)")
+# A "Join <branch> into <branch>" subject is a merge subject too (sdlc C131 and C303).
+_MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:|Join\b.*\binto\b)")
 _PREFIX = re.compile(r"^[A-Za-z]+(\([^)]*\))?!?:\s*")
 _REFERENCE = re.compile(r"\s*\((?:List\s+|L)\d+[^)]*\)|\bL\d+(?:/\S+)?\s*[—–-]\s*|\bList\s+\d+:?\s*|\bL\d+(?:/\S+)?\b:?\s*")
 # Closing words that are a note about the close, not a result (rule b).

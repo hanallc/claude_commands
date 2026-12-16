@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.production import change_review, investigation, old_changes, staff, the_list
+from scripts.review_links import list_page
 
 
 def _git(repository: Path, *arguments: str, when: str = "2026-11-20T10:00:00+00:00") -> None:
@@ -91,6 +92,10 @@ class PlainSubjectTest(unittest.TestCase):
         self.assertEqual(old_changes._text("442", "merge(x): origin/main eb52c39e50 before the run (L442)", ""),  # pyright: ignore[reportPrivateUsage]
                          ("", "", False))
 
+    def test_a_join_subject_gives_no_change_words(self) -> None:
+        self.assertEqual(old_changes._text("575", "Join /577 typefocus (f818c8c063) into killrace", ""),  # pyright: ignore[reportPrivateUsage]
+                         ("", "", False))
+
     def test_a_merge_subject_gives_no_change_words(self) -> None:
         self.assertEqual(old_changes._text("945", "Merge origin/main (33d48c437f, List 945 fix) into countsfast", ""),  # pyright: ignore[reportPrivateUsage]
                          ("", "", False))
@@ -142,6 +147,13 @@ class LinkRowsTest(unittest.TestCase):
                 mock.patch.object(the_list, "link_published_change") as link:
             self.assertEqual(old_changes.link_rows("sdlc", written), 1)
         link.assert_called_once_with(investigation.ListDestination(old_changes.KEEPER, 945), "sdlc/C1")
+
+
+class OnMainCellTest(unittest.TestCase):
+    def test_a_whole_item_row_shows_a_dash_and_reads_no_merge(self) -> None:
+        main = change_review.MainReader()
+        with mock.patch.object(change_review.MainReader, "on_main", side_effect=AssertionError("read main")):
+            self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.WHOLE_ITEM_ON_MAIN)
 
 
 if __name__ == "__main__":
