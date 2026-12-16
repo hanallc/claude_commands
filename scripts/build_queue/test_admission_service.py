@@ -65,6 +65,7 @@ from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
+from scripts.alerts import switch
 from scripts.production import duty_alert, land_runs, staff
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
@@ -4392,7 +4393,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
             with (mock.patch.object(named_machines, "local_machine", return_value=server.host),
                   mock.patch.object(duty_alert, "recipient", return_value=holder) as route,
-                  mock.patch.object(service.switch, "allowed", wraps=service.switch.allowed) as allowed,
+                  mock.patch.object(switch, "allowed", wraps=switch.allowed) as allowed,
                   mock.patch.object(server.mac_return_alert_send, "send", return_value=True) as send,
                   mock.patch.object(offload, "refresh_cargo_berth", return_value="") as install):
                 probe(failed)
