@@ -32,7 +32,7 @@ from scripts.aws_target.gate_box import (
     boot_trap as boot_trap, log_push_loop as log_push_loop,
     RUN_FIELDS as RUN_FIELDS, validate_paired_result as validate_paired_result,
 )
-from scripts.aws_target import cloud_gate, cloud_gate_run, gate_source, ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, gate_source, launch_watch, ledger
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
 from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions, trial_spot_policy
@@ -423,7 +423,7 @@ def paired_cleanup_main(argv: Sequence[str], settings_path: Path, directory: Pat
     policy = conf.read(settings_path)
     worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
         cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path,
-        args.paired_cleanup / 'reservation.cgroup', clock=time.time)
+        args.paired_cleanup / 'reservation.cgroup', clock=time.time, start_launch_watch=launch_watch.start)
     with cancellation.defer_cleanup_signals():
         if not cleanup_trial(args.paired_cleanup, worker):
             return 1
@@ -448,7 +448,7 @@ def paired_module(folder: Path, directory: Path, settings_path: Path, connection
                if size else PAIRED_TRIAL_JOB)
         worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
             cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path,
-            folder / 'reservation.cgroup', clock=time.time, cpu_trial_type=size)
+            folder / 'reservation.cgroup', clock=time.time, cpu_trial_type=size, start_launch_watch=launch_watch.start)
         with redirect_stdout(sys.stderr), cloud_gate_run.cloud_reservation(
                 folder, worker.sidecar, job, group=group) as slot:
             try:
@@ -501,7 +501,8 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
     policy = conf.read(settings_path)
     book = ledger.CostLedger(directory)
     worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
-        cloud_gate.settings().number('api_timeout_s')), book, settings_path, folder / 'reservation.cgroup', clock=time.time)
+        cloud_gate.settings().number('api_timeout_s')), book, settings_path, folder / 'reservation.cgroup',
+        clock=time.time, start_launch_watch=launch_watch.start if isinstance(caller, Owner) else lambda _: None)
     requests = [cloud_gate.read(path) for path in sorted(folder.glob('*/request.json'))]
     children: list[tuple[BaseProcess, LaunchBarrier]] = []
     workers: dict[int, tuple[str, LaunchBarrier]] = {}

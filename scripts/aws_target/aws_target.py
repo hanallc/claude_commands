@@ -33,7 +33,7 @@ from statistics import median
 import subprocess
 import sys
 from time import monotonic
-from typing import TYPE_CHECKING, Literal, TypedDict, cast, final
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, final
 from uuid import uuid4
 
 from scripts.alerts import active, switch
@@ -44,9 +44,11 @@ from scripts.aws_target.config import (
     AwsOff, AwsOn, MeasurementUnavailable, aws_switch, default_gate_types, read_settings,
 )
 from scripts.aws_target.controller_lock import control_lock as control_lock
+from scripts.build_queue import snapshot_codec
 from scripts.build_targets.target_config import ssh_target_state_directory, target_enabled
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
 from scripts.lib import conf
+from scripts.lib.boot_identity import boot_identity
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
@@ -77,6 +79,9 @@ SNAPSHOT_DUMP_LINE = re.compile(
 HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 CPU_GATE_IMAGE_ALERT = 68
+SERVICE_RESTART_ALERT = 77
+SERVICE_RESTART_STATE = 'aws-service-restart-alert.json'
+SERVICE_RESTART_ACTION = 'Check the service journal.'
 CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
 CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
 CPU_GATE_IMAGE_MISSING_REASON = 'no available image for the live package list'
@@ -98,28 +103,34 @@ class ReadFailureCause(StrEnum):
 class ReadFailure:
     cause: ReadFailureCause
     action: str = ''
+    diagnostic: str = ''
 
     def detail(self) -> str:
         return f'{self.cause} ({self.action})' if self.action else str(self.cause)
+
+    def notice_detail(self) -> str:
+        fields = ', '.join(field for field in (self.diagnostic, self.action) if field)
+        return f'{self.cause} ({fields})' if fields else str(self.cause)
 
 
 def read_failure(error: Exception, action: str = '') -> ReadFailure:
     """Keep only the cause class and the denied AWS action."""
     text = str(error)
     code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    diagnostic = code or type(error).__name__
     if re.search(r'\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation|not authorized|missing permission)\b',
                  f'{code} {text}', re.IGNORECASE):
         denied = re.search(r'\b(?:ec2|servicequotas|ce|sts):[A-Z][A-Za-z0-9]+\b', text)
-        return ReadFailure(ReadFailureCause.PERMISSION, denied[0] if denied else action)
+        return ReadFailure(ReadFailureCause.PERMISSION, denied[0] if denied else action, diagnostic)
     if (code in KEY_REFUSED_CODES or text.partition('\n')[0].strip() in KEY_REFUSED_CODES or re.search(
             r'no (?:AWS )?credentials|unable to locate credentials|partial credentials|credentials? (?:were )?not found'
             + r'|NoCredentialsError|config profile .* could not be found|plan key is (?:locked|missing)',
             text, re.IGNORECASE)):
-        return ReadFailure(ReadFailureCause.CREDENTIALS)
+        return ReadFailure(ReadFailureCause.CREDENTIALS, diagnostic=diagnostic)
     if (isinstance(error, TimeoutError | subprocess.TimeoutExpired) or re.search(
             r'timeout|timed out|TimeoutExpired|deadline expired', text, re.IGNORECASE)):
-        return ReadFailure(ReadFailureCause.TIMEOUT)
-    return ReadFailure(ReadFailureCause.OTHER)
+        return ReadFailure(ReadFailureCause.TIMEOUT, diagnostic=diagnostic)
+    return ReadFailure(ReadFailureCause.OTHER, diagnostic=diagnostic)
 
 
 def saved_read_failure(error: AwsUnavailable, code: str, fallback: str) -> str:
@@ -1081,12 +1092,9 @@ class AccountRefresh:
         def fetch(start: int, end: int, request_at: int, read_usd: Decimal) -> tuple[ledger.ChargeRead, ...] | None:
             try:
                 return fetch_account_charges(api, start, end, request_at, read_usd)
-            except _CostReadNotStarted:
-                attempts = paid_calls.cost_explorer_attempts.get()
-                if attempts is not None and attempts.count:
-                    raise
-                return None
             except Exception as error:
+                if isinstance(error, _CostReadNotStarted) or isinstance(error.__cause__, _CostReadNotStarted):
+                    return None
                 code = refused_key_code(error)
                 if code:
                     _save_key_refusal(self.directory, code, int(self.clock()))
@@ -1131,11 +1139,29 @@ def key_refusal_holds(directory: Path) -> bool:
     return False
 
 
+def _start_cost_read_notice(settings_path: Path, directory: Path) -> None:
+    try:
+        book = ledger.CostLedger(directory)
+        if not book.path.is_file():
+            return
+        notice = book.read_snapshot().charge_read_notice
+        if not isinstance(notice, ledger.ChargeReadNoticePending) or notice.consecutive_failures < 2:
+            return
+        if switch.allowed(ledger.COST_READ_FAILED_ALERT):
+            _ = subprocess.run(['systemd-run', '--user', '--collect', '--no-block', '--quiet', '--',
+                                sys.executable, str(Path(__file__).resolve()), 'deliver-cost-read-notice',
+                                '--settings', str(settings_path), '--directory', str(directory)], check=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'aws_target: cannot start the cost read notice ({type(error).__name__})', file=sys.stderr)
+
+
 def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[], object] | None = None,
                     clock: Callable[[], float] = time.time, deadline: float | None = None) -> int:
     """Refresh account charges within the tick deadline."""
     started = monotonic()
     if key_refusal_holds(directory):
+        if refresh is None:
+            _start_cost_read_notice(settings_path, directory)
         return 0
     status = 0
     if refresh is None:
@@ -1165,6 +1191,9 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
             print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
             return 1
         status = 1
+    finally:
+        if refresh is None:
+            _start_cost_read_notice(settings_path, directory)
     return status
 
 
@@ -1182,10 +1211,138 @@ def refresh_switch_on() -> bool:
     return False
 
 
+class RestartNotice(TypedDict):
+    token: str
+    count: int
+    since: float
+    delivery: str
+
+
+class RestartAlertState(TypedDict):
+    boot: NotRequired[str]
+    count: NotRequired[int]
+    pid: NotRequired[int]
+    code_change_pid: NotRequired[int]
+    notice: NotRequired[RestartNotice]
+
+
+def read_restart_alert(path: Path) -> RestartAlertState:
+    try:
+        raw = cast(object, json.loads(path.read_text()))
+    except FileNotFoundError:
+        return {}
+    return cast(RestartAlertState, snapshot_codec.parse_snapshot_value(raw, RestartAlertState))
+
+
+def restart_count(pid: int) -> int:
+    result = subprocess.run(['systemctl', '--user', 'show', '--property=NRestarts,MainPID', '--',
+                             'aws-target.service'], check=True, capture_output=True, text=True, timeout=5)
+    properties = {key: value for line in result.stdout.splitlines() for key, _, value in (line.partition('='),)}
+    if int(properties['MainPID']) != pid or (count := int(properties['NRestarts'])) < 0:
+        raise ValueError('Invalid restart sample for this supervisor')
+    return count
+
+
+def restart_notice_text(count: int) -> str:
+    return f'aws-target.service restarted. NRestarts is {count}. {SERVICE_RESTART_ACTION}'
+
+
+def record_restart_alert(state: RestartAlertState) -> None:
+    notice = state.get('notice')
+    try:
+        if notice is None:
+            active.clear(SERVICE_RESTART_ALERT)
+        else:
+            active.record(SERVICE_RESTART_ALERT, active.ActiveAlert(
+                happened='The AWS service restarted after a failure.', since=notice['since'],
+                action=SERVICE_RESTART_ACTION, notice=restart_notice_text(notice['count']), sent_to=notice['delivery'],
+                clears='The service completes a tick.'))
+    except OSError as error:
+        print(f'aws_target: cannot update the restart alert ({type(error).__name__})', file=sys.stderr)
+
+
+def observe_service_restart(path: Path, settings_path: Path, pid: int) -> None:
+    try:
+        count, boot = restart_count(pid), boot_identity()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive(path.with_suffix('.lock')):
+            state: RestartAlertState = read_restart_alert(path)
+            if state.get('boot') != boot or count < state.get('count', 0):
+                state = {'boot': boot}
+            code_change_pid = state.pop('code_change_pid', 0)
+            if count > state.get('count', 0) and (not code_change_pid or code_change_pid != state.get('pid')):
+                state['notice'] = RestartNotice(token=f'aws-service-restart:{uuid4()}', count=count, since=time.time(),
+                    delivery='Pending' if switch.allowed(SERVICE_RESTART_ALERT) else 'Off')
+            state['count'] = count
+            state['pid'] = pid
+            write_text_atomic(path, json.dumps(state) + '\n', new_file_mode=0o600)
+            record_restart_alert(state)
+        deliver_service_restart(path, settings_path)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f'aws_target: cannot read the service restart count ({type(error).__name__})', file=sys.stderr)
+
+
+def deliver_service_restart(path: Path, settings_path: Path) -> None:
+    from scripts.production import duty_alert
+
+    try:
+        with exclusive(path.with_suffix('.send.lock'), wait=False) as access:
+            if access is LockResult.BUSY:
+                return
+            with exclusive(path.with_suffix('.lock')):
+                notice = read_restart_alert(path).get('notice')
+                if notice is None or notice['delivery'] != 'Pending':
+                    return
+            if switch.allowed(SERVICE_RESTART_ALERT):
+                settings = conf.read(settings_path)
+                recipient = duty_alert.configured(settings, 'notification_recipient')
+                timeout = settings.whole('notification_timeout_s')
+                command = send_argv('--to', recipient.address, '--from', 'AWS target', '--key', notice['token'],
+                                    '--once-per-key', '--timeout', str(timeout), '--text',
+                                    recipient.message(restart_notice_text(notice['count'])),
+                                    urgent=False)
+                result = subprocess.run(command, check=False, capture_output=True, text=True,
+                                        timeout=send_budget.seconds(timeout))
+                outcome = send_result.send_outcome(result.returncode, result.stdout)
+                if not isinstance(outcome, send_result.ConfirmedSendOutcome) or outcome.header.outcome not in (
+                        'sent', 'kept', 'skipped', 'queued'):
+                    return
+                delivery = f'{outcome.header.outcome.capitalize()} to {recipient.address}'
+            else:
+                delivery = 'Off'
+            with exclusive(path.with_suffix('.lock')):
+                state = read_restart_alert(path)
+                if state.get('notice') == notice:
+                    notice['delivery'] = delivery
+                    state['notice'] = notice
+                    write_text_atomic(path, json.dumps(state) + '\n', new_file_mode=0o600)
+                    record_restart_alert(state)
+    except (conf.Unusable, OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'aws_target: restart notice remains pending ({type(error).__name__})', file=sys.stderr)
+
+
+def update_restart_after_tick(path: Path, *, code_change_pid: int = 0) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive(path.with_suffix('.lock')):
+            state = read_restart_alert(path)
+            if code_change_pid:
+                state['code_change_pid'] = code_change_pid
+            else:
+                _ = state.pop('notice', None)
+            write_text_atomic(path, json.dumps(state) + '\n', new_file_mode=0o600)
+            if not code_change_pid:
+                record_restart_alert(state)
+        return True
+    except (OSError, ValueError) as error:
+        print(f'aws_target: cannot save the restart alert state ({type(error).__name__})', file=sys.stderr)
+        return False
+
+
 def serve(settings_path: Path, directory: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
-          code_version: Callable[[], str] | None = None) -> int:
+          code_version: Callable[[], str] | None = None, monitor_restarts: bool = False) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
     if code_version is None:
         source_root = Path(__file__).resolve().parents[2]
@@ -1196,8 +1353,15 @@ def serve(settings_path: Path, directory: Path, *,
             started_version = 'source changed during import'
     else:
         started_version = code_version()
+    restart_path = directory / SERVICE_RESTART_STATE
+    pid = os.getpid()
+    clear_after_tick = monitor_restarts
+    if monitor_restarts:
+        observe_service_restart(restart_path, settings_path, pid)
     while keep_running():
         if code_version() != started_version:
+            if monitor_restarts:
+                _ = update_restart_after_tick(restart_path, code_change_pid=pid)
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
         settings = conf.read(settings_path)
@@ -1206,8 +1370,10 @@ def serve(settings_path: Path, directory: Path, *,
         previous_deadline = os.environ.get(_TICK_DEADLINE_ENV)
         os.environ[_TICK_DEADLINE_ENV] = str(monotonic() + timeout)
         try:
-            _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
+            result = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
                 '--directory', str(directory)], timeout=timeout, check=False, text=True)
+            if result.returncode == 0 and clear_after_tick:
+                clear_after_tick = not update_restart_after_tick(restart_path)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
         finally:
@@ -1278,6 +1444,7 @@ def report_gate_locks(directory: Path, hours: float, now: float) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates', 'migrate-ledger',
+                                                'deliver-cost-read-notice',
                                                 'cpu-gate-image-check', 'cpu-gate-image-preview', 'gate-lock-timings'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
@@ -1300,7 +1467,11 @@ def main() -> int:
         with ledger_writer(args.directory):
             return hourly(args.settings, args.directory)
     if args.command == 'serve':
-        return serve(args.settings, args.directory)
+        return serve(args.settings, args.directory, monitor_restarts=True)
+    if args.command == 'deliver-cost-read-notice':
+        with ledger_writer(args.directory):
+            ledger.CostLedger(args.directory).deliver_cost_read_notice(args.settings)
+        return 0
     if args.command == 'cpu-gate-image-check':
         if (isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn)
                 and isinstance(key_refusal.read(args.directory), key_refusal.NoKeyRefusal)):

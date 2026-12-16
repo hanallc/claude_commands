@@ -54,22 +54,22 @@ class AwsReadNoticeTests(unittest.TestCase):
         name = 'Spot price read in us-east-1'
         deliveries: list[tuple[str, str]] = []
 
-        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> aws_reads.NoticeResult:
             deliveries.append((key, message))
-            return len(deliveries) > 1
+            return 'sent' if len(deliveries) > 1 else False
 
-        with (mock.patch.object(aws_reads, '_live_state_directory', return_value=directory),
-              mock.patch.object(aws_reads, 'send_notice', side_effect=send)):
+        with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(directory)}),
+              mock.patch.object(aws_reads, '_live_state_directory', return_value=directory)):
             aws_reads.record(directory, {name: 'timeout'})
-            aws_reads.deliver(directory, settings)
+            aws_reads.deliver(directory, settings, notice_sender=send)
             aws_reads.record(directory, {})
-            aws_reads.deliver(directory, settings)
+            aws_reads.deliver(directory, settings, notice_sender=send)
             aws_reads.record(directory, {name: 'missing permission'})
-            aws_reads.deliver(directory, settings)
+            aws_reads.deliver(directory, settings, notice_sender=send)
             self.assertEqual(len(deliveries), 2)
             self.assertEqual(deliveries[0], deliveries[1])
             aws_reads.record(directory, {name: None})
-            aws_reads.deliver(directory, settings)
+            aws_reads.deliver(directory, settings, notice_sender=send)
         self.assertEqual(deliveries[2:], [(deliveries[0][0] + ':clear', f'{name} works again.')])
 
     def test_non_live_state_keeps_saved_notices_and_runs_no_send_command(self) -> None:
@@ -86,7 +86,7 @@ class AwsReadNoticeTests(unittest.TestCase):
               mock.patch.object(pwd, 'getpwuid', return_value=mock.Mock(pw_dir=str(home / 'account'))),
               mock.patch.object(subprocess, 'run') as run,
               redirect_stderr(errors)):
-            aws_reads.deliver(directory, settings)
+            aws_reads.deliver(directory, settings, notice_sender=aws_reads.send_notice)
 
         run.assert_not_called()
         self.assertEqual(path.read_bytes(), saved)

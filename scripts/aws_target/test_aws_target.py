@@ -30,12 +30,14 @@ from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING, LedgerWriterFenced, ledger_writer
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
+from scripts.aws_target.ledger_test_support import (
+    AwsSettingsFixture, CostFixture, account_fixture_path, git_only, instant, write_settled_bill,
+)
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import atomic_file, conf
-from scripts.lib.file_lock import exclusive
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1157,6 +1159,74 @@ class QuotaHistoryFailureTests(unittest.TestCase):
 
 
 class AccountRefreshServiceTests(AwsSettingsFixture):
+    def test_service_reports_failure_restarts_and_clears_on_a_good_tick(self) -> None:
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+        for name in ('send', 'postmaster', 'codex_daemon'):
+            _ = write_config_fixture(self.root / f'{name}.conf')
+        first = duty_holder_fixture(staff.Duty.AWS_NOTICES, 'first-holder')
+        next_holder = duty_holder_fixture(staff.Duty.AWS_NOTICES, 'next-holder')
+        holder = first
+        deliveries: list[list[str]] = []
+        sample = ''
+        fail_delivery = False
+
+        def command(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == 'systemctl':
+                self.assertEqual(argv, ['systemctl', '--user', 'show', '--property=NRestarts,MainPID', '--',
+                                        'aws-target.service'])
+                return subprocess.CompletedProcess(argv, 0, sample, '')
+            if argv[0] == 'git':
+                return git_only(argv, **options)
+            self.assertIn('send.py', [Path(argument).name for argument in argv])
+            deliveries.append(argv)
+            path = self.state / aws_target.SERVICE_RESTART_STATE
+            with exclusive(path.with_suffix('.lock'), wait=False) as access:
+                self.assertEqual(access, LockResult.ACQUIRED)
+            aws_target.deliver_service_restart(path, self.settings)
+            if fail_delivery:
+                return subprocess.CompletedProcess(argv, 3, 'FAILED: fixture\n', '')
+            return subprocess.CompletedProcess(argv, 1, 'QUEUED: fixture\n', '')
+
+        # The code-change exit and its restart send no notice.
+        cases = ((100, 0, True, 1, False, 0, False), (101, 1, False, 1, False, 0, False),
+                 (102, 3, False, 1, True, 1, True), (102, 3, False, 1, False, 2, True),
+                 (102, 3, False, 0, False, 2, False), (103, -1, False, 1, False, 2, False),
+                 (103, 3, False, 1, False, 2, False), (104, 0, False, 1, False, 2, False),
+                 (105, 1, False, 1, False, 3, True))
+        with (mock.patch.dict(os.environ, {
+                  **config_environment(self.root), 'XDG_STATE_HOME': str(self.root / 'alerts-state'),
+              }),
+              mock.patch.object(subprocess, 'run', side_effect=command),
+              mock.patch.object(staff, 'snapshot', side_effect=lambda: staff.StaffSnapshot((holder,))),
+              mock.patch.object(switch, 'allowed', return_value=True), redirect_stderr(StringIO()) as errors):
+            for pid, count, code_change, tick_status, fail_delivery, sends, visible in cases:
+                with self.subTest(pid=pid, count=count, sends=sends):
+                    sample = f'NRestarts={count}\nMainPID={pid}\n'
+                    versions = iter(('old', 'new' if code_change else 'old'))
+                    running = iter((True, False))
+                    run = mock.Mock(return_value=subprocess.CompletedProcess([], tick_status))
+                    with mock.patch.object(os, 'getpid', return_value=pid):
+                        self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=lambda _: None,
+                            keep_running=running.__next__, code_version=versions.__next__, monitor_restarts=True),
+                            int(code_change))
+                    if code_change:
+                        run.assert_not_called()
+                    self.assertEqual(len(deliveries), sends, errors.getvalue())
+                    self.assertEqual(77 in active.active(), visible)
+                    if visible and not fail_delivery:
+                        self.assertEqual(active.active()[77].sent_to, f'Queued to staff:{holder.id}', errors.getvalue())
+                    if fail_delivery:
+                        holder = next_holder
+            self.assertIn('cannot read the service restart count', errors.getvalue())
+        self.assertEqual(len(deliveries), 3)
+        sent, retry, later = deliveries
+        self.assertEqual(sent[sent.index('--key') + 1], retry[retry.index('--key') + 1])
+        self.assertNotEqual(retry[retry.index('--key') + 1], later[later.index('--key') + 1])
+        self.assertEqual(sent[sent.index('--to') + 1], f'staff:{first.id}')
+        self.assertEqual(retry[retry.index('--to') + 1], f'staff:{next_holder.id}')
+        self.assertEqual(later[later.index('--text') + 1],
+                         'aws-target.service restarted. NRestarts is 1. Check the service journal.')
+
     def tick_times(self, *, enabled: bool, enable_after: int | None = None,
                    disable_in_first_tick: bool = False, enable_in_first_tick: bool = False) -> list[float]:
         self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')
