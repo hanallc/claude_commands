@@ -12577,7 +12577,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(status, 200, answer)
         self.assert_studio_question_message(send, row, "Use the wide layout.")
-        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        # Studio has no open rows to count after the answer closes the only item.
+        waiting = self.request(studio_page.PAGE_PATH + "?show=needs-me")
+        self.assertEqual(waiting.status, 200)
+        self.assertNotIn(b"<tbody data-list-item", waiting.body)
         stored = list_records.load(row.keeper, row.item.id)
         self.assertEqual(stored.state, list_records.ItemState.CLOSED)
         assert stored.conversation is not None
