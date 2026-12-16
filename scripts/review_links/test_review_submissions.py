@@ -3432,9 +3432,18 @@ class PastedImageValidationTests(unittest.TestCase):
     def test_validate_retina_size_png(self) -> None:
         png = subprocess.check_output(
             ["magick", "-limit", "thread", "2", "-size", "5120x2880", "xc:#1e334480",
-             "-depth", "8", "-define", "png:compression-level=1", "PNG32:-"], timeout=4)
+             "-depth", "8", "-define", "png:compression-level=1", "PNG32:-"], timeout=TEST_HANG_GUARD_SECS)
         reference = new_item_dialog.ImageReference("000000000001", "image.png")
         submissions._validate_image(submissions._ImageUpload(reference, "png", png))  # pyright: ignore[reportPrivateUsage]
+
+    def test_the_image_check_waits_for_the_page_request_time(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(root / "config")})))
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=17\n")
+        done = subprocess.CompletedProcess[bytes]([], 0, b"PNG\n", b"")
+        with patch.object(subprocess, "run", return_value=done) as run:
+            _ = submissions._identify_image("png", root / "image.png")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(run.call_args.kwargs["timeout"], 17)
 
 
 _NATEDEV = staff.StaffRow(staff.StaffId("natedev-staff"), "showrunner", "natedev", staff.StaffRoot(),

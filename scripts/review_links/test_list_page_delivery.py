@@ -2461,7 +2461,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         overlay = f"""document.querySelector('[data-list-review-dialog][open] [data-list-linked-overlay] [data-number="{target.number}"]')"""
         closed_row = f"""document.querySelector('[data-list] [data-closed-row][data-number="{closed.number}"]')"""
         new_step = "Review the current menu."
-        full_redraw = "const facts=pageRefreshFacts(page);"
+        full_redraw = "if(seenHeader){"
         closed_redraw = "await firstContentfulPaint();"
         self.assertIn(full_redraw, list_page.SCRIPT)
         self.assertIn(closed_redraw, list_page.SCRIPT)
@@ -2494,6 +2494,151 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.studio_click("document.querySelector('[data-list-review-dialog] [data-close]')")
                         next_step = f"""{row}?.querySelector('[data-label="Next step"]')?.textContent"""
                         self.studio_wait(f'{next_step}?.includes({json.dumps(new_step)})')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_keeps_the_pressed_chip(self) -> None:
+        item = self.add("Check the menu", number=3, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        chip = 'document.getElementById("filter-show-needs-me")'
+        row = 'document.querySelector(\'[data-list-item][data-number="3"]\')'
+        redraw = "if(seenHeader){"
+        self.assertIn(redraw, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(redraw, "window.studioRefreshReady=true;\n " + redraw, 1)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.assertIs(self.studio_evaluate(f"{row}.hidden"), True)
+            _ = self.studio_evaluate(f"void (window.pressedStudioChip={chip})")
+
+            def before_release() -> None:
+                _ = the_list.update(MORTY.id, item.id, {"next_step": "Review the current menu."}, source="morty")
+                _ = self.studio_evaluate("""
+ window.studioRefreshReady=false;
+ document.dispatchEvent(new Event('review-item-created'));
+""")
+                self.studio_wait("window.studioRefreshReady===true")
+
+            self.studio_click(chip, before_release=before_release)
+            self.studio_wait(f"{chip}!==window.pressedStudioChip")
+            self.assertIs(self.studio_evaluate(f'{chip}.getAttribute("aria-pressed")==="true" && !{row}.hidden'), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_keeps_the_pressed_delivered_badge(self) -> None:
+        item = self.add("Check the menu")
+        chip = 'document.getElementById("filter-show-delivered")'
+        badge = f"{chip}.querySelector('.new-mark')"
+        redraw = "if(seenHeader){"
+        self.assertIn(redraw, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(redraw, "window.studioRefreshReady=true;\n " + redraw, 1)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            delivered = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
+            _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-created'))")
+            self.studio_wait(badge)
+
+            def before_release() -> None:
+                list_page.mark_delivered_seen(self.root / "reviews", frozenset({list_page.ListRecord(MORTY.id, delivered).delivery_key}))
+                _ = self.studio_evaluate("""
+ window.studioRefreshReady=false;
+ document.dispatchEvent(new Event('review-item-created'));
+""")
+                self.studio_wait("window.studioRefreshReady===true")
+                self.assertIs(self.studio_evaluate(f"Boolean({badge})"), True)
+
+            self.studio_click(chip, before_release=before_release)
+            self.studio_wait(f'!{badge} && {chip}.getAttribute("aria-pressed")==="true"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_holds_an_action_button_under_the_pointer(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "studio_action_hover_hold_ms=1500\n")
+        item = self.add("Check the menu", number=3)
+        row = """document.querySelector('[data-list-item][data-number="3"]')"""
+        form = f'recordDetails({row}).querySelector("[data-feedback-form]")'
+        ready = "if(seenHeader){"
+        seen = "applyDeliveredSeen(seenHeader);"
+        apply = "keepRowBelowHeader(()=>applyListSnapshot(fresh));"
+        self.assertIn(ready, list_page.SCRIPT)
+        self.assertIn(seen, list_page.SCRIPT)
+        self.assertIn(apply, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(ready, """
+ await new Promise(resolve=>{window.releaseRedraw=resolve;});
+ """ + ready, 1)
+        timer = "setTimeout(()=>clearStudioPointerHold(hold),duration)"
+        self.assertIn(timer, script)
+        script = script.replace(timer, "setTimeout(()=>{window.hoverExpired=true;clearStudioPointerHold(hold);},duration)", 1)
+        script = script.replace(seen, seen + "window.onDeliveredHeader?.();", 1)
+        script = script.replace(apply, apply + "window.redrawApplied=true;", 1)
+
+        with (patch.object(list_page, "SCRIPT", script),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_click(f'{row}.querySelector(".list-toggle")')
+            self.studio_wait(form)
+            browser = self.chrome()
+
+            def pointer(event: str, point: dict[str, float]) -> None:
+                _ = browser.command("Input.dispatchMouseEvent", {
+                    **point, "type": event, "button": "none" if event == "mouseMoved" else "left",
+                    "buttons": int(event == "mousePressed"), "clickCount": int(event != "mouseMoved"),
+                }, browser.session)
+
+            for index, (action, event) in enumerate((
+                ("question", "rest"), ("question", "leave"), ("question", "click"), ("read", "click"),
+            ), start=1):
+                with self.subTest(action=action, event=event):
+                    button = f"""{form}.querySelector('[value="{action}"]')"""
+                    pointer("mouseMoved", {"x": 0, "y": 0})
+                    _ = the_list.update(MORTY.id, item.id, {
+                        "latest_status": " ".join(["Read the current result."] * (index * 12)),
+                    }, source="morty")
+                    _ = self.studio_evaluate("""
+ window.releaseRedraw=null;
+ window.hoverExpired=false;
+ window.redrawApplied=false;
+ document.dispatchEvent(new Event('review-item-created'));
+""")
+                    self.studio_wait("Boolean(window.releaseRedraw)")
+                    point = cast(dict[str, float], self.studio_evaluate(f"""(()=>{{
+ const button={button};
+ button.scrollIntoView({{block:'center',behavior:'instant'}});
+ const rect=button.getBoundingClientRect();
+ return {{x:rect.x+rect.width/2,y:rect.y+rect.height/2}};
+}})()"""))
+                    pointer("mouseMoved", point)
+                    self.assertIs(self.studio_evaluate(f"{button}.matches(':hover')"), True)
+                    if action == "question" and event == "click":
+                        _ = self.studio_evaluate(f"""
+ {form}.elements.words.value='Does the check pass?';
+ {form}.elements.words.dispatchEvent(new Event('input'));
+""")
+                    if event == "rest":
+                        self.assertIs(self.studio_evaluate("""
+ new Promise(resolve=>{
+  window.onDeliveredHeader=()=>{window.onDeliveredHeader=null;resolve(true);};
+  setTimeout(()=>resolve(false),Number(document.querySelector('[data-list]').dataset.actionHoverHoldMs));
+  window.releaseRedraw();
+ })
+"""), True)
+                        self.studio_wait("window.redrawApplied===true")
+                        continue
+                    _ = self.studio_evaluate("window.releaseRedraw()")
+                    self.assertIs(self.studio_evaluate(f"!window.redrawApplied && {button}.matches(':hover')"), True)
+                    if event == "click":
+                        pointer("mousePressed", point)
+                        self.assertIs(self.studio_evaluate("window.redrawApplied"), False)
+                        pointer("mouseReleased", point)
+                        if action == "question":
+                            self.studio_wait(f'{row}.dataset.waitingForAnswer==="true"')
+                            self.answer_studio_question(item)
+                            self.open_studio_review_fixture(origin, "?show=answered")
+                            self.studio_click(f'{row}.querySelector(".list-toggle")')
+                            self.studio_wait(form)
+                        else:
+                            self.studio_wait(f'{row}.dataset.unreadAnswer==="false"')
+                            self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+                    else:
+                        pointer("mouseMoved", {"x": 0, "y": 0})
+                        self.studio_wait("window.redrawApplied===true")
+                        self.assertIs(self.studio_evaluate("window.hoverExpired"), False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
