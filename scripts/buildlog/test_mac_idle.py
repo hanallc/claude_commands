@@ -1687,22 +1687,46 @@ done
             mac_idle.watch_once(self.paths, 1380)
             self.assertEqual(notify.call_count, 2)
 
-    def test_other_repository_claim_changes_send_one_message_for_the_idle_episode(self) -> None:
-        _ = self.claim()
-        since = datetime(2026, 11, 5, 12, 50, tzinfo=ZoneInfo("America/New_York")).timestamp()
-        mac_idle.write_record(self.paths.state / "idle.json", {"since": since})
+    def test_new_claim_in_setup_starts_its_own_idle_interval(self) -> None:
+        previous = self.claim()
+        work_idle_since = 1200
+        alert_at = work_idle_since + mac_idle_alert.read_idle_config().alert_seconds
+        alert_path = self.paths.state / "alert.json"
         with self.outage_sender() as (fixture, push, run):
-            mac_idle.watch_once(self.paths, since + 600)
-            other = self.claim(name="cargo-liner", since=since, working=True, remote=False)
-            os.utime(other.parent, (since + 956, since + 956))
-            mac_idle.watch_once(self.paths, since + 960)
-            other.unlink()
-            os.utime(other.parent, (since + 1000, since + 1000))
-            mac_idle.watch_once(self.paths, since + 1140)
+            mac_idle.watch_once(self.paths, 1179)
+            _ = self.claim(name="new-claim", since=1190, work_idle_since=work_idle_since)
+            mac_idle.watch_once(self.paths, work_idle_since + 30)
+            self.assertEqual(fixture.count(), 0)
+            self.assertEqual(mac_idle.read_record(alert_path)["since"], work_idle_since)
+
+            previous.unlink()
+            mac_idle.watch_once(self.paths, alert_at - 1)
+            self.assertEqual(fixture.count(), 0)
+            mac_idle.watch_once(self.paths, alert_at)
+            self.assertEqual(fixture.count(), 1)
+            mac_idle.watch_once(self.paths, alert_at + 1)
             self.assertEqual(fixture.count(), 1)
             push.assert_not_called()
-        self.assertEqual(self.sent_keys(run), [f"mac-idle-showrunner-{int(since)}-{int(since)}"])
-        self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["since"], since)
+        self.assertEqual(self.sent_keys(run), [f"mac-idle-showrunner-{work_idle_since}-{work_idle_since}"])
+        self.assertEqual(mac_idle.read_record(alert_path)["since"], work_idle_since)
+
+    def test_other_repository_claim_changes_send_one_message_for_the_idle_episode(self) -> None:
+        work_idle_since = 1000
+        _ = self.claim(work_idle_since=work_idle_since)
+        saved_idle_since = datetime(2026, 11, 5, 12, 50, tzinfo=ZoneInfo("America/New_York")).timestamp()
+        mac_idle.write_record(self.paths.state / "idle.json", {"since": saved_idle_since})
+        with self.outage_sender() as (fixture, push, run):
+            mac_idle.watch_once(self.paths, saved_idle_since + 600)
+            other = self.claim(name="cargo-liner", since=saved_idle_since, working=True, remote=False)
+            os.utime(other.parent, (saved_idle_since + 956, saved_idle_since + 956))
+            mac_idle.watch_once(self.paths, saved_idle_since + 960)
+            other.unlink()
+            os.utime(other.parent, (saved_idle_since + 1000, saved_idle_since + 1000))
+            mac_idle.watch_once(self.paths, saved_idle_since + 1140)
+            self.assertEqual(fixture.count(), 1)
+            push.assert_not_called()
+        self.assertEqual(self.sent_keys(run), [f"mac-idle-showrunner-{work_idle_since}-{work_idle_since}"])
+        self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["since"], work_idle_since)
 
     def test_cause_and_holder_changes_send_new_messages_without_another_push(self) -> None:
         _ = self.claim()
@@ -1754,7 +1778,7 @@ done
         self.assertEqual(self.sent_keys(run), [
             "mac-idle-showrunner-1000-1000", "mac-idle-showrunner-1700-1700"])
 
-    def test_later_claim_that_sorts_first_keeps_the_idle_episode(self) -> None:
+    def test_later_claim_that_sorts_first_starts_a_new_idle_interval(self) -> None:
         _ = self.claim(since=1100, work_idle_since=1100)
         with self.outage_sender() as (fixture, push, run):
             mac_idle.watch_once(self.paths, 1600)
@@ -1763,8 +1787,8 @@ done
             mac_idle.watch_once(self.paths, 1720)
             self.assertEqual(fixture.count(), 1)
             push.assert_not_called()
-        self.assertEqual(self.sent_keys(run), ["mac-idle-showrunner-1000-1000"])
-        self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["since"], 1000)
+        self.assertEqual(self.sent_keys(run), ["mac-idle-showrunner-1100-1100"])
+        self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["since"], 1650)
 
     def test_returning_cause_sends_a_new_message_in_the_same_episode(self) -> None:
         _ = self.claim()
