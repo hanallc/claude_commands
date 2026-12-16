@@ -23,7 +23,7 @@ from scripts.accounts import account_faults, accounts, login_sittings, moves, ne
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
-from scripts.production import development_roles, staff
+from scripts.production import development_roles, staff, the_list
 from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
@@ -2253,7 +2253,8 @@ def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, z
                   listed: Callable[[int], account_faults.ListedBug | None], producer: str) -> str:
     """Show each active fault and the List bug filed from it, in the dialog of the Active faults page action."""
     minutes = round(hold.total_seconds() / 60)
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for {html.escape(producer)}. '
+    owner = f" for {html.escape(producer)}" if producer else ""
+    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug{owner}. '
             'A repeat updates the count on that bug.</p>')
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
@@ -2274,8 +2275,11 @@ def active_faults(reading: accounts.StatusReading) -> str:
     """Render the faults that the last fault watch pass saw, with their List bugs."""
     hold = account_faults.hold_time()
     bugs = account_faults.BrainList()
-    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold, bugs.listed,
-                         bugs.producer_name())
+    try:
+        producer = bugs.producer_name()
+    except the_list.ListError:
+        producer = ""
+    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold, bugs.listed, producer)
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
