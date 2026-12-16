@@ -197,6 +197,20 @@ class NativeHookEntryTests(unittest.TestCase):
 
 @final
 class PassNoticeOrderTests(unittest.TestCase):
+    def test_a_queued_notice_settles_before_the_next_retry(self) -> None:
+        with TemporaryDirectory() as folder:
+            run = Path(folder)
+            route = pass_notices.Route("pass", staff.StaffId("director"), "worker")
+            notice = pass_notices.Notice("The work is complete.", "codex:worker", pass_notices.NoticeKind.RESULT)
+            pass_notices.stage_result(run, route, "done", notice, legacy=pass_notices.LegacyNoticeStamp("", ""))
+
+            with patch.object(pass_notices, "_send", return_value=send.Result("queued", "kept for delivery")) as transport:
+                pass_notices.deliver(run, route.instance_id, ("done",))
+                pass_notices.retry_result(run, route.instance_id, "done")
+
+            transport.assert_called_once()
+            self.assertTrue(pass_notices.is_settled(run, route.instance_id, "done"))
+
     def test_repeated_turn_delivers_the_pending_notice_once(self) -> None:
         with TemporaryDirectory() as folder:
             run = Path(folder)
