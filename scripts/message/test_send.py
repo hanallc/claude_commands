@@ -127,14 +127,14 @@ def relay_wire(text: str) -> bytes:
                    "message": {"role": "user", "content": content}, "priority": "next"}).encode("utf-8")
 
 
-def relay_transcript(text: str) -> str:
+def relay_transcript(text: str, at: datetime | None = None) -> str:
     content = (
         'Another Claude session sent a message:\n'
         '<cross-session-message from="uds:/fixture.sock" from-name="relay/writer" from-mode="prompting">\n'
         f'{text}\n</cross-session-message>\n\n'
         'This came from another Claude session — not typed by your user, but very likely working on their behalf.'
     )
-    return stream({"type": "user", "isMeta": True, "timestamp": send.now().isoformat(),
+    return stream({"type": "user", "isMeta": True, "timestamp": (at or datetime.now(timezone.utc)).isoformat(),
                    "origin": {"kind": "peer", "body": text}, "message": {"role": "user", "content": content}})
 
 
@@ -10969,6 +10969,36 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         relay.assert_called_once_with(send.Message(address, "test", "body", "body", None), 30.0)
         self.assertEqual(self.log()[-1]["postmaster"], "unresolved")
 
+    def test_earlier_status_a_cannot_confirm_a_second_a_after_status_b(self) -> None:
+        start = datetime.now(timezone.utc).replace(second=20, microsecond=500000)
+        session = "worker-recipient"
+        address = f"session:{session}"
+        key = "worker-completion:third"
+        first = send.Message(address, "worker", "", "Status A", "worker-completion:first",
+                             sent_header=send.sent_line(start))
+        second = replace(first, text="Status B", key="worker-completion:second")
+        third = replace(first, key=key)
+        body = send.agent_text(first, via_relay=True)
+        self.assertEqual(body, send.agent_text(third, via_relay=True))
+        transcript = self.root / "statuses.jsonl"
+        earlier = (relay_transcript(body, start - timedelta(milliseconds=300))
+                   + relay_transcript(send.agent_text(second, via_relay=True), start - timedelta(milliseconds=100)))
+        receipt = send.relay_body_receipt(third, session, start.isoformat())
+        claim = send.RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id="third", owner_pid=os.getpid(),
+                                                owner_start="fixture", transcript_receipt=receipt)
+        started = start.replace(microsecond=0).isoformat()
+        attempt = send.PendingDelivery(started=started, limit_seconds=send.delivery_timeout(), postmaster=claim)
+        with send.key_states(changed_keys=(key,)) as states:
+            states[key] = {"last": {address: started}, "pending": {address: attempt}}
+        recover = partial(send.recover_relay_body, third, send.StableRecipient(address), (address,), send.delivery_timeout())
+        with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
+            _ = transcript.write_text(earlier, encoding="utf-8")
+            self.assertFalse(recover())
+            _ = transcript.write_text(earlier + relay_transcript(body, start), encoding="utf-8")
+            self.assertFalse(recover())
+            _ = transcript.write_text(earlier + relay_transcript(body, start + timedelta(milliseconds=1)), encoding="utf-8")
+            self.assertTrue(recover())
+
     def test_keyed_relay_retry_depends_on_the_recipient_write(self) -> None:
         for fault, detail in (
             ("setup", "fixture proxy setup error"),
@@ -11438,6 +11468,7 @@ with open(sys.argv[1], "a") as lock:
                     assert claim is not None and claim["stage"] == "relay-unconfirmed"
                     assert "transcript_receipt" in claim
                     self.assertIn("body_sha256", claim["transcript_receipt"])
+                    self.assertIn("sent_at", claim["transcript_receipt"])
                     if fault.startswith("legacy-"):
                         del claim["transcript_receipt"]
                 with (mock.patch.object(sessions, "transcript_locations", side_effect=transcript_locations),

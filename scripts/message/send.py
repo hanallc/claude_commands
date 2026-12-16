@@ -2723,9 +2723,9 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
                     sent_at = receipt.get("sent_at")
                     timestamp = as_str(record.get("timestamp"))
                     if sent_at is None:
-                        return True
+                        continue
                     try:
-                        if datetime.fromisoformat(timestamp) >= datetime.fromisoformat(sent_at):
+                        if datetime.fromisoformat(timestamp) > datetime.fromisoformat(sent_at):
                             return True
                     except (TypeError, ValueError):
                         continue
@@ -2734,17 +2734,18 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     return False
 
 
-def relay_body_receipt(message: Message, session: str) -> RelayTranscriptReceipt:
+def relay_body_receipt(message: Message, session: str, sent_at: str) -> RelayTranscriptReceipt:
     body = _encode_claude_relay_body(agent_text(message, via_relay=True))
-    return RelayTranscriptReceipt(session=session, text="", body_sha256=hashlib.sha256(body.encode()).hexdigest())
+    return RelayTranscriptReceipt(session=session, text="", sent_at=sent_at, body_sha256=hashlib.sha256(body.encode()).hexdigest())
 
 
-def relay_recovery_receipt(message: Message, options: Options, result: Result) -> RelayTranscriptReceipt | None:
+def relay_recovery_receipt(message: Message, options: Options, result: Result, sent_at: str
+                           ) -> RelayTranscriptReceipt | None:
     attempt = message.claude_attempt
     if (isinstance(result, UncertainRelayDelivery) and message.key is not None
             and (options.kept_entry is not None or message.key.startswith("worker-completion:"))
             and isinstance(attempt, ClaudeDeliveryAttempt) and not isinstance(attempt.recipient, RelayProcessRecipient)):
-        return relay_body_receipt(message, conversation_recipient(attempt.recipient).conversation)
+        return relay_body_receipt(message, conversation_recipient(attempt.recipient).conversation, sent_at)
     return None
 
 
@@ -2769,8 +2770,10 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
                            else address.removeprefix(SESSION_PREFIX) if address.startswith(SESSION_PREFIX) else "")
                 if session:
                     previous = replace(message, sent_header=sent_line(datetime.fromisoformat(attempt["started"])))
-                    receipt = relay_body_receipt(previous, session)
-                    receipt["sent_at"] = attempt["started"]
+                    receipt = relay_body_receipt(previous, session, attempt["started"])
+            elif receipt is not None and "sent_at" not in receipt:
+                receipt = receipt.copy()
+                receipt["sent_at"] = attempt["started"]
             if receipt is None or "body_sha256" not in receipt or not relay_transcript_received(receipt):
                 continue
             with locked():
@@ -10634,8 +10637,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 if postmaster_identity.once_per_key and postmaster_identity.key is not None:
                     attempt = replace(attempt, direct_relay_claim=DirectRelayClaim(
                         postmaster_identity.key, postmaster_identity.to, entry_id))
+                # The claim clock rounds to seconds. Two relay attempts can start in the same second.
+                relay_started = datetime.now(timezone.utc).isoformat()
                 delivered_message, relayed = relay_and_queue(attempt, timeout)
-                receipt = relay_recovery_receipt(delivered_message, options, relayed)
+                receipt = relay_recovery_receipt(delivered_message, options, relayed, relay_started)
                 if not complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt):
                     claim_result = RepeatPending("a later send took the key")
                 elif postmaster_identity.key is not None and relayed.outcome in ("sent", "queued"):

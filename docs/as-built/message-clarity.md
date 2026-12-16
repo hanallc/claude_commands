@@ -186,6 +186,8 @@ An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 Send checks the key for earlier delivery before it waits for the conversation lock.
 Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
+The transcript record must have a timestamp later than the start of the relay attempt.
+For older receipts without a relay timestamp, Send uses the claim start time.
 For a kept message, Send checks the original key to confirm an uncertain relay.
 The staff receipt identifies the kept copy separately from the initial queue acceptance.
 Send checks the transcript outside the message state lock and confirms only the same saved relay attempt.
