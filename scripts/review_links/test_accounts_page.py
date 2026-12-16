@@ -204,28 +204,30 @@ class MovesBoardTests(unittest.TestCase):
             self.assertNotIn("data-stop-move", view)
             self.assertIn(f'data-move-back="{original.batch_id}">Move the 2 back to claude6</button>', view)
             visible = html.unescape(re.sub(r"<[^>]*>", "", view))
-            self.assertIn(f"Stopped by nate · 2 of 4 moved · 2 not moved · ended {end:%a %H:%M} UTC", visible)
+            self.assertIn(f"Stopped by nate · Ended {end:%a %H:%M} UTC", visible)
+            self.assertIn("2 running", visible)
+            self.assertIn("2 not moved", visible)
             self.assertIn("The 2 units that did not move stay on claude6. New units start on claude6 again.", visible)
             self.assertIn("The 2 units that moved are on claude5.", visible)
-            self.assertEqual(visible.count("not moved, stays on claude6"), 2)
-            self.assertIn('<td class="left">report</td><td class="left"><span class="next-muted">'
-                          + 'not moved, stays on claude6</span></td><td class="right"></td>', view)
+            self.assertNotIn('<td class="left">report</td>', view)
 
         mixed = replace(finished, members=(*finished.members[:-1], replace(finished.members[-1], source_account="claude4")))
         for view in (accounts_page.moves_board((mixed,), end, timezone.utc, 75, (), shown_after_end=shown_after_end),
                      accounts_page.moves_dialog((mixed,), timezone.utc, 75)):
             visible = html.unescape(re.sub(r"<[^>]*>", " ", view))
-            self.assertRegex(visible, r"fastest\s+not moved, stays on claude6")
-            self.assertRegex(visible, r"report\s+not moved, stays on claude4")
+            self.assertIn("1 stays on claude6.", visible)
+            self.assertIn("1 stays on claude4.", visible)
             self.assertNotIn("The 2 units that did not move stay on claude6.", visible)
             self.assertIn("New units start on claude6 again.", visible)
 
         older = replace(finished, batch_id="b" * 32, stopped=moves.StoppedGroupMove("claude4", end, restored=False))
-        for view in (accounts_page.moves_board((finished, older), end, timezone.utc, 75, (),
-                                               shown_after_end=shown_after_end),
-                     accounts_page.moves_dialog((finished, older), timezone.utc, 75)):
-            self.assertIn(f'data-move-back="{finished.batch_id}">Move the 2 back to claude6</button>', view)
-            self.assertIn(f'data-move-back="{older.batch_id}">Move the 2 back to claude4</button>', view)
+        card = accounts_page.moves_board((finished, older), end, timezone.utc, 75, (),
+                                         shown_after_end=shown_after_end)
+        self.assertIn('class="mv-older"', card)
+        self.assertNotIn(f'data-move-back="{older.batch_id}"', card)
+        dialog = accounts_page.moves_dialog((finished, older), timezone.utc, 75)
+        self.assertIn(f'data-move-back="{finished.batch_id}">Move the 2 back to claude6</button>', dialog)
+        self.assertIn(f'data-move-back="{older.batch_id}">Move the 2 back to claude4</button>', dialog)
 
         producers = replace(finished, group="producers", stopped=moves.StoppedGroupMove(
             "claude6", end, restored=True, restored_account="claude4"))
@@ -248,49 +250,39 @@ class MovesBoardTests(unittest.TestCase):
                     if isinstance(row.state, moves.MemberMoveFailed)]
         self.assertEqual(failures, [(moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED)] * 2)
 
-    def test_current_move_shows_its_origin_progress_order_and_failures(self) -> None:
+    def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"), 75,
                                          {(move.batch_id, "member-2")})
         self.assertIn("units → claude1", board)
-        self.assertIn("by hand · brain session · started Sun 07:00 PST", board)
-        self.assertIn('aria-label="1 of 4 moved"', board)
-        self.assertIn("about 1 min left", board)
-        self.assertIn('<span class="next-muted">Now:</span> fastest stops.', board)
-        self.assertIn('<span class="next-muted">Next:</span> report.', board)
-        self.assertIn("<summary>All 4 units</summary>", board)
-        self.assertIn("praxis did not start on claude1.", board)
-        self.assertNotIn("The retry did not start.", board)
-        self.assertNotIn("Try again", board)
-        self.assertNotIn("Claude gave no prompt in 90 s.", board)
-        self.assertIn("praxis is stopped.", board)
+        self.assertIn("by hand · brain session · Started Sun 07:00 PST", board)
+        self.assertIn('aria-label="1 waiting, 1 stopping, 1 running, 1 failed"', board)
+        self.assertIn("<summary>1 unit needs attention</summary>", board)
+        self.assertIn('<td class="left">praxis</td>', board)
+        self.assertIn("Did not start.</strong> No prompt after 90 s.", board)
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
-        self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
+        for name in ("fastest", "report", "lfo"):
+            self.assertNotIn(name, board)
         self.assertNotIn("Earlier moves", board)
 
-    def test_a_running_move_counts_starting_members_apart_from_stopping_members(self) -> None:
+    def test_a_running_move_counts_stops_before_starting_members(self) -> None:
         move = move_progress_fixture()
         stopped = replace(move.members[2], state=moves.MemberMoving(AT, "claude1", stopped=True))
         stopping = replace(move.members[3], state=moves.MemberMoving(AT, "claude1"))
         move = replace(move, members=(*move.members[:2], stopped, stopping))
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc, 75, (),
                                          shown_after_end=timedelta(minutes=10))
-        self.assertIn('aria-label="1 of 4 moved, 1 starts"', board)
-        self.assertIn('<span class="next-muted">1 starts</span>', board)
+        self.assertIn('aria-label="1 stopping, 1 stopped, 1 running, 1 failed"', board)
+        self.assertIn('data-move-stage="stopped" style="width:25.000%"', board)
+        self.assertIn('data-move-stage="stopping" style="width:25.000%"', board)
         two_starting = replace(move, members=(*move.members[:3], replace(stopping, state=stopped.state)))
         two_dialog = accounts_page.moves_dialog((two_starting,), timezone.utc, 75)
         two_card = accounts_page.moves_board((two_starting,), AT + timedelta(seconds=60), timezone.utc, 75, (),
                                             shown_after_end=timedelta(minutes=10))
-        self.assertIn('aria-label="1 of 4 moved, 2 start"', two_dialog)
-        self.assertIn('aria-label="1 of 4 moved, 2 start"', two_card)
-        self.assertIn('<span class="next-muted">2 start</span>', two_card)
-        self.assertIn('class="mv-start" style="width:25.000%"', board)
-        self.assertIn('class="mv-now" style="width:25.000%"', board)
-        self.assertIn('<span class="next-muted">Now:</span> report stops.', board)
-        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
-        self.assertIn('<td class="left">report</td><td class="left"><span class="mv-starting">stops</span>', board)
-        self.assertIn('<td class="left">fastest</td><td class="left"><span class="mv-starting">starts on claude1</span>',
-                      board)
+        for view in (two_dialog, two_card):
+            self.assertIn('aria-label="2 starting, 1 running, 1 failed"', view)
+        self.assertNotIn("fastest", board)
+        self.assertNotIn("report", board)
         self.assertIn('<div class="mv-current" data-move-active>', board)
 
     def test_an_ended_move_does_not_ask_for_the_move_refresh(self) -> None:
@@ -308,7 +300,7 @@ class MovesBoardTests(unittest.TestCase):
         board = accounts_page.moves_board((waiting,), AT + timedelta(seconds=5), timezone.utc, 75, (),
                                          shown_after_end=timedelta(minutes=10))
         self.assertIn("data-move-active", board)
-        self.assertIn('<span class="next-muted">Now:</span> Waits for the quota check to end.', board)
+        self.assertIn("<strong>Waits for the quota check to end.</strong>", board)
         self.assertNotIn("Another move is in progress", board)
 
     def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
@@ -362,18 +354,18 @@ class MovesBoardTests(unittest.TestCase):
         board = accounts_page.moves_board((current,), AT, ZoneInfo("America/Los_Angeles"), 75,
                                          {(move.batch_id, "member-2")})
         self.assertIn("units → destination unavailable", board)
-        self.assertIn("moved to claude1", board)
-        self.assertIn("fastest did not move.", board)
-        self.assertNotIn("Move fastest again", board)
-        self.assertIn("praxis did not start on claude1.</span> praxis is stopped.", board)
-        self.assertIn("fastest did not move.</span></p>", board)
+        self.assertIn('data-move-stage="running">1</b> running', board)
+        self.assertIn('data-move-stage="not moved">1</b> not moved', board)
+        self.assertNotIn("fastest", board)
+        self.assertIn("Move praxis again", board)
 
-    def test_now_uses_moving_when_the_destination_is_unknown(self) -> None:
+    def test_count_shows_starting_when_the_destination_is_unknown(self) -> None:
         move = move_progress_fixture()
         row = replace(move.members[2], state=moves.MemberMoving(AT, stopped=True))
         move = replace(move, target=moves.MoveDestinationUnselected(), members=(row,))
         board = accounts_page.moves_board((move,), AT, timezone.utc, 75)
-        self.assertIn('<span class="next-muted">Now:</span> fastest is moving.', board)
+        self.assertIn('aria-label="1 starting"', board)
+        self.assertNotIn("fastest", board)
 
     def test_group_refusal_has_no_unit_details_or_progress_count(self) -> None:
         move = move_progress_fixture()
@@ -396,7 +388,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn("0 of 1 moved", earlier)
         self.assertNotIn("1 failed", earlier)
 
-    def test_timer_cause_uses_a_safe_display_reason_and_next_counts_waiting_members(self) -> None:
+    def test_timer_cause_and_waiting_count(self) -> None:
         move = move_progress_fixture()
         move = replace(move, initiator=moves.MoveInitiator.AUTOMATIC,
                        reason=moves.move_display_reason("refusal", "claude3 refused: weekly limit until fixture@example.invalid"),
@@ -404,7 +396,9 @@ class MovesBoardTests(unittest.TestCase):
         board = accounts_page.moves_board((move,), AT, ZoneInfo("America/Los_Angeles"), 75)
         self.assertIn("automatic · claude3 refused: weekly limit", board)
         self.assertNotIn("fixture@example.invalid", board)
-        self.assertIn('<span class="next-muted">Next:</span> report. 1 more units wait.</p>', board)
+        self.assertIn('data-move-stage="waiting">2</b> waiting', board)
+        self.assertEqual(moves.move_display_reason("auto", "claude5 reached its weekly limit"),
+                         "claude5 reached its weekly limit")
         self.assertEqual(moves.move_display_reason("auto", "auto: fixture@example.invalid"), "scheduled quota limit")
         self.assertEqual(moves.move_display_reason("auto", "claude3 at 1e-05%"), "claude3 at 1e-05%")
         fable = replace(move, reason=moves.move_display_reason("auto", "claude1 at 20% Fable"))
@@ -434,7 +428,7 @@ class MovesBoardTests(unittest.TestCase):
         for index, (reason, kind, _) in enumerate(cases):
             rows.append(moves.MoveMemberProgress(
                 moves.MoveMember(str(index), f"fixture <{index}>"),
-                moves.MemberMoveFailed(AT, timedelta(), reason, failure_kind=(
+                moves.MemberMoveFailed(AT, timedelta(), reason, stopped=True, failure_kind=(
                     kind if isinstance(kind, moves.MoveFailureKind) else moves.MoveFailureKind.OTHER))))
         move = replace(move, members=tuple(rows))
         moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
@@ -457,10 +451,10 @@ class MovesBoardTests(unittest.TestCase):
         for row, (reason, _, _) in zip(saved.members, cases):
             assert isinstance(row.state, moves.MemberMoveFailed)
             self.assertEqual(row.state.reason, reason)
-        lines = [match[1] for match in re.finditer(r'<p class="mv-line mv-fault">(.*?)</p>', board)]
+        lines = [match[1] for match in re.finditer(r'<strong class="error">Did not start\.</strong> (.*?)</td>', board)]
         self.assertEqual(len(lines), len(cases))
         for line, (reason, _, message) in zip(lines, cases):
-            self.assertEqual(line.split("</span>", 1)[1], f" {message}" if message else "")
+            self.assertEqual(line, message or "The session did not become ready.")
             self.assertNotIn("Try again", line)
             if reason != message:
                 self.assertNotIn(f"</span> {reason}</p>", line)
@@ -475,7 +469,7 @@ class MovesBoardTests(unittest.TestCase):
         live_member = staff.StaffRow(live_id, "unit", "live-on-target", staff.StaffRoot(),
                                      current_session=live_id, home=staff.SessionHome(target_dir),
                                      unit_type=staff.UnitDetails("direct"))
-        move = replace(move_progress_fixture(), members=tuple(
+        move = replace(move_progress_fixture(), target="claude6", members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
             for reference in ("started-on-target", "still-elsewhere", "no-home")) + (
                 moves.MoveMemberProgress(moves.MoveMember(live_id, live_member.name), held, moves.MoveMemberKind.STAFF),))
@@ -500,12 +494,12 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[3], moved_later)
         self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
         board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
-        self.assertIn("2 of 4 moved", board)
-        # While another member still waits, the card names the past start; the label is not a forecast.
+        self.assertIn('data-move-stage="running">2</b> running', board)
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
         card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75)
-        self.assertEqual(card.count(
-            '<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>'), 2)
+        self.assertIn('aria-label="1 waiting, 2 running, 2 not moved"', card)
+        self.assertNotIn("live-on-target", card)
+        self.assertNotIn("started-on-target", card)
 
     def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -527,7 +521,7 @@ class MovesBoardTests(unittest.TestCase):
                                                   later=True))
         assert isinstance(failed, moves.MemberMoveFailed)
         self.assertEqual((failed.reason, failed.failure_kind), (moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED))
-        self.assertIn("1 of 2 moved", accounts_page.moves_dialog((ended,), timezone.utc, 75))
+        self.assertIn('data-move-stage="running">1</b> running', accounts_page.moves_dialog((ended,), timezone.utc, 75))
 
     def test_saved_move_uses_plain_labels_for_old_name_and_holder_fallbacks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -544,10 +538,9 @@ class MovesBoardTests(unittest.TestCase):
         board = accounts_page.moves_board((saved,), AT, timezone.utc, 75)
         self.assertEqual(saved.members[0].member.reference, identity)
         self.assertNotIn(identity, board)
-        self.assertIn(noncanonical, board)
+        self.assertNotIn(noncanonical, board)
         self.assertIn("by hand · unnamed session", board)
-        self.assertIn("a hung task held unnamed session.", board)
-        self.assertIn("after a hung task", board)
+        self.assertIn('data-move-stage="running">2</b> running', board)
 
     def test_an_ended_move_by_hand_or_automatic_stays_in_the_card_for_the_shown_time(self) -> None:
         move = move_progress_fixture()
@@ -561,15 +554,15 @@ class MovesBoardTests(unittest.TestCase):
                 board = accounts_page.moves_board((move,), end + timedelta(minutes=2), timezone.utc, 75,
                                                   shown_after_end=timedelta(minutes=3))
                 self.assertIn('<section class="card mv-card" aria-label="Moves">', board)
-                self.assertIn(f"ended {end:%a %H:%M} UTC", board)
+                self.assertIn(f"Ended {end:%a %H:%M} UTC", board)
                 self.assertNotIn(" left</span>", board)
-                self.assertIn("<summary>All 2 producers</summary>", board)
+                self.assertIn("<summary>1 unit needs attention</summary>", board)
                 self.assertEqual(accounts_page.moves_board((move,), end + timedelta(minutes=3), timezone.utc, 75,
                                                            shown_after_end=timedelta(minutes=3)), "")
         self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
             (automatic,), end, timezone.utc, 75, shown_after_end=timedelta(minutes=3)))
 
-    def test_completed_moves_show_the_duration_and_origins_in_earlier_moves(self) -> None:
+    def test_completed_moves_show_the_end_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
         ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
         finished = replace(move, members=ended)
@@ -584,11 +577,15 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn('<table aria-label="Earlier moves">', board)
         self.assertIn('id="accounts-moves-dialog"', board)
         self.assertIn("units → claude1", board)
-        self.assertIn('<td class="right">1 min</td>', board)
+        self.assertIn('<td class="right">Sun 07:01 PST</td>', board)
         self.assertIn("producers → claude2", board)
         self.assertIn("by hand · console page", board)
         self.assertIn("automatic · claude3 at 0%", board)
-        self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
+        self.assertNotIn("lfo", board)
+        summary = accounts_page.moves_board((finished, earlier, automatic), AT + timedelta(minutes=1), zone, 75)
+        self.assertEqual(summary.count('class="mv-older"'), 2)
+        self.assertEqual(summary.count('class="mv-attention"'), 1)
+        self.assertIn("Ended Sun 07:01 PST", summary)
         self.assertNotIn('class="mv-current"', board)
         self.assertNotIn(">Now:", board)
         self.assertNotIn(">Next:", board)
@@ -864,7 +861,7 @@ class AccountsPageTests(unittest.TestCase):
         _ = path.write_text("".join(json.dumps(dict(row)) + "\n" for row in rows), encoding="utf-8")
         run_out.publish_page_history(path, path.stat(), rows, AT, account_config=conf.read("accounts"))
 
-    def test_page_reads_move_progress_above_accounts_and_uses_the_configured_wait(self) -> None:
+    def test_page_reads_move_progress_above_accounts(self) -> None:
         move = move_progress_fixture()
         moves.write_move_progress(moves.TrackedMove(move, moves.own_claim_owner(), AT))
         with (patch.object(accounts, "read_status", return_value=sort_reading()),
@@ -873,56 +870,22 @@ class AccountsPageTests(unittest.TestCase):
               patch.object(staff, "row_activity", return_value=staff.RowAvailable())):
             page = accounts_page.page()
         self.assertLess(page.index(b'aria-label="Moves"'), page.index(b'aria-label="Accounts"'))
-        self.assertIn(b"The move ended it after 1 min 15 s and moved lfo.", page)
+        self.assertIn(b"1 unit needs attention", page)
+        self.assertNotIn(b"moved lfo", page)
         self.assertNotIn(b'<summary>Earlier moves</summary>', page)
         self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_moves_card_and_dialog_reveal_members_after_nine_rows(self) -> None:
-        members = tuple(moves.MoveMemberProgress(moves.MoveMember(f"unit-{number}", f"Unit {number}"), moves.MoveQueued())
-                        for number in range(1, 35))
-        move = replace(move_progress_fixture(), members=members)
-        with (patch.object(accounts, "read_status", return_value=sort_reading()),
-              patch.object(moves, "read_move_progress", return_value=(move,))):
-            page = accounts_page.page()
-        probe = """<script>
-(async()=>{
- const failures=[];
- const check=(condition,description)=>{if(!condition) failures.push(description);};
- const names=count=>Array.from({length:count},(_,index)=>'Unit '+(index+1)).join(',');
- try{
-  const card=document.querySelector('section.mv-card');
-  const dialog=document.querySelector('#accounts-moves-dialog');
-  for(const fromDialog of [false,true]){
-   if(fromDialog){
-    card.querySelector('[data-close-move-progress]').click();
-    dialog.showModal();
-    dialog.querySelector('[data-show-move-progress]').click();
-    check(!dialog.open && !card.hidden,'Show opens the full card.');
-   }
-   const details=card.querySelector('.mv-units');
-   details.querySelector('summary').click();
-   const table=details.querySelector('table');
-   const button=table.querySelector('[data-show-move-members]');
-   const visibleNames=()=>[...table.querySelectorAll('td:first-child:not([colspan])')]
-    .filter(cell=>cell.getClientRects().length).map(cell=>cell.textContent).join(',');
-   const label=fromDialog?'The card opened by Show':'The card';
-   check(visibleNames()===names(9),label+' shows the first nine members.');
-   check(button.innerText==='… 25 more' && button.getAttribute('aria-expanded')==='false',
-    label+' shows the reveal row.');
-   button.click();
-   check(visibleNames()===names(34),label+' reveals all members in order.');
-   check(button.getAttribute('aria-expanded')==='true',label+' reports the expanded state.');
-   button.click();
-   check(visibleNames()===names(9),label+' returns to the preview.');
-   details.querySelector('summary').click();
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>")), [[]])
+    def test_moves_card_hides_ordinary_members_in_a_large_move(self) -> None:
+        move = move_progress_fixture()
+        queued = tuple(moves.MoveMemberProgress(moves.MoveMember(f"unit-{number}", f"Unit {number}"), moves.MoveQueued())
+                       for number in range(1, 47))
+        card = accounts_page.moves_board((replace(move, members=(move.members[1], *queued)),), AT, timezone.utc)
+        self.assertIn("47 units", card)
+        self.assertIn('data-move-stage="waiting">46</b> waiting', card)
+        self.assertEqual(card.count("<tr>"), 2)
+        self.assertIn("praxis", card)
+        self.assertNotIn("Unit 1", card)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_refresh_with_no_shown_time_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
@@ -1041,24 +1004,24 @@ window.fetch=(path,options)=>{
   close?.click();
   check(card()?.hidden && dot(),'Hide the card and keep the move running.');
   icon.click();
-  check(dialog.open && bar()?.getAttribute('aria-label')==='1 of 4 moved','Show the bar in the result cell.');
-  check(row()?.cells[3].textContent?.includes('1 of 4 moved'),'Show the count in the result cell.');
+  check(dialog.open && bar()?.getAttribute('aria-label')==='1 waiting, 1 stopping, 1 running, 1 failed','Show the bar in the result cell.');
+  check(row()?.cells[3].textContent?.includes('1 running'),'Show the count in the result cell.');
   check(row() && !row().querySelector('[data-clear-move]'),'Keep Clear off the running row.');
   check(row() && !row().querySelector('[data-stop-move]'),'Keep Stop move off the compact row.');
   await refresh(1);
   check(card()?.hidden && dot(),'Keep the card closed during a refresh.');
-  check(bar()?.getAttribute('aria-label')==='2 of 4 moved','Update the bar while the card is closed.');
+  check(bar()?.getAttribute('aria-label')==='1 stopping, 2 running, 1 failed','Update the bar while the card is closed.');
   show()?.click();
   check(!dialog.open && card()?.hidden===false,'Show opens the full card.');
   check(card()?.querySelector('[data-stop-move="units"]')?.textContent==='Stop move','Show Stop move on the full card.');
-  check(card()?.querySelector('.mv-bar')?.getAttribute('aria-label')==='2 of 4 moved','Show the same progress in the card.');
+  check(card()?.querySelector('.mv-bar')?.getAttribute('aria-label')==='1 stopping, 2 running, 1 failed','Show the same progress in the card.');
   icon.click();
   await refresh(2);
   check(dialog.open && !dot() && icon.title==='Moves','Remove the dot when the move ends.');
   const result=dialog.querySelector('tr[data-move-row]');
   check(!show() && !result?.querySelector('.mv-bar') && result?.querySelector('[data-clear-move]'),
    'Show the normal result and Clear when the move ends.');
-  check(result?.cells[3].textContent?.includes('3 of 4 moved'),'Show the completed move count.');
+  check(result?.cells[3].textContent?.includes('3 running'),'Show the completed move count.');
   await refresh(3);
   const waitText='Waits for the quota check to end.';
   check(row()?.cells[3].textContent?.includes(waitText),'Show the wait in the running row.');
@@ -1089,7 +1052,7 @@ window.fetch=(path,options)=>{
         succeeded = (no_sessions, staff.RowAvailable(), False, True, False)
         cases: tuple[tuple[frozenset[tuple[str, str]], staff.RowAvailable | staff.RowBusy, bool, bool, bool], ...] = (
             eligible,
-            (frozenset({(identity, "claude2")}), staff.RowAvailable(), False, False, True),
+            (frozenset({(identity, "claude2")}), staff.RowAvailable(), False, False, False),
             (frozenset({(identity, "claude1")}), staff.RowAvailable(), False, False, False),
             (frozenset(), staff.RowBusy(), False, False, False),
             (frozenset(), staff.RowAvailable(), True, False, False),
@@ -1113,12 +1076,10 @@ window.fetch=(path,options)=>{
                     page = accounts_page.page()
                     ssh.assert_not_called()
                     self.assertEqual(b"Move praxis again</button>" in page, visible)
-                    self.assertIn(b"praxis did not start on claude1.", page)
-                    lines = [match[1] for match in re.finditer(rb'praxis did not start on claude1\.</span> (.*?)</p>', page)]
-                    self.assertTrue(lines)
-                    for line in lines:
-                        self.assertNotIn(b"Try again", line)
-                        self.assertNotIn(b"The retry did not start.", line)
+                    attention = not sessions and not retried
+                    self.assertEqual(b'<td class="left">praxis</td>' in page, attention)
+                    if attention:
+                        self.assertIn(b"Did not start.</strong> No prompt after 90 s.", page)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_stop_posts_the_group_and_waits_for_the_drain(self) -> None:
@@ -1265,8 +1226,9 @@ window.fetch=(path,options)=>{
 (async()=>{
  const failures=[];
  const check=(good,meaning)=>{if(!good) failures.push(meaning);};
- const details=()=>document.querySelector('.mv-units');
+ const details=()=>document.querySelector('.mv-attention');
  const before=details();
+ const dialog=document.querySelector('#accounts-moves-dialog');
  before.open=true;
  const button=document.querySelector('[data-retry-move]');
  button.click();
@@ -1282,7 +1244,7 @@ window.fetch=(path,options)=>{
  completeRetry?.();
  try{
   await refreshed;
-  check(details().open,'keep All units open');
+  check(details().open,'keep the units that need attention open');
   const notice=document.querySelector('[data-color-save-error]');
   check(notice.hidden,'the server accepts the retry');
   const retryMessage=(retry=document.querySelector('[data-retry-move]'))=>new Promise(resolve=>{
@@ -1292,10 +1254,20 @@ window.fetch=(path,options)=>{
    observer.observe(retry,{attributes:true,attributeFilter:['disabled']});
    retry.click();
   });
-  const macRetry=document.querySelector('[data-retry-move="MAC_BATCH"]');
-  const macMessage=retryMessage(macRetry);
+  dialog.showModal();
+  const macRetry=dialog.querySelector('[data-retry-move="MAC_BATCH"]');
+  const macMessage=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(!macRetry.disabled){
+     observer.disconnect();resolve(dialog.querySelector('#moves-clear-failure').textContent);
+    }
+   });
+   observer.observe(macRetry,{attributes:true,attributeFilter:['disabled']});
+   macRetry.click();
+  });
   completeRetry?.();
   check(await macMessage==='The member is already on the destination account.','show the Mac refusal');
+  dialog.close();
   const refusal='The retry did not start. Try again.';
   retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:refusal}),{status:503}));
   check(await retryMessage()===refusal,'show the retry failure text');

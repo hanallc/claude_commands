@@ -1727,6 +1727,7 @@ class MoveProgress:
     machine: str = ""
     staged_revision: str = ""
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
+    ended_at: datetime | None = field(default=None, kw_only=True, compare=False)
 
     @property
     def active(self) -> bool:
@@ -2534,6 +2535,9 @@ def move_display_reason(cause: MoveCause, why: str) -> str:
     quota = re.fullmatch(r"(?:claude|codex)[1-9][0-9]* at ([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)%(?: Fable)?", why)
     if quota and 0 <= float(quota[1]) <= 100:
         return quota[0]
+    weekly = re.fullmatch(r"(?:claude|codex)[1-9][0-9]* reached its weekly limit", why)
+    if weekly:
+        return weekly[0]
     if cause == "refusal":
         refusal = re.match(r"^((?:claude|codex)[1-9][0-9]*) refused: (weekly_fable|five_hour|weekly|unknown|five-hour|Fable weekly) limit\b", why)
         if refusal:
@@ -3155,6 +3159,8 @@ def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
                 records.append(record.progress)
                 continue
             progress = visible_move_progress(record)
+            if isinstance(record.ended, datetime):
+                progress = replace(progress, ended_at=record.ended)
             group = claude_move_group(progress.group)
             if group is not None and progress.stop_allowed and isinstance(record.ended, MoveNotEnded):
                 stopped = group_stop_request(group, progress.batch_id, progress.selection_id)
@@ -3584,23 +3590,35 @@ def _move_retry_successes(history: Sequence[MoveProgress], record: staff.StaffSn
     return successes
 
 
-def recorded_retryable_members(history: Sequence[MoveProgress]) -> set[tuple[str, str]]:
-    """Find retry candidates in the saved history for one remote machine."""
+def recorded_move_retry_checks(history: Sequence[MoveProgress]
+                               ) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
+    """Check for a later success in the saved history for one remote machine."""
     failed = _failed_move_retries(history, {move.batch_id for move in history})
     if not failed:
-        return set()
+        return {}
     successes = _move_retry_successes(history, staff.StaffSnapshot(()))
-    return {(batch_id, row.member.reference) for batch_id, row, ended, target in failed
-            if successes.get((row.member.reference, target), ended) <= ended}
+    return {(batch_id, row.member.reference): (
+            MoveRetryRefusal.LATER_SUCCESS if successes.get((row.member.reference, target), ended) > ended else MoveRetryAllowed())
+            for batch_id, row, ended, target in failed}
 
+
+def recorded_retryable_members(history: Sequence[MoveProgress]) -> set[tuple[str, str]]:
+    """Find retry candidates in the saved history for one remote machine."""
+    return {key for key, check in recorded_move_retry_checks(history).items() if isinstance(check, MoveRetryAllowed)}
 
 class MoveRetryAllowed:
     """The local eligibility check permits the retry."""
 
 
-def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
-                            batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
-    """Check retry eligibility on the machine that ran the move."""
+@dataclass(frozen=True)
+class MoveRetryObservation:
+    check: MoveRetryAllowed | MoveRetryRefusal
+    running_account: str | None = None
+
+
+def local_move_retry_observations(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
+                                  batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryObservation]:
+    """Check retry eligibility and use the same session read to show the running account."""
     class RestartRows(Protocol):
         def active(self) -> bool: ...
         def read(self) -> list[str]: ...
@@ -3616,35 +3634,46 @@ def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tu
             record = staff.StaffSnapshot(())
         restarting: set[str] = set(shutdown_record.read()) if shutdown_record.active() else set()
     except (OSError, ValueError, staff.StaffRefused):
-        return {(batch_id, row.member.reference): MoveRetryRefusal.STATE_UNAVAILABLE for batch_id, row, _, _ in failed}
+        return {(batch_id, row.member.reference): MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
+                for batch_id, row, _, _ in failed}
     successes = _move_retry_successes(history, record)
-    checks: dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal] = {}
+    live_by_identity = {identity: account for identity, account in sorted(live)}
+    checks: dict[tuple[str, str], MoveRetryObservation] = {}
     for batch_id, row, ended, target in failed:
         reference = row.member.reference
         candidate = (batch_id, reference)
         owner = record.by_id(staff.StaffId(reference)) if row.kind is MoveMemberKind.STAFF else None
         try:
             if row.kind is MoveMemberKind.STAFF and owner is None:
-                checks[candidate] = MoveRetryRefusal.STATE_UNAVAILABLE
+                checks[candidate] = MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
                 continue
             identity = str(owner.current_session if owner is not None else staff.native_id(reference))
             owner = owner or record.by_current_session(identity)
             key = (owner.id if owner is not None else reference, target)
+            running = live_by_identity.get(identity)
             if (identity, target) in live:
-                checks[candidate] = MoveRetryRefusal.ALREADY_ON_TARGET
+                check = MoveRetryRefusal.ALREADY_ON_TARGET
+                running = target
             elif successes.get(key, ended) > ended:
-                checks[candidate] = MoveRetryRefusal.LATER_SUCCESS
+                check = MoveRetryRefusal.LATER_SUCCESS
             elif (not isinstance(staff.row_activity(native_row_key(identity)), staff.RowAvailable)
                   or (owner is not None and (owner.id in restarting
                       or not isinstance(staff.row_activity(owner.id), staff.RowAvailable)))
                   or move_holds_session(identity)):
-                checks[candidate] = MoveRetryRefusal.ROW_HELD
+                check = MoveRetryRefusal.ROW_HELD
             else:
-                checks[candidate] = MoveRetryAllowed()
+                check = MoveRetryAllowed()
+            checks[candidate] = MoveRetryObservation(check, running)
         except (OSError, ValueError, staff.StaffRefused):
-            checks[candidate] = MoveRetryRefusal.STATE_UNAVAILABLE
+            checks[candidate] = MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
     return checks
 
+
+
+def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
+                            batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
+    """Check retry eligibility on the machine that ran the move."""
+    return {key: observation.check for key, observation in local_move_retry_observations(history, live, batch_ids).items()}
 
 def local_retryable_members(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
                             batch_ids: Collection[str]) -> set[tuple[str, str]]:
