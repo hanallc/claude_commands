@@ -443,6 +443,24 @@ class AnswerSourceTests(unittest.TestCase):
         path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
         return update_registration.read_question_record(path)
 
+    def test_studio_question_keeps_its_answer_box_after_a_zone_change(self) -> None:
+        record = self.cut_native_question("zone-change")
+        key = update_registration.staff_question_source_key(record)
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Taipei"}):
+            answer_sources.file_saved_question(record, MEMBERS, required=True)
+        address = f"{KEEPER.id}/L1"
+        _ = change_page.console_folder(self.review)
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Ho_Chi_Minh"}):
+            snapshot = review_page.build_snapshot(self.review)
+            body = snapshot.list_inline_body(self.review, key, address)
+            self.assertIn(b'<textarea', body)
+            self.assertIn(b'>Answer</button>', body)
+            record.item["since"] = "2026-11-24T05:00+00:00"
+            update_registration.write_question_record(record)
+            snapshot = review_page.build_snapshot(self.review)
+            card = snapshot.list_review_at(self.review, address, key)
+            self.assertIn(b'2026-11-24T05:00:00+00:00">Nov 24 12:00</time>', snapshot.render_body(card, {}))
+
     def test_refusal_retry_saves_one_row_beside_an_unrelated_damaged_row(self) -> None:
         item = the_list.add(KEEPER.id, "Unrelated item", owner=OWNER.id, source=list_records.PAGE_SOURCE, changes={})
         folder = list_records.folder(KEEPER.id)

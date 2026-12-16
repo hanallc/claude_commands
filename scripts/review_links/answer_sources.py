@@ -409,6 +409,7 @@ class ExchangeVerifier:
         self.zone = zone
         self.members = members
         self.filed = {value.exchange_id: value for value in history}
+        self.handoff: dict[str, list_exchange.FiledExchange] = {}
         self.history = history
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
@@ -454,6 +455,17 @@ class ExchangeVerifier:
             if saved.exchange_id.startswith("question:"):
                 self.saved_slots[saved.exchange_id.removeprefix("question:")].add(saved.exchange_id)
         self.slot = self._change_slot(source if native else source.source)
+
+    def _native_time(self, stamp: str | datetime, identity: str, *, answer: bool = False) -> datetime:
+        """Use a confirmed receipt for a legacy time with the same saved clock time."""
+        parsed = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+        if parsed.tzinfo is None and (saved := self.handoff.get(identity)) is not None:
+            receipt = saved.asked_at
+            if answer:
+                receipt = saved.answer.time if isinstance(saved.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
+            if isinstance(receipt, datetime) and parsed == receipt.replace(tzinfo=None):
+                return receipt
+        return review_items.aware(parsed, self.zone)
 
     def _normalize_author(self, author: str | RecordedAnswerer) -> staff.StaffId | RecordedAnswerer:
         reference = author.name if isinstance(author, RecordedAnswerer) else author
@@ -665,7 +677,7 @@ class ExchangeVerifier:
         saved_binding = saved.binding if saved is not None else UnboundExchange.LEGACY
         origin = saved_binding.reply if isinstance(saved_binding, ExchangeBinding) else ReplyWithoutEvent.NATIVE_RECORD
         stamp = pair.get("replied_at") or (fields.get("answered_at") if index == len(replies) - 1 else None)
-        time = review_items.moment(stamp, self.zone) if stamp is not None else TimeNotRecorded.ABSENT
+        time = self._native_time(stamp, identity, answer=True) if stamp is not None else TimeNotRecorded.ABSENT
         initial = (index == 0 and "review_submission" in fields and _same_prompt(fields.get("question", fields["text"]), text))
         proof = ReplyProof.INTERVAL if isinstance(proof, InferReplyProof) else proof
         request = self._native_request(text, tag, proof, initial=initial)
@@ -825,20 +837,21 @@ class ExchangeVerifier:
         record = self.source
         assert isinstance(record, update_registration.QuestionRecord)
         fields = record.item
-        zone, members, log = self.zone, self.members, self.log
+        members, log = self.members, self.log
         source = Source.SCOPED_REPLY if "review_submission" in fields else Source.STAFF_QUESTION
         initial = fields.get("question", fields["text"])
-        filed = review_items.moment(fields["since"], zone)
+        identity = update_registration.staff_question_exchange_id(fields) if source is Source.STAFF_QUESTION else "followup:1"
+        filed = self._native_time(fields["since"], identity)
         closed = record.status == "closed"
         if source is Source.STAFF_QUESTION:
             episode = fields.get("permission_refusal_reopened_by", "")
-            identity = update_registration.staff_question_exchange_id(fields)
             refusal = "permission_refusals" in fields
-            answers = {
-                update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
-                    ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
-                for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
-            }
+            answers: dict[str, ExchangeAnswer] = {}
+            for event in review_events.decode(fields.get("review_log", "")):
+                if event.who == Nate.USER and event.words.startswith("answer: "):
+                    episode_id = update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial"
+                    answers[episode_id] = ExchangeAnswer(event.words[8:],
+                        self._native_time(event.time, episode_id, answer=True), AnswerRead.NOT_TRACKED)
             if episode and not self.filed:
                 for previous_id, previous_answer in answers.items():
                     if previous_id == identity:
@@ -885,6 +898,7 @@ class ExchangeVerifier:
                 unresolved.append((key, count))
         read_times = tuple(_read_times(log))
         for index, reply in enumerate(replies):
+            identity = f"followup:{index + 1}"
             verified = positions.get(index)
             if verified is None and (saved := self._retained_native_pair(index)) is not None:
                 yield _saved_scoped_exchange(saved, links, read_times, closed)
@@ -893,7 +907,7 @@ class ExchangeVerifier:
             stamp = reply.get("replied_at")
             if stamp is None and position is None and index == len(replies) - 1:
                 stamp = fields.get("answered_at")
-            answered_at = (log[position].time if position is not None else review_items.moment(stamp, zone)
+            answered_at = (log[position].time if position is not None else self._native_time(stamp, identity, answer=True)
                            if stamp is not None else TimeNotRecorded.ABSENT)
             start = verified.request.start if verified is not None else _SyntheticRequest.UNLOCATED
             asked_at = (log[start].time if isinstance(start, int) else filed
@@ -902,7 +916,6 @@ class ExchangeVerifier:
             answer = ExchangeAnswer(reply["reply"], answered_at, _read_state(answered_at, read_times, acknowledged=closed))
             event = log[position] if position is not None else None
             author = _answerer(event.who, members) if event is not None else record.owner
-            identity = f"followup:{index + 1}"
             binding = verified.binding if verified is not None else ExchangeBinding(
                 QuestionRecord(identity), ReplyWithoutEvent.NATIVE_RECORD)
             self.verified_handoff_ids.add(identity)
@@ -912,7 +925,7 @@ class ExchangeVerifier:
         if not closed and (pending := fields.get("followup")) is not None:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, pending["text"],
-                           review_items.moment(pending["sent"], zone), Nate.USER, pending.get("recipient", record.owner),
+                           self._native_time(pending["sent"], identity), Nate.USER, pending.get("recipient", record.owner),
                            QuestionWithoutAnswer.OPEN, links,
                            binding=ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER))
         elif (closed and source is Source.STAFF_QUESTION and (saved := self.filed.get(identity)) is not None
@@ -1260,6 +1273,7 @@ class ExchangeVerifier:
     def review_handoff(self, item: review_items.ReviewItem, key: str, destination: list_destination.ListDestination,
                        saved: tuple[list_exchange.FiledExchange, ...]
                        ) -> review_items.FiledReviewExchange | review_items.NoFiledReviewExchange:
+        self.handoff = {value.exchange_id: value for value in saved}
         source = self.source
         native = isinstance(source, update_registration.QuestionRecord)
         accepted = self.resolve(key, ())

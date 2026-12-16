@@ -175,8 +175,7 @@ def idle_gpu_worker(lock_path: Path) -> Generator[None]:
 
 
 def read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
-    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                 if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
+    return ledger.CostLedger(directory).read_trial_bookings(trial)
 
 
 def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,

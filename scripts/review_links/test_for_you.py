@@ -128,7 +128,7 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
         self.assertIn('data-count="1" data-count-confirmed', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
-        self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertIn('<time datetime="2026-12-05T17:00:00+00:00">Dec 05, 2026, 09:00 PST</time>', markup)
         self.assertIn('data-for-you-close>Close item</button>', markup)
         self.assertNotIn('data-review-item-link=""', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)

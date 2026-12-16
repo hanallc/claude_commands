@@ -67,6 +67,7 @@ class ProducerQuestionTests(RegistrationFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_producers_file_reviewed_questions_without_a_production(self) -> None:
+        self.env["USER_ZONE"] = "Asia/Taipei"
         for name in ("dwight", "morty", "brain"):
             with self.subTest(name=name):
                 self.producer = fixture_member("producer", name=name)
@@ -80,6 +81,7 @@ class ProducerQuestionTests(RegistrationFixture):
                 self.assertEqual((question.owner, question.asker), (self.producer.id, self.producer.id))
                 self.assertEqual(question.path.parent, self.state / "showrunner" / self.producer.id / "questions")
                 self.assertEqual(question.item.get("reviewed"), name + "?")
+                self.assertTrue(question.item["since"].endswith("+00:00"))
                 self.assertFalse(list((self.root / "issues").glob("question-*.md")))
 
     def test_producer_questions_use_the_existing_review_and_caller_rules(self) -> None:
