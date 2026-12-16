@@ -18,8 +18,7 @@ from scripts.review_links import change_page, console_theme, console_tune, page_
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
 OWN_SETTINGS = {18: ("gate", "nightly_result_push")}
-# The class of the Notice text in an open row.
-QUOTE = ' class="quote"'
+DETAIL_CLASSES = {"What happened": ' class="happened"', "Notice": ' class="quote"'}
 
 
 class State(enum.Enum):
@@ -235,7 +234,7 @@ def detail(row: Row) -> str:
                  ("Repair", alert.sender.repair), ("Switch", f"{registry.Switch.LOCKED.value} until a sender exists."))
     else:
         return ""
-    cells = "".join(f'<dt>{html.escape(name)}</dt><dd{QUOTE if name == "Notice" else ""}>{html.escape(value or "—")}</dd>'
+    cells = "".join(f'<dt>{html.escape(name)}</dt><dd{DETAIL_CLASSES.get(name, "")}>{html.escape(value or "—")}</dd>'
                     for name, value in items)
     return (f'<tr class="detail" data-detail="{alert.number}" hidden><td colspan="{len(HEADS)}">'
             f'<dl class="alert-detail">{cells}</dl></td></tr>')
@@ -418,6 +417,7 @@ td.name .opener[aria-expanded=true] svg.chev{transform:rotate(90deg)}
 tr.detail td{background:var(--hover);padding:12px 16px 14px 86px}
 dl.alert-detail{display:grid;grid-template-columns:150px 1fr;gap:6px 18px;margin:0;max-width:110ch;font-size:13px}
 dl.alert-detail dt{color:var(--ink-3)}dl.alert-detail dd{margin:0;color:var(--ink)}
+dl.alert-detail dd.happened,dl.alert-detail dd.quote{white-space:pre-line}
 dl.alert-detail dd.quote{font-family:ui-monospace,monospace;font-size:12px;background:var(--card);border:1px solid var(--line);
  border-radius:6px;padding:6px 10px}
 col.c-dot{width:3%}col.c-num{width:5%}col.c-name{width:11%}col.c-start{width:15%}col.c-value{width:11%}col.c-to{width:10%}

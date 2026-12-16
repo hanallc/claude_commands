@@ -24,16 +24,11 @@ class LaunchProblemsTests(unittest.TestCase):
         journal.append(suite_refusal("merge-gate", 100),
                        {"time": 101, "result": "refused", "error_code": "AuthFailure"})
 
-        def send(receiver: str, text: str, token: str) -> bool:
-            self.assertIn("SuiteMode", text)
-            key, = (key for key, cause in journal.causes().items() if cause["error_code"] == "AuthFailure"
-                    and "pending_notice" in cause)
-            self.assertEqual(launch_problems.main(["clear", key]), 0)
-            return journal.send(receiver, text, token)
-
-        launch_watch.watch_once(journal.directory, send=send)
         journal.watch()
-        self.assertEqual(len(journal.notices), 1)
+        key, = (key for key, cause in journal.causes().items() if cause["error_code"] == "AuthFailure")
+        self.assertEqual(launch_problems.main(["clear", key]), 0)
+        journal.watch()
+        self.assertEqual(journal.notices, [])
         cause, = journal.causes().values()
         self.assertNotIn("pending_notice", cause)
 
@@ -43,7 +38,7 @@ class LaunchProblemsTests(unittest.TestCase):
         journal.append(suite_refusal("merge-gate", 100))
         journal.watch()
         key, = journal.causes()
-        initial_notice, = journal.notices
+        self.assertEqual(journal.notices, [])
 
         for kind, item in (("bug", "L1705"), ("duplicate", "L100")):
             with self.subTest(kind=kind):
@@ -58,20 +53,18 @@ class LaunchProblemsTests(unittest.TestCase):
             self.assertEqual(launch_problems.main(["clear", key]), 0)
         journal.watch()
         self.assertEqual(journal.causes(), {})
-        self.assertEqual(journal.notices, [initial_notice])
+        self.assertEqual(journal.notices, [])
 
         path = journal.directory / launch_watch.JOURNAL
         _ = path.rename(path.with_suffix(".old"))
         journal.append(suite_refusal("merge-gate", 100), suite_refusal("targeted-test", 114))
         journal.watch()
         self.assertEqual(journal.causes(), {})
-        self.assertEqual(journal.notices, [initial_notice])
+        self.assertEqual(journal.notices, [])
 
         journal.append(suite_refusal("test-named", 120))
         journal.watch()
-        first, second = journal.notices
-        self.assertNotEqual(first.key, second.key)
-        self.assertIn(key, second.text)
+        self.assertEqual(journal.notices, [])
         self.assertEqual(journal.causes()[key]["count"], 1)
         self.assertEqual(journal.causes()[key]["first_at"], 120)
         self.assertNotIn("mark", journal.causes()[key])

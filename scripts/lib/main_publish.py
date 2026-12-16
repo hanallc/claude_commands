@@ -137,7 +137,7 @@ def readers_for(stems: set[str]) -> list[str]:
 def launch_reader(reader: str) -> None:
     scripts = Path(__file__).resolve().parents[1]
     if reader == "aws-page":
-        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet"]
+        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet", "--notice-route=private"]
     elif reader == "builds-report":
         command = [str(scripts / "build_queue/memory_feed.py"), "refresh-report"]
     elif reader == "agent-scopes":

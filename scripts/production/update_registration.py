@@ -1920,9 +1920,12 @@ def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnap
 
 
 def _save_refusal_studio_error(record: QuestionRecord, reason: StudioFilingReason) -> None:
-    """Save the filing error without changing the question or its status."""
+    """Save the filing error without changing the question or its status.
+
+    Wait for the question lock: a short write by another process must not drop the fault or keep a cleared one.
+    """
     try:
-        with wrap_question_locks(record.owner, wait=False):
+        with wrap_question_locks(record.owner):
             current = _read_refusal_question(record.path, record.owner)
             if (current.status != "open" or current.owner != record.owner or current.asker != record.asker
                     or current.item.get("permission_refusals") != record.item.get("permission_refusals")):

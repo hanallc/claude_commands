@@ -1806,6 +1806,11 @@ class ProcessController:
             if isinstance(self.active, RunningProcessGroup):
                 process_group.stop_process_group(self.active.process)
 
+    def owns_capture(self, pid: int) -> bool:
+        """Check the PID of the child that this controller started."""
+        with self._capture_lock:
+            return isinstance(self.active, RunningProcessGroup) and self.active.process.pid == pid
+
     def stop(self) -> None:
         active = self.active
         if isinstance(active, LocalClaimAttempt):
@@ -2258,8 +2263,13 @@ def parse_cleanup(value: str) -> CleanupOutcome:
     return CleanupFailed(rc) if 0 < rc <= 255 else CleanupUnconfirmed()
 
 
+def machine_label(target: str) -> str:
+    """The machine name in a line for the user: the Mac reads "Mac", another target reads its own name."""
+    return "Mac" if target in ("", target_config.MAC_TARGET) else target
+
+
 def report_cleanup(cleanup: CleanupOutcome, target: str, *, path: str, free_floor_gib: float) -> None:
-    label = target or "Mac"
+    label = machine_label(target)
     if isinstance(cleanup, CleanupDone):
         size = gib(cleanup.size.kib * 1024) if isinstance(cleanup.size, MeasuredCleanupSize) else "size not measured"
         print(f"{label} build output removed: {path}, {size}; "
@@ -2304,7 +2314,7 @@ def write_result(
     fetch: FetchFolder | NoFetch = NO_FETCH,
 ) -> int:
     """Write the wire form and return the exit status for one outcome."""
-    label = target or "Mac"
+    label = machine_label(target)
     linux = (isinstance(destination, ResultFile) and bool(target)
              and not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform))
     if isinstance(result, (PassedOnMac, PassedOnTarget)):
@@ -2326,7 +2336,7 @@ def write_result(
         )
         if verb == "mend-fix":
             print("mac_test: the Mac fix pass did not pass; natedev repairs the tree")
-        elif target:
+        elif target not in ("", target_config.MAC_TARGET):
             print(f"mac_test: this ran on {label}. Treat the failure as real. Fix it in the local worktree.")
         else:
             print("mac_test: this ran on the Mac (macOS). Treat the failure as real and fix it; " + advice)
@@ -2459,26 +2469,52 @@ set -e -o pipefail
 export GIT_TERMINAL_PROMPT=0
 repository="$HOME/rust/cargo-liner"
 git -C "$repository" fetch origin +refs/heads/main:refs/remotes/origin/main
-source=$(mktemp -d "${TMPDIR:-/tmp}/mac-cargo-berth.XXXXXX")
-trap 'rm -rf -- "$source"' EXIT
-git -C "$repository" archive refs/remotes/origin/main | tar -xf - -C "$source"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/mac-cargo-berth.XXXXXX")
+source="$scratch/cargo-liner"
+cleanup() {
+    cd "$repository"
+    if [[ -f $source/.git ]]; then
+        git worktree remove --force "$source"
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+git -C "$repository" worktree add --detach "$source" refs/remotes/origin/main
 cd "$source"
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export PATH="$HOME/.claude/scripts/mac_test/cargo_gate/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 "$HOME/.claude/scripts/berth/install/install.sh" "$source"
 '''
 
+CARGO_BERTH_REFRESH_COMMAND = ("/bin/bash", "-c", _CARGO_BERTH_REFRESH)
 
-def refresh_cargo_berth(controller: ProcessController, config: eligibility.SshProbeSettings) -> str:
-    """Install cargo-berth from the Mac's freshly fetched cargo-liner main."""
-    command = shlex.join(["/bin/bash", "-c", _CARGO_BERTH_REFRESH])
-    answer = mac_transport.run_mac_command(ssh_prefix(config), command,
-        lambda argv: controller.capture(argv, stdin=subprocess.DEVNULL))
-    if isinstance(answer, mac_transport.MacCommandExited) and answer.status == 0:
+
+def refresh_cargo_berth(controller: ProcessController, socket_path: Path) -> str:
+    """Place the install before building cargo-berth from cargo-liner main."""
+    from scripts.copies.copies import StandingJob, item_environment, unresolved_job_item
+
+    scripts = Path(__file__).resolve().parents[1]
+    command = [str(scripts / "lib/py"), str(scripts / "mac_test/mac_queue_run.py"),
+               "--kind", "install", "--what", "Install cargo-berth", "--package", "cargo-berth",
+               "--worktree", str(Path.home() / "rust/cargo-liner"), "--cwd", "~/rust/cargo-liner",
+               "--", *CARGO_BERTH_REFRESH_COMMAND]
+    item = unresolved_job_item(StandingJob.MAINTENANCE, warn=False)
+    environment = {**os.environ, **item_environment(item), "CLAUDE_SESSION_NAME": "cargo-liner",
+                   "ADMISSION_SOCKET": str(socket_path)}
+    for name in ("BUILDLOG_OWNER_STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
+                 "LINT_QUEUE_LEAVE_HOOK", "BUILDLOG_MAC_IDLE_HOOK"):
+        _ = environment.pop(name, None)
+    answer = controller.capture(command, stdin=subprocess.DEVNULL, environment=environment)
+    if not isinstance(answer, CommandOutput):
+        return "the Mac queue command could not run"
+    if answer.status == 0:
         return ""
-    if isinstance(answer, (mac_transport.MacCommandExited, mac_transport.MacCommandUnconfirmed)):
-        return next((line.strip() for line in reversed(answer.stderr.splitlines()) if line.strip()),
-                    "the Mac did not confirm a successful install")
-    return "the install command could not run on the Mac"
+    errors = tuple(line.strip() for line in answer.stderr.splitlines()
+                   if line.strip() and not line.startswith("Mac queue: "))
+    if errors:
+        return next((line for line in errors if "mac cargo gate refused:" in line or "Refused:" in line),
+                    " ".join(errors[-2:]))
+    output = answer.stdout.strip().splitlines()
+    return output[-1] if output else f"the Mac queue command ended with status {answer.status}"
 
 
 def linux_mirror_root() -> Path:
@@ -3156,7 +3192,7 @@ print("[/]" + re.sub(r"([.\[\]{}()*+?|^$\\])", r"\\\1", checkout[1:]))
 
 
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   claims: Sequence[MacClaimProbe],
+                   claims: Sequence[MacClaimProbe], *, record_result: bool = True,
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
     """Read disk space and scan both checkout paths in one SSH command."""
     script = [_MAC_DISK_PROBE]
@@ -3197,13 +3233,14 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 f""") && [ -z "$scan_errors" ] && printf 'mirror_empty={index}\\n'""",
                 ') 3>&1 || :'))
         script.append("fi")
-    started_ns = probe_start_ns(target)
+    started_ns = probe_start_ns(target) if record_result else 0
     result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
                                            lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
     if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
         disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
-            record_reachable(target, probe_started_ns=started_ns)
+            if record_result:
+                record_reachable(target, probe_started_ns=started_ns)
             machine_id = read_probe_machine_id(result.output)
             scans: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle] = {}
             for line in result.stdout.splitlines():
@@ -3226,7 +3263,9 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
             return MacHostProbeSnapshot(disk, scans)
-    return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
+    if record_result:
+        return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
+    return UNAVAILABLE_PROBE
 
 
 def probe_mac(
@@ -4823,7 +4862,7 @@ def settle_restarted_mac(controller: ProcessController, config: OffloadConfig,
 
 
 def report_leftover_check(result: LeftoverCheckResult, request: OffloadRequest) -> None:
-    label = request.target or "Mac"
+    label = machine_label(request.target)
     if isinstance(result, LeftoversRemain):
         if not decline_already_shown("busy", request.last_decline):
             remaining = (f"{result.count} leftover processes of a lost run are still" if isinstance(result.count, int)
@@ -5739,7 +5778,6 @@ def parser() -> argparse.ArgumentParser:
     _ = run.add_argument("--call-id", required=True)
     _ = run.add_argument("--run-id", default="")
     _ = run.add_argument("--settings", default="")
-    _ = run.add_argument("--target", default="")
     _ = run.add_argument("--assignment-file", default="")
     _ = run.add_argument("--last-decline", choices=("busy", "blocked"), default="")
     _ = run.add_argument("--filter-run", action="store_true")
@@ -5783,8 +5821,11 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
         assigned = AssignedOffloadRequest(saved.assignment, saved.item)
-        if saved.assignment.destination.target != "mac" or arguments.target:
-            arguments.target = saved.assignment.destination.target
+        # The queue's assignment names the machine; no caller word names it (L2602 part a).
+        arguments.target = saved.assignment.destination.target
+    elif not arguments.target:
+        # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
+        arguments.target = target_config.MAC_TARGET
     return OffloadRequest(
         placement=assigned,
         repo_root=claim_worktree_path(arguments.repo_root),
@@ -5900,8 +5941,8 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
         since, local.profile, constraints, run=local.run, prerequisite=placement.TokenNotRequired(), plan=local.plan,
-        # A direct call names its machine: the queue makes the pin from this field (List 2760).
-        identity=replace(local.identity, asked=wire.AskedMachines((request.target or "mac",))))
+        # A direct call runs on the Mac: it sends the macos fact, and the queue proves it or refuses (L2602 part a).
+        identity=replace(local.identity, facts=(target_config.StepFact.MACOS.value,)))
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):
@@ -6052,9 +6093,12 @@ def main() -> int:
     settings = arguments.settings
     if arguments.target:
         target_settings = eligibility.configured_ssh_target(arguments.target).settings.expanduser().resolve()
+        # A Mac run keeps a settings file of its own, as a run with no target did before L2602 part a.
+        if settings and arguments.target == target_config.MAC_TARGET:
+            target_settings = Path(settings).expanduser().resolve()
         if settings and Path(settings).expanduser().resolve() != target_settings:
             cli.error(f"--settings {Path(settings).expanduser().resolve()} differs from "
-                      + f"--target {arguments.target} settings {target_settings}")
+                      + f"the assigned {arguments.target} settings {target_settings}")
         settings = str(target_settings)
     target = eligibility.configured_ssh_target(request.target or 'mac')
     if not target_config.uses_legacy_mac_layout(target.platform):

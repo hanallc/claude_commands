@@ -2509,7 +2509,7 @@ class PromptSubmissionTests(unittest.TestCase):
         with (patch.object(self.client, "command_footer", return_value=("  gpt-6-as…",)),
               patch.object(self.client, "native_pane_process", return_value=native),
               patch.object(self.client, "foreground_launch", return_value=launch),
-              patch.object(accounts, "_session_started_at", return_value=self.launched_at),
+              patch.object(accounts, "session_started_at", return_value=self.launched_at),
               patch.object(transcripts, "open_transcript", side_effect=append_on_first_read)):
             restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
                                              owner_kind="test_unit")
@@ -2549,7 +2549,7 @@ class PromptSubmissionTests(unittest.TestCase):
                 with (patch.object(self.client, "command_footer", return_value=("  gpt-6-as…",)),
                       patch.object(self.client, "native_pane_process", return_value=native),
                       patch.object(self.client, "foreground_launch", return_value=launch),
-                      patch.object(accounts, "_session_started_at", return_value=self.launched_at),
+                      patch.object(accounts, "session_started_at", return_value=self.launched_at),
                       patch.object(transcripts, "open_transcript", side_effect=count_reads),
                       patch.object(time, "sleep", side_effect=finish_record)):
                     restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
@@ -4678,6 +4678,23 @@ with open({str(published)!r}, 'w') as output:
         self.assertIn(str(self.root), lines[0])
         self.assertIn(str(target), lines[0])
         self.assertIn("JSON", lines[0])
+
+    def test_an_agent_start_closes_its_worker_pane_in_the_background_after_the_agent_ends(self) -> None:
+        client = herdr.Herdr("agents")
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("worker")),
+              patch.object(client, "run") as run):
+            client.run_in_pane("worker", ["codex", "resume", "thread"], terminal="terminal-one",
+                               exit_marker="herdr-exit-0123456789")
+        line = cast(str, run.call_args.args[3])
+        command, separator, ended = line.rpartition("; (")
+        self.assertTrue(separator)
+        self.assertIn("printf", command)
+        hook, redirect = ended.split(" >/dev/null", 1)
+        self.assertEqual(redirect, " 2>&1 </dev/null &)")
+        words = shlex.split(hook)
+        self.assertEqual(Path(words[1]).name, "pane_end.py")
+        self.assertEqual(words[2:], ["--session", "agents", "--pane", "worker", "--terminal", "terminal-one"])
 
     def test_pane_launch_waits_for_shell_cleanup_before_sending_the_command(self) -> None:
         client = herdr.Herdr("agents")
@@ -8055,7 +8072,9 @@ class HerdrTests(unittest.TestCase):
         def command(argv: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
             if argv[3:5] == ["pane", "run"]:
                 self.assertEqual(argv[5], pane)
-                line = argv[6]
+                # The background pane close check follows the marker; the shell here must not start it.
+                line, separator, _ = argv[6].rpartition("; (")
+                self.assertTrue(separator)
                 self.assertIn("exec-claude --prepared --member member-id 'worker name' -- claude --resume saved", line)
                 self.assertNotIn("\n", line)
                 prefix, suffix = shlex.split(line)[-2:]

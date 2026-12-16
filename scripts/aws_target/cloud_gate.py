@@ -31,15 +31,17 @@ import sys
 import time
 from typing import Final, Literal, cast, final, get_args
 
-from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, ledger, machines, run_cost,
+from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, launch_watch, ledger, machines, run_cost,
     s3_presign)
-from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
-from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
     cloud_gate_off_reason, default_gate_types, gate_spot_policy, read_settings, trial_spot_policy)
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, daily_limit_scope
 from scripts.aws_target.gate_pin import saved_pin
+from scripts.aws_target.launch_watch import (NO_CLOUD_CAPACITY_CHOICE as NO_CLOUD_CAPACITY_CHOICE,
+    NO_LIVE_SPOT_OFFER as NO_LIVE_SPOT_OFFER, NO_REGIONAL_SPOT_CAPACITY as NO_REGIONAL_SPOT_CAPACITY,
+    capacity_error as capacity_error, launch_error_code as launch_error_code)
 from scripts.aws_target.ledger import SPOT_INTERRUPTION_CODES as SPOT_INTERRUPTION_CODES
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
 from scripts.build_queue import cloud_progress, placement, progress_profile, remote_use, snapshot_codec
@@ -129,9 +131,6 @@ class RegionalLiveSpotRead:
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
-NO_LIVE_SPOT_OFFER = 'No gate variant has a live Spot offer within the cap and available capacity'
-NO_REGIONAL_SPOT_CAPACITY = 'Spot capacity is unavailable in every configured region'
-NO_CLOUD_CAPACITY_CHOICE = 'No cloud capacity choice remains'
 NO_SCALER_RESULT = 'The scaler service has no final result'
 
 
@@ -503,16 +502,6 @@ class _NoGateCliTiming:
         return nullcontext()
 
 
-def capacity_error(reason: str) -> bool:
-    return any(code in reason for code in ('InsufficientInstanceCapacity', 'InsufficientSpotCapacity',
-                                           'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded', 'SpotMaxPriceTooLow',
-                                           '(Unsupported)', '(InvalidInstanceType)', '(InvalidInstanceType.NotFound)'))
-
-
-def capacity_fallback(reason: str) -> bool:
-    return reason in (NO_LIVE_SPOT_OFFER, NO_REGIONAL_SPOT_CAPACITY, NO_CLOUD_CAPACITY_CHOICE)
-
-
 def aws_down(reason: str) -> bool:
     return any(code in reason for code in ('Could not connect to the endpoint', 'EndpointConnectionError',
                                            'ServiceUnavailable', 'InternalError', 'RequestTimeout', 'Connection timed out',
@@ -544,31 +533,6 @@ def not_sent(reason: str) -> bool:
 
 def definite_refusal(reason: str) -> bool:
     return 'An error occurred (' in reason and not aws_down(reason)
-
-
-AWS_LAUNCH_ERROR = re.compile(
-    r'\bAn error occurred \(([A-Za-z0-9_.-]+)\) when calling the ([A-Z][A-Za-z0-9]*) operation\b')
-_LAUNCH_CODE_WORDS = KEY_REFUSED_CODES | ledger.GATE_ZONE_REFUSALS | run_cost.QUOTA_REFUSALS | SPOT_INTERRUPTION_CODES | {
-    'AccessDenied', 'AccessDeniedException', 'Client.UnauthorizedOperation', 'DryRunOperation', 'EndpointConnectionError', 'Forbidden',
-    'IdempotentParameterMismatch', 'InsufficientFreeAddressesInSubnet', 'InternalError', 'InternalFailure',
-    'InvalidAMIID.NotFound', 'InvalidInstanceID.NotFound', 'InvalidInstanceType', 'InvalidInstanceType.NotFound',
-    'InvalidParameter', 'InvalidParameterCombination', 'InvalidParameterValue', 'OptInRequired',
-    'RequestLimitExceeded', 'RequestTimeout', 'ServerInternal', 'ServiceUnavailable', 'Throttling',
-    'ThrottlingException', 'UnauthorizedOperation', 'Unavailable', 'Unsupported', 'UnsupportedOperation',
-    'ValidationError', 'ValidationException',
-}
-_BRACKETED_LAUNCH_CODE = re.compile(r'[A-Z][a-z0-9]*(?:[A-Z.][A-Za-z0-9]+)+|[1-5][0-9]{2}')
-
-
-def launch_error_code(reason: str) -> str:
-    header = AWS_LAUNCH_ERROR.search(reason)
-    matches = (header,) if header else re.finditer(r'\(([A-Za-z0-9_.-]+)\)', reason)
-    for match in matches:
-        code = match[1]
-        if code in _LAUNCH_CODE_WORDS or _BRACKETED_LAUNCH_CODE.fullmatch(code):
-            return code
-    code = reason.partition(':')[0].strip()
-    return code if code in _LAUNCH_CODE_WORDS else ''
 
 
 def safe_launch_reason(reason: str, links: dict[str, str]) -> str:
@@ -1039,7 +1003,8 @@ class GateWorker:
     def __init__(self, api: AwsCli, book: ledger.CostLedger, settings_path: Path, sidecar: Path, *,
                  clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep,
                  dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
-                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP, cpu_trial_type: str = '') -> None:
+                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP, cpu_trial_type: str = '',
+                 start_launch_watch: Callable[[Path], None] = lambda _: None) -> None:
         self.api = api
         self.box_region = api.region
         self.box_zone: str = ''
@@ -1052,6 +1017,7 @@ class GateWorker:
         self.dispatch = dispatch
         self.launch_cleanup = launch_cleanup
         self.cpu_trial_type = cpu_trial_type
+        self.start_launch_watch = start_launch_watch
         self.size_vcpus: int = 0
         self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
@@ -1510,7 +1476,7 @@ class GateWorker:
     def record_launch(self, request: dict[str, object], size: str, zone: str,
                       result: Literal['launched', 'refused', 'finished', 'expired'],
                       reason: str = '', *, gate_s: float = 0, launch: dict[str, object] | None = None,
-                      launched_at: float | None = None) -> None:
+                      launched_at: float | None = None, launch_confirmed: bool = False) -> None:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
@@ -1527,7 +1493,14 @@ class GateWorker:
             row.update({key: launch[key] for key in ('cheapest_zone', 'skipped_capacity_pauses') if key in launch})
         if launched_at is not None:
             row['launched_at'] = launched_at
+        if result == 'launched':
+            row['launch_confirmed'] = launch_confirmed
         self.append_launch_event(request, row)
+        if result == 'refused' or launch_confirmed:
+            try:
+                self.start_launch_watch(self.book.directory)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f'Cloud gate could not start the launch watch ({type(error).__name__})', file=sys.stderr)
         if result == 'refused':
             if error_code in run_cost.QUOTA_REFUSALS and not self.cpu_trial_type:
                 pool = ledger.SpotQuotaPool(self.box_region, ledger.spot_quota_class(size))
@@ -1709,7 +1682,8 @@ class GateWorker:
         self.size_vcpus = ledger.gate_vcpus(size)
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         launch_time = instances[0].get('LaunchTime')
-        self.record_launch(request, size, self.box_zone, 'launched', launch=launch, launched_at=launch_epoch(launch_time))
+        self.record_launch(request, size, self.box_zone, 'launched', launch=launch, launched_at=launch_epoch(launch_time),
+                           launch_confirmed=True)
         save_launched_instance(path, launch, instance, launch_time)
         self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
         if observation := runtime_observation(instances[0], int(self.clock())):
@@ -2078,8 +2052,10 @@ class GateWorker:
                                     instances = ledger.rows(reply, 'Instances')
                                 finally:
                                     launch_time = instances[0].get('LaunchTime') if len(instances) == 1 else None
+                                    candidate = instances[0].get('InstanceId') if len(instances) == 1 else None
                                     self.record_launch(request, size, zone, 'launched', launch=launch,
-                                                       launched_at=launch_epoch(launch_time))
+                                                       launched_at=launch_epoch(launch_time),
+                                                       launch_confirmed=isinstance(candidate, str) and bool(candidate))
                                 if len(instances) != 1:
                                     raise AwsUnavailable('The launch reply has no unique instance')
                                 instance = ledger.text(instances[0], 'InstanceId')
@@ -2769,7 +2745,7 @@ def main() -> int:
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'), settings().number('api_timeout_s'))
         # The reconcile step publishes no progress, so it has no sidecar.
         return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch,
-                          launch_cleanup=SERVICE_CLEANUP)
+                          launch_cleanup=SERVICE_CLEANUP, start_launch_watch=launch_watch.start)
 
     if reconcile:
         with ledger_writer(directory):

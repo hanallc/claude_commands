@@ -1602,7 +1602,7 @@ document.getElementById("result").textContent =
     def machine_move_pages(self) -> tuple[memory_feed.MemoryPage, memory_feed.MemoryPage]:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
-        first = replace(first, route=target_config.LOCAL_CALLER)
+        first = replace(first, route=target_config.PinnedTarget("natedev"))
         second = replace(first, pid=first.pid + 1, session_id="second")
         pages: list[memory_feed.MemoryPage] = []
         for index, steps in enumerate(((first, second), (second, first))):
@@ -1652,17 +1652,16 @@ document.getElementById("result").textContent =
                                  [[memory_feed.MachineWait(machine="aws", place=place, reason=reason)]
                                   for _, place, reason in waits])
 
-    def test_gate_reasons_show_for_caller_defaults_and_remote_waits(self) -> None:
+    def test_gate_reasons_show_for_local_defaults_and_remote_waits(self) -> None:
         local, guest, _scaler = gate_candidates(placement.TemporaryExclusion("busy"))
-        caller = placement.GATE_CALLER_EXCLUSION
-        pinned = placement.GateTargets(("natedev",), (("mac-linux", caller), ("aws", caller)), caller_supplied=True)
+        local_only = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
         defaults = placement.GateTargets(("natedev", "mac-linux"), (("aws", "off"),))
-        remote = placement.GateTargets(("mac-linux",), (("natedev", caller), ("aws", caller)), caller_supplied=True)
+        remote = placement.GateTargets(("mac-linux",), (("natedev", "off"), ("aws", "off")))
         cases = (
-            (pinned, (local,), (), "mac-linux: requested by the caller · aws: requested by the caller"),
+            (local_only, (local,), (), "mac-linux: the target is off · aws: the target is off"),
             (defaults, (local, replace(guest, eligibility=placement.AllowedHost())), (), "aws: the target is off"),
             (remote, (guest,), ("mac-linux",),
-             "natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller"),
+             "natedev: the target is off · mac-linux: the target is busy · aws: the target is off"),
             (None, (local,), (),
              "mac-linux: the queue did not record a reason · aws: the queue did not record a reason"),
         )
@@ -1702,7 +1701,8 @@ document.getElementById("result").textContent =
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         expected = f"mac: {reason}"
-        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{expected}</span>', table)
+        # nate, 12-16 (L2918): the row shows the machine as its icon, not its name in words.
+        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">[mac] {reason}</span>', icons_as_names(table))
         self.assertIn(expected, "\n".join(tips["waiters"][0]))
 
     def test_waiting_gate_note_and_hover_explain_the_daily_spending_limit(self) -> None:
@@ -1727,8 +1727,7 @@ document.getElementById("result").textContent =
         base = replace(base, view=replace(base.view, running=(step,)),
             explanation=replace(base.explanation, running=(entry,)))
         reading = cloud_reading(base)
-        aws_only = placement.GateTargets(("claude-aws",),
-            (("natedev", placement.GATE_CALLER_EXCLUSION), ("mac-linux", "off")), caller_supplied=True)
+        aws_only = placement.GateTargets(("claude-aws",), (("natedev", "off"), ("mac-linux", "off")))
         reading = replace(reading, cloud=tuple(replace(row, identity=replace(row.identity, gate_targets=aws_only))
                                                for row in reading.cloud))
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
@@ -1740,7 +1739,7 @@ document.getElementById("result").textContent =
         cloud_rows = [row for row in (*page["walk"], *page["waiters"]) if row.get("kind") == "cloud"]
         self.assertEqual(len(cloud_rows), 2)
         for cloud in cloud_rows:
-            self.assertEqual(cloud.get("because"), "natedev: requested by the caller · mac-linux: the target is off")
+            self.assertEqual(cloud.get("because"), "natedev: the target is off · mac-linux: the target is off")
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         cells = dict(cast(list[tuple[str, str]],
@@ -1753,8 +1752,9 @@ document.getElementById("result").textContent =
         route_fit, = self.placement_wait_page("/fixture/hana", ())["waiters"]
         self.assertNotIn("mac-linux", row.get("targets", []))
         self.assertNotIn("mac-linux", row.get("runs_on", ""))
+        # The queue's own candidates name the machines; the route fit keeps only the reason (L2918).
         self.assertEqual((row.get("runs_on"), row.get("targets"), row.get("because")),
-                         (route_fit.get("runs_on"), route_fit.get("targets"), route_fit.get("because")))
+                         ("natedev or hana-gpu", ["natedev", "hana-gpu"], route_fit.get("because")))
 
     def test_an_allowed_guest_is_a_target_and_a_fixed_exclusion_is_not(self) -> None:
         candidates = tuple(replace(candidate, eligibility=placement.FixedExclusion("offload_exclude"))
@@ -2269,7 +2269,7 @@ document.getElementById("result").textContent =
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         _tips, table = self.render_assignment_table(payload)
         self.assertIn('<span class="cell-text">hana · test</span>', table)
-        self.assertIn('→ <span class="machine" data-machine="hana-gpu">hana-gpu</span>', table)
+        self.assertIn('→ [hana-gpu]', icons_as_names(table))
         self.assertIn('class="machine machine-icon run" data-machine="natedev"', table)
         row, = page["walk"]
         self.assertTrue(row.get("kill_ref"))
@@ -2355,7 +2355,7 @@ document.getElementById("result").textContent =
         (row,) = (row for row in page["walk"] if row.get("scaler_run"))
         self.assertEqual(row.get("scaler_run"), {"target": "claude-aws"})
         self.assertEqual((row.get("machine"), row.get("state")), ("claude-aws", "running"))
-        self.assertEqual((row.get("targets"), row.get("runs_on")), (["claude-aws"], "claude-aws only"))
+        self.assertEqual((row.get("targets"), row.get("runs_on")), (["claude-aws"], "claude-aws"))
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, table = self.render_assignment_table(payload)
         # The run shows once in the running list, with the AWS icon in the Machine cell.
@@ -2363,7 +2363,7 @@ document.getElementById("result").textContent =
         self.assertIn('class="machine machine-icon run" data-machine="claude-aws"', table)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("Runs on  claude-aws", text)
-        self.assertIn("Targets  claude-aws only", text)
+        self.assertIn("Targets  claude-aws\n", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
         self.assertIn("Memory  no memory reading", text)
         self.assertIn('<div class="amounts">no memory reading</div>', table)
@@ -2526,11 +2526,11 @@ document.getElementById("result").textContent =
         with book.transaction() as evidence:
             evidence.gate_reservations.append(reservation)
         stamp = conf.file_stamp(book.path)
-        saved = book.read_snapshot()
+        saved = book.read_open_gate_evidence()
         expected = tuple(saved.gate_reservations)
         self.assertEqual(len(expected), 1)
         admission = self.root / "admission"
-        with mock.patch.object(ledger.CostLedger, "read_snapshot",
+        with mock.patch.object(ledger.CostLedger, "read_open_gate_evidence",
                                side_effect=(ledger.LedgerUnavailable("temporary read error"), saved)) as read:
             first = memory_feed.RunningAwsPrices(admission, now, now)
             self.assertEqual(first.bookings, ())
@@ -2939,8 +2939,9 @@ document.getElementById("result").textContent =
         price = {"usd_per_hour": "0.40", "zone": zone}
         priced = {"launched_at": now - 1800, "spot_price": price}
         launch_path = box / "launch.json"
-        read_snapshot = ledger.CostLedger.read_snapshot
-        with mock.patch.object(ledger.CostLedger, "read_snapshot", autospec=True, side_effect=read_snapshot) as read_book:
+        read_open = ledger.CostLedger.read_open_gate_evidence
+        with mock.patch.object(ledger.CostLedger, "read_open_gate_evidence", autospec=True,
+                               side_effect=read_open) as read_book:
             for case, launch, seconds, cost, reads, snapshot_age in (
                 ("instance in journal", {**priced, "instance": instance, "instance_type": "g6.2xlarge"},
                  1800, "$0.200", 0, 0),
@@ -4403,7 +4404,7 @@ process.stdout.write(JSON.stringify({
                 host = FIXTURE_MACHINE
                 self.assertEqual(run.get("machine"), host)
                 self.assertEqual(page["waiters"][0].get("targets"), [host])
-                self.assertEqual(page["waiters"][0].get("runs_on"), f"{host} only")
+                self.assertEqual(page["waiters"][0].get("runs_on"), host)
         impostor = replace(base.view.waiting[0], unit="other", session_name="hana-linux-1")
         self.assertNotEqual(memory_feed.feed_step_labels(impostor, {}, frozenset({"hana-linux-1"})).owner_text, "hana CI")
 
@@ -6409,22 +6410,21 @@ const refresh = createPageRefresh(tick);
 
     def test_can_run_on_names_the_mac_only_when_its_routes_allow_the_step(self) -> None:
         for fit, expected in ((target_availability.Allowed("busy with nextest hana"), "natedev or mac"),
-                              (target_availability.NotAllowed("creates a Linux install"), "natedev only"),
-                              (target_availability.FitUnreadable("Mac state unreadable"), "natedev only"),
-                              (target_availability.NoMacTarget(), "natedev only")):
+                              (target_availability.NotAllowed("creates a Linux install"), "natedev"),
+                              (target_availability.FitUnreadable("Mac state unreadable"), "natedev"),
+                              (target_availability.NoMacTarget(), "natedev")):
             with self.subTest(fit=fit):
                 self.assertEqual(memory_feed.local_runs_on(fit).text(), expected)
 
     def test_can_run_on_names_a_route_that_limits_the_step_before_the_mac_routes(self) -> None:
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
-        for route, expected in ((target_config.LOCAL_CALLER, "natedev only"),
-                                (target_config.WRITES_TREE, "natedev only"),
-                                (target_config.MAC_ONLY, "mac only"),
-                                (target_config.PinnedTarget("mac"), "mac only"),
-                                (target_config.PinnedTarget("natedev"), "natedev only")):
+        for route, expected in ((target_config.WRITES_TREE, "natedev"),
+                                (target_config.MAC_ONLY, "mac"),
+                                (target_config.PinnedTarget("mac"), "mac"),
+                                (target_config.PinnedTarget("natedev"), "natedev")):
             with self.subTest(route=route), mock.patch.object(routes, "fit") as fit:
                 self.assertEqual(memory_feed.step_runs_on(route, routes, "nextest", "/fixture/hana", "hana").text(), expected)
-                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "mac only")
+                self.assertEqual(memory_feed.mac_only_route(route, routes), expected == "mac")
                 fit.assert_not_called()
         with mock.patch.object(routes, "fit", return_value=target_availability.Allowed("no block or claim recorded")):
             self.assertEqual(memory_feed.step_runs_on(target_config.ANY_ELIGIBLE_TARGET, routes, "nextest",
@@ -6434,12 +6434,11 @@ const refresh = createPageRefresh(tick);
         base = with_wait_reason(reservation_reading(), admission_records.ReadyForAdmission())
         reason = "it edits the merged checkout on natedev with mend and fmt, and the push goes from there"
         cases = (
-            (target_config.MAC_ONLY, "mac only", True, "build hold by research (hana) until released"),
-            (target_config.PinnedTarget("mac"), "mac only", True, "build hold by research (hana) until released"),
-            (target_config.PinnedTarget("natedev"), "natedev only", False, ""),
-            (target_config.LOCAL_CALLER, "natedev only", False, "requested by the caller"),
-            (target_config.WRITES_TREE, "natedev only", False, "edits the tree"),
-            (target_config.LocalRequired(reason), "natedev only", False,
+            (target_config.MAC_ONLY, "mac", True, "build hold by research (hana) until released"),
+            (target_config.PinnedTarget("mac"), "mac", True, "build hold by research (hana) until released"),
+            (target_config.PinnedTarget("natedev"), "natedev", False, ""),
+            (target_config.WRITES_TREE, "natedev", False, "edits the tree"),
+            (target_config.LocalRequired(reason), "natedev", False,
              "edits the merged checkout on natedev with mend and fmt, and the push goes from there"),
         )
         for route, runs_on, mac_only, because in cases:
@@ -6461,7 +6460,7 @@ const refresh = createPageRefresh(tick);
                     self.assertEqual(row.get("because"), because)
                     if mac_only:
                         self.assertEqual((row.get("runs_on"), row.get("mac_state")),
-                                         ("mac only", "build hold by research (hana) until released"))
+                                         ("mac", "build hold by research (hana) until released"))
                     else:
                         self.assertEqual(row.get("runs_on"), runs_on)
                         self.assertNotIn("mac_state", row)
@@ -6471,14 +6470,11 @@ const refresh = createPageRefresh(tick);
         routes = target_availability.MacRoutes((snapshot(MAC, targets.Free()), snapshot(NATEDEV, targets.Free())), {}, UTC)
         with mock.patch.object(routes, "holds", return_value="busy with check cargo-handler"):
             self.assertEqual(memory_feed.target_notes(target_config.PinnedTarget("mac"), routes, "nextest", "/r", "p"),
-                             {"runs_on": "mac only", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
-                              "mac_text": ""})
-            self.assertEqual(memory_feed.target_notes(target_config.LOCAL_CALLER, routes, "nextest", "/r", "p"),
-                             {"runs_on": "natedev only", "targets": ["natedev"], "because": "requested by the caller",
+                             {"runs_on": "mac", "targets": ["mac"], "because": "busy with check cargo-handler", "mac_state": "busy with check cargo-handler",
                               "mac_text": ""})
         with mock.patch.object(routes, "holds", return_value=""):
             self.assertEqual(memory_feed.target_notes(target_config.MAC_ONLY, routes, "nextest", "/r", "p"),
-                             {"runs_on": "mac only", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
+                             {"runs_on": "mac", "targets": ["mac"], "because": "", "mac_text": "Mac: no block or claim recorded"})
 
     def macroute_page(self, *, local_reason: str = "",
                       mac_state: Literal["claim", "hold", "outage", "free", "staging hold", "two holds",
@@ -6589,7 +6585,7 @@ const refresh = createPageRefresh(tick);
                 with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
                     page = memory_feed.reading()
                 row, = page["waiters"]
-                self.assertEqual(row.get("runs_on"), "natedev only")
+                self.assertEqual(row.get("runs_on"), "natedev")
                 self.assertEqual(row.get("mac_text"), "")
                 self.assertEqual(row.get("because"), reason.removeprefix("it ") if reason else "direct cargo command")
 
@@ -6767,8 +6763,10 @@ const refresh = createPageRefresh(tick);
         order_note = "Newest eligible copy starts first"
         row["order_note"] = order_note
         tips, table = self.render_assignment_table(payload)
-        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{expected}</span>', table)
-        self.assertEqual(table.count(expected), 1)
+        # nate, 12-16 (L2918): the row shows each machine as its icon, not its name in words.
+        shown = "[natedev] memory pressure · [mac] busy"
+        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{shown}</span>', icons_as_names(table))
+        self.assertEqual(icons_as_names(table).count(shown), 1)
         self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
         self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
 
@@ -6994,8 +6992,8 @@ const refresh = createPageRefresh(tick);
             "",
             ""])
         self.assertEqual([row.get("runs_on") for row in page["waiters"]],
-                         ["natedev or mac", "natedev only",
-                          "natedev only"])
+                         ["natedev or mac", "natedev",
+                          "natedev"])
 
         legacy_words = " | nate's words: not recorded"
         hold = "build hold by fixture owner until released — fixture hold" + legacy_words
@@ -7022,8 +7020,8 @@ const refresh = createPageRefresh(tick);
                 rows = self.macroute_page(mac_state=mac_state, claim_matches=claim_matches, mac_only=mac_only,
                                           placement_reason=placement_reason, hold_owner=hold_owner)["waiters"]
                 self.assertEqual([row.get("mac_text") for row in rows], [mac_note, "", ""])
-                route = "mac only" if mac_only else "natedev or mac"
-                self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev only", "natedev only"])
+                route = "mac" if mac_only else "natedev or mac"
+                self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev", "natedev"])
                 waits = [] if mac_only else [memory_feed.MachineWait(machine="natedev", place=1, reason="memory")]
                 self.assertEqual(rows[0]["machine_waits"], [*waits,
                     memory_feed.MachineWait(machine="mac", place=1, reason=mac_reason)])
@@ -7257,6 +7255,7 @@ const refresh = createPageRefresh(tick);
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, placement_request, publish_candidate, register_scaler,
         )
+        from scripts.production.gate import DIRECT_GATE_TARGETS_ONLY
 
         with PlacementFixture() as fixture:
             fixture.configure_cloud_lanes(8)
@@ -7277,19 +7276,25 @@ const refresh = createPageRefresh(tick);
             assert isinstance(request.profile, admission_records.StepProfile)
             local = local_candidate(fixture)
             exclusions = (("aws", placement.CLOUD_GATE_OFF_REASON if mode == "off"
-                           else placement.GATE_CALLER_EXCLUSION),)
+                           else DIRECT_GATE_TARGETS_ONLY),)
             candidates = (scaler, local) if mode == "full" else (local,)
             request = replace(request, profile=replace(request.profile, step="test-affected", repo="claude_commands"),
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
                     gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
-                        # Named targets keep natedev while AWS is on and full (List 2521).
-                        () if mode == "full" else exclusions, caller_supplied=mode in ("local", "full")),
-                    # The asked field alone says that the caller named the targets (List 2760).
-                    asked=(wire.AskedMachines(tuple(item.destination.target for item in candidates))
-                           if mode in ("local", "full") else wire.NO_ASKED_MACHINE)))
+                        () if mode == "full" else exclusions),
+                    # A direct gate runs without a prepared handoff, so AWS-first does not hold it (L2602 part a).
+                    facts=("no-handoff",) if mode == "local" else ()))
             if mode == "full":
                 _ = publish_candidate(fixture, request)
+                # No caller names natedev now (L2602 part a). The fixture lifts the AWS-first hold, so natedev
+                # stays a candidate and the wait reports the full AWS limit.
+                def no_aws_first(_request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
+                                 ) -> tuple[placement.CandidateEligibility, ...]:
+                    return candidates
+
+                _ = fixture.enter_context(mock.patch.object(admission_service.AdmissionServer, "_aws_first",
+                                                        staticmethod(no_aws_first)))
             reply, = fixture.connect(request).replies()
             assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait), reply
             reason = reply.wait.reason
@@ -7325,7 +7330,8 @@ const refresh = createPageRefresh(tick);
         line, table, event = self.aws_state_during_local_gate("off")
         detail = "AWS: off"
         self.assertIn(f"; {detail};", line)
-        self.assertIn(detail, table)
+        # nate, 12-16 (L2918): the page shows AWS as its icon, not its name in words.
+        self.assertIn("[aws] off", icons_as_names(table))
         self.assertEqual(event["aws_gate_state"], detail)
 
     def test_only_a_gate_that_allows_aws_reports_its_full_limit(self) -> None:
@@ -8183,7 +8189,7 @@ const refresh = createPageRefresh(tick);
         proc = self.root / "proc"
         read_start = functools.partial(process_start.proc_table_start, proc_root=proc)
         with mock.patch.object(land_runs, "process_start", side_effect=read_start):
-            lands, _, _ = memory_feed._land_queue_views(self.merge_archive)  # pyright: ignore[reportPrivateUsage]
+            lands, _, _ = memory_feed._land_queue_views(self.merge_archive, memory_feed.FeedStaff(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         processes = {**gate.process_table(proc), 74: gate.ProcessIdentity(0, "74")}
         lookup = memory_feed._process_land_group  # pyright: ignore[reportPrivateUsage]
         match = memory_feed._LandMatch  # pyright: ignore[reportPrivateUsage]
@@ -8218,6 +8224,65 @@ const refresh = createPageRefresh(tick);
         self.assertGreater(len(active), 0)
         self.assertLess(len(active), 3)
         return group, active
+
+    def test_a_merge_row_names_its_real_state_and_cause(self) -> None:
+        group = self.merge_group_fixture()
+        state = memory_feed._merge_group_state  # pyright: ignore[reportPrivateUsage]
+        line = memory_feed._MergeLine  # pyright: ignore[reportPrivateUsage]
+        result: land_runs.LandResult = {"commit": "1" * 40, "production": "linus", "unit": "queue", "phase": "p",
+                                        "landed": False, "step": "promote", "state": "failed",
+                                        "detail": "mac ~/.claude: rc=128 ssh failed", "time": "2026-12-11T09:00:08+00:00",
+                                        "group_id": group.group_id}
+        later: land_runs.LandResult = {**result, "commit": "2" * 40, "group_id": "g-other", "state": "",
+                                       "time": "2026-12-11T09:01:00+00:00"}
+        with mock.patch.object(land_runs, "last_results", return_value={"a": result, "b": later}):
+            stops = memory_feed._merge_group_stops()  # pyright: ignore[reportPrivateUsage]
+        held = group.update(hold=merge_group_record.Hold(merge_group_record.HoldReason.NO_VERDICT, (),
+                                                          merge_group_record.Release.RESEND))
+        self.assertEqual(list(stops), [group.group_id])
+        view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([
+            state(group, view, running=True, line=line({}, "", 0)),
+            state(held, view, running=False, line=line(stops, "", 0)),
+            state(group, view, running=False, line=line(stops, "linus x", 63)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
+            state(group, view, running=False, line=line({}, "linus x", 63)),
+            state(group, view, running=False, line=line({}, "", 63)),
+            state(group, view, running=False, line=line({}, "", 0))], [
+            f"The merge unit prepares test run {group.run_count + 1}.",
+            "held, because a test run gave no result. Waits for the merge unit to send the merge group again",
+            "stopped, because the copy to the Mac failed at the last step",
+            "stopped, because the copy to the live folders failed at the last step",
+            "stopped, because the merge run failed in its run step",
+            "waits for the bump of linus x to merge first",
+            "waits for the merge group of 63 changes to finish",
+            "waits for its first test run"])
+        words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([words({**view, "part": "all", "changes": 63, "round": 1}),
+                          words({**view, "part": "main", "pending": 38, "round": 2}),
+                          words({**view, "part": "search", "pending": 38, "active": 38, "round": 3}),
+                          words({**view, "part": "search", "pending": 38, "active": 16, "round": 4}),
+                          words({**view, "part": "preparing", "round": 52})],
+                         ["Test run 1 runs now. It tests all 63 changes together.",
+                          "Test run 2 runs now. It tests main with none of the waiting changes.",
+                          "Test run 3 runs now. It tests the 38 waiting changes together.",
+                          "Test run 4 runs now. It tests 16 of the 38 waiting changes to find the change that fails.",
+                          "The merge unit prepares test run 53."])
+        # The user, Dec 15 (List 2696): the row names the merge unit that serves the merge branch, and its showrunner.
+        showrunner = staff.StaffRow(staff.StaffId("production"), "showrunner", view["runner"], staff.StaffRoot(),
+                                    current_session=staff.StaffId("production-session"))
+        merge_unit = staff.StaffRow(staff.StaffId("merge-unit"), "unit", "fixture-merge", staff.ReportsTo(showrunner.id),
+                                    current_session=staff.StaffId("merge-session"), unit_type=staff.UnitDetails("merge"))
+        wait_row = memory_feed._merge_group_wait_row  # pyright: ignore[reportPrivateUsage]
+        row = wait_row(group.group_id, view, "waits for its first test run",
+                       memory_feed.FeedStaff(staff.StaffSnapshot((showrunner, merge_unit))))
+        self.assertEqual((row["name"], row["unit"], row["showrunner"], row["reason"], row["since"]),
+                         (f"Merge group: {view['changes']} changes", "fixture-merge", view["runner"],
+                          "waits for its first test run", view["since"]))
+        # A production with no merge unit shows the production name alone.
+        row = wait_row(group.group_id, view, "waits for its first test run", memory_feed.FeedStaff(staff.StaffSnapshot(())))
+        self.assertEqual((row["unit"], row["showrunner"]), (view["runner"], ""))
 
     def test_the_merge_group_view_names_the_part_each_run_tests(self) -> None:
         def part(group: merge_group_record.GroupRecord) -> str:
@@ -9728,7 +9793,8 @@ const refresh = createPageRefresh(tick);
         _ = write_aws_cost_fixture(self.root)
         numeric_settings(account_fixture_path(self.root), {"cost_explorer_interval_seconds": "82800"})
         with (mock.patch.object(subprocess, "run", side_effect=AssertionError("AWS costs only read saved records")),
-              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records"))):
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("AWS costs only read saved records")),
+              mock.patch.object(ledger.CostLedger, "launches", side_effect=AssertionError("the page read the whole journal"))):
             costs = aws_costs.read_saved_costs(AWS_COST_TIME)
             report = memory_feed.report_file(charts.IndexUnavailable("no index"), costs)
         self.assertEqual(cast(dict[str, object], json.loads(report.text))["aws_costs"], costs)
@@ -10170,7 +10236,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
           studioCalls
         ]"""), [False, True, [["prepare"], ["release"]]])
 
-    def test_the_merge_icon_shows_its_count_in_the_page_tooltip(self) -> None:
+    def test_the_merge_icon_shows_the_merge_group_hover(self) -> None:
         browser = self.merge_group_browser()
         center = cast(list[float], self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
@@ -10182,51 +10248,51 @@ class BuildsMergeGroupTests(unittest.TestCase):
                             browser.session)
         self.assertEqual(self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
-          return [icon.dataset.tip.startsWith('merge:row:'), document.getElementById('tip').classList.contains('on'),
-            document.getElementById('tip').textContent.trim()];
-        })()"""), [True, True,
-                             "Merge group of 3 changes: 0 merged, 0 sent back. "
-                             + "This run tests 2 of the other 3 to find the change that fails."])
+          const tip = document.getElementById('tip');
+          return [icon.dataset.tip.startsWith('merge:row:'), tip.classList.contains('on'),
+            tip.textContent.trim().startsWith('Merge group for the tools in ~/.claude'),
+            tip.textContent.includes('Test run 3 runs now. It tests 2 of the 3 waiting changes to find the change that fails.')];
+        })()"""), [True, True, True, True])
 
-    def test_the_merge_line_names_what_each_run_tests(self) -> None:
+    def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()
         self.assertEqual(self.evaluate(browser, """(() => {
-          const group = {id: "g", changes: 63, merged: 25, sent_back: 0, active: 16, waiting: false, hold: ""};
-          return [mergeGroupTip({...group, merged: 0, active: 63, part: "all"}),
-            mergeGroupTip({...group, part: "search"}), mergeGroupTip({...group, active: 38, part: "search"}),
-            mergeGroupTip({...group, active: 0, part: "main"}), mergeGroupTip({...group, active: 0, part: "preparing"}),
-            mergeGroupTip({...group, changes: 14, merged: 0, active: 0, waiting: true, part: "preparing"})];
+          const group = {id: "g", repository: "the tools in ~/.claude", runner: "linus", changes: 63, units: 9,
+            merged: 25, sent_back: 1, pending: 37, since: 1000, waiting: false, round: 52,
+            now: "Test run 52 runs now. It tests main with none of the waiting changes."};
+          const rows = value => mergeGroupFields(value, 1000 + 7260).map(line => [line.label, line.value]);
+          return [rows(group), rows({...group, units: 1, waiting: true, now: "waits for the merge unit to start test run 53"}),
+            mergeGroupLabel(group)];
         })()"""), [
-            "Merge group of 63 changes. This run tests all 63 together.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. "
-            + "This run tests 16 of the other 38 to find the change that fails.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. This run tests the other 38 together.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. This run tests main without them.",
-            "Merge group of 63 changes: 25 merged, 0 sent back. The next part is in preparation.",
-            "14 changes wait to merge as one group"])
+            [["Merge group for the tools in ~/.claude", ""],
+             ["Changes", "63 from 9 units"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
+             ["Started", "2h 1m ago"], ["", "Test run 52 runs now. It tests main with none of the waiting changes."]],
+            [["Merge group for the tools in ~/.claude", ""],
+             ["Changes", "63 from 1 unit"], ["Merged", "25"], ["Sent back", "1"], ["Waiting", "37"],
+             ["Started", "2h 1m ago"], ["Last test run", "52"], ["", "Waits for the merge unit to start test run 53"]],
+            "Merge group: 63 changes"])
 
-    def test_a_waiting_merge_group_tooltip_names_what_it_waits_for(self) -> None:
+    def test_a_waiting_merge_group_row_shows_one_short_line(self) -> None:
         browser = self.merge_group_browser()
-        self.assertEqual(self.evaluate(browser, """(() => {
-          const running = {...fixtureReading.walk.find(row => row.merge_group), unit: "natemerge"};
-          const group = {...running.merge_group, id: "g-waiting", changes: 14, active: 0, waiting: true,
-            part: "preparing", hold: ""};
-          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", name: "Merge group", unit: "",
-            pid: 0, need: 0, since: fixtureReading.read_at - 3600, reason: "waits to run", why: "waits to run",
-            merge_group: group};
-          const lines = (held, waiting = true) => {
-            const data = {...fixtureReading, walk: [running],
-              waiters: [{...row, merge_group: {...group, hold: held, waiting}}]};
-            return tooltipRows("wait:land-group:g-waiting", data).slice(1).map(line => [line.label, line.value]);
-          };
-          return [ownerText(running.unit), lines(""), lines("one change was refused"), lines("", false)];
-        })()"""), [
-            "natemerge",
-            [["", "14 changes wait to merge as one group"], ["Waits for", "the merge test run of natemerge that runs now"]],
-            [["", "14 changes wait to merge as one group"],
-             ["Waits for", "a release by the merge unit: one change was refused"]],
-            [["", "Merge group of 14 changes: 0 merged, 0 sent back. The next part is in preparation."],
-             ["Waits for", "the next step of its merge test run"]]])
+        self.assertEqual(self.evaluate(browser, """(async () => {
+          const group = {...fixtureReading.walk.find(row => row.merge_group).merge_group, id: "g-waiting", changes: 63,
+            merged: 34, sent_back: 0, pending: 29, active: 0, waiting: true, part: "preparing", hold: "", round: 52,
+            since: fixtureReading.read_at - 90000, now: "stopped, because the copy to the Mac failed at the last step"};
+          const state = group.now;
+          const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", place: 0,
+            name: "Merge group: 63 changes", unit: "natemerge", showrunner: "linus", pid: 0, need: 0,
+            title: {unit: "", step: "Merge group: 63 changes"},
+            since: fixtureReading.read_at - 90000, reason: state, why: state, merge_group: group};
+          fixtureReading.waiters = [row];
+          fixtureReading.read_at += 1;
+          await pageRefresh.refresh(true);
+          const label = document.querySelector('.wrow[data-tip="wait:land-group:g-waiting"]');
+          return [label.textContent.trim(), label.querySelector('[data-inline-wait-reason]') === null,
+            tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value]).slice(-3)];
+        })()"""), ["natemergelinus", True,
+                   [["Started", "1d 1h ago"], ["Last test run", "52"],
+                    ["", "Stopped, because the copy to the Mac failed at the last step"]]])
+
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:
         browser = self.merge_group_browser(shared_commit=True)
@@ -10552,6 +10618,12 @@ def machine_icons(row: str) -> list[tuple[str, str]]:
         cell.group(1)))
     assert all(label == (name if state else "") for state, name, label in machines), machines
     return [(state, name) for state, name, _ in machines]
+
+
+def icons_as_names(html: str) -> str:
+    """Return the HTML with each machine icon in a line of words replaced by "[name]"."""
+    return re.sub(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]* role="img" aria-label="([^"]+)">.*?</span>',
+                  r"[\1]", html, flags=re.S)
 
 
 def write_user_slices(user: Path, *, agents: bool = True, guarantee: str = "2147483648") -> None:

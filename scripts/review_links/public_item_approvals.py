@@ -7,7 +7,7 @@ import sys
 from typing import cast
 
 from scripts.production import change_routing, the_list
-from scripts.review_links import go_ledger
+from scripts.review_links import go_ledger, public_yes
 
 _WHAT_ITEM = re.compile(r"`([^`]+)`")
 
@@ -34,7 +34,7 @@ def _approved_names(accepted_names: Collection[Collection[str]]) -> set[str]:
             approved.update(matches)
             if all(not approved.isdisjoint(names) for names in accepted_names):
                 break
-    return approved
+    return approved | public_yes.approved_names(wanted - approved)
 
 
 if __name__ == "__main__":

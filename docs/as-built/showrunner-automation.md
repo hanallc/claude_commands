@@ -370,6 +370,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
      A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     Only the first Verify command receives the prepared assignment. Later commands and reruns request their own placement.
      When the first group needs another folder, Verify requests admission from that folder.
      Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
@@ -1250,9 +1251,14 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library, about 14 MB (List 2924).
-  For each read it runs `statusline.sh`, the path of the Claude footer, with the Codex payload.
-  `statusline.sh` reuses the saved session rows while their watched files and deadline hold; else `assignment.py` reads and saves them.
+  The provider holds only the standard library and `render_cache.py`, about 14 MB (List 2924).
+  `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
+  The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
+  When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
+  Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
+  `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
+  `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
+  A read with no saved rows can take over five seconds under load.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
@@ -1707,7 +1713,7 @@ It can repeat the send under that key if it exits before it saves delivery confi
 The watcher checks for a pending tool call when an idle or done pane no longer shows the prompt.
 The watcher retires the key when the prompt clears or the scan confirms the pane is gone.
 The watcher checks showrunner panes only for permission prompts.
-It checks producer panes only for top priority permission prompts.
+It checks producer panes only for top priority and delegate permission prompts.
 
 The Bash ask rule `"Bash(*the_list.py top-priority*--id*)"` covers top priority changes.
 Nate installs the rule in `permissions.ask` by hand.
@@ -1728,6 +1734,38 @@ If the prompt closes first, stall-watch checks the saved call's transcript resul
 A result that shows the command ran causes no refusal message.
 Claude Code can deny the prompt before the first watcher tick sees it.
 In that case, no refusal note goes to nate. The priority change still does not happen.
+If the watcher stops after the note push and before it saves the push, the next tick can send nate the same note again.
+If the watcher stops after Escape and before it saves the acknowledgement, it sends the notices only when the transcript shows the refusal.
+
+### Delegate
+
+`/delegate` lets a Claude producer type Nate's exact words into one live agent session on the same machine.
+The producer runs it only on Nate's own message in that session.
+The Bash prompt shows the target and words.
+Nate answers it in the producer pane.
+
+Nate adds `"Bash(*scripts/production/delegate.py*)"` to `permissions.ask` in `~/.claude/settings.json` by hand.
+The command checks the live settings for that exact rule before it types.
+The newest human prompt in the caller's transcript must match the ledger entry with the newest prompt time across both sources.
+The command compares ledger entries of type `typed` and `queued`.
+This check includes queued prompts and refuses if the newest prompt has unreadable words.
+It requires the words to appear exactly in that prompt and fit on one line.
+It refuses a Codex caller and any caller whose staff row is outside the producer role.
+The ask rule cannot match a copy of the script or a `python -c` call.
+The ask rule does not match an agent that imports the Herdr module in Python.
+
+The command matches one live staff name and proves the recipient session and pane.
+Herdr checks that the pane is idle and its composer is empty.
+Nate can start typing in the target after the last composer check and before Herdr submits the words.
+It submits the words as they are and records them as script input for the hooks.
+The command reports delivery after it finds the new user turn in the target transcript.
+It saves the outcome, words, sender, and target in `~/.local/state/delegate/uses.jsonl`.
+
+In a producer pane, stall-watch uses the top priority path to verify an unattended delegate prompt and press Escape.
+The watcher confirms the refusal for the same call in the transcript before it sends the urgent message and note.
+It skips both notices if the use record shows a delivery from that producer session after the call began.
+The notices report the refusal. Delivery can remain unconfirmed if Escape interrupts the command before it saves the use record.
+If Claude Code denies the prompt first, the producer gets the tool refusal.
 
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. Units whose showrunner is not running remain unwatched; notices grant no permission to answer another pane. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 
