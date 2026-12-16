@@ -1579,6 +1579,11 @@ class MacOutageFence:
 
 
 @dataclass(frozen=True)
+class NoMacOffReading:
+    """No off-switch Mac probe result is saved."""
+
+
+@dataclass(frozen=True)
 class MacOffReading:
     """The last probe of the physical Mac while its switch was off."""
 
@@ -1621,8 +1626,8 @@ class ServiceState:
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
+    mac_off_reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading, kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
-    mac_off_reading: MacOffReading | None = field(default=None, kw_only=True)
 
 
 def saved_verify_run_slots(state: ServiceState) -> dict[str, VerifyRunSlot]:
@@ -3807,7 +3812,7 @@ class AdmissionServer:
         self.mac_berth_return = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
         self.mac_berth_outage_at: float | None = None
-        self.mac_off_reading: MacOffReading | None = None
+        self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
         self.mac_off_probe: MacOffProbe | None = None
         self.mac_off_probe_discarded: bool = False
         self.mac_return_delivery: Future[bool] | None = None
@@ -3877,7 +3882,7 @@ class AdmissionServer:
         except (OSError, ValueError):
             self.boot_id = ""
         self.host: str = store.host_name()
-        self.watch_mac_return: bool = host_probe is None and self.host == "natedev"
+        self.watch_mac_return: bool = host_probe is None
         self.pass_stale: bool = False
         self.pending_configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration | NoPass = NoPass()
         self.priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
@@ -7474,7 +7479,7 @@ class AdmissionServer:
                 self._clear_mac_off_reading()
 
     def _clear_mac_off_reading(self) -> None:
-        self.mac_off_reading = None
+        self.mac_off_reading = NoMacOffReading()
         self.mac_return_delivery = None
         if (active := self.mac_off_probe) is not None:
             if active.result.done():
@@ -7492,6 +7497,8 @@ class AdmissionServer:
             if target_config.target_enabled(registry, "mac", missing=conf.UseConfiguredValue.CURRENT):
                 self._clear_mac_off_reading()
                 return None
+            if self.host != named_machines.local_machine():
+                return None
             target = configuration.registered_target("mac")
             if not isinstance(target, target_config.SshTarget) or target.platform != "macos":
                 return None
@@ -7508,20 +7515,20 @@ class AdmissionServer:
             answer = active.result.result()
             if not self.mac_off_probe_discarded and answer is not None and answer.host == host:
                 previous = self.mac_off_reading
-                returned = answer.answered and previous is not None and previous.host == host and not previous.answered
+                returned = answer.answered and isinstance(previous, MacOffReading) and previous.host == host and not previous.answered
                 self.mac_off_reading = replace(answer, pending_alert=returned)
         previous = self.mac_off_reading
-        if previous is not None and previous.host != host:
-            self.mac_off_reading = previous = None
+        if isinstance(previous, MacOffReading) and previous.host != host:
+            self.mac_off_reading = previous = NoMacOffReading()
             self.mac_return_delivery = None
-        if previous is not None and previous.pending_alert:
+        if isinstance(previous, MacOffReading) and previous.pending_alert:
             if self.mac_return_delivery is None:
                 return previous
             if not self.mac_return_delivery.done():
                 return None
             self.mac_off_reading = previous = replace(previous, pending_alert=False)
             self.mac_return_delivery = None
-        if previous is not None and self.clock.now() < previous.finished_at + interval:
+        if isinstance(previous, MacOffReading) and self.clock.now() < previous.finished_at + interval:
             return None
         controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
         result: Future[MacOffReading | None] = Future()

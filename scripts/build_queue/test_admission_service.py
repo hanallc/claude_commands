@@ -4297,11 +4297,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertFalse(server.mac_berth_pending_file.exists())
 
     def test_off_mac_probe_uses_backoff_pace_and_alerts_once_per_return(self) -> None:
+        from scripts.build_queue import named_machines
         from scripts.mac_test import claim_state, eligibility, offload
 
         with self.mac_backoff_fixture(backoff=False) as fixture:
             server = fixture.admission.server
             server.watch_mac_return = True
+            request = server.host_requests[fixture.key]
             registry = conf.path("build_targets")
             _ = write_config_fixture(registry, "enabled.mac=off\nenabled.mac-linux=on\n")
             _ = write_config_fixture(conf.path("mac_test"), "unreachable_backoff_s=37\n")
@@ -4330,7 +4332,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual(fixture.probe.call_count, count)
                 fixture.admission.clock.advance(1)
 
-            with (mock.patch.object(duty_alert, "recipient", return_value=holder) as route,
+            with (mock.patch.object(named_machines, "local_machine", return_value=server.host),
+                  mock.patch.object(duty_alert, "recipient", return_value=holder) as route,
                   mock.patch.object(server.mac_return_alert_send, "send", return_value=True) as send,
                   mock.patch.object(offload, "refresh_cargo_berth", return_value="") as install):
                 probe(failed)
@@ -4363,11 +4366,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
                 _ = write_config_fixture(registry, "enabled.mac=on\n")
                 _ = server.run_pass()
-                self.assertIsNone(server.mac_off_reading)
+                self.assertIsInstance(server.mac_off_reading, service.NoMacOffReading)
                 self.assertIsNone(server.mac_off_probe)
                 fixture.probe.reply(answered)
+                on_key = server.host_evidence_key(request, fixture.key.destination)
+                server.host_requests[on_key] = request
                 with mock.patch.object(server, "_start_mac_berth_install") as start_install:
-                    evidence = self.read_mac_return(server, fixture.key)
+                    evidence = self.read_mac_return(server, on_key)
                 self.assertTrue(evidence.probe_answered)
                 self.assertEqual(evidence.eligibility, placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
                 start_install.assert_called_once()
