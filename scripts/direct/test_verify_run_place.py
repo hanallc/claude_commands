@@ -1,6 +1,7 @@
 """Verify startup gives nested and detached steps one live run identity."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.lib.checkout_test_support import copy_runtime, fixture_shim_source, python_tool_source
@@ -244,7 +245,7 @@ fi
             self.assertEqual(probe["run"], memory_run)
             self.assertFalse(fixture.server.verify_run_slots)
             owner = self.finish_verify_step(fixture, probe, run)
-            self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.assertEqual(list(fixture.server.verify_run_slots.values()), [admission_state.VerifyRunSlot("fixture", owner)])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
@@ -260,7 +261,7 @@ fi
             inner = self.probe(process)
             self.assertNotEqual(inner["pid"], outer["pid"])
             _ = self.finish_verify_step(fixture, inner, run)
-            self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.assertEqual(list(fixture.server.verify_run_slots.values()), [admission_state.VerifyRunSlot("fixture", owner)])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
@@ -278,7 +279,7 @@ fi
             owner = fixture.proc.owner_start(outer["pid"])
             assert isinstance(owner, service.LiveOwnerIdentity)
             self.assertEqual(list(fixture.server.verify_run_slots.values()),
-                             [service.VerifyRunSlot("fixture", wire.Owner(outer["pid"], owner.start_time))])
+                             [admission_state.VerifyRunSlot("fixture", wire.Owner(outer["pid"], owner.start_time))])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)

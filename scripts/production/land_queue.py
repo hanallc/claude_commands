@@ -20,12 +20,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.production.list_destination import ListDestination
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
-from scripts.production import land_runs, record_store, staff, the_list, waits_on
-from scripts.production.investigation import ListDestination as ListDestination
+from scripts.production import land_runs, record_store, staff, list_records, waits_on
 from scripts.production.production_doc import Refusal as CheckpointRefusal
 
 if TYPE_CHECKING:
@@ -36,7 +36,7 @@ _ITEM_NUMBER = re.compile(r"L?([1-9][0-9]*)")
 _ITEM_REFERENCE = re.compile(r"([^/\s]+)/L([1-9][0-9]*)")
 _FILING_FAILED = "filing-failed:"
 _ANCESTOR_HOLD = "ancestor:"
-_BLOCKING_TAG = the_list.Tag("merge blocking")
+_BLOCKING_TAG = list_records.Tag("merge blocking")
 
 
 class Approval(TypedDict):
@@ -361,30 +361,30 @@ def _item_reference(destination: ListDestination) -> str:
     return reference
 
 
-def _load_list_item(destination: ListDestination) -> the_list.ListItem | None:
+def _load_list_item(destination: ListDestination) -> list_records.ListItem | None:
     try:
-        return the_list.load(destination.keeper, f"L{destination.number}")
-    except (OSError, the_list.ListError):
+        return list_records.load(destination.keeper, f"L{destination.number}")
+    except (OSError, list_records.ListError):
         return None
 
 
-def _find_list_item(reference: str) -> the_list.ScannedListRow | None:
+def _find_list_item(reference: str) -> list_records.ScannedListRow | None:
     if (destination := _item_destination(reference)) is not None:
         identity = f"L{destination.number}"
-        if not record_store.saved_path_exists(the_list.folder(destination.keeper) / f"{identity}.md"):
+        if not record_store.saved_path_exists(list_records.folder(destination.keeper) / f"{identity}.md"):
             return None
         try:
-            return the_list.ScannedListRow(destination.keeper, the_list.load(destination.keeper, identity))
+            return list_records.ScannedListRow(destination.keeper, list_records.load(destination.keeper, identity))
         except RecursionError as error:
-            raise the_list.IncompleteListScan(f"{reference}: {error}") from error
+            raise list_records.IncompleteListScan(f"{reference}: {error}") from error
     if (number := _ITEM_NUMBER.fullmatch(reference)) is None:
         return None
-    matches = the_list.scan_list_records(only_items=frozenset({f"L{number[1]}"}))
+    matches = list_records.scan_list_records(only_items=frozenset({f"L{number[1]}"}))
     return matches[0] if len(matches) == 1 else None
 
 
-def _open_blocking(row: the_list.ScannedListRow | None) -> bool:
-    return row is not None and row.item.state != the_list.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
+def _open_blocking(row: list_records.ScannedListRow | None) -> bool:
+    return row is not None and row.item.state != list_records.ItemState.CLOSED and _BLOCKING_TAG in row.item.tags
 
 
 def _red_fix(row: LineItem) -> bool:
@@ -1579,7 +1579,7 @@ def _closed_item(reference: str) -> bool:
     if (destination := _item_destination(reference)) is None:
         return False
     item = _load_list_item(destination)
-    return item is not None and item.state is the_list.ItemState.CLOSED
+    return item is not None and item.state is list_records.ItemState.CLOSED
 
 
 @contextmanager

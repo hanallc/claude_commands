@@ -13,8 +13,9 @@ from typing import NamedTuple, cast
 import unittest
 from unittest.mock import patch
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
-from scripts.build_queue import admission_service, memory_feed, queue_snapshot, queue_view, target_availability
+from scripts.build_queue import memory_feed, queue_snapshot, queue_view, target_availability
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.admission_jobs import HAND_MADE
 from scripts.build_queue.admission_test_support import AdmissionFixture
@@ -68,7 +69,7 @@ class AdmissionItemTests(unittest.TestCase):
 
             assert isinstance(reply, wire.Refused), reply
             self.assertIn("--item", reply.reason)
-            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            saved = admission_state.parse_service_state((fixture.state_dir / "state.json").read_text())
             self.assertNotIn(request.episode, saved.reservations)
             self.assertNotIn(request.episode, saved.places)
 
@@ -85,7 +86,7 @@ class AdmissionItemTests(unittest.TestCase):
             reply, = fixture.server.handle_request(request)
 
             self.assertIsInstance(reply, wire.Admitted)
-            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            saved = admission_state.parse_service_state((fixture.state_dir / "state.json").read_text())
             self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), records.MISSING_ITEM)
             _ = fixture.run_pass()
             running = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.running
@@ -113,7 +114,7 @@ class AdmissionItemTests(unittest.TestCase):
             lines = errors.getvalue().splitlines()
             self.assertEqual(len(lines), 1, lines)
             self.assertTrue(lines[0].startswith(f"warning: {unreadable}: keys:"), lines)
-            saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            saved = admission_state.parse_service_state((fixture.state_dir / "state.json").read_text())
             self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), records.MISSING_ITEM)
 
     def test_direct_client_saves_the_item_and_publishes_it_in_the_feed(self) -> None:
@@ -126,7 +127,7 @@ class AdmissionItemTests(unittest.TestCase):
                     initial.since, sidecar, initial.episode, initial.profile, item=item.item)
                 grant = admission_client.admit(request, lambda _: None, lambda: request)
             self.assertIsInstance(grant, wire.Admitted)
-            state = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+            state = admission_state.parse_service_state((fixture.state_dir / "state.json").read_text())
             self.assertEqual(state.reservations[request.episode].queue_waiter.get("item"), item)
             _ = fixture.run_pass()
 
@@ -153,7 +154,7 @@ class AdmissionItemTests(unittest.TestCase):
                 with fixture.serving():
                     grant = admission_client.admit(request, lambda _: None, lambda: request)
                 self.assertIsInstance(grant, wire.Admitted)
-                saved = admission_service.parse_service_state((fixture.state_dir / "state.json").read_text())
+                saved = admission_state.parse_service_state((fixture.state_dir / "state.json").read_text())
                 self.assertEqual(saved.reservations[request.episode].queue_waiter.get("item"), expected)
                 _ = fixture.run_pass()
                 view = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view

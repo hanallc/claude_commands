@@ -1460,10 +1460,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         settings = self.root / ("linux.conf" if target == "peer" else "mac settings.conf")
         with mock.patch.dict(os.environ, self.environment, clear=True):
             args = offload.parser().parse_args(["run", "--repo-root", str(self.root),
-                "--package", "sample", "--settings", str(settings), "--target", target,
+                "--package", "sample", "--settings", str(settings),
                 "--verb", verb, "--kind", kind, "--call-id", f"fixture-{os.getpid()}-{target}-{verb}",
                 "--result", str(path.with_suffix(".result"))],
                 namespace=offload.CliArguments())
+            # No caller word names a machine (L2602 part a); the fixture sets the machine of its assignment.
+            args.target = "" if target == "mac" else target
             request = offload.submit_direct_placement(offload.request_from_arguments(args), time.time(),
                                                        eligibility.read_config(settings))
             assert isinstance(request.placement, offload.AssignedOffloadRequest)

@@ -6,11 +6,13 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, old_changes, staff, the_list
+from scripts.production import change_review, list_destination, list_records, old_changes, staff, the_list
+from scripts.review_links import list_page
 
 
 def _git(repository: Path, *arguments: str, when: str = "2026-11-20T10:00:00+00:00") -> None:
@@ -21,13 +23,13 @@ def _git(repository: Path, *arguments: str, when: str = "2026-11-20T10:00:00+00:
 
 
 def _item(*, title: str = "Bug: the page stops", done_when: str = "", closing_words: str = "",
-          item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.BUG) -> the_list.ListItem:
+          item_type: list_records.ItemType | list_records.NoItemType = list_records.ItemType.BUG) -> list_records.ListItem:
     owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
-    return the_list.ListItem(
-        number=945, title=title, owner=owner, producer=owner, unit="", state=the_list.ItemState.DELIVERED,
-        next_check=the_list.NoTimestamp.UNSET, eta=the_list.EtaStatus.NOT_ASKED, unread_since=the_list.NoTimestamp.UNSET,
-        parked_until=the_list.NoTimestamp.UNSET, blocked_by=(), related_to=(), requested_by=the_list.RequestedBy.NATE,
-        opened=the_list.NoTimestamp.UNSET, updated=the_list.NoTimestamp.UNSET, closed=the_list.NoTimestamp.UNSET,
+    return list_records.ListItem(
+        number=945, title=title, owner=owner, producer=owner, unit="", state=list_records.ItemState.DELIVERED,
+        next_check=list_records.NoTimestamp.UNSET, eta=list_records.EtaStatus.NOT_ASKED, unread_since=list_records.NoTimestamp.UNSET,
+        parked_until=list_records.NoTimestamp.UNSET, blocked_by=(), related_to=(), requested_by=list_records.RequestedBy.NATE,
+        opened=list_records.NoTimestamp.UNSET, updated=list_records.NoTimestamp.UNSET, closed=list_records.NoTimestamp.UNSET,
         closing_words=closing_words, next_step="", latest_status="", evidence="", done_when=done_when, log=(),
         item_type=item_type)
 
@@ -47,7 +49,7 @@ class RowTextTest(unittest.TestCase):
         self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio.")),
                          "Repaired: the page stops")
         self.assertEqual(old_changes.whole_item_change(_item(title="Bring the tool up to date",
-                                                             item_type=the_list.ItemType.TASK)),
+                                                             item_type=list_records.ItemType.TASK)),
                          "Done: Bring the tool up to date")
 
 
@@ -90,6 +92,10 @@ class PlainSubjectTest(unittest.TestCase):
         self.assertEqual(old_changes._text("442", "merge(x): origin/main eb52c39e50 before the run (L442)", ""),  # pyright: ignore[reportPrivateUsage]
                          ("", "", False))
 
+    def test_a_join_subject_gives_no_change_words(self) -> None:
+        self.assertEqual(old_changes._text("575", "Join /577 typefocus (f818c8c063) into killrace", ""),  # pyright: ignore[reportPrivateUsage]
+                         ("", "", False))
+
     def test_a_merge_subject_gives_no_change_words(self) -> None:
         self.assertEqual(old_changes._text("945", "Merge origin/main (33d48c437f, List 945 fix) into countsfast", ""),  # pyright: ignore[reportPrivateUsage]
                          ("", "", False))
@@ -125,8 +131,29 @@ class WriteRowsTest(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual([row["#"] for row in written], ["C1", "C2"])
         self.assertEqual({row["Verdict"] for row in saved}, {old_changes.OLD_VERDICT})
+        self.assertEqual({change_review.current_verdict(row).kind for row in saved},
+                         {change_review.ChangeVerdictKind.BACKFILL_CLOSED})
         self.assertEqual(sorted(row["Merged"] for row in saved), ["863ad4a4", old_changes.WHOLE_ITEM])
         self.assertEqual(pending, [])
+
+
+class LinkRowsTest(unittest.TestCase):
+    def test_each_written_row_goes_on_its_item_once(self) -> None:
+        held = replace(_item(title="Fix: one control"), reviews=("sdlc/C2",))
+        record = list_records.ScannedListRow(old_changes.KEEPER, held)
+        written = [{"#": "C1", change_review.ITEM: "L945"}, {"#": "C2", change_review.ITEM: "L945"},
+                   {"#": "C3", change_review.ITEM: "L9999"}]
+        with mock.patch.object(the_list, "change_item_records", return_value={"L945": record}), \
+                mock.patch.object(the_list, "link_published_change") as link:
+            self.assertEqual(old_changes.link_rows("sdlc", written), 1)
+        link.assert_called_once_with(list_destination.ListDestination(old_changes.KEEPER, 945), "sdlc/C1")
+
+
+class OnMainCellTest(unittest.TestCase):
+    def test_a_whole_item_row_shows_a_dash_and_reads_no_merge(self) -> None:
+        main = change_review.MainReader()
+        with mock.patch.object(change_review.MainReader, "on_main", side_effect=AssertionError("read main")):
+            self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.WHOLE_ITEM_ON_MAIN)
 
 
 if __name__ == "__main__":

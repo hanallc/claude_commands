@@ -19,9 +19,10 @@ import unittest
 from typing import NamedTuple, final, override
 from unittest.mock import Mock, call, patch
 
+from scripts.production import list_records
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.build_queue.admission_records import ItemRecord
-from scripts.production import change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, merge_records, promotion, staff, the_list
+from scripts.production import change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, merge_records, promotion, staff
 from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
 from scripts.production.production_doc import ProductionDocument, read_production
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner, unit_membership
@@ -2565,9 +2566,9 @@ class GroupBatchFixture(MergeCheckpointFixture):
     def entries(self) -> set[tuple[str, str]]:
         return change_review.entry_keys((self.review,)) if self.review.is_file() else set()
 
-    def blocking_items(self) -> tuple[the_list.ScannedListRow, ...]:
+    def blocking_items(self) -> tuple[list_records.ScannedListRow, ...]:
         with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": self.env["SHOWRUNNER_STATE_DIR"]}):
-            return tuple(row for row in the_list.scan_list_records() if the_list.Tag("merge blocking") in row.item.tags)
+            return tuple(row for row in list_records.scan_list_records() if list_records.Tag("merge blocking") in row.item.tags)
 
     def outcomes(self, **expected: merge_bisect.Outcome) -> None:
         record = self.group()

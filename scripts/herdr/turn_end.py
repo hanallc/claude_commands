@@ -497,8 +497,7 @@ def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_pan
     outcome = TurnOutcome.BUSY if result == worker.ExitCode.BUSY else TurnOutcome.UNCERTAIN
     passed = {**passed, "delivery": asdict(delivery)}
     details = diagnostics.getvalue().strip() or f"Stage 2 submission returned {result}"
-    path = Path(delivery.reply_file)
-    path = path.with_name(path.stem + "_turn" + path.suffix)
+    path = _turn_reply_path(_reply_destination(row, run, delivery.reply_file))
     worker.CompletionArtifacts(parent, run).reply(path, details)
     return _prepare_notice(row.name, parent, run, passed, instance, outcome, path, details, details)
 
@@ -996,8 +995,17 @@ class NoLateDone(Enum):
     UNRECORDED = "no late DONE for the recorded pass"
 
 
+def _reply_destination(row: staff.StaffRow, run: Path, reply_file: str) -> Path:
+    """The recorded reply file, or the run's reply file of the worker when the pass records none."""
+    return Path(reply_file) if reply_file else run / f"{row.name}_reply.txt"
+
+
+def _turn_reply_path(path: Path) -> Path:
+    return path.with_name(path.stem + "_turn" + path.suffix)
+
+
 def _late_reply_path(row: staff.StaffRow, run: Path, reply_file: str, instance: str) -> Path:
-    destination = Path(reply_file) if reply_file else run / f"{row.name}_reply.txt"
+    destination = _reply_destination(row, run, reply_file)
     return destination.with_name(f"{destination.stem}_late_{instance}{destination.suffix}")
 
 
@@ -1979,9 +1987,9 @@ def _handle_locked(event: WorkerEvent,
             outcome = TurnOutcome.WAITING_ON_REPLY
         else:
             outcome = TurnOutcome.NO_DONE
-        path = Path(delivery.reply_file)
+        path = _reply_destination(row, run, delivery.reply_file)
         if reply or not isinstance(turn_cursor, worker.TranscriptCursor):
-            path = path.with_name(path.stem + "_turn" + path.suffix)
+            path = _turn_reply_path(path)
         # Save the reply before the other panes are read, so a pane read failure keeps the reply.
         if reply:
             worker.CompletionArtifacts(parent, run).reply(path, reply)

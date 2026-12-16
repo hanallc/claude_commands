@@ -28,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, TYPE_CHECKING, cast, final, override
 from unittest import mock
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.direct import verify_mac_offload_test_support
@@ -1110,7 +1111,7 @@ class OffloadSettingsTests(unittest.TestCase):
         request = offload.OffloadRequest(self.root, "hana", "probe-start", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture-session")
         mirror = offload.request_mirror(eligibility.read_config(self.settings), request, eligibility.KnownRepository("hana"))
-        self.assertTrue(copies.remote_lease_path(mirror).is_relative_to(self.root))
+        self.assertTrue(remote_copy_records.remote_lease_path(mirror).is_relative_to(self.root))
 
     def test_probe_that_cannot_start_reports_its_limit_through_run(self) -> None:
         from scripts.build_queue import admission_protocol as wire, placement
@@ -3128,7 +3129,7 @@ if not {drop_clearance!r}:
         self.add_mirror_refusal_result('    exit "$rsync_status"', "$*",
                                        {"check": "mirror process check", "processes": detail})
 
-        result = self.command(runner_options=("--target", "mac"))
+        result = self.command()
 
         self.assertEqual(result.returncode, 75, result.stdout)
         self.assert_wire("declined", "busy")
@@ -3251,7 +3252,7 @@ exec(compile(program, "<fixture fence>", "exec"))
         self.fixture["run_cleanup_line"] = ""
 
         with self.held_completion_fence(release_on_check=True):
-            result = self.command(verb="build", call_id="fixed-build", runner_options=("--target", "mac"))
+            result = self.command(verb="build", call_id="fixed-build")
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")
@@ -3287,7 +3288,7 @@ exec(compile(program, "<fixture fence>", "exec"))
         self.assertTrue(self.claim_file.exists())
 
     def test_claim_release_without_a_remote_scan_leaves_cleanup_unconfirmed(self) -> None:
-        result = self.command(verb="build", call_id="no-scan", runner_options=("--target", "mac"))
+        result = self.command(verb="build", call_id="no-scan")
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(self.claim_file.exists())
@@ -3537,11 +3538,12 @@ select.select([], [], [], 2)
         self.fixture["selector_shell"] = "sh"
         self.sync_fixture()
         result = self.command(repository=missing, subprocess_cli=True, assigned_adapter=True, settings=Path(settings), runner_options=(
-            *assignment, "--target", target, "--claim-owner-pid", waiter, "--claim-id", claim_id,
+            *assignment, "--claim-owner-pid", waiter, "--claim-id", claim_id,
             "--episode", episode, "--attempt", attempt, "--claim-session", session,
         ))
         self.assertEqual(result.returncode, 75, result.stdout)
-        self.assertTrue(result.stdout.endswith(f"mac_test: not running on the {target} (busy)\n"), result.stdout)
+        label = "Mac" if target == "mac" else target
+        self.assertTrue(result.stdout.endswith(f"mac_test: not running on the {label} (busy)\n"), result.stdout)
         self.assert_wire("declined", "busy")
         self.assertTrue(claim_file.exists())
         given = claim_state.read_run(claim_file)
@@ -3745,22 +3747,6 @@ select.select([], [], [], 2)
         _ = self.remote_lint_event()
         self.assertEqual(len(self.events_for("rsync")), 1)
 
-    def test_linux_ssh_refuses_before_placement_or_commands(self) -> None:
-        registry = Path(self.environment["CONF_DIR"]) / "build_targets.conf"
-        _ = registry.write_text(
-            f"targets=builder\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={self.root / 'linux.conf'}\n"
-            + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.root / "linux.conf", "kinds=test\n", template="mac_test")
-
-        with mock.patch.object(admission_client, "request_placement") as place:
-            result = self.command(runner_options=("--target", "builder"), direct_placement=True)
-
-        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "mac_test: not running on the builder (target does not permit this command)\n")
-        self.assertIn("reason=target does not permit this command", self.result_path.read_text().splitlines())
-        place.assert_not_called()
-        self.assertEqual(self.events(), [])
-
     def test_run_settings_selects_alternate_host_and_budget_over_environment_default(self) -> None:
         hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         alternate = self.root / "alternate settings.conf"
@@ -3783,32 +3769,13 @@ select.select([], [], [], 2)
                              [placement.ExplicitProviderSettings(alternate.resolve())])
             return request_placement(request)
 
-        for index, (target, settings) in enumerate((
-            ("", alternate), ("", alternate.relative_to(self.root)),
-            ("mac", alternate), ("mac", Path(alternate.name)), ("builder", alternate),
-        )):
-            with self.subTest(target=target, settings=settings), mock.patch.object(
+        # No caller names a machine (L2602 part a): the queue's assignment gives the target.
+        for index, settings in enumerate((alternate, alternate.relative_to(self.root))):
+            with self.subTest(settings=settings), mock.patch.object(
                     admission_client, "request_placement", side_effect=submit):
                 self.clear_events()
-                options = ("--target", target) if target else ()
-                if target == "builder":
-                    with (
-                        mock.patch.object(eligibility, "mac_step_eligibility", return_value=HANA),
-                        mock.patch.object(offload, "trusted_linux_source", return_value=True),
-                        mock.patch.object(offload, "claim_for_run", return_value=offload.FreshMacClaim()),
-                        mock.patch.object(offload, "expected_linux_parity", return_value={}),
-                        mock.patch.object(offload, "copy_tracked_scripts", return_value=False) as scripts_copy,
-                    ):
-                        result = self.command(settings=settings, runner_options=options, separate_stderr=True,
-                                              direct_placement=True)
-                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn(str(alternate.resolve()), result.stderr)
-                    self.assertIn(str(linux_settings.resolve()), result.stderr)
-                    self.assertEqual(self.events_for("rsync"), [])
-                    scripts_copy.assert_not_called()
-                    continue
                 if index == 0:
-                    result = self.command(settings=settings, runner_options=options, direct_placement=True)
+                    result = self.command(settings=settings, direct_placement=True)
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assert_wire("passed", "")
                     probe, = self.mac_probe_events()
@@ -3832,7 +3799,7 @@ select.select([], [], [], 2)
                     return offload.PassedOnMac(0)
 
                 with mock.patch.object(offload, "run_offload", side_effect=observe):
-                    result = self.command(settings=settings, runner_options=options, call_id="settings",
+                    result = self.command(settings=settings, call_id="settings",
                                           direct_placement=True)
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assert_wire("passed", "")
@@ -3991,7 +3958,7 @@ select.select([], [], [], 2)
         busy = offload.BusyMacDecline(offload.UnreadableMacHolder(), 0)
         with (mock.patch.object(offload, "run_offload", return_value=busy),
               mock.patch.object(offload, "persist_attempt", side_effect=write_attempt)):
-            result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+            result = self.command(direct_placement=True)
         self.assertEqual(result.returncode, 75, result.stdout)
         self.assertEqual(results, ["busy"])
         self.assertEqual(waiting, [])
@@ -4006,7 +3973,7 @@ select.select([], [], [], 2)
         busy = offload.BusyMacDecline(offload.UnreadableMacHolder(), 0)
         with (mock.patch.object(offload, "run_offload", return_value=busy),
               mock.patch.object(offload, "write_result", side_effect=OSError("result write failed"))):
-            result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+            result = self.command(direct_placement=True)
 
         self.assertEqual(result.returncode, 75)
         self.assertIn("result write failed", result.stdout)
@@ -4065,13 +4032,13 @@ select.select([], [], [], 2)
                                         owner="verify", target="mac", holder_session="fixture")
         mirror = offload.request_mirror(config, request, HANA)
         with mock.patch.dict(os.environ, self.environment), copies.remote_lease(mirror):
-            result = self.command(runner_options=("--target", "mac"))
+            result = self.command()
             self.assertEqual(result.returncode, 75, result.stdout)
-            self.assertEqual(result.stdout, "mac_test: not running on the mac (busy)\n")
+            self.assertEqual(result.stdout, "mac_test: not running on the Mac (busy)\n")
             self.assert_wire("declined", "busy")
         self.assertGreater(float(path.read_text()), time.time())
         self.assertLessEqual(float(path.read_text()), time.time() + 120)
-        result = self.command(runner_options=("--target", "mac"))
+        result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(path.exists())
         self.fixture["run_status_reported"] = False
@@ -4079,7 +4046,7 @@ select.select([], [], [], 2)
         self.fixture["run_lines"] = [{"stream": "stdout", "text": "copies: /mirror/hana: busy; held by session grep"}]
         self.add_mirror_refusal_result('    exit "$run_ssh_status"', "$remote", {"session": "grep"})
         self.sync_fixture()
-        result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+        result = self.command(direct_placement=True)
         self.assertEqual(result.returncode, 75, result.stdout)
         self.assert_wire("declined", "busy")
         self.assertEqual(self.wire_result().get("holder"), "last recorded mirror session grep")
@@ -4189,7 +4156,7 @@ select.select([], [], [], 2)
         self.fixture["run_lines"] = [{"stream": "stdout", "text": "copies: /mirror/hana: busy; held by a live claim"}]
         self.fixture["cleanup_lines"] = ["leftovers=3", "rc=0"]
         self.sync_fixture()
-        result = self.process_command(runner_options=("--target", "mac"))
+        result = self.process_command()
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("lost", "cleanup_unconfirmed")
         self.assertTrue(self.claim_file.exists())
@@ -4200,7 +4167,7 @@ select.select([], [], [], 2)
             self.assertNotIn('kill -9 "$leftover_pid"', command)
         retained = self.remote_claim()
         self.clear_events()
-        result = self.command("--no-fail-fast", runner_options=("--target", "mac"), subprocess_cli=True)
+        result = self.command("--no-fail-fast", subprocess_cli=True)
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("declined", "busy")
         self.assertTrue(self.claim_file.exists())
@@ -4215,7 +4182,7 @@ select.select([], [], [], 2)
         self.fixture["rsync_status"] = 23
         self.sync_fixture()
         result = self.command(call_id="copy-without-cleanup-proof",
-                              runner_options=("--target", "mac"), assigned_adapter=True)
+                              assigned_adapter=True)
         self.assertEqual(result.returncode, 75, result.stdout)
         self.assert_wire("declined", "copy")
         self.assertFalse(self.claim_file.exists())
@@ -4239,7 +4206,7 @@ select.select([], [], [], 2)
         _ = stub.write_text(stub.read_text().replace('    exit "$rsync_status"',
             f"    cat {pending_starts}/* > {shlex.quote(str(observed))}\n" + '    exit "$rsync_status"'))
 
-        result = self.process_command(runner_options=("--target", "mac"))
+        result = self.process_command()
 
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("lost", "cleanup_unconfirmed")
@@ -4252,7 +4219,7 @@ select.select([], [], [], 2)
         pending = claim_state.claim_pending_start(paths, self.claim_file, claim)
         self.clear_events()
 
-        retry = self.command(runner_options=("--target", "mac"), subprocess_cli=True)
+        retry = self.command(subprocess_cli=True)
 
         self.assertEqual(retry.returncode, 75, retry.stdout + retry.stderr)
         self.assert_wire("declined", "busy")
@@ -4307,7 +4274,7 @@ select.select([], [], [], 2)
         self.add_mirror_refusal_result('    exit "$rsync_status"', "$*", {"session": "reader", "check": check})
         backoff = self.state_directory / "mirror-busy-hana.until"
         before = len(self.events_for("rsync"))
-        result = self.command(runner_options=("--target", "mac"))
+        result = self.command()
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("declined", "busy")
         holder = ("unreadable (mirror process check)" if check == "mirror process check"

@@ -6281,7 +6281,7 @@ class StopResumeTests(unittest.TestCase):
         for platform in ("linux", "darwin"):
             with (self.subTest(platform=platform),
                   patch.object(moves, "store_file", return_value=self.root / platform / "moves.jsonl"),
-                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.entry["session_id"]}),
+                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.entry["session_id"], "CODEX_THREAD_ID": "thread-caller"}),
                   patch.object(stop_resume, "_detach", wraps=self.real_detach),
                   patch.object(models_registry, "producer_launch_settings",
                                return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
@@ -6299,11 +6299,13 @@ class StopResumeTests(unittest.TestCase):
                 if platform == "linux":
                     self.assertEqual(argv[:5], ["systemd-run", "--user", "--collect", "--quiet", "--service-type=notify"])
                     self.assertIn("--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID", argv)
+                    self.assertIn("--property=UnsetEnvironment=CODEX_THREAD_ID", argv)
                     self.assertLess(argv.index("--notify-systemd"), argv.index("--"))
                 else:
                     self.assertTrue(cast(bool, invocation.kwargs["start_new_session"]))
                     self.assertLess(argv.index("--ready-fd"), argv.index("--"))
                 self.assertNotIn("CLAUDE_CODE_SESSION_ID", cast(dict[str, str], invocation.kwargs["env"]))
+                self.assertNotIn("CODEX_THREAD_ID", cast(dict[str, str], invocation.kwargs["env"]))
                 self.assertEqual(cast(object, invocation.kwargs["stdin"]), subprocess.DEVNULL)
                 self.assertIn("batch", argv)
                 self.assertEqual(argv[argv.index("--cause") + 1], "auto")

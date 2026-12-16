@@ -380,6 +380,23 @@ class Tests(TestCase):
         self.assertEqual((finding.line, finding.access), (7, check.Access.HOME))
         self.assertEqual(self.findings(source.replace("pass", "super().setUp()")), [])
 
+    def test_only_the_move_test_world_home_isolates_a_setup(self) -> None:
+        source = (
+            "from unittest import TestCase\n"
+            "from scripts.accounts.move_test_support import world_home\n"
+            "from scripts.lib import conf\n"
+            "class Example(TestCase):\n"
+            "    def setUp(self):\n"
+            "        self.home = self.enterContext(world_home('Asia/Ho_Chi_Minh', 'home@example.invalid'))\n"
+            "    def test_config(self):\n"
+            "        conf.read('production')\n"
+        )
+        self.assertEqual(self.findings(source), [])
+        other = source.replace("from scripts.accounts.move_test_support import world_home",
+                               "from scripts.lib.other_support import world_home")
+        finding, = self.findings(other)
+        self.assertEqual((finding.line, finding.access), (8, check.Access.CONFIG))
+
     def test_setup_environment_isolates_only_its_private_roots(self) -> None:
         source = (
             "import os\n"

@@ -22,7 +22,7 @@ from typing import Protocol, cast, override
 
 # Reuse the existing scratch policy behind this combined front.
 
-from scripts.copies import shell_syntax as syntax
+from scripts.copies import remote_copy_records, shell_syntax as syntax
 from scripts.lib.file_module import load_file_module
 
 
@@ -1335,8 +1335,7 @@ def scan_scripts(root: Path, *, allow_list: Mapping[str, str]) -> list[TreeCreat
 
 def hook_timeout() -> float:
     """The shared configured budget used by both hook registries."""
-    from scripts.copies.copies import load_config
-    return load_config().guard_timeout_seconds
+    return remote_copy_records.load_config().guard_timeout_seconds
 
 
 def main() -> None:

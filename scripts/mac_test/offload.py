@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, BinaryIO, Callable, Literal, Protocol, TextIO,
 from urllib.parse import quote
 
 
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state, run_token
@@ -2263,8 +2264,13 @@ def parse_cleanup(value: str) -> CleanupOutcome:
     return CleanupFailed(rc) if 0 < rc <= 255 else CleanupUnconfirmed()
 
 
+def machine_label(target: str) -> str:
+    """The machine name in a line for the user: the Mac reads "Mac", another target reads its own name."""
+    return "Mac" if target in ("", target_config.MAC_TARGET) else target
+
+
 def report_cleanup(cleanup: CleanupOutcome, target: str, *, path: str, free_floor_gib: float) -> None:
-    label = target or "Mac"
+    label = machine_label(target)
     if isinstance(cleanup, CleanupDone):
         size = gib(cleanup.size.kib * 1024) if isinstance(cleanup.size, MeasuredCleanupSize) else "size not measured"
         print(f"{label} build output removed: {path}, {size}; "
@@ -2309,7 +2315,7 @@ def write_result(
     fetch: FetchFolder | NoFetch = NO_FETCH,
 ) -> int:
     """Write the wire form and return the exit status for one outcome."""
-    label = target or "Mac"
+    label = machine_label(target)
     linux = (isinstance(destination, ResultFile) and bool(target)
              and not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform))
     if isinstance(result, (PassedOnMac, PassedOnTarget)):
@@ -2331,7 +2337,7 @@ def write_result(
         )
         if verb == "mend-fix":
             print("mac_test: the Mac fix pass did not pass; natedev repairs the tree")
-        elif target:
+        elif target not in ("", target_config.MAC_TARGET):
             print(f"mac_test: this ran on {label}. Treat the failure as real. Fix it in the local worktree.")
         else:
             print("mac_test: this ran on the Mac (macOS). Treat the failure as real and fix it; " + advice)
@@ -2589,7 +2595,7 @@ class MacFolderReceiptUnavailable(OSError):
 
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
-                        repository: KnownRepository) -> Generator[copies.RemoteFixedFolder]:
+                        repository: KnownRepository) -> Generator[remote_copy_records.RemoteFixedFolder]:
     """Hold the remote folder from source transfer through result transfer."""
     from scripts.copies import copies
 
@@ -2651,7 +2657,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     raise ValueError(f"{error} (SSH exited {status})") from error
                 path = Path(value)
                 scope = request_repository_scope(request, repository)
-                folder = copies.RemoteFixedFolder(request.owner, scope, config.host, value, request.holder_session)
+                folder = remote_copy_records.RemoteFixedFolder(request.owner, scope, config.host, value, request.holder_session)
                 _ = inventory.enter_context(copies.remote_lease(folder))
                 pending = pending_start_path(target, identity, scope_key=controller.claim_scope_key)
                 pending.parent.mkdir(parents=True, exist_ok=True)
@@ -3187,7 +3193,7 @@ print("[/]" + re.sub(r"([.\[\]{}()*+?|^$\\])", r"\\\1", checkout[1:]))
 
 
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   claims: Sequence[MacClaimProbe],
+                   claims: Sequence[MacClaimProbe], *, record_result: bool = True,
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
     """Read disk space and scan both checkout paths in one SSH command."""
     script = [_MAC_DISK_PROBE]
@@ -3228,13 +3234,14 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 f""") && [ -z "$scan_errors" ] && printf 'mirror_empty={index}\\n'""",
                 ') 3>&1 || :'))
         script.append("fi")
-    started_ns = probe_start_ns(target)
+    started_ns = probe_start_ns(target) if record_result else 0
     result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
                                            lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
     if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
         disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
-            record_reachable(target, probe_started_ns=started_ns)
+            if record_result:
+                record_reachable(target, probe_started_ns=started_ns)
             machine_id = read_probe_machine_id(result.output)
             scans: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle] = {}
             for line in result.stdout.splitlines():
@@ -3257,7 +3264,9 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
             return MacHostProbeSnapshot(disk, scans)
-    return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
+    if record_result:
+        return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
+    return UNAVAILABLE_PROBE
 
 
 def probe_mac(
@@ -4854,7 +4863,7 @@ def settle_restarted_mac(controller: ProcessController, config: OffloadConfig,
 
 
 def report_leftover_check(result: LeftoverCheckResult, request: OffloadRequest) -> None:
-    label = request.target or "Mac"
+    label = machine_label(request.target)
     if isinstance(result, LeftoversRemain):
         if not decline_already_shown("busy", request.last_decline):
             remaining = (f"{result.count} leftover processes of a lost run are still" if isinstance(result.count, int)
@@ -4937,7 +4946,7 @@ def mac_cleanup_lease(saved: claim_state.SavedMacRepository,
 
     scope = mac_cleanup_scope(saved)
     lease = (copies.remote_host_lease(host, exclusive=True) if isinstance(scope, AllMirrors) else
-             copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(scope.name), host,
+             copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(scope.name), host,
                  f"{(mirror_root if mirror_root is not None else mac_mirror_root()).relative}/{scope.name}", "")))
     with lease:
         yield
@@ -5497,27 +5506,23 @@ def request_repository_scope(request: OffloadRequest, repository: KnownRepositor
     return copies.SelectedRepository(repository.name) if isinstance(scope, copies.AllRepositories) else scope
 
 
-def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> copies.RemoteMirror:
+def request_mirror(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> remote_copy_records.RemoteMirror:
     """Name the coordinator lease that excludes historical Mac cleanup."""
-    from scripts.copies import copies
-
     target = request.target or "mac"
     path = (f"{mac_mirror_root().relative}/{repository.name}"
             if eligibility.configured_ssh_target(target).platform == "macos"
             else remote_mirror(repository, target, request.slot))
-    return copies.RemoteMirror(request.owner, request_repository_scope(request, repository),
+    return remote_copy_records.RemoteMirror(request.owner, request_repository_scope(request, repository),
                                config.host, path, request.holder_session)
 
 
 def request_remote_folder(config: OffloadConfig, request: OffloadRequest,
-                          repository: KnownRepository) -> copies.RemoteFolderRegistration:
-    from scripts.copies import copies
-
+                          repository: KnownRepository) -> remote_copy_records.RemoteFolderRegistration:
     scope = request_repository_scope(request, repository)
     path = remote_mirror(repository, request.target, request.slot)
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
-        return copies.RemoteFixedFolder(request.owner, scope, config.host, path, request.holder_session)
-    return copies.RemoteMirror(request.owner, scope, config.host, path, request.holder_session)
+        return remote_copy_records.RemoteFixedFolder(request.owner, scope, config.host, path, request.holder_session)
+    return remote_copy_records.RemoteMirror(request.owner, scope, config.host, path, request.holder_session)
 
 
 def cleanup_taken_over_claim(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
@@ -5770,7 +5775,6 @@ def parser() -> argparse.ArgumentParser:
     _ = run.add_argument("--call-id", required=True)
     _ = run.add_argument("--run-id", default="")
     _ = run.add_argument("--settings", default="")
-    _ = run.add_argument("--target", default="")
     _ = run.add_argument("--assignment-file", default="")
     _ = run.add_argument("--last-decline", choices=("busy", "blocked"), default="")
     _ = run.add_argument("--filter-run", action="store_true")
@@ -5814,8 +5818,11 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
         assigned = AssignedOffloadRequest(saved.assignment, saved.item)
-        if saved.assignment.destination.target != "mac" or arguments.target:
-            arguments.target = saved.assignment.destination.target
+        # The queue's assignment names the machine; no caller word names it (L2602 part a).
+        arguments.target = saved.assignment.destination.target
+    elif not arguments.target:
+        # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
+        arguments.target = target_config.MAC_TARGET
     return OffloadRequest(
         placement=assigned,
         repo_root=claim_worktree_path(arguments.repo_root),
@@ -5931,8 +5938,8 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
         since, local.profile, constraints, run=local.run, prerequisite=placement.TokenNotRequired(), plan=local.plan,
-        # A direct call names its machine: the queue makes the pin from this field (List 2760).
-        identity=replace(local.identity, asked=wire.AskedMachines((request.target or "mac",))))
+        # A direct call runs on the Mac: it sends the macos fact, and the queue proves it or refuses (L2602 part a).
+        identity=replace(local.identity, facts=(target_config.StepFact.MACOS.value,)))
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):
@@ -6083,9 +6090,12 @@ def main() -> int:
     settings = arguments.settings
     if arguments.target:
         target_settings = eligibility.configured_ssh_target(arguments.target).settings.expanduser().resolve()
+        # A Mac run keeps a settings file of its own, as a run with no target did before L2602 part a.
+        if settings and arguments.target == target_config.MAC_TARGET:
+            target_settings = Path(settings).expanduser().resolve()
         if settings and Path(settings).expanduser().resolve() != target_settings:
             cli.error(f"--settings {Path(settings).expanduser().resolve()} differs from "
-                      + f"--target {arguments.target} settings {target_settings}")
+                      + f"the assigned {arguments.target} settings {target_settings}")
         settings = str(target_settings)
     target = eligibility.configured_ssh_target(request.target or 'mac')
     if not target_config.uses_legacy_mac_layout(target.platform):

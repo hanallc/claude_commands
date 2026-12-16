@@ -6,6 +6,7 @@ import json
 from typing import cast
 import unittest
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue import admission_wire as status_wire, placement, execution_identity, queue_snapshot
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, NotVerifyCall, StepJob, VerifyCall
@@ -474,7 +475,7 @@ class FailedFirstStepTests(unittest.TestCase):
                 del place["unit_place"]
             _ = path.write_text(json.dumps(saved))
             self.assertEqual(service.state_check(fixture.state_dir), 0)
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             self.assertFalse(state.held_places)
             self.assertTrue(all(isinstance(place.unit_place, status_wire.OutsideUnitRules)
                                 for place in state.run_places.values()))
@@ -491,7 +492,7 @@ class FailedFirstStepTests(unittest.TestCase):
                 del place["unit_place"]["tests_started"], place["unit_place"]["failed_step"]
             _ = path.write_text(json.dumps(saved))
             self.assertEqual(service.state_check(fixture.state_dir), 0)
-            line = service.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)].unit_place
+            line = admission_state.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)].unit_place
             assert isinstance(line, status_wire.UnitPlace)
             self.assertEqual((line.tests_started, line.failed_step), (False, ""))
 
@@ -512,7 +513,7 @@ class FailedFirstStepTests(unittest.TestCase):
             kept = held(fixture)
             fixture.restart()
             self.assertEqual(held(fixture), kept)
-            self.assertEqual(service.read_state(fixture.state_dir).held_places, kept)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).held_places, kept)
             new_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, new_run))
             self.assertEqual(run_since(fixture, new_run), request.since)
@@ -546,7 +547,7 @@ class FailedFirstStepTests(unittest.TestCase):
             kill = wire.KeptPlaceEndRequest("kill-1", records.kept_id(kept), "nate", "Kill on the Builds page")
             self.assertEqual(fixture.server.handle_request(kill), [wire.Ok()])
             self.assertFalse(held(fixture))
-            self.assertEqual(service.read_state(fixture.state_dir).held_places, ())
+            self.assertEqual(admission_state.read_state(fixture.state_dir).held_places, ())
             with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
                 ended = [row for row in gate.queue_times_backward(stream) if row.get("kind") == "held_place_ended"]
             self.assertEqual([(row["unit"], row["killed_by"], row["words"]) for row in ended],

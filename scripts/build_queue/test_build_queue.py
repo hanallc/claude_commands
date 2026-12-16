@@ -9,8 +9,9 @@ import unittest
 from unittest import mock
 from typing import cast, override
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
-from scripts.build_queue import admission_service, build_queue, head_facts, person_actions, queue_snapshot
+from scripts.build_queue import build_queue, head_facts, person_actions, queue_snapshot
 from scripts.buildlog import record as buildlog_record
 from scripts.production import staff
 from scripts.build_queue.admission_test_support import AdmissionFixture, InjectedCrash
@@ -93,7 +94,7 @@ class QueueTests(unittest.TestCase):
             "berth", "actor-id", 123.0, "/build:bump 1"))
         view.assert_not_called()
         set_priority.assert_not_called()
-        self.assertIsInstance(admission_service.read_state(self.fixture.state_dir).priority, records.NoQueuePriority)
+        self.assertIsInstance(admission_state.read_state(self.fixture.state_dir).priority, records.NoQueuePriority)
         self.fixture.restart()
         priority = self.fixture.server.priority
         assert isinstance(priority, records.QueuePriority)
@@ -185,14 +186,14 @@ class QueueTests(unittest.TestCase):
         _ = self.fixture.server.run_pass()
         self.assertEqual(self.priority_units(), ["other", "tail"])
         self.assertEqual(self.fixture.queue_pids(), [300, 200, 100])
-        state = admission_service.read_state(self.fixture.state_dir)
+        state = admission_state.read_state(self.fixture.state_dir)
         journal = self.fixture.state_dir / person_actions.JOURNAL_NAME
         self.assertEqual(state.bumps.offset, journal.stat().st_size)
         self.assertEqual({episode: move.from_place for episode, move in state.bumps.moves.items()},
                          {other.episode: 3, tail.episode: 3})
         self.fixture.restart()
         self.assertEqual(self.priority_units(), ["other", "tail"])
-        self.assertEqual(admission_service.read_state(self.fixture.state_dir).bumps, state.bumps)
+        self.assertEqual(admission_state.read_state(self.fixture.state_dir).bumps, state.bumps)
         self.assertEqual(len(self.priority_events()), 2)
 
     def test_bump_restart_applies_the_tail_after_the_state_write(self) -> None:
@@ -368,12 +369,12 @@ build-host.hosts=build-host
             self.assertEqual(self.fixture.queue_pids(), [300, 100, 200])
             self.assertEqual(self.priority_units(), [])
             self.assertEqual(person_actions.bump_status(self.fixture.state_dir), ())
-            state = admission_service.read_state(self.fixture.state_dir)
+            state = admission_state.read_state(self.fixture.state_dir)
             move = state.bumps.moves[run.episode]
             self.assertEqual((move.step_key, move.from_place, move.to_place), (selected, 3, 1))
             # A restart applies the bump no second time.
             self.fixture.restart()
-            self.assertEqual(admission_service.read_state(self.fixture.state_dir).bumps, state.bumps)
+            self.assertEqual(admission_state.read_state(self.fixture.state_dir).bumps, state.bumps)
 
     def test_waiter_with_no_session_or_unit_moves_to_the_head(self) -> None:
         _ = self.waiter(100, "head")

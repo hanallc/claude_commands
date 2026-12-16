@@ -25,6 +25,8 @@ from types import MappingProxyType
 from typing import Literal, cast, override
 from urllib.parse import parse_qs
 
+from scripts.production import list_records
+from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
 from scripts.notify.review import CaptionLayout, ConsoleDraft
 
@@ -512,7 +514,7 @@ def _card_brief(record: image_store.ImageRecord, item: ImageListEntry) -> str:
         return ""
     item_line = ""
     if "list_item" in record:
-        title = f" · {html.escape(item.title)}" if isinstance(item, the_list.ListItem) else ""
+        title = f" · {html.escape(item.title)}" if isinstance(item, ListItem) else ""
         item_line = f'<p class="image-list-item">List {html.escape(record["list_item"][1:])}{title}</p>'
     return f'{item_line}<dl class="image-review-brief">{answers}</dl>'
 
@@ -573,7 +575,7 @@ class ImageListReading(Enum):
     UNAVAILABLE = "the linked List record is unreadable"
 
 
-type ImageListEntry = the_list.ListItem | ImageListReading
+type ImageListEntry = ListItem | ImageListReading
 
 
 class ImageListRecords:
@@ -581,17 +583,17 @@ class ImageListRecords:
 
     def __init__(self) -> None:
         self.keepers: dict[str, staff.StaffId | Literal[ImageListReading.UNAVAILABLE]] = {}
-        self.items: dict[tuple[staff.StaffId, str], the_list.ListItem | Literal[ImageListReading.UNAVAILABLE]] = {}
+        self.items: dict[tuple[staff.StaffId, str], ListItem | Literal[ImageListReading.UNAVAILABLE]] = {}
 
     def read(self, record: image_store.ImageReference, identity: str
-             ) -> the_list.ListItem | Literal[ImageListReading.UNAVAILABLE]:
+             ) -> ListItem | Literal[ImageListReading.UNAVAILABLE]:
         if "list_keeper" in record:
             keeper = staff.StaffId(record["list_keeper"])
         else:
             if identity not in self.keepers:
                 try:
                     self.keepers[identity] = the_list.image_list_folder_keeper(identity)
-                except (the_list.ListError, OSError) as error:
+                except (list_records.ListError, OSError) as error:
                     print(f"review-links image {identity}: {error}", file=sys.stderr)
                     self.keepers[identity] = ImageListReading.UNAVAILABLE
             keeper = self.keepers[identity]
@@ -600,8 +602,8 @@ class ImageListRecords:
         key = (keeper, identity)
         if key not in self.items:
             try:
-                self.items[key] = the_list.load(keeper, identity)
-            except (the_list.ListError, OSError) as error:
+                self.items[key] = list_records.load(keeper, identity)
+            except (list_records.ListError, OSError) as error:
                 print(f"review-links image {identity}: {error}", file=sys.stderr)
                 self.items[key] = ImageListReading.UNAVAILABLE
         return self.items[key]
@@ -641,7 +643,7 @@ def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffS
                           ) -> tuple[page_frame.SendReceiver, str]:
     """Render the routes for new feedback and restored drafts."""
     owner = staff.StaffId(record["owner"])
-    producer = item.producer if isinstance(item, the_list.ListItem) else owner
+    producer = item.producer if isinstance(item, ListItem) else owner
     if directory is None and item is ImageListReading.UNLINKED:
         return change_browser.receiver_names(members, (owner,)), ""
 
@@ -672,7 +674,7 @@ def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffS
         recipients = attempt["recipients"]
         delivery_key = key.partition("/")[0]
         saved_producer = (staff.StaffId(recipients[-1]) if recipients else
-                          the_list.image_answer_producer(item, delivery_key) if isinstance(item, the_list.ListItem) else producer)
+                          the_list.image_answer_producer(item, delivery_key) if isinstance(item, ListItem) else producer)
         pending = pending_answer_recipients(attempt, expected=answer_recipients(owner, saved_producer))
         draft = attempt["draft"]
         round_id = html.escape(str(draft.round_id), quote=True)
@@ -1105,10 +1107,10 @@ def _saved_list_producer(list_records: ImageListRecords, saved: image_store.Imag
                          key: str) -> staff.StaffId | None:
     if item_id := saved.get("list_item"):
         item = list_records.read(saved, item_id)
-        if isinstance(item, the_list.ListItem):
+        if isinstance(item, ListItem):
             delivery_key = key.partition("/")[0]
             for entry in reversed(item.log):
-                if isinstance(entry, the_list.ImageAnswerChange) and entry.key == delivery_key:
+                if isinstance(entry, ImageAnswerChange) and entry.key == delivery_key:
                     return entry.producer
     return None
 
@@ -1223,7 +1225,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                     saved["list_keeper"] = keeper
             except _PictureRouteChanged:
                 owner_feedback = True
-            except (the_list.ListError, FileNotFoundError) as error:
+            except (list_records.ListError, FileNotFoundError) as error:
                 if prepared:
                     raise AnswerNotSent(f"Could not save the answer on {list_item}: {error}. Try again.") from error
                 owner_feedback = True
@@ -1325,7 +1327,7 @@ def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, att
         producer = recipients[-1]
         if producer == recipient and len(recipients) == 1 and (item_id := saved.get("list_item")):
             item = ImageListRecords().read(saved, item_id)
-            if isinstance(item, the_list.ListItem):
+            if isinstance(item, ListItem):
                 producer = item.producer
         fallback = producer if producer != recipient else MOCKUPS_UNIT
         attempt["recipients"].remove(recipient)
@@ -2210,7 +2212,7 @@ def main(arguments: list[str]) -> int:
     subject = add.add_mutually_exclusive_group(required=True)
     _ = subject.add_argument("--change", help="the change id, such as sdlc/C12")
     _ = subject.add_argument("--phase", help="the phase id")
-    _ = add.add_argument("--list-item", help="the item in morty's List, such as L324")
+    _ = add.add_argument("--list-item", help="the List item, such as L324")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")
     _ = remove.add_argument("--id", required=True, help="the image id")
     clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")
