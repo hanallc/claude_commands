@@ -251,10 +251,11 @@ class RefusalWatchTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.home = self.enterContext(world_home("America/New_York", "main@example.invalid"))
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
+        # The transcript reader keeps the real PATH, so it finds zstd after world_home clears the environment.
         _ = self.enterContext(patch.object(transcripts, "subprocess", SimpleNamespace(
             run=partial(subprocess.run, env={"PATH": os.environ.get("PATH", os.defpath)}), PIPE=subprocess.PIPE)))
+        self.home = self.enterContext(world_home("America/New_York", "main@example.invalid"))
+        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("watcher reached ssh")))
         for label, login in (("claude1", SOURCE_LOGIN), ("claude2", "main@example.invalid"), ("claude3", TARGET_LOGIN)):
             make_claude_account(self.home / "notes", label, login)
