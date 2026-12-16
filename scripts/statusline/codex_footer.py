@@ -18,8 +18,8 @@ from scripts.statusline import render_cache
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
-# A render with no saved rows runs assignment.py: about two seconds when idle, and over five seconds under load.
-RENDER_TIMEOUT_SECONDS = 30
+# The render time limit in statusline.conf, the config file that statusline.sh reads.
+RENDER_TIMEOUT_KEY = "codex.render_timeout"
 # The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
 SAVED_KEYS: dict[tuple[str, str], str] = {}
 TOOL_NAME = "statusline"
@@ -142,11 +142,22 @@ def styled_row(row: str) -> dict[str, object]:
     return {"type": "text", "props": {"preserveWhitespace": True}, "children": children}
 
 
+def render_timeout() -> int:
+    """Read the render time limit from the config folder of statusline.sh."""
+    folder = Path(os.environ.get("CONF_DIR") or Path(__file__).parents[2] / "config")
+    with (folder / "statusline.conf").open(encoding="utf-8") as config:
+        for line in config:
+            name, separator, value = line.rstrip("\n").partition("=")
+            if separator and name == RENDER_TIMEOUT_KEY and value.isdecimal() and int(value) > 0:
+                return int(value)
+    raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
+
+
 def run_status_line(folder: Path, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
         input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
-        timeout=RENDER_TIMEOUT_SECONDS, check=False,
+        timeout=render_timeout(), check=False,
     )
 
 

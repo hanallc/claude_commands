@@ -4109,6 +4109,8 @@ The page uses WebGL and loads three.js from cdnjs.
 The status line names each waiting rebuild in the `For you:` row.
 The same row shows the count of other open actions or `Unavailable` when the count fails.
 Each render checks whether the rebuild cache needs a refresh.
+When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
+Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.
