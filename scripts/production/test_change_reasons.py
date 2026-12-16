@@ -1,0 +1,51 @@
+"""Tests for the one line of an item with no change row (Lists 2929 and 2963)."""
+
+from __future__ import annotations
+
+import unittest
+
+from scripts.production import change_reasons, staff, the_list
+from scripts.review_links import list_page
+
+
+def _item(state: the_list.ItemState, *, closing_words: str = "",
+          item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.BUG) -> the_list.ListItem:
+    owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
+    return the_list.ListItem(
+        number=12, title="An item", owner=owner, producer=owner, unit="", state=state,
+        next_check=the_list.NoTimestamp.UNSET, eta=the_list.EtaStatus.NOT_ASKED, unread_since=the_list.NoTimestamp.UNSET,
+        parked_until=the_list.NoTimestamp.UNSET, blocked_by=(), related_to=(), requested_by=the_list.RequestedBy.NATE,
+        opened=the_list.NoTimestamp.UNSET, updated=the_list.NoTimestamp.UNSET, closed=the_list.NoTimestamp.UNSET,
+        closing_words=closing_words, next_step="", latest_status="", evidence="", done_when="", log=(),
+        item_type=item_type)
+
+
+class EmptyLineTest(unittest.TestCase):
+    def test_an_open_item_says_why_it_has_no_change_yet(self) -> None:
+        self.assertEqual(change_reasons.empty_line(_item(the_list.ItemState.NEW)),
+                         "No changes yet: the work did not start")
+        self.assertEqual(change_reasons.empty_line(_item(the_list.ItemState.WORKING)),
+                         "No changes yet: the work is not finished")
+
+    def test_a_finished_item_with_no_work_says_no_change_and_why(self) -> None:
+        question = _item(the_list.ItemState.CLOSED, item_type=the_list.ItemType.QUESTION)
+        self.assertEqual(change_reasons.empty_line(question), "No change: the item was a question")
+        duplicate = _item(the_list.ItemState.CLOSED, closing_words="Duplicate of List 40.")
+        self.assertEqual(change_reasons.empty_line(duplicate), "No change: the item closed with no work")
+
+    def test_a_finished_item_with_work_but_no_row_says_none_was_recorded(self) -> None:
+        self.assertEqual(change_reasons.empty_line(_item(the_list.ItemState.DELIVERED)),
+                         "No change: no change was recorded")
+
+
+class EmptySectionTest(unittest.TestCase):
+    def test_an_item_with_no_change_shows_the_section_with_its_one_line(self) -> None:
+        section = list_page.render_item_changes(_item(the_list.ItemState.NEW), list_page.ItemChangesSection(), None,
+                                                frozenset(), staff.StaffSnapshot(()))
+        self.assertIn('<section class="list-changes"', section)
+        self.assertIn("<h3>Changes</h3>", section)
+        self.assertIn('<p class="change-empty">No changes yet: the work did not start</p>', section)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

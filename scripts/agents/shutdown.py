@@ -80,11 +80,13 @@ from scripts.lib import (
     process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
-from scripts.lib.file_lock import exclusive
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
 from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import (
+    pause_tree,
+    producer_map,
     staff,
     staff_sources,
     session_staff,
@@ -142,6 +144,8 @@ class CommandLine(argparse.Namespace):
     duty: str = ""
     why: str = "resumed by name"
     all: bool = False
+    progress: bool = False
+    tree_action: bool = False
     dry_run: bool = False
     only: str = ""
     as_json: bool = False
@@ -713,6 +717,19 @@ def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
     accounts.replay_paused_profile(row.id, group, pending)
 
 
+@contextmanager
+def _pause_tree_lock(options: CommandLine) -> Generator[None]:
+    if options.command == "exit" or options.production or options.here or not staff.is_owner():
+        yield
+        return
+    lock_path = staff.record_path().with_suffix(".pause-tree.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive(lock_path, wait=False) as hold:
+        if hold is LockResult.BUSY:
+            raise ValueError("A pause or resume command is already active.")
+        yield
+
+
 def _lifecycle(options: CommandLine) -> int:
     from scripts.production import session_staff
 
@@ -720,8 +737,12 @@ def _lifecycle(options: CommandLine) -> int:
     try:
         record = staff.initial_snapshot()
     except (OSError, ValueError, staff.StaffRefused) as error:
+        if options.progress:
+            raise
         print(f"anomaly: staff hold: {error}", file=sys.stderr)
         record = staff.StaffSnapshot(())
+    expanded = False
+    target = options.session
     if options.production:
         production = session_staff.production_members(record).get(options.production, ())
         excluded = session_staff.excluded_unit_ids(production, options.excluded, options.production)
@@ -730,11 +751,27 @@ def _lifecycle(options: CommandLine) -> int:
         matches = [member for member in record.rows if base_kind(member.kind) == "unit" and member.name == options.session]
         row = (record.by_member_reference(options.session)
                or (matches[0] if len(matches) == 1 else record.by_path(options.session)))
+        if row is None and options.command != "exit":
+            found = producer_map.find_member(options.session, record, pause_tree.DIRECTORS)
+            if isinstance(found, staff.StaffRow):
+                row = found
+            elif found.matches:
+                raise ValueError(found.reason(pause_tree.DIRECTORS))
         if row is None and options.command == "resume":
             named = [member for member in record.rows if member.name == options.session]
             if len(named) == 1 and moves.is_test_profile_member(named[0], base_kind(named[0].kind)):
                 row = named[0]
         rows = [row] if row is not None else []
+        if row is not None and options.command != "exit" and not options.here:
+            target = row.name
+            if options.command == "pause" and base_kind(row.kind) not in ("unit", "showrunner", "producer"):
+                raise ValueError("Choose a unit, showrunner or producer to pause.")
+            expanded = options.command == "pause"
+            if base_kind(row.kind) in ("producer", "showrunner"):
+                mapping = producer_map.read_rows()
+                if options.command == "pause" or row.id not in pause_tree.paused_descendants(record, mapping):
+                    rows = list(pause_tree.tree(row, record, mapping))
+                    expanded = True
         if not rows:
             if options.command == "resume":
                 named = [member for member in record.rows if member.name == options.session]
@@ -747,6 +784,69 @@ def _lifecycle(options: CommandLine) -> int:
                     return 1
                 return _result_code(stop_resume.resume(options.session, why=why, to=options.to))
             raise staff.StaffNotFound(staff.StaffId(options.session))
+    if (expanded or options.progress) and record.completeness is not staff.StaffCompleteness.COMPLETE:
+        raise ValueError("The staff record is incomplete.")
+    if options.progress and not all(base_kind(row.kind) in ("unit", "showrunner", "producer") for row in rows):
+        raise ValueError("Choose a unit, showrunner or producer.")
+    if not (expanded or options.progress):
+        return _lifecycle_rows(options, rows, record)
+    if not staff.is_owner():
+        arguments = [options.command, f"--why={why}", rows[0].id]
+        if options.progress:
+            arguments.append("--progress")
+        if options.keep_workers:
+            arguments.append("--keep-workers")
+        if options.finish_step:
+            arguments.append("--finish-step")
+        if options.to is not None:
+            arguments.append(f"--to={options.to}")
+        code, output = run_remote(arguments, limit={"kind": "while link alive"},
+                                  progress=(lambda line: print(line, flush=True)) if options.progress else None)
+        if output:
+            print(output, flush=True)
+        if code == 255:
+            raise OSError("The staff authority could not confirm the pause action.")
+        return code
+    options.tree_action = True
+    return _run_pause_tree(options, rows, record, target)
+
+
+def _run_pause_tree(options: CommandLine, rows: list[staff.StaffRow], record: staff.StaffSnapshot,
+                    target: str) -> int:
+    resume = options.command == "resume"
+    selected = [row for index, row in enumerate(rows)
+                if (resume and not index)
+                or (not isinstance(row.exited, staff.Exited) and
+                    (not resume or isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending)))]
+
+    def report(done: int, row: staff.StaffRow | None = None) -> None:
+        if options.progress:
+            print("pause-progress " + json.dumps({"name": target, "done": done, "total": len(selected),
+                "member": str(row.id) if row is not None else "",
+                "running": pause_tree.can_run(row) if row is not None else False}), flush=True)
+
+    report(0)
+    code = 0
+    for done, row in enumerate(selected, 1):
+        try:
+            if resume:
+                code = max(code, _lifecycle_rows(options, [row], record))
+            else:
+                current = staff.initial_snapshot()
+                member = current.by_id(row.id)
+                if member is None or member not in staff.active(current, row.kind):
+                    raise ValueError("The selected staff row is no longer active.")
+                code = max(code, _lifecycle_rows(options, [member], current))
+        except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound, herdr_types.HerdrFailure) as error:
+            print(f"{row.name}: {error}", file=sys.stderr)
+            code = max(code, 2)
+        if options.progress:
+            report(done, staff.initial_snapshot().by_id(row.id))
+    return code
+
+
+def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: staff.StaffSnapshot) -> int:
+    why = options.why
     code = 0
     for row in rows:
         if options.command == "resume":
@@ -850,6 +950,8 @@ def _lifecycle(options: CommandLine) -> int:
             stopped = int(outcome["code"])
         elif options.keep_workers:
             stopped = 0
+        elif options.tree_action:
+            stopped = _stop_pause_workers(row, record)
         else:
             unresolved = stop_resume.stop_unit_workers(row.id, record)
             stopped = int(bool(unresolved))
@@ -865,6 +967,18 @@ def _lifecycle(options: CommandLine) -> int:
             _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
     return code
+
+
+def _stop_pause_workers(row: staff.StaffRow, record: staff.StaffSnapshot) -> int:
+    if not record.children(row.id, "worker"):
+        return 0
+    machine = stop_resume.member_machine(row)
+    if not machine or unit_machine_is_local(machine):
+        return int(bool(stop_resume.stop_unit_workers(row.id, record)))
+    status, output = run_remote(["_pause-tree-workers", row.id], limit={"kind": "while link alive"})
+    if status:
+        print(f"{row.name}: {output or 'Worker stop failed on ' + machine}", file=sys.stderr)
+    return int(bool(status))
 
 
 def _restart_account(requested: str | None) -> restart.AllRestartAccounts | accounts.AccountSelection:
@@ -920,6 +1034,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
         selection = command.add_mutually_exclusive_group(required=True)
         _ = selection.add_argument("session", nargs="?")
         _ = selection.add_argument("--production", default="")
+        if verb != "exit":
+            _ = command.add_argument("--progress", action="store_true", help=argparse.SUPPRESS)
         if verb == "resume":
             _ = command.add_argument("--here", action="store_true", help=argparse.SUPPRESS)
             _ = command.add_argument("--resend-opening-prompt", action="store_true")
@@ -1231,6 +1347,19 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
         return _remote_keep_workers_check(arguments[1], arguments[2])
+    if len(arguments) == 2 and arguments[0] == "_pause-tree-workers":
+        try:
+            record = staff.initial_snapshot()
+            row = record.by_id(staff.StaffId(arguments[1]))
+            if row is None or not isinstance(row.paused, staff.Paused) or not unit_machine_is_local(staff.member_machine(row)):
+                raise ValueError("The local director has no active pause.")
+            unresolved = stop_resume.stop_unit_workers(row.id, record)
+            if unresolved:
+                print("\n".join(unresolved))
+            return int(bool(unresolved))
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+            print(error)
+            return 2
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
@@ -1323,7 +1452,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{duty}: {previous} -> {destination}")
             return 0
         if options.command in ("pause", "exit", "resume"):
-            return _lifecycle(options)
+            with _pause_tree_lock(options):
+                return _lifecycle(options)
         return _stop_session(options)
     except herdr.RebootLockBusy as error:
         print(error, file=sys.stderr)

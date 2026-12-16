@@ -107,6 +107,12 @@ TOP_PRIORITY_REFUSAL = (
     "while nate is present to answer the permission prompt. Do not run it again by yourself. "
     "Run it again only on the order of nate, when he is present. Go on with your other work."
 )
+DELEGATE_TEXT_ID = "stall_watch.delegate_refused"
+DELEGATE_REFUSAL = (
+    "stall-watch refused your delegate call to {target} ({command}). nate did not answer the permission prompt. "
+    "Do not run it again by yourself. Run it again only when nate asks again. "
+    "Go on with your other work."
+)
 # The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).
 PROMPT_ALERT = 37
 IDLE_ALERT = 38
@@ -292,6 +298,7 @@ class TopPriorityAttempt(TypedDict):
     result_seen: bool
     caller_sent: bool
     push_sent: bool
+    delegate_to: NotRequired[str]
 
 
 class ProcessRows(list[Process]):
@@ -1333,20 +1340,21 @@ def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
-def top_priority_command(call: PendingTool | None) -> str | None:
-    """Identify a Bash call to change top priority."""
+def permission_command(call: PendingTool | None, rule: str) -> str | None:
     if call is None or call.name != "Bash":
         return None
     command = call.input.get("command")
-    glob = TOP_PRIORITY_ASK_RULE.removeprefix("Bash(").removesuffix(")")
-    if not isinstance(command, str) or not fnmatchcase(command, glob):
-        return None
+    glob = rule.removeprefix("Bash(").removesuffix(")")
+    return command if isinstance(command, str) and fnmatchcase(command, glob) else None
+
+
+def permission_command_words(command: str) -> list[shell_syntax.LiteralWord | shell_syntax.ExpandedWord]:
     try:
         parsed = shell_syntax.parse(command).commands
     except ValueError:
-        return None
+        return []
     if not parsed or not isinstance(first := parsed[0], shell_syntax.SimpleCommand):
-        return None
+        return []
     words = [word.literal() for word in first.words]
     if (len(words) >= 3 and isinstance(words[0], shell_syntax.LiteralWord)
             and file_name(words[0].text) == "env" and words[1].text == "-C"):
@@ -1354,6 +1362,14 @@ def top_priority_command(call: PendingTool | None) -> str | None:
     if words and isinstance(words[0], shell_syntax.LiteralWord) and (
             words[0].text.endswith("/lib/py") or re.fullmatch(r"python(?:3(?:\.\d+)?)?", file_name(words[0].text))):
         words = words[1:]
+    return words
+
+
+def top_priority_command(call: PendingTool | None) -> str | None:
+    """Identify a Bash call to change top priority."""
+    if (command := permission_command(call, TOP_PRIORITY_ASK_RULE)) is None:
+        return None
+    words = permission_command_words(command)
     if (len(words) < 2 or not isinstance(words[0], shell_syntax.LiteralWord)
             or file_name(words[0].text) != "the_list.py" or words[1].text != "top-priority"):
         return None
@@ -1362,6 +1378,22 @@ def top_priority_command(call: PendingTool | None) -> str | None:
             break
         if word.text == "--id" or word.text.startswith("--id="):
             return command
+    return None
+
+
+def delegate_command(call: PendingTool) -> tuple[str, str] | None:
+    from scripts.production.delegate import DELEGATE_ASK_RULE
+
+    if (command := permission_command(call, DELEGATE_ASK_RULE)) is None:
+        return None
+    words = permission_command_words(command)
+    if (len(words) != 5 or not isinstance(words[0], shell_syntax.LiteralWord)
+            or not (words[0].text == "scripts/production/delegate.py"
+                    or words[0].text.endswith("/scripts/production/delegate.py"))
+            or [words[1].text, words[3].text] != ["--to", "--words"]):
+        return None
+    if isinstance(words[2], shell_syntax.LiteralWord) and words[2].text.strip():
+        return command, words[2].text
     return None
 
 
@@ -1417,7 +1449,8 @@ def save_top_priority_attempt(path: Path, attempt: TopPriorityAttempt) -> None:
 
 
 def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, session: str, pid: int,
-                              call: PendingTool, command: str, now: float, delay: float, deadline: float) -> None:
+                              call: PendingTool, command: str, now: float, delay: float, deadline: float,
+                              *, delegate_to: str = "") -> None:
     """Save the call, then refuse it only while the named pane still shows its prompt."""
     if not call.id or call.transcript is None or pid <= 0:
         return
@@ -1433,6 +1466,8 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
         attempt = TopPriorityAttempt(session=session, agent=agent, tool=call.id, command=command,
                                      transcript=str(call.transcript), refused=False, result_seen=False,
                                      caller_sent=False, push_sent=False)
+        if delegate_to:
+            attempt["delegate_to"] = delegate_to
         folder.mkdir(exist_ok=True)
         save_top_priority_attempt(path, attempt)
     if attempt["refused"] or now - call.started < delay:
@@ -1454,7 +1489,8 @@ def watch_top_priority_prompt(agent: str, place: unit_lookup.Place, pane: str, s
             herdr.Herdr(place.session).send_keys(place.pane, "Escape", target=session, expected_text=layout[2],
                                                  confirm=confirm)
     except (OSError, HerdrFailure, subprocess.TimeoutExpired) as error:
-        print(f"stall-watch: {agent}: top priority prompt: {error}", file=sys.stderr)
+        subject = "delegate" if delegate_to else "top priority"
+        print(f"stall-watch: {agent}: {subject} prompt: {error}", file=sys.stderr)
         return
     save_top_priority_attempt(path, {**attempt, "refused": True})
 
@@ -1477,15 +1513,36 @@ def top_priority_result(attempt: TopPriorityAttempt) -> bool | None:
                 continue
             if block.get("is_error") is not True or fields.get("toolDenialAfterRun") is True:
                 return False
+            denied = (fields.get("toolDenialUnanswered") is True
+                      or entry.get("toolDenialKind") in ("automode-blocked", "user-rejected"))
+            # Bash output can contain the refusal words. Delegate requires the denial fields.
+            if denied or attempt.get("delegate_to"):
+                return denied
             body = block.get("content")
             reason = body.removeprefix("<tool_use_error>").strip().lower() if isinstance(body, str) else ""
-            known_refusal = reason.startswith((
+            return reason.startswith((
                 "the user doesn't want to proceed with this tool use", "the user rejected this tool use",
                 "permission request timed out", "the permission request timed out", rca.CLASSIFIER_REFUSAL.lower(),
             ))
-            return (fields.get("toolDenialUnanswered") is True
-                    or entry.get("toolDenialKind") in ("automode-blocked", "user-rejected") or known_refusal)
     return None
+
+
+def delegate_delivery_recorded(attempt: TopPriorityAttempt) -> bool:
+    from scripts.production.delegate import recorded_delivery
+
+    for line in lines_from_end(Path(attempt["transcript"])):
+        operation_deadline.check()
+        if b'"tool_use"' not in line:
+            continue
+        entry = transcript_entry(line)
+        if entry.get("type") == "assistant" and any(
+            block.get("type") == "tool_use" and block.get("id") == attempt["tool"] for block in blocks_of(entry)
+        ):
+            started = datetime.fromisoformat(entry.get("timestamp", ""))
+            if started.utcoffset() is not None:
+                return recorded_delivery(attempt["session"], started)
+            break
+    raise ValueError("cannot confirm the delegate call start")
 
 
 def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> None:
@@ -1494,11 +1551,12 @@ def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> N
             return
         try:
             attempt = read_top_priority_attempt(path)
+            delegate_to = attempt.get("delegate_to", "")
             delivered = attempt["caller_sent"] and attempt["push_sent"]
             if delivered and attempt["result_seen"]:
                 path.unlink()
                 continue
-            if delivered or not attempt["refused"]:
+            if delivered or not attempt["refused"] or (delegate_to and not attempt["result_seen"]):
                 try:
                     with operation_deadline.within(deadline):
                         result = top_priority_result(attempt)
@@ -1506,20 +1564,28 @@ def queue_top_priority_deliveries(pending: list[Delivery], deadline: float) -> N
                     result = None
                 if result is None:
                     continue
-                if delivered or not result:
+                if delivered or not result or (delegate_to and not attempt["refused"]):
                     path.unlink()
                     continue
                 attempt["result_seen"] = True
                 attempt["refused"] = True
                 save_top_priority_attempt(path, attempt)
-            key = f"stall-watch:top-priority:{path.stem}"
+            if delegate_to:
+                with operation_deadline.within(deadline):
+                    if delegate_delivery_recorded(attempt):
+                        path.unlink()
+                        continue
+            subject = "delegate" if delegate_to else "top-priority"
+            key = f"stall-watch:{subject}:{path.stem}"
             if not attempt["caller_sent"]:
-                text = TOP_PRIORITY_REFUSAL.format(command=attempt["command"])
+                text = (DELEGATE_REFUSAL.format(command=attempt["command"], target=delegate_to) if delegate_to
+                        else TOP_PRIORITY_REFUSAL.format(command=attempt["command"]))
                 command = session_send.send_argv("--to", f"session:{attempt['session']}", "--from", SENDER,
                                                  "--key", key, "--text", text, send_script=SEND, urgent=True)
                 pending.append(Delivery(path, "top-priority-caller", command))
             if not attempt["push_sent"]:
-                rendered = push_texts.render(TOP_PRIORITY_TEXT_ID, agent=attempt["agent"])
+                rendered = (push_texts.render(DELEGATE_TEXT_ID, producer=attempt["agent"], agent=delegate_to)
+                            if delegate_to else push_texts.render(TOP_PRIORITY_TEXT_ID, agent=attempt["agent"]))
                 command = push_texts.user_send_argv(rendered, sender=SENDER, key=key, send_script=SEND)
                 pending.append(Delivery(path, "top-priority-push", command))
         except (OSError, ValueError) as error:
@@ -1532,12 +1598,15 @@ def queue_prompt(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
                  place: unit_lookup.Place, pid: int, deadline: float,
                  claude: bool = True, priority_only: bool = False) -> None:
     call = pending_tool(session_id) if claude else None
-    if call is not None and (command := top_priority_command(call)) is not None:
+    delegate = delegate_command(call) if call is not None and priority_only else None
+    command, delegate_to = delegate if delegate is not None else (top_priority_command(call), "")
+    if call is not None and command is not None:
         try:
             watch_top_priority_prompt(watch.name, place, pane, session_id, pid, call, command, now,
-                                      alert_seconds + grace, deadline)
+                                      alert_seconds + grace, deadline, delegate_to=delegate_to)
         except (OSError, ValueError) as error:
-            print(f"stall-watch: {watch.name}: top priority attempt: {error}", file=sys.stderr)
+            subject = "delegate" if delegate_to else "top priority"
+            print(f"stall-watch: {watch.name}: {subject} attempt: {error}", file=sys.stderr)
         if (retire := end_prompt(watch)) is not None:
             pending.append(retire)
         return
