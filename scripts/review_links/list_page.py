@@ -26,7 +26,7 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_record_alert
+from scripts.production import change_reasons, change_record_alert
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
@@ -2751,7 +2751,11 @@ def change_verdict_cell(state: review_items.ReviewState,
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
                         unread: frozenset[str], members: staff.StaffSnapshot) -> str:
     if not changes.items:
-        return ''
+        # List 2963: every item shows the section; one line says why it has no change yet, or none at all.
+        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item))}</p>'
+        revision = hashlib.sha256(line.encode()).hexdigest()[:16]
+        return (f'<section class="list-changes" data-changes-revision="{revision}"><h3>Changes</h3>' + line
+                + '</section>')
     rows: list[str] = []
     closed = 0
     # One reader for the item reads each repo's main tip once (Opus read point 6).
@@ -5993,7 +5997,10 @@ stroke-linejoin:round}
 .sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
 @container(max-width:640px){.sequence-line{flex-direction:column;flex-wrap:nowrap}
  .sequence-add,.sequence-top [data-unlink-item]{min-height:44px}}
-.list-changes{margin-block:16px}
+.list-changes{margin-block:16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+section.list-changes>h3{margin-top:0}
+section.list-changes>:last-child{margin-bottom:0}
+.list-changes .change-empty{margin:0;color:var(--ink-2)}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
  box-sizing:border-box;cursor:pointer;font-weight:600;list-style:none;overflow-wrap:anywhere}

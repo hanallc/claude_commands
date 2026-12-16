@@ -294,6 +294,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(refusal_watch, "datetime", WatchTime))
         # Readings are stored at NOW; status re-reads a login live once its reading is older than STALE_AFTER.
         _ = self.enterContext(patch.object(accounts, "datetime", WatchTime))
+        _ = self.enterContext(patch.object(accounts, "session_started_at", return_value=NOW - timedelta(minutes=1)))
         _ = self.enterContext(patch.object(sessions, "live_sessions",
             side_effect=lambda: self.running_registry_records(self.read_session_registry())))
         _ = self.enterContext(patch.object(sessions, "live_session", side_effect=self.prove_live_session))
@@ -2285,6 +2286,50 @@ class RefusalWatchTests(unittest.TestCase):
                 self.assertEqual(next_moves.read_next_moves(), (entry,))
                 self.assertEqual(self.moves.calls, [])
                 self.assertEqual(self.notifications, [])
+
+    def test_group_refusal_must_come_from_the_current_launch(self) -> None:
+        path = self.groups()
+        owner = self.owner("relaunched-unit", host="unit")
+        started = NOW - timedelta(seconds=2)
+        self.reading(SOURCE_LOGIN, 0, five=0, five_reset=NOW + timedelta(minutes=19))
+
+        with patch.object(accounts, "session_started_at", return_value=started) as process_start:
+            for message in ("You've hit your weekly limit.", "You've hit your session limit."):
+                with self.subTest(message=message):
+                    _ = self.transcript("relaunched-unit", message, at=started - timedelta(seconds=1))
+                    code, _, error = self.cli()
+                    self.assertEqual((code, error), (0, ""))
+                    self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                    self.assertEqual(self.moves.calls, [])
+                    self.assertEqual(moves.read_moves(), [])
+                    self.assertEqual(refusals.load(), {})
+                    self.assertEqual(self.notifications, [])
+                    self.assertIn(call(owner["pid"], owner["proc_start"]), process_start.call_args_list)
+
+            _ = self.transcript("relaunched-unit", entry_id="current-refusal", at=REFUSAL_AT)
+            code, _, error = self.cli()
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(stored_group_labels(path)["units"], "claude3")
+        moved, = self.moves.calls
+        self.assertEqual((moved.session_id, moved.target), ("relaunched-unit", "claude3"))
+
+    def test_group_refusal_is_skipped_when_the_launch_time_is_unknown(self) -> None:
+        path = self.groups()
+        owner = self.owner("limited-unit", host="unit")
+        _ = self.transcript("limited-unit")
+
+        with patch.object(accounts, "session_started_at", return_value=accounts.NoRunningSessionStart()) as process_start:
+            code, _, error = self.cli()
+
+        process_start.assert_any_call(owner["pid"], owner["proc_start"])
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+        self.assertEqual(self.moves.calls, [])
+        self.assertEqual(moves.read_moves(), [])
+        self.assertEqual(refusals.load(), {})
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(self.head_deliveries, [])
 
     def test_weekly_limit_starts_the_head_with_a_stale_source_reading(self) -> None:
         path = self.groups()
@@ -5209,7 +5254,8 @@ class RefusalWatchTests(unittest.TestCase):
         with patch.object(inventory, "inventory", side_effect=AssertionError("inventory was read")):
             owners = refusal_watch.live_owners(only=frozenset({"unit", "reused"}))
         self.assertEqual(owners, [{"session_id": "unit", "name": "owner unit",
-                                  "config_dir": str(accounts.account_dir("claude1"))}])
+                                  "config_dir": str(accounts.account_dir("claude1")),
+                                  "pid": 1000, "proc_start": "fixture-start"}])
 
     def test_refusal_owners_skip_authority_when_no_refusing_session_has_an_account(self) -> None:
         refusing = self.owner("refusing")
@@ -5236,7 +5282,8 @@ class RefusalWatchTests(unittest.TestCase):
             owners = refusal_watch.live_owners()
         authority.assert_called_once_with()
         self.assertEqual(owners, [{"session_id": "fixture-unstaffed", "name": "",
-                                  "config_dir": str(accounts.account_dir("claude1"))}])
+                                  "config_dir": str(accounts.account_dir("claude1")),
+                                  "pid": 1003, "proc_start": "fixture-start"}])
         with (patch.object(staff, "snapshot", side_effect=OSError("fixture SSH failure")),
               self.assertRaisesRegex(OSError, "fixture SSH failure")):
             _ = refusal_watch.live_owners()
