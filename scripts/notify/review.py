@@ -899,14 +899,10 @@ def reviewer_environment(group: accounts.ClaudeGroup = "units") -> tuple[dict[st
 def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
                         timeout: float) -> tuple[str, str]:
     try:
-        configuration = models_registry.launch_snapshot(environment)
-        if not any(row.section == "roles" and row.key == models_registry.MESSAGE_REVIEW_MODEL_KEY
-                   for row in configuration.rows):
-            return MESSAGE_REVIEW_MODEL, MESSAGE_REVIEW_EFFORT
         result = runner(["bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
                          "review-model",
                          str(Path(__file__).resolve().parents[1] / "agents/models_config.sh")],
-                        timeout=timeout, env=configuration.environment(environment))
+                        timeout=timeout, env=environment)
         fields = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)
         if result.returncode == 0 and fields.get("agent") and "effort" in fields:
             return fields["agent"], fields["effort"]

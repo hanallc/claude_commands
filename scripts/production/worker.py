@@ -2563,7 +2563,7 @@ def _role_number(name: str, role: WorkerRole) -> int:
 
 def _assignment_role_number(row: staff.StaffRow, role: WorkerRole) -> int:
     number = _role_number(row.name, role)
-    if not role.startswith("astra-") and row.role == staff.KnownWorkerRole(role):
+    if (not role.startswith("astra-") or is_test_kind(row.kind)) and row.role == staff.KnownWorkerRole(role):
         return number or 1
     return number
 
@@ -2903,12 +2903,17 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
         def override(settings: models_registry.LaunchSettings) -> models_registry.LaunchSettings:
             return settings._replace(model=model or settings.model, effort=effort or settings.effort)
 
+        def admitted_retry(identity: StaffId) -> bool:
+            if new_pass_instance_id is None:
+                return False
+            try:
+                return progress_history.assignment_launch_worker_id(session_dir, new_pass_instance_id) == identity
+            except SystemExit:
+                return False
+
         explicit = bool(model or effort)
         binding: worker_panes.WorkerLaunchBinding | worker_panes.BaseWorkerLaunch | worker_panes.StartRefused
         if owner is not None:
-            admitted_retry = (row is not None and new_pass_instance_id is not None
-                              and os.environ.get(worker_panes.WORKER_LAUNCH_BINDING_ENV) is not None
-                              and progress_history.assignment_launch_worker_id(session_dir, new_pass_instance_id) == row.id)
             binding = worker_panes.bind_worker_launch(record, owner, chosen, role, policy,
                 model_override=override if explicit else None,
                 configuration=configuration or models_registry.FRESH_LAUNCH_CONFIGURATION,

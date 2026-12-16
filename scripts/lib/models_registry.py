@@ -1659,7 +1659,8 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
             unique = len(_unit_profile_namesakes(record, member)) == 1
             keys = _profile_keys(role, member.name, parent.name, "", "", unique)
             if member.kind == "test_unit":
-                keys = (_test_unit_profile_key(member.id), *keys)
+                keys = (_test_unit_profile_key(member.id),
+                        *_test_unit_legacy_keys(record, member, parent, unique), keys[-1])
         else:
             keys = _profile_keys(role, member.name, "", "", "", True)
     else:
@@ -2025,8 +2026,7 @@ class _MigrationRoleLaunch(NamedTuple):
     tier: str
 
 
-def _migration_role_selections(configuration: LaunchModelConfiguration, *,
-                               producer_alternate: bool = False
+def _migration_role_selections(configuration: LaunchModelConfiguration
                                ) -> tuple[dict[str, MigrationSelection], dict[str, str],
                                                           dict[str, _MigrationRoleLaunch]]:
     selections: dict[str, MigrationSelection] = {}
@@ -2044,7 +2044,7 @@ def _migration_role_selections(configuration: LaunchModelConfiguration, *,
         selections[label] = _migration_selection(configuration, launch, tier, claude_home, profile_keys=(key,))
         if role != "worker":
             member_launches[label] = _MigrationRoleLaunch(role, launch, tier)
-            if role == "producer" and not producer_alternate:
+            if role == "producer":
                 continue
         else:
             selections[f"{label}@{launch.kind}"] = selections[label]
@@ -2322,9 +2322,6 @@ def _role_window_comments(text: str) -> str:
     return "".join(lines)
 
 
-MIGRATION_ROLE_PROFILE_FORMAT = "family:model:effort for one or both families"
-
-
 def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
     """Validate the approved configuration."""
     _ = registry_rows.configuration_rows(before.models)
@@ -2364,9 +2361,8 @@ def _migration_named_selections(configuration: LaunchModelConfiguration,
     return selections
 
 
-def _verify_role_migration(repo: Path, before: ConfigurationPair, after: ConfigurationPair, *,
-                           publication: bool, preview: bool
-                           ) -> tuple[ConfigurationPair, dict[str, MigrationSelection]]:
+def _verify_role_migration(repo: Path, before: ConfigurationPair, after: ConfigurationPair
+                           ) -> dict[str, MigrationSelection]:
     from scripts.accounts import role_map
     from scripts.production import staff
 
@@ -2416,75 +2412,21 @@ def _verify_role_migration(repo: Path, before: ConfigurationPair, after: Configu
                              if current_pins.get(key) != candidate_pins.get(key)):
         raise ValueError(f"effective migration settings changed: {', '.join(differences)}")
     selections.update(current_pins)
-    if publication:
-        after = _migration_publication_edits(after)
-        if preview:
-            proposed = _migration_configuration(repo, after)
-            roles, unavailable, launches = _migration_role_selections(proposed, producer_alternate=True)
-            for key in unavailable:
-                _ = selections.pop(key, None)
-            selections.update(roles)
-            selections.update(_migration_named_selections(proposed, record, named_keys))
-            selections.update(_migration_pinned_selections(record, proposed, launches))
-    return after, selections
+    return selections
 
 
-MIGRATION_APPROVED_PROFILES = (
-    ("producer", role_profile("codex", "astra", "medium")),
-    ("showrunner", role_profile("codex", "sol", "high")),
-    ("worker.review", role_profile("claude", "", "")),
-)
 MIGRATION_MESSAGE_REVIEW_PROFILE = role_profile("claude", "opus", "medium")
 
 
-def _migration_publication_edits(pure: ConfigurationPair) -> ConfigurationPair:
-    """Apply the approved edits to the converted role profiles."""
-    roles = registry_rows.parse_registry(pure.models).get("roles", {})
-    models = pure.models
-    if MESSAGE_REVIEW_TASK not in roles:
-        unit = roles.get("unit", "")
-        unit_line = f"unit={unit}\n"
-        lines = models.splitlines(keepends=True)
-        in_roles = False
-        for index, line in enumerate(lines):
-            if line.startswith("["):
-                in_roles = line == "[roles]\n"
-            if in_roles and unit and line == unit_line:
-                reviewer_line = f"{MESSAGE_REVIEW_TASK}={MIGRATION_MESSAGE_REVIEW_PROFILE.value()}\n"
-                lines[index + 1:index + 1] = ["\n", f"# text: {MIGRATION_ROLE_PROFILE_FORMAT}\n", reviewer_line]
-                models = "".join(lines)
-                break
-        else:
-            raise ValueError("Publication requires the canonical [roles] unit line (unit=family:model:effort).")
-    edits: list[registry_rows.RowChange] = []
-    for key, replacement in MIGRATION_APPROVED_PROFILES:
-        value = roles.get(key, roles["worker"])
-        profiles = parse_role_profiles(value)
-        if replacement.model:
-            if profiles[0].family == replacement.family:
-                continue
-            updated = (profiles[0], replacement)
-        else:
-            updated = tuple(profile._replace(effort=NativeDefaultEffort()) if profile.family == replacement.family
-                            and profile.effort == ConfiguredEffort("xhigh") else profile for profile in profiles)
-        if updated != profiles:
-            edits.append(registry_rows.RowChange("roles", key, f"{key}={_profile_entries(updated)}"))
-    return pure._replace(models=registry_rows.replay(models, edits, False) if edits else models)
-
-
-def _verified_migration(repo: Path, before: ConfigurationPair, *,
-                        publication: bool, preview: bool = False) -> tuple[ConfigurationPair, dict[str, MigrationSelection]]:
-    pure = _role_migration_candidate(before)
-    return _verify_role_migration(repo, before, pure, publication=publication, preview=preview)
-
-
 def preview_role_migration(repo: Path, base: str = "HEAD", *, publication: bool = False) -> RoleMigrationPreview:
-    """Build and compare the candidate files from one committed revision."""
+    """Compare an approved pair from one revision. Publication uses the same pair."""
     from difflib import unified_diff
 
+    del publication
     parent = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
     before = _configuration_at(repo, parent)
-    after, selections = _verified_migration(repo, before, publication=publication, preview=True)
+    after = _role_migration_candidate(before)
+    selections = _verify_role_migration(repo, before, after)
     diffs = {path: "".join(unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                       f"a/{path}", f"b/{path}"))
              for path, old, new in ((REGISTRY_PATH, before.models, after.models), (CLI_PATH, before.cli, after.cli))}

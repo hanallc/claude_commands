@@ -6,6 +6,7 @@ from scripts.agents import remote
 from scripts.console_text.test_support import ConsoleEditingReviewer
 from scripts.lib import agent_program, models_registry
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -138,6 +139,8 @@ class FakeReviewer:
         if argv[0] == "zsh":
             return subprocess.CompletedProcess(argv, 0 if self.guide_ok else 1,
                                                "Loaded push rules" if self.guide_ok else "", "")
+        if argv[0] == "bash":
+            return subprocess.CompletedProcess(argv, 1, "", "")
         if Path(argv[0]).name != "claude":
             raise AssertionError(f"unexpected process: {argv}")
         if self.failure == "timeout":
@@ -3064,6 +3067,18 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--model") + 1], target)
                 self.assertEqual(command[command.index("--effort") + 1], "medium")
 
+    def test_reviewer_uses_opus_medium_when_the_registry_lookup_fails(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+
+        for source in ("[roles]\nunit\n", "[roles]\nunit=claude:sonnet:high\n[assignments]\ndirect=claude\n"):
+            with self.subTest(source=source):
+                _ = registry.write_text(source)
+                result = review.reviewer_assignment(process, dict(os.environ), TEST_HANG_GUARD_SECS)
+                self.assertEqual(result, ("opus", "medium"))
+
     def message_reviewer_command(self, profile: str) -> list[str]:
         _ = (Path(os.environ["CONF_DIR"]) / "models.conf").write_text(
             f"[roles]\nmessage_review.reviewer={profile}\n"
@@ -3099,7 +3114,9 @@ class LocalReviewTests(unittest.TestCase):
         def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
             self.assertLessEqual(timeout, 90 - elapsed[0])
             if argv[0] == "zsh":
-                elapsed[0] += 89
+                elapsed[0] += 88
+            elif argv[0] == "bash":
+                elapsed[0] += 1
             else:
                 self.assertLessEqual(timeout, 1)
                 elapsed[0] += timeout

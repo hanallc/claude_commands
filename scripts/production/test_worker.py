@@ -7523,6 +7523,20 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.row("w2:p9").current_session, row.current_session)
         self.assertEqual(self.agent.row("w2:p9").id, row.id)
 
+    def test_selector_reuses_a_named_astra_test_worker_by_role(self) -> None:
+        self.fixture.use_test_parent()
+        _ = staff.set_run(self.fixture.parent.id, staff.OpenRun(self.run_dir))
+        state_path = self.run_dir / unit_runs.STATE_FILE
+        state = assign.read_object(state_path)
+        state["owner_staff_id"] = self.fixture.parent.id
+        atomic_file.write_text_atomic(state_path, json.dumps(state))
+        name = "i1716-east-astra-reviewer"
+        opened = self.opened(name, "astra-reviewer")
+        self.assertEqual(opened.row.kind, "test_worker")
+        self.assertEqual(opened.row.role, staff.KnownWorkerRole("astra-reviewer"))
+        self.assertEqual(worker.select_worker(self.fixture.parent.id, "astra-reviewer", staff.snapshot()),
+                         staff.WorkerName.parse(name))
+
     def test_selector_uses_role_number_order_and_reuses_a_stopped_worker(self) -> None:
         second = self.opened("impl2")
         first = self.opened("impl")

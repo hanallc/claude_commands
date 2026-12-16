@@ -188,32 +188,35 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             catalog = claude_catalog_environment(account_home, {model: model for model in models})
         return {**self.environment, **catalog}
 
-    def test_publication_adds_the_message_reviewer_after_unit(self) -> None:
+    def test_publication_keeps_the_configured_message_reviewer(self) -> None:
         _ = write_registry(self.repo / "config/models.conf")
         environment = self.migration_claude_environment("opus")
         self.seed()
         with (patch.dict(os.environ, environment, clear=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
-            pure = models_registry.preview_role_migration(self.repo)
-            published = models_registry.preview_role_migration(self.repo, publication=True)
             approved = self.repo / "config/models.conf"
             for profile, expected in (("codex:gpt-test:high, claude:opus:high", "claude:opus:high"),
                                       ("codex:gpt-test:high", "claude:opus:medium")):
                 with self.subTest(profile=profile):
-                    _ = self.write(approved, published.after.models.replace(
-                        "message_review.reviewer=claude:opus:medium", f"message_review.reviewer={profile}", 1))
+                    _ = write_registry(approved, {"roles": {"message_review.reviewer": profile}})
                     _ = self.git("add", str(approved))
                     _ = self.git("commit", "--quiet", "-m", "Set the message reviewer profile")
                     preview = models_registry.preview_role_migration(self.repo, publication=True)
+                    self.assertEqual(preview.after, preview.before)
                     self.assertEqual(preview.selections["message_review.reviewer"].profile.value(), expected)
-        key = "message_review.reviewer"
-        self.assertNotIn(key, registry_rows.parse_registry(pure.after.models)["roles"])
-        self.assertIn("\nunit=claude:opus:xhigh\n\n# text: family:model:effort for one or both families\n" +
-                      "message_review.reviewer=claude:opus:medium\n", published.after.models)
-        self.assertEqual(published.selections[key].profile.value(), "claude:opus:medium")
 
-    def test_role_migration_rejects_a_missing_named_window_before_publication_edits(self) -> None:
+    def test_publication_keeps_an_approved_pair_without_a_reviewer(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf")
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo, publication=True)
+        self.assertEqual(preview.after, preview.before)
+        self.assertNotIn("message_review.reviewer", preview.selections)
+
+    def test_role_migration_rejects_a_missing_named_window(self) -> None:
         _ = write_registry(self.repo / "config/models.conf", {
             "compact_windows": {"unit.east/duplicate": "320000"},
         })
@@ -226,10 +229,8 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             edit = registry_rows.RowChange("compact_windows", "unit.east/duplicate", "")
             changed = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
             with (patch.object(models_registry, "_role_migration_candidate", return_value=changed),
-                  patch.object(models_registry, "_migration_publication_edits") as approved,
                   self.assertRaisesRegex(ValueError, r"changed: unit\.east/duplicate\.compact_window")):
                 _ = models_registry.preview_role_migration(self.repo, publication=True)
-            approved.assert_not_called()
 
     def test_role_migration_preserves_installed_director_and_both_cli_hosts(self) -> None:
         registry = write_registry(self.repo / "config/models.conf")
@@ -1837,6 +1838,19 @@ class LaunchSettingsTests(unittest.TestCase):
             with self.subTest(role=role):
                 self.assertEqual(models_registry.compact_window_arguments(role, configuration=configuration),
                                  ["--autocompact", value])
+
+    def test_test_unit_window_does_not_use_the_production_namesake(self) -> None:
+        east, west, live, test = self.namesake_units("desk").rows
+        west = replace(west, kind="test_showrunner", name="east")
+        east = replace(east, name="east")
+        test = replace(test, kind="test_unit")
+        record = staff.StaffSnapshot((east, west, live, test))
+        _ = write_registry(self.path, {"compact_windows": {"unit": "280000", "unit.east/desk": "320000"}})
+        configuration = models_registry.launch_snapshot()
+        for member, window in ((live, "320000"), (test, "280000")):
+            with self.subTest(kind=member.kind):
+                self.assertEqual(models_registry.compact_window_arguments("unit", configuration=configuration,
+                                 member=member, record=record), ["--autocompact", window])
 
     def test_window_write_reports_the_invalid_role_before_parsing_its_name(self) -> None:
         text = "[roles]\nworker=claude:opus:high\n\n[compact_windows]\nunit.%ZZ=320000\n"

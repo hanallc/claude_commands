@@ -1830,7 +1830,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
                        model_override: Callable[[models_registry.LaunchSettings], models_registry.LaunchSettings] | None = None,
                        configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                        models_registry.FRESH_LAUNCH_CONFIGURATION,
-                       admitted_retry: bool = False,
+                       admitted_retry: Callable[[StaffId], bool] | None = None,
                        ) -> WorkerLaunchBinding | BaseWorkerLaunch | StartRefused:
     if role.startswith("astra-"):
         return BaseWorkerLaunch.ASTRA
@@ -1862,9 +1862,10 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
         policy = replace(policy, settings=settings, configuration=configuration)
         slot = worker_admission.ExistingWorkerSlot(row) if row is not None else worker_admission.NewWorkerSlot()
         bound = WorkerLaunchBinding(owner.id, name, role, slot, policy, configuration, configured)
-        receipt = os.environ.get(WORKER_LAUNCH_BINDING_ENV)
-        if receipt and receipt != bound.receipt() and not (
-                admitted_retry and receipt == replace(bound, slot=worker_admission.NewWorkerSlot()).receipt()):
+        if (receipt := os.environ.get(WORKER_LAUNCH_BINDING_ENV)) and receipt != bound.receipt() and not (
+                row is not None and admitted_retry is not None
+                and receipt == replace(bound, slot=worker_admission.NewWorkerSlot()).receipt()
+                and admitted_retry(row.id)):
             raise ValueError("the selected worker launch changed before admission")
         return bound
     except (OSError, ValueError, subprocess.SubprocessError) as error:
