@@ -45,10 +45,10 @@ The runner returns the placement after the command ends or a signal stops it.
 `mac_run.sh` uses one placement for its builds and launch.
 The user's own Mac terminal needs no placement. The detector reports unplaced runs to builds.
 
-1. Build Hana for a shot in the fixed Mac checkout:
+1. Build Hana for a shot in the fixed Mac checkout. Ask your producer for a Mac permission first (`allow-machine`); else the queue can place the run on another machine:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --machine mac --repo ~/rust/hana -- cargo build -p hana
+   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --repo ~/rust/hana -- cargo build -p hana
    ```
 
 2. Install cargo-liner:

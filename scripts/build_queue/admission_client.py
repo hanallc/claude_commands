@@ -234,7 +234,7 @@ type DeadlineStop = AcquisitionDeadline | CheckerFailure
 type CheckDeadline = Callable[[], DeadlineStop | None]
 type AdmissionRequest = wire.AdmitRequest | wire.LaunchRequest | wire.ServiceEstimateRequest
 type AdmissionReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused
-type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.MachineRefused | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
+type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
 
 
 @dataclass
@@ -1304,10 +1304,6 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                         if isinstance(reply, wire.MachinePermissionGranted):
                             return reply
                         raise CheckerFailure("invalid machine permission answer")
-                    if isinstance(request, wire.MachineRefusalRequest):
-                        if isinstance(reply, wire.MachineRefused):
-                            return reply
-                        raise CheckerFailure("invalid machine refusal answer")
                     if isinstance(reply, wire.Ok):
                         return reply
                     raise CheckerFailure("invalid admission answer")
@@ -1904,23 +1900,6 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
                       lambda waiting: None, report_refusal=False))
 
 
-def refuse_machine(member: str, words: str) -> wire.MachineRefused | wire.Refused:
-    """A producer ends the waiting machine asks of one staff member with its reason (List 2760)."""
-    return cast(wire.MachineRefused | wire.Refused,
-                _call(wire.MachineRefusalRequest(uuid.uuid4().hex, member, words),
-                      lambda waiting: None, report_refusal=False))
-
-
-def _print_machine_refusal(member: str, words: str) -> int:
-    answer = refuse_machine(member, words)
-    if isinstance(answer, wire.Refused):
-        print(f"Refused: {answer.reason}.", file=sys.stderr)
-        return 2
-    runs = "1 waiting run" if answer.runs == 1 else f"{answer.runs} waiting runs"
-    print(f"Refused the machine for {answer.member}: {runs} end with your reason.")
-    return 0
-
-
 def machine_pin() -> wire.MachinePin:
     """Ask once which machine a producer pinned this caller's next run to (List 2602).
 
@@ -2222,10 +2201,7 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if reply.resource == status_wire.PRODUCER_RESOURCE:
-                # The ask line names the member, the machine and the producer (List 2760).
-                self.status(reply.reason)
-            elif (self.local_reason or aws or aws_changed
+            if (self.local_reason or aws or aws_changed
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
                 parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
@@ -2667,7 +2643,6 @@ class ClientArguments(argparse.Namespace):
     package: str = ""
     kind: str = ""
     source_key: str = ""
-    target: str = ""
     gpu_targets: bool = False
     region: str = ""
     run: str = ""
@@ -2678,9 +2653,6 @@ class ClientArguments(argparse.Namespace):
     token: str = "none"
     writes_tree: bool = False
     memory_kill_retry: bool = False
-    local_only: bool = False
-    local_reason: str = ""
-    mac_only: bool = False
     needs: list[target_config.StepFact] = []
     pinned_refusals: bool = False
     once: bool = False
@@ -2692,26 +2664,13 @@ class ClientArguments(argparse.Namespace):
     request_file: Path | None = None
 
 
-def asked_machines(args: ClientArguments, registry: conf.ConfigRead | None
-                   ) -> wire.AskedMachines | wire.NoAskedMachine:
-    """The machine of the caller's own word: --target, --local-only (natedev) or --mac-only (the Mac) (List 2760)."""
-    if args.target:
-        return wire.AskedMachines((args.target,))
-    if args.local_only and not args.writes_tree:
-        return wire.AskedMachines((target_config.local_target().name,))
-    if args.mac_only and registry is not None and not args.writes_tree:
-        return wire.AskedMachines((target_config.macos_target(registry),))
-    return wire.NO_ASKED_MACHINE
-
-
 def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
-    """What the step needs, as the code of the step says: --needs, --mac-only, --writes-tree and --gpu-targets (List 2760).
+    """What the step needs, as the code of the step says: --needs, --writes-tree and --gpu-targets (List 2760).
 
-    --mac-only also says that the step runs only on macOS, so the queue selects the Mac and does not pin it.
+    No caller names a machine (L2602 part a): --needs macos selects the Mac, and --needs linux-only any Linux machine.
     """
-    needs = [*args.needs, *((target_config.StepFact.MACOS,) if args.mac_only else ())]
     facts: list[wire.StepFactWord] = [
-        "macos" if need == target_config.StepFact.MACOS else "linux-only" for need in dict.fromkeys(needs)]
+        "macos" if need == target_config.StepFact.MACOS else "linux-only" for need in dict.fromkeys(args.needs)]
     if args.writes_tree:
         facts.append("tree-write")
     if args.gpu_targets:
@@ -2749,7 +2708,6 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     global _no_retry
     _release_placement_startup_lock()
     _no_retry = _NoRetry(args.outage_since, args.outage_noticed) if args.no_retry else None
-    output.local_reason = args.local_reason or output.local_reason
     if args.command == "cancel-placement":
         from scripts.build_queue import placement, admission_records as records
         from scripts.buildlog import store
@@ -2782,7 +2740,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
 
         step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
         placement_argv = tuple(step_argv)
-        if args.target == "hana-gpu" and placement_argv[:2] in (
+        if placement_argv[:2] in (
             ("env", "HANA_GPU_TEST_MODE=only"), ("env", "HANA_GPU_TEST_MODE=none"),
         ):
             step_argv = step_argv[2:]
@@ -2822,20 +2780,15 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         local = refresh_local()
         # Read the caller's own text before a placement replaces the assignment file.
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
-        needs = frozenset(args.needs)
-        mac_only = args.mac_only or target_config.StepFact.MACOS in needs
-        local_reason = args.local_reason or target_config.step_fact_local_reason(needs)
+        mac_only = target_config.StepFact.MACOS in args.needs
         # A GPU-only test step keeps the configured GPU targets; the caller cannot name machines (List 2602).
         gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
         registry = conf.read("build_targets") if mac_only else None
-        identity = replace(local.identity, what=assignment_what(args.assignment_file),
-                           asked=asked_machines(args, registry), facts=step_facts(args))
+        identity = replace(local.identity, what=assignment_what(args.assignment_file), facts=step_facts(args))
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
-        selection = (step_selection.Pinned(args.target) if args.target else
-                     step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only
+        selection = (step_selection.Pinned(target_config.macos_target(registry)) if registry is not None
                      else step_selection.ROUTED)
-        routing = (target_config.LocalRequired(local_reason) if local_reason else
-                   target_config.LOCAL_CALLER if args.local_only else target_config.ANY_ELIGIBLE_TARGET)
+        routing = target_config.ANY_ELIGIBLE_TARGET
         kind = args.kind or local.profile.step
         if kind == "nextest":
             kind = "test"
@@ -2850,7 +2803,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         if gpu_test_targets and not constraints.candidates:
             raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)
-        if args.target == "hana-gpu" and args.region:
+        if args.region:
             from scripts.aws_target.gate_pin import gate_pin
 
             constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
@@ -2860,16 +2813,13 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         if args.token in TOKEN_REQUIRED_CHOICES and args.once and not already_queued else
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
-        asked_route = target_config.step_route(local=args.local_only, mac_only=mac_only, target=args.target,
-            writes_tree=args.writes_tree, local_reason=local_reason)
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
                 local.test_width, local.fresh_test, local.token_back_at,
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
-                if args.parent_episode else placement.NormalStep(),
-            route=placement.constrained_step_route(asked_route, constraints))
+                if args.parent_episode else placement.NormalStep())
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
@@ -2935,7 +2885,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             if args.pinned_refusals:
                 pinned_refusal_reported = True
                 return _print_placement_refusal(reason)
-            if args.mac_only or target_config.StepFact.MACOS in args.needs:
+            if target_config.StepFact.MACOS in args.needs:
                 print("refused\t" + reason)
             else:
                 print(wire.encode_reply(answer), end="")
@@ -2993,7 +2943,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = status_parser.add_argument("--attempt", required=True)
     _ = status_parser.add_argument("--launch-only", action="store_true")
     placement_parser = subcommands.add_parser("place-step")
-    for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
+    for name in ("episode", "repo-root", "package", "kind", "source-key", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
     _ = placement_parser.add_argument("--region", default="")
     _ = placement_parser.add_argument("--item", metavar="LNNNN")
@@ -3008,9 +2958,6 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--token", choices=(*TOKEN_REQUIRED_CHOICES, "held", "none"), default="none")
     _ = placement_parser.add_argument("--writes-tree", action="store_true")
     _ = placement_parser.add_argument("--memory-kill-retry", action="store_true")
-    _ = placement_parser.add_argument("--local-only", action="store_true")
-    _ = placement_parser.add_argument("--local-reason", default=os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
-    _ = placement_parser.add_argument("--mac-only", action="store_true")
     # A step fact names what the step needs, not a machine; the queue derives the place (List 2602).
     _ = placement_parser.add_argument("--needs", action="append", type=target_config.StepFact,
                                       choices=tuple(target_config.StepFact), default=[])
@@ -3060,10 +3007,6 @@ def main(argv: list[str] | None = None) -> int:
     _ = allow_parser.add_argument("machine", help="the machine name")
     _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
-    refuse_parser = subcommands.add_parser(
-        "refuse-machine", help="a producer ends the waiting machine asks of one staff member with a reason (List 2760)")
-    _ = refuse_parser.add_argument("member", help="the staff member who asks: a staff id, a current session id or one exact name")
-    _ = refuse_parser.add_argument("words", help="the reason in words")
     _ = subcommands.add_parser(
         "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
@@ -3125,8 +3068,6 @@ def main(argv: list[str] | None = None) -> int:
             if pin.machine:
                 print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
             return 0
-        if args.command == "refuse-machine":
-            return _print_machine_refusal(args.member, "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
         if args.command == "allow-machine":
             return _print_machine_permission(args.member, args.machine, args.until,
                                              "" if isinstance(args.words, wire.WordsNotGiven) else args.words)

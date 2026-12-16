@@ -1159,7 +1159,8 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
 
         recipient = verified.saved.recipient
         run = run_question_delivery((recipient,), authorize, send,
-                                    lambda result: result.state in (QuestionSendState.FAILED, QuestionSendState.UNKNOWN))
+                                    lambda result: result.state in (QuestionSendState.FAILED, QuestionSendState.UNKNOWN)
+                                    and not relay_failed(result.error))
         result = run.results.get(recipient)
         if result is None:
             if run.error is not None and not isinstance(run.error, StaleQuestionAttempt):
@@ -1170,9 +1171,13 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
                     _defer_question_error(status, path, delivery.row, error)
             return DeliveryUnconfirmed()
         retry_error = run.error
+        ended = result.state is QuestionSendState.FAILED and relay_failed(result.error)
+        if ended:
+            unconfirmed = False
+            result = replace(result, earlier_unconfirmed=False)
         failed = result.state is QuestionSendState.FAILED and not unconfirmed
         studio = delivery.row.startswith("List item ")
-        studio_retry = (studio and retry_error is None
+        studio_retry = (studio and not ended and retry_error is None
                         and result.state in (QuestionSendState.UNKNOWN, QuestionSendState.FAILED))
         if studio_retry:
             result = replace(result, state=QuestionSendState.UNKNOWN, earlier_unconfirmed=True)
@@ -1593,7 +1598,8 @@ class DeliveryStatus:
             has_receipt = intent.kind == "question" and self.has_review_save_receipt(page, row, intent)
             if has_receipt or (dispatch is not None and dispatch["attempt"] == intent.attempt
                                and (dispatch["state"] == "finished"
-                                    or (intent.kind == "verdict" and dispatch["state"] == "failed"))):
+                                    or (dispatch["state"] == "failed" and (
+                                        intent.kind == "verdict" or relay_failed(dispatch.get("error", "")))))):
                 self.finish_intent_locked(delivery, slots, intent)
                 return False
             if dispatch is not None and dispatch["attempt"] == intent.attempt and dispatch["state"] in ("started", "unknown"):
@@ -1613,7 +1619,7 @@ class DeliveryStatus:
                 return False
             failed = fields.get("failed_delivery")
             if not (isinstance(page, ReviewMessagePage) and page.needs_confirmation()
-                    and failed is not None and failed["attempt"] == intent.attempt):
+                    and failed is not None and failed["attempt"] == intent.attempt and not relay_failed(failed["last_error"])):
                 self.finish_intent_locked(delivery, slots, intent)
                 return False
         review_started: StoredDeliveryCloseout = {**fields, "review_dispatch": {
@@ -1980,7 +1986,8 @@ class DeliveryStatus:
                     if isinstance(result, FailedDelivery) and delivery.show_delivery_result and current.kind == "verdict":
                         result = replace(result, change_verdict=True)
                     self.record_result_locked(delivery, result, alerts, question_relayed=question_relayed)
-                    if isinstance(result, FailedDelivery) and ((tracked_question and not question_relayed) or (
+                    if isinstance(result, FailedDelivery) and not relay_failed(result.last_error) and (
+                            (tracked_question and not question_relayed) or (
                             isinstance(page, ReviewMessagePage) and page.needs_confirmation())):
                         return
                     self.finish_intent_locked(delivery, slots, current)
@@ -2719,6 +2726,12 @@ class UnprovedDelivery:
 ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
 
 
+def relay_failed(error: str) -> bool:
+    from scripts.message.send import RELAY_FAILED
+
+    return error == RELAY_FAILED
+
+
 def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str,
                           *options: str, staff_delivery: bool = False, urgent: bool = True,
                           accept_handoff: bool = False) -> tuple[ConsoleWordsOutcome, str]:
@@ -2733,8 +2746,10 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
                 return outcome, error
             if wait is not send_result.HandoffWait.QUEUED:
                 return UnprovedDelivery("The message is still held."), error
+        detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
+        if header.outcome == "failed" and relay_failed(detail):
+            raise FinalSendFailure(detail)
         if header.outcome == "skipped":
-            detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
             if staff_delivery or accept_handoff:
                 from scripts.message.send import is_key_window_skip, is_once_accepted_skip
 
@@ -3326,6 +3341,7 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       confirm: bool = False) -> list[DeliveryFailure]:
     """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
     remaining = recipients
+    ended: list[DeliveryFailure] = []
     failures: list[DeliveryFailure] = []
     for attempt in range(tries):
         if not remaining:
@@ -3347,13 +3363,16 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                 if not isinstance(error, errors):
                     raise
                 failure = UnconfirmedDelivery if confirm and isinstance(error, UnconfirmedSend) else DeliveryFailure
-                failures.append(failure(target, str(error)))
+                if relay_failed(str(error)):
+                    ended.append(DeliveryFailure(target, str(error)))
+                else:
+                    failures.append(failure(target, str(error)))
         remaining = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
         if remaining and attempt + 1 < tries:
             time.sleep(pause)
     if remaining:
         delivery_stops.record(tries, f"Review delivery {key}", len(remaining))
-    return failures
+    return failures + ended
 
 
 def staff_showrunner(owner: staff.StaffId, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -3691,7 +3710,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)
         run = run_question_delivery(recipients, authorize, send,
                                    lambda result: result is QuestionSendState.UNKNOWN or (
-                                       isinstance(result, DeliveryFailure) and isinstance(result.recipient, str)))
+                                       isinstance(result, DeliveryFailure) and isinstance(result.recipient, str)
+                                       and not relay_failed(result.error)))
         error = run.error
         if isinstance(error, StaleQuestionAttempt):
             if finished and intent.kind == "verdict":
@@ -3707,7 +3727,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         if isinstance(error, reply_tokens.UnavailableReplyToken):
             _defer_question_error(status, status.path(page, row), row, error, delivery=delivery)
             return DeliveryUnconfirmed()
-        if QuestionSendState.UNKNOWN in run.results.values():
+        ended = next((failure for failure in failures if relay_failed(failure.error)), None)
+        if ended is None and QuestionSendState.UNKNOWN in run.results.values():
             status.defer_question(status.path(page, row), delivery)
             if error is not None:
                 print(f"review-links question {row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
@@ -3715,7 +3736,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         reason = " ".join(str(error).splitlines()) if error is not None else ""
         if error is not None and not failures:
             failures = [DeliveryFailure(MissingRecipient(), reason)]
-        result = (FailedDelivery(delivery.attempt, page.review_list, row, failures[-1].error)
+        result = (FailedDelivery(delivery.attempt, page.review_list, row, (ended or failures[-1]).error)
                   if failures else NoFailedDelivery())
         relayed = False
         alerts: tuple[SavedReviewAlert, ...] = ()
@@ -3737,11 +3758,11 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
                 return DeliveryUnconfirmed()
-            if intent.kind == "question" and (isinstance(result, NoFailedDelivery) or relayed):
+            if intent.kind == "question" and (isinstance(result, NoFailedDelivery) or relayed and ended is None):
                 status.write_save_receipt(page, row, intent)
-            status.record_result_locked(delivery, result, alerts, question_relayed=relayed,
+            status.record_result_locked(delivery, result, alerts, question_relayed=relayed and ended is None,
                                         question_id=question.question_id)
-            if (isinstance(result, NoFailedDelivery) or relayed or error is not None
+            if (ended is not None or isinstance(result, NoFailedDelivery) or relayed or error is not None
                     or isinstance(page, (ReviewMessagePage, UserQuestionPage))):
                 status.finish_intent_locked(delivery, slots, intent)
         if alerts:
@@ -3952,7 +3973,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         if studio:
             status.defer_question(status.path(page, delivery.row), delivery)
         return DeliveryUnconfirmed(needs_staff_receipt=True)
-    if studio and failures:
+    if studio and failures and not any(relay_failed(failure.error) for failure in failures):
         return defer_studio_review(status, delivery, intent, failures, tries)
     result = (FailedDelivery(delivery.attempt, delivery.page.review_list, delivery.row, failures[-1].error)
               if failures else NoFailedDelivery())
