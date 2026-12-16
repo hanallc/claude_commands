@@ -43,6 +43,7 @@ if __name__ == "__main__":
 
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
+from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code
 
@@ -50,8 +51,7 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
-from scripts.aws_target import gate_dispatch, gpu_size_trial, ledger, run_cost
-from scripts.aws_target.aws_target import gpu_price_sizes
+from scripts.aws_target import gate_dispatch, gpu_trial_records, ledger, machines, run_cost
 from scripts.aws_target.config import default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
@@ -64,9 +64,10 @@ from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, gate_targets, targets
-from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
+from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
+from scripts.build_queue import admission_alerts
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
@@ -85,18 +86,20 @@ from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, Not
 from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
+from scripts.copies import remote_copy_records
 from scripts.herdr import herdr
 from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, the_list
+from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
 from scripts.lib import agent_program, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
-from scripts.review_links import console, console_theme, item_links, page_frame, review_link, setting_controls
+from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
+from scripts.review_links.console_paths import console_place_url
 from scripts.review_links import staff_names
 
 if TYPE_CHECKING:
@@ -779,10 +782,10 @@ class AdmissionStateUnavailable:
 
 @lru_cache(maxsize=1)
 def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
-                       ) -> admission_service.ServiceState | AdmissionStateUnavailable:
+                       ) -> admission_state.ServiceState | AdmissionStateUnavailable:
     """Read the saved assignments for this version of the queue state."""
     try:
-        return admission_service.read_state(admission)
+        return admission_state.read_state(admission)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return AdmissionStateUnavailable()
 
@@ -826,7 +829,7 @@ class RunningAwsPrices:
     read_at: float
 
     @cached_property
-    def state(self) -> admission_service.ServiceState | AdmissionStateUnavailable:
+    def state(self) -> admission_state.ServiceState | AdmissionStateUnavailable:
         stamp = conf.file_stamp(self.admission / "state.json")
         if not isinstance(stamp, conf.ConfigurationStamp):
             return AdmissionStateUnavailable()
@@ -850,7 +853,7 @@ class RunningAwsPrices:
                    provider: Literal["scaler", "ssh"]
                    ) -> tuple[admission_records.SavedPlacementAssignment, wire.PlacementRequest] | None:
         run = step.owner_run
-        if not isinstance(state := self.state, admission_service.ServiceState):
+        if not isinstance(state := self.state, admission_state.ServiceState):
             return None
         if key := step.assignment_key:
             saved = state.assignments.get(key)
@@ -910,22 +913,22 @@ class RunningAwsPrices:
         except ValueError:
             pass
         try:
-            for size in gpu_price_sizes(settings):
+            for size in machines.listed("gpu", settings):
                 kinds[size] = "gpu"
         except conf.Unusable:
             pass
         return kinds
 
     @cached_property
-    def placement_by_move_id(self) -> dict[str, admission_service.WaiterPlace]:
-        if not isinstance(state := self.state, admission_service.ServiceState):
+    def placement_by_move_id(self) -> dict[str, admission_state.WaiterPlace]:
+        if not isinstance(state := self.state, admission_state.ServiceState):
             return {}
         return {place.move_id: place for place in state.places.values() if place.move_id}
 
     def waiting_hana_kind(self, waiter: admission_records.WaitingStep, move_id: str) -> AwsMachineKindReading:
         state = self.state
         place = self.placement_by_move_id.get(move_id)
-        if (not isinstance(state, admission_service.ServiceState) or place is None
+        if (not isinstance(state, admission_state.ServiceState) or place is None
                 or (place.owner.pid, place.since) != (waiter.pid, waiter.since)):
             return "unavailable"
         request = state.placement_requests.get(place.episode)
@@ -998,7 +1001,7 @@ class RunningAwsPrices:
             saved, request = match
             command_kind = hana_command_machine_kind(request.constraints)
             claim = placement.assigned_claim_reference(saved.assignment)
-            trial = gpu_size_trial.trial_root() / claim.claim_id
+            trial = aws_config.gpu_trial_root() / claim.claim_id
             fields = self.gpu_trials.get(claim.claim_id)
             if fields is None:
                 fields = self.gpu_trial_fields(trial, claim.claim_id, command_kind, zone)
@@ -1007,8 +1010,8 @@ class RunningAwsPrices:
                 return fields
             kind_fields = {**fields, **self.hana_kind_fields("", command_kind)}
             try:
-                request = gpu_size_trial.read_json(trial / "request.json")
-                sizes = gpu_size_trial.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
+                request = gpu_trial_records.read_json(trial / "request.json")
+                sizes = gpu_trial_records.string_list(ledger.mapping(request.get("hana_nextest")).get("instance_types"))
                 size, = sizes
                 if EC2_INSTANCE_TYPE.fullmatch(size):
                     return {**kind_fields, "machine_name": size}
@@ -1032,7 +1035,7 @@ class RunningAwsPrices:
 
     def gpu_holder_text(self, path: Path, region: str, key: str, zone: tzinfo) -> str:
         try:
-            row = gpu_size_trial.read_json(path)
+            row = gpu_trial_records.read_json(path)
             if row.get("region") == region and row.get("key") == key and gpu_lock_process_is_live(row):
                 since = datetime.fromtimestamp(ledger.instant(row, "since"), zone)
                 action = ledger.text(row, "action")
@@ -1045,7 +1048,7 @@ class RunningAwsPrices:
     def gpu_input_wait(self, trial: Path, zone: tzinfo) -> GpuInputLockWait | NoGpuTrialWait:
         waiter = trial / "input-wait.json"
         try:
-            row = gpu_size_trial.read_json(waiter)
+            row = gpu_trial_records.read_json(waiter)
             region, key = ledger.text(row, "region"), ledger.text(row, "key")
             if not gpu_lock_process_is_live(row):
                 return NoGpuTrialWait()
@@ -1066,7 +1069,7 @@ class RunningAwsPrices:
             if deadline <= self.now or number == 0:
                 return NoGpuTrialWait()
             path = trial / f"capacity-round-{number}.json"
-            receipt = gpu_size_trial.read_json(path)
+            receipt = gpu_trial_records.read_json(path)
             outcome = ledger.text(receipt, "outcome")
             if (ledger.nonnegative_integer(receipt, "round") != number
                     or outcome in ("stop time reached", "budget stop", "launched")):
@@ -1086,7 +1089,7 @@ class RunningAwsPrices:
         fields: RunningMachineFields = {}
         wait = self.gpu_input_wait(trial, zone)
         try:
-            online = gpu_size_trial.read_json(trial / "online.json")
+            online = gpu_trial_records.read_json(trial / "online.json")
         except FileNotFoundError:
             bookings = self.running_gpu_bookings(claim_id)
             if len(bookings) == 1:
@@ -1098,8 +1101,8 @@ class RunningAwsPrices:
         else:
             if online.get("trial") == claim_id:
                 try:
-                    size, = gpu_size_trial.string_list(online.get("types"))
-                    attempt = gpu_size_trial.online_gpu_attempt_id(online, size)
+                    size, = gpu_trial_records.string_list(online.get("types"))
+                    attempt = gpu_trial_records.online_gpu_attempt_id(online, size)
                     fields.update(self.gpu_box_fields(trial, claim_id, size, attempt, command_kind))
                 except (ValueError, KeyError, TypeError, RecursionError):
                     pass
@@ -1133,14 +1136,14 @@ class RunningAwsPrices:
         try:
             if not EC2_INSTANCE_TYPE.fullmatch(size):
                 return {}
-            box = gpu_size_trial.gpu_box(trial, claim_id, size, attempt)
+            box = gpu_trial_records.gpu_box(trial, claim_id, size, attempt)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return {}
 
         fields: RunningMachineFields = {"machine_name": size}
         reported_type = size if fallback is not None else ""
         try:
-            launch = gpu_size_trial.read_json(box / "launch.json")
+            launch = gpu_trial_records.read_json(box / "launch.json")
             region = ledger.text(launch, "region")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return {**fields, **self.hana_kind_fields(reported_type, command_kind)}
@@ -1172,7 +1175,7 @@ class RunningAwsPrices:
         return fields
 
     def legacy(self, cloud: wire.CloudRow, command: Sequence[str]) -> RunningMachineFields:
-        if not isinstance(state := self.state, admission_service.ServiceState):
+        if not isinstance(state := self.state, admission_state.ServiceState):
             return self.requested_gate(command)
         sidecars = {row.sidecar for row in state.reservations.values()
                     if isinstance(row.place, wire.CloudPlace) and row.owner == cloud.owner and row.sidecar}
@@ -1274,10 +1277,6 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
     return RunsOn((LOCAL_TARGET,))
 
 
-# A run that asks for natedev: the plain words of the local caller route.
-RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
-
-
 def candidate_runs_on(candidates: Sequence[placement.CandidateEligibility]) -> tuple[str, ...]:
     """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
     names = (candidate.destination.target for candidate in candidates
@@ -1292,7 +1291,7 @@ def step_runs_on(route: target_config.StepRoute, routes: target_availability.Mac
     if named := candidate_runs_on(candidates):
         return RunsOn(named, route.reason if isinstance(route, target_config.LocalRequired) else "")
     if isinstance(route, target_config.LocalRequired):
-        return RunsOn((LOCAL_TARGET,), RUN_ASKS_TEXT if route == target_config.LOCAL_CALLER else route.reason)
+        return RunsOn((LOCAL_TARGET,), route.reason)
     if isinstance(route, target_config.PinnedTarget):
         return RunsOn((route.target,))
     if isinstance(route, target_config.MacOnly):
@@ -1373,7 +1372,7 @@ def gate_machine(destination: placement.PlacementDestination) -> str:
         return placement.SCALER_GATE_REASON_LABEL
     if destination.provider == "local":
         return placement.LOCAL_GATE_REASON_LABEL
-    if admission_service.is_mac_linux_guest(destination):
+    if admission_state.is_mac_linux_guest(destination):
         return placement.GUEST_GATE_REASON_LABEL
     return destination.target if destination.target != placement.SCALER_GATE_REASON_LABEL else ""
 
@@ -1443,7 +1442,7 @@ def gate_placement_route(step: admission_records.WaitingStep | admission_records
                                if not isinstance(item.eligibility, placement.FixedExclusion)))
     selection = step.gate_targets
     if selection is None and not old_claude_gate(step.step, step.folder, step.project):
-        if any(admission_service.is_mac_linux_guest(item.destination) and item.destination.target in names
+        if any(admission_state.is_mac_linux_guest(item.destination) and item.destination.target in names
                for item in candidates):
             return GatePlacementRoute(names, (placement.GUEST_GATE_REASON_LABEL,))
         return NoGatePlacementRoute()
@@ -1786,7 +1785,7 @@ def _merge_group_part(group: merge_group_record.GroupRecord, tested: int) -> Lit
     return "all" if tested == counts.changes and not counts.merged and not counts.sent_back else "search"
 
 
-def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, the_list.ScannedListRow], *,
+def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str, list_records.ScannedListRow], *,
                       waiting: bool) -> MergeGroup:
     """Show the current subset and the outcome of each member."""
     counts = group.counts
@@ -1802,12 +1801,12 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
         target = None
         if linked is not None:
             target = item_links.ItemLinkTarget(linked.keeper, linked.item.number, title,
-                                               closed=linked.item.state is the_list.ItemState.CLOSED)
+                                               closed=linked.item.state is list_records.ItemState.CLOSED)
         elif match := _LIST_ITEM_KEY.fullmatch(member.item):
             target = item_links.ItemLinkTarget(match[1], int(match[2][1:]), title, closed=False)
         if target is not None:
             row["item_key"] = f"{target.keeper}/L{target.number}"
-            row["item_url"] = console.place_url("studio", target.studio_url())
+            row["item_url"] = console_place_url("studio", target.studio_url())
         members.append(row)
     since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
     return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
@@ -2230,27 +2229,27 @@ def _merge_group_wait_row(key: str, group: MergeGroup, state: str, members: Feed
             "merge_group": group, "place": 0}
 
 
-def _list_items_for(references: set[str]) -> dict[str, the_list.ScannedListRow]:
+def _list_items_for(references: set[str]) -> dict[str, list_records.ScannedListRow]:
     """Read each requested file once, including when two keys name the same file."""
-    loaded: dict[tuple[Path, str], the_list.ListItem | None] = {}
+    loaded: dict[tuple[Path, str], list_records.ListItem | None] = {}
 
     @lru_cache(maxsize=None)
     def folder(keeper: staff.StaffId) -> Path:
-        return the_list.list_folder_identity(keeper)
+        return list_records.list_folder_identity(keeper)
 
-    def read(keeper: staff.StaffId, number: str) -> the_list.ScannedListRow | None:
+    def read(keeper: staff.StaffId, number: str) -> list_records.ScannedListRow | None:
         try:
             identity = (folder(keeper), number)
             if identity not in loaded:
                 loaded[identity] = None
                 if (identity[0] / f"{number}.md").is_file():
-                    loaded[identity] = the_list.load(keeper, number)
-        except (OSError, the_list.ListError):
+                    loaded[identity] = list_records.load(keeper, number)
+        except (OSError, list_records.ListError):
             return None
         item = loaded[identity]
-        return the_list.ScannedListRow(keeper, item) if item is not None else None
+        return list_records.ScannedListRow(keeper, item) if item is not None else None
 
-    found: dict[str, the_list.ScannedListRow] = {}
+    found: dict[str, list_records.ScannedListRow] = {}
     for reference in references:
         destination = land_queue._item_destination(reference)  # pyright: ignore[reportPrivateUsage]
         if destination is not None and (item := read(destination.keeper, f"L{destination.number}")) is not None:
@@ -2268,7 +2267,7 @@ def _list_items_for(references: set[str]) -> dict[str, the_list.ScannedListRow]:
             if owner.is_dir() and not owner.is_symlink():
                 keeper = staff.StaffId(owner.name)
                 _ = keepers.setdefault(folder(keeper), keeper)
-        except (OSError, the_list.ListError):
+        except (OSError, list_records.ListError):
             continue
     for number in numbers:
         matches = (item for keeper in keepers.values() if (item := read(keeper, number)) is not None)
@@ -2944,13 +2943,11 @@ def between_steps_run_row(step: admission_records.RunningStep, memory: admission
 def mac_build_units(builds: Sequence[queue_view.MacBuild],
                     mac_claims: Sequence[claim_state.HeldClaim]) -> Mapping[int, unit_labels.UnitLabels]:
     """Use claims that match the build's checkout or submitting session."""
-    from scripts.copies import copies
-
     if not builds:
         return {}
     claims = [claim.record for claim in mac_claims
               if claim.record.get("remote_host", "mac").rsplit("@", 1)[-1] == "mac"]
-    leases = [lease for lease in copies.held_remote_mirrors()
+    leases = [lease for lease in remote_copy_records.held_remote_mirrors()
               if lease.identity.host.rsplit("@", 1)[-1] == "mac"]
     labels = unit_labels.unit_labels_for([claim["submitting_session"] for claim in claims], os.environ)
 
@@ -3261,7 +3258,7 @@ def aws_first_lines(step: admission_records.WaitingStep) -> tuple[str, ...]:
     if not held:
         return ()
     full = isinstance(step.aws_gate_refusal, admission_records.AwsGateLimitReached) or any(
-        candidate.destination.provider == "scaler" and candidate.eligibility == admission_service.CLOUD_SLOTS_FULL
+        candidate.destination.provider == "scaler" and candidate.eligibility == admission_state.CLOUD_SLOTS_FULL
         for candidate in step.placement_candidates)
     machines = held[0] if len(held) == 1 else ", ".join(held[:-1]) + " and " + held[-1]
     return (AWS_SLOTS_FULL_WAIT if full else AWS_SLOT_WAIT, f"{machines} take Claude gates only while AWS is off.")
@@ -3306,8 +3303,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
 
 def route_reason(reason: str) -> str:
     """Use a phrase for the route restriction."""
-    phrases = {"step writes the tree": "edits the tree", RUN_ASKS_TEXT: "requested by the caller",
-               "a direct cargo command runs where it starts": "direct cargo command"}
+    phrases = {"step writes the tree": "edits the tree", "a direct cargo command runs where it starts": "direct cargo command"}
     phrase = phrases.get(reason, reason.strip().removeprefix("it "))
     return phrase.rstrip(".!?")
 
@@ -5493,7 +5489,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             guest = step.confirmed_guest
             assigned_destination = next((row.destination for row in step.placement_candidates
                                          if row.destination.target == step.assignment_target), None)
-            assigned_guest = (admission_service.is_mac_linux_guest(assigned_destination)
+            assigned_guest = (admission_state.is_mac_linux_guest(assigned_destination)
                               if assigned_destination is not None and assigned_destination.provider != "mac"
                               else placement.is_legacy_gate_guest_target(step.assignment_target))
             unconfirmed = guest is None and assigned_guest and step.started_at > 0
@@ -5571,11 +5567,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if assigned_destination is not None:
                 remote_row.setdefault("target_providers", {})[remote_row.get("machine", machine)] = assigned_destination.provider
             cleanup_unconfirmed = (guest_gate and isinstance(evidence, execution_identity.ExecutionEvidenceUnavailable)
-                                   and evidence.reason == admission_service.GUEST_CLEANUP_UNCONFIRMED)
+                                   and evidence.reason == admission_state.GUEST_CLEANUP_UNCONFIRMED)
             if (guest or cleanup_unconfirmed) and step.mac_placement:
                 guest_placements.add(step.mac_placement)
             if cleanup_unconfirmed:
-                guest_cleanup.append(f"{named.name} · {admission_service.GUEST_CLEANUP_UNCONFIRMED}")
+                guest_cleanup.append(f"{named.name} · {admission_state.GUEST_CLEANUP_UNCONFIRMED}")
                 replace_hold_with_remote_row(step.owner_run, remote_row)
                 continue
             if guest:
@@ -5600,7 +5596,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             elif unconfirmed:
                 if guest_start_limit_seconds is None:
                     report_timeout = conf.read("build_admission").number("query_timeout_seconds")
-                    guest_start_limit_seconds = TRANSFER_ALLOWANCE_SECONDS + report_timeout
+                    guest_start_limit_seconds = MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS + report_timeout
                 deadline = step.started_at + guest_start_limit_seconds
                 remote_row["guest_unconfirmed"] = "starting" if published.written_at < deadline else "not confirmed"
             elif not step.mac_placement and (hana_gpu or step.started_at > 0
@@ -5698,7 +5694,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     checks = {row.waiter.pid: row.room for row in explanation.line.steps}
     if isinstance(explanation.head, admission_records.HeadExplanation):
         checks[explanation.head.waiter.pid] = explanation.head.room
-    numbered_view = admission_service.numbered_waiting_view(parsed)
+    numbered_view = gate.numbered_waiting_view(parsed)
     numbered_waiters = numbered_view.view.waiting
     numbered_places = {(step.pid, step.since): place for place, step in enumerate(numbered_waiters, 1)}
     move_line = parsed.view.move_line
@@ -6151,14 +6147,14 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
         script = build.script_source
         if script is None:
             continue
-        source = admission_service.SourceLocation(build.repository, build.folder)
-        command = admission_service.source_command_text(build.command)
-        process = f"{build.pid} {admission_service.source_observed_program(build.command)}"
-        parent = f"{script.parent_pid} {admission_service.source_observed_program(script.parent_command)}"
-        message = admission_service.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
+        source = admission_alerts.SourceLocation(build.repository, build.folder)
+        command = admission_alerts.source_command_text(build.command)
+        process = f"{build.pid} {admission_alerts.source_observed_program(build.command)}"
+        parent = f"{script.parent_pid} {admission_alerts.source_observed_program(script.parent_command)}"
+        message = admission_alerts.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
             command=command, process=process, parent=parent)
-        admission_service.start_source_refusal_alert(
-            admission_service.SourceAlert(source.alert_key("", script.program), message))
+        admission_alerts.start_source_refusal_alert(
+            admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
 def main(argv: Sequence[str]) -> int:

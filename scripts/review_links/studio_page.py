@@ -8,8 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 from random import choice
 
+from scripts.production import list_records
 from scripts.lib import conf
-from scripts.production import staff, the_list
+from scripts.production import staff
 from scripts.review_links import change_page, page_frame, pause_actions, record_table
 
 PAGE_PATH = page_frame.STUDIO_PAGE_PATH
@@ -75,7 +76,7 @@ def tab_label(root: Path, chip: record_table.Chip) -> record_table.Chip:
     return replace(chip, label_html=picture + f'<span class="studio-name">{chip.label_html}</span>')
 
 
-def producer_ids(members: staff.StaffSnapshot, with_items: Iterable[the_list.ItemOwner]) -> set[the_list.ItemOwner]:
+def producer_ids(members: staff.StaffSnapshot, with_items: Iterable[list_records.ItemOwner]) -> set[list_records.ItemOwner]:
     """Include active producers that have no items."""
     producers = set(with_items)
     for producer in staff.active(members, "producer"):

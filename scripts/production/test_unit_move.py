@@ -1,6 +1,7 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.berth import work_name
 from scripts.herdr import foreground_test_support
 from scripts.agents import member_launch, remote
@@ -2835,9 +2836,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(renamed.returncode, 0, renamed.stdout + renamed.stderr)
                 for item in (affected, legacy):
                     with self.subTest(item=item.id):
-                        changed = the_list.load(keeper.id, item.id)
+                        changed = list_records.load(keeper.id, item.id)
                         self.assertEqual((changed.owner, changed.unit), (self.owner.id, self.new_name))
-                self.assertEqual(the_list.load(keeper.id, unrelated.id), unrelated)
+                self.assertEqual(list_records.load(keeper.id, unrelated.id), unrelated)
                 messages = send.read_queue(send.queue_for(self.new_name))
                 self.assertEqual([entry["text"] for entry in messages], ["Monitor the run."])
                 self.assertIn(messages[0]["to"], (self.new_name, send.staff_queue_key(self.owner.id)))

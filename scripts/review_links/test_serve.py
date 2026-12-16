@@ -1,6 +1,9 @@
 """HTTP behavior on localhost and retention in disposable snapshot folders."""
 from __future__ import annotations
 
+from scripts.production import list_destination
+from scripts.production import list_records
+from scripts.review_links import console_paths
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -308,7 +311,7 @@ import sys
 from pathlib import Path
 
 options = sys.argv[1:]
-rows = sorted(path.stem for path in Path({str(the_list.folder(keeper))!r}).glob("L*.md"))
+rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
 notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
@@ -579,13 +582,13 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         return keeper
 
-    def list_keeper_item(self, title: str) -> tuple[staff.StaffRow, the_list.ListItem]:
+    def list_keeper_item(self, title: str) -> tuple[staff.StaffRow, list_records.ListItem]:
         """Add an item through a morty row that only a patched staff snapshot names."""
         morty = staff.StaffRow(staff.StaffId("fixture-morty"), "producer", "morty", staff.StaffRoot(),
                                current_session=staff.StaffId("fixture-morty-session"))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
-            item = the_list.add(morty.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", changes={})
+            item = the_list.add(morty.id, title, owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
         return morty, item
 
     def propose_feature(self, key: str) -> None:
@@ -656,7 +659,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
         keeper = fixture_member("producer", name="morty").id
-        item = the_list.add(keeper, "Read the published review", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, "Read the published review", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(keeper, item.id, (change.key,), source="nate")
         seconds = conf.read("review_links").number("staff_snapshot_seconds")
@@ -949,12 +952,12 @@ class ReviewLinksServerTests(unittest.TestCase):
                     details = review_items.submission_origin(item)
                     assert isinstance(details, new_item_dialog.ReviewSubmission)
                     self.assertEqual((item.owner, details.assignment), (producer.id, assignment))
-                    row = the_list.load(morty.id, f"L{saved['list_number']}")
+                    row = list_records.load(morty.id, f"L{saved['list_number']}")
                     self.assertEqual((row.owner, row.producer, row.unit, row.reviews),
                                      (assignee.id if assignee else producer.id, producer.id,
                                       assignee.name if assignee else "", ()))
-                    self.assertIsInstance(row.report, the_list.ListReport)
-                    assert isinstance(row.report, the_list.ListReport)
+                    self.assertIsInstance(row.report, list_records.ListReport)
+                    assert isinstance(row.report, list_records.ListReport)
                     self.assertEqual(row.report.evidence_key, saved["key"])
                     self.assertEqual((saved["list_owner"], saved["list_producer"]),
                                      (assignee.name if assignee else producer.name, producer.name))
@@ -1030,7 +1033,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             with self.subTest("Legacy Note and Evidence share a URL"):
                 legacy = "https://example.invalid" + review_page.PAGE_PATH + "?" + urlencode({"item": saved["key"]})
                 _ = the_list.update(keeper.id, row.id, {"evidence": legacy}, source="morty")
-                path = the_list.folder(keeper.id) / f"{row.id}.md"
+                path = list_records.folder(keeper.id) / f"{row.id}.md"
                 _ = path.write_text(path.read_text().replace("## Log\n\n",
                     f"## Log\n\n- 2020-01-01 12:00:00+00:00 {legacy} — morty\n", 1))
                 detail = self.studio_detail(keeper.id, row).body
@@ -1225,7 +1228,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((item.owner, item.type), (producer.id, review_items.ReviewType.PROPOSAL))
             assert isinstance(item.source, review_items.ProposalSource)
             self.assertEqual(item.source.record.path.parent, record_store.state_root() / producer.id / "proposals")
-            self.assertEqual(the_list.load(keeper.id, f"L{saved['list_number']}").producer, producer.id)
+            self.assertEqual(list_records.load(keeper.id, f"L{saved['list_number']}").producer, producer.id)
             send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
 
     def test_new_item_options_refuse_an_unpublished_host(self) -> None:
@@ -1414,7 +1417,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.records(owner.id), [])
         row, = the_list.records(keeper.id)
         self.assertEqual(row.owner, other.id)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
 
     @contextmanager
@@ -1463,7 +1466,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.records(owner.id), [])
         row, = the_list.records(keeper.id)
         self.assertEqual(row.owner, owner.id)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
 
     def test_concurrent_list_sends_of_one_draft_file_one_item(self) -> None:
@@ -1507,7 +1510,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.records(owner.id), [])
         row, = the_list.records(keeper.id)
         self.assertEqual(row.owner, owner.id)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, first_fields["key"])
 
     def test_list_retry_recovers_delivery_after_the_capture_expires(self) -> None:
@@ -1554,7 +1557,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         self.assertEqual(saved["id"], original.id)
         row, = the_list.records(morty.id)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual((row.number, row.report.evidence_key), (saved["list_number"], saved["key"]))
         self.assertEqual(the_list.records(owner.id), [])
         self.assertEqual(investigation.records(owner.id), [original])
@@ -3093,7 +3096,7 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, saved = self.held_http("GET", hold)
             self.assertEqual(status, 200, saved)
             row, = the_list.records(morty.id)
-            assert isinstance(row.report, the_list.ListReport)
+            assert isinstance(row.report, list_records.ListReport)
             self.assertEqual((saved["list_number"], saved["key"]), (row.number, row.report.evidence_key))
             notice, = read_new_item_notices(notices)
             self.assertEqual(notice["rows"], [row.id])
@@ -3148,11 +3151,11 @@ addEventListener('DOMContentLoaded', async () => {
             status, hold, fields = self.held_http("POST", studio_page.PAGE_PATH, body, headers={
                 send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"})
             self.assertEqual((status, hold), (202, "held"), fields)
-            self.assertEqual(the_list.load(morty.id, item.id), item)
+            self.assertEqual(list_records.load(morty.id, item.id), item)
             undo = f"{send_hold.HOLD_PATH}/{fields['hold']}/undo"
             self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
         deliver.assert_not_called()
-        self.assertEqual(the_list.load(morty.id, item.id), item)
+        self.assertEqual(list_records.load(morty.id, item.id), item)
 
     def test_studio_held_ask_survives_change_review_join(self) -> None:
         morty, item = self.list_keeper_item("An item with a held question")
@@ -3201,7 +3204,7 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, result = self.held_http("GET", endpoint)
             self.assertEqual(status, 200, result)
             send.assert_called_once()
-        question, = the_list.load(morty.id, item.id).questions
+        question, = list_records.load(morty.id, item.id).questions
         self.assertEqual(question.words, words)
         status, hold, result = self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)
         self.assertEqual((status, hold), (400, "refused"), result)
@@ -3300,9 +3303,9 @@ addEventListener('DOMContentLoaded', async () => {
         rows = {row["#"]: row for row in change_review.review_rows(case.fixture.review_list)}
         self.assertEqual(rows["C1"]["Verdict"], "not works: The proof failed.")
         items = the_list.records(keeper.id)
-        reports = [item.report for item in items if isinstance(item.report, the_list.ListReport)]
+        reports = [item.report for item in items if isinstance(item.report, list_records.ListReport)]
         self.assertEqual([(report.kind, report.words) for report in reports],
-                         [(the_list.ReportKind.CHANGE, 'The proof failed.')])
+                         [(list_records.ReportKind.CHANGE, 'The proof failed.')])
         bug, = investigation.records(keeper.id)
         self.assertIn('The owner is offline.', bug.question)
         self.assertEqual(len(items), 2)
@@ -3389,12 +3392,12 @@ addEventListener('DOMContentLoaded', async () => {
                     repeated = cast(dict[str, str], json.loads(retry.body))
                     self.assertEqual(repeated, saved | {"version": repeated["version"]})
                     number = saved["list_number"]
-                    row = the_list.load(producer.id, f"L{number}")
+                    row = list_records.load(producer.id, f"L{number}")
                     self.assertEqual((row.owner, row.producer), (recipient.id, recipient.id))
                     if kind == new_item_dialog.SubmissionKind.QUESTION:
                         self.assertEqual(row.reviews, (saved["key"],))
                     else:
-                        assert isinstance(row.report, the_list.ListReport)
+                        assert isinstance(row.report, list_records.ListReport)
                         self.assertEqual(row.report.evidence_key, saved["key"])
                     send.assert_called_once_with(f"session:{recipient.current_session}", change_page.SENDER, ANY)
         self.assertEqual(the_list.records(morty.id), [])
@@ -3412,7 +3415,7 @@ addEventListener('DOMContentLoaded', async () => {
                 item = self.check_new_item_command(fail_retry=True, change_mapping=change_mapping)
                 first, = responses
                 self.assertEqual(first["list_number"], item.number)
-                assert isinstance(item.report, the_list.ListReport)
+                assert isinstance(item.report, list_records.ListReport)
                 self.assertEqual(first["key"], item.report.evidence_key)
 
     def test_mac_caller_proof_files_one_item_with_the_original_author(self) -> None:
@@ -3470,32 +3473,32 @@ addEventListener('DOMContentLoaded', async () => {
                 fail_retry=True, kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
                 words_for_limit=lambda _limit: words, prefix="Enhancement: ")
         first, = responses
-        assert isinstance(item.report, the_list.ListReport)
+        assert isinstance(item.report, list_records.ListReport)
         self.assertEqual((first["list_number"], first["key"]), (item.number, item.report.evidence_key))
 
     def test_new_item_command_reuses_a_draft_filed_without_a_notice(self) -> None:
         with self.lose_list_send_response() as responses:
             item = self.check_new_item_command(fail_retry=True, legacy_notice=True)
         first, = responses
-        assert isinstance(item.report, the_list.ListReport)
+        assert isinstance(item.report, list_records.ListReport)
         self.assertEqual((first["list_number"], first["key"]), (item.number, item.report.evidence_key))
 
     def test_new_item_command_saves_the_link_with_the_row(self) -> None:
         with patch.object(the_list, "link", side_effect=OSError("No space left on device")) as link:
             item = self.check_new_item_command()
         link.assert_not_called()
-        assert isinstance(item.report, the_list.ListReport)
+        assert isinstance(item.report, list_records.ListReport)
         evidence = investigation.list_evidence_record(item.report.evidence_key)
         destination = evidence.list_destination
-        assert isinstance(destination, investigation.ListDestination)
-        self.assertEqual(the_list.load(destination.keeper, f"L{destination.number}"), item)
+        assert isinstance(destination, list_destination.ListDestination)
+        self.assertEqual(list_records.load(destination.keeper, f"L{destination.number}"), item)
 
     def check_new_item_command(
         self, *, fail_retry: bool = False, change_mapping: bool = False, kind: new_item.ItemType = new_item.ItemType.BUG,
         review_type: review_items.ReviewType = review_items.ReviewType.BUG,
         words_for_limit: Callable[[int], str] = lambda _limit: "The frame time graph has a gap.", prefix: str = "",
         legacy_notice: bool = False,
-    ) -> the_list.ListItem:
+    ) -> list_records.ListItem:
         case = self.review_fixture()
         words = words_for_limit(conf.read("review_links").whole("new_item.max_words_chars"))
         filed_words = prefix + words
@@ -3630,11 +3633,11 @@ addEventListener('DOMContentLoaded', async () => {
                          + f"List item {item.number}.\n")
         self.assertEqual((item.title, item.owner, item.producer, item.unit), (title, unit.id, producer.id, unit.name))
         if kind is new_item.ItemType.PROPOSAL:
-            assert isinstance(item.report, the_list.ListReport)
-            self.assertEqual(item.report.kind, the_list.ReportKind.PROPOSAL)
+            assert isinstance(item.report, list_records.ListReport)
+            self.assertEqual(item.report.kind, list_records.ReportKind.PROPOSAL)
             self.assertEqual((item.reviews, item.report.words), ((key,), words))
         else:
-            assert isinstance(item.report, the_list.ListReport)
+            assert isinstance(item.report, list_records.ListReport)
             mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
                       if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
             self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
@@ -3671,10 +3674,10 @@ addEventListener('DOMContentLoaded', async () => {
             with patch.object(restarted, "write_slots", side_effect=OSError("The notice claim stopped.")):
                 review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
             item, = the_list.records(keeper.id)
-            source = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE,
+            source = list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE,
                                                  f"submission/question/{pending.address.request_id}")
             self.assertEqual(item.native_question, source)
-            self.assertIs(item.state, the_list.ItemState.WORKING)
+            self.assertIs(item.state, list_records.ItemState.WORKING)
             self.assertIs(the_list.question_item_exchanges(item)[0].answer, list_exchange.QuestionWithoutAnswer.OPEN)
             self.assertEqual(read_new_item_notices(log), [])
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
@@ -3697,7 +3700,7 @@ addEventListener('DOMContentLoaded', async () => {
         backup = self.root / "question-backup.md"
         save_row = the_list._save  # pyright: ignore[reportPrivateUsage]
 
-        def remove_question_after_save(store: record_store.NumberedRecords, item: the_list.ListItem) -> None:
+        def remove_question_after_save(store: record_store.NumberedRecords, item: list_records.ListItem) -> None:
             save_row(store, item)
             _ = saved.path.rename(backup)
 
@@ -3708,7 +3711,7 @@ addEventListener('DOMContentLoaded', async () => {
                 response = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(response.status, 503, response.body)
             item, = the_list.records(keeper.id)
-            self.assertIs(item.native_question, the_list.NoQuestionItem.ORDINARY)
+            self.assertIs(item.native_question, list_records.NoQuestionItem.ORDINARY)
             self.assertFalse(saved.path.exists())
             pending, = review_submissions.pending_initial_deliveries(case.root)
             restarted = change_page.DeliveryStatus(case.root)
@@ -3721,8 +3724,8 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
         typed, = the_list.records(keeper.id)
         self.assertEqual(typed.id, item.id)
-        self.assertEqual(typed.native_question, the_list.NativeQuestionItem(
-            the_list.QuestionItemKind.FROM_NATE, f"submission/question/{pending.address.request_id}"))
+        self.assertEqual(typed.native_question, list_records.NativeQuestionItem(
+            list_records.QuestionItemKind.FROM_NATE, f"submission/question/{pending.address.request_id}"))
         self.assertEqual(len(read_new_item_notices(log)), 1)
         self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
 
@@ -3747,12 +3750,12 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(saved.path.read_bytes(), before)
         self.assertFalse(reservation.exists())
 
-        native = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE,
+        native = list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE,
                                              f"submission/question/{saved.request_id}")
-        load = the_list.load
+        load = list_records.load
         confirmed: set[int] = set()
 
-        def read_row(keeper_id: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> the_list.ListItem:
+        def read_row(keeper_id: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> list_records.ListItem:
             row = load(keeper_id, identity, sources=sources)
             if row.native_question == native and not read_new_item_notices(log):
                 confirmed.add(row.number)
@@ -3761,16 +3764,16 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
               new_item_notice_log(self.root, keeper.id) as log,
-              patch.object(the_list, "load", side_effect=read_row)):
+              patch.object(list_records, "load", side_effect=read_row)):
             response = self.new_item_http(self.new_item_body(request), finished=True)
         self.assertEqual(response.status, 200, response.body)
         receipt = cast(dict[str, object], json.loads(response.body))
         row, = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(confirmed, {row.number})
         self.assertEqual(receipt["list_number"], row.number)
-        self.assertEqual(the_list.review_reservation(reservation), investigation.ListDestination(keeper.id, row.number))
+        self.assertEqual(the_list.review_reservation(reservation), list_destination.ListDestination(keeper.id, row.number))
         self.assertEqual(row.native_question, native)
-        self.assertIs(row.state, the_list.ItemState.WORKING)
+        self.assertIs(row.state, list_records.ItemState.WORKING)
         notice, = read_new_item_notices(log)
         self.assertEqual(notice["rows"], [row.id])
         self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
@@ -3804,8 +3807,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertFalse(reservation.exists())
         row, = the_list.records(destination.keeper, include_closed=True)
         self.assertEqual(row.number, destination.number)
-        self.assertIsInstance(row.report, the_list.ListReport)
-        self.assertIs(row.native_question, the_list.NoQuestionItem.ORDINARY)
+        self.assertIsInstance(row.report, list_records.ListReport)
+        self.assertIs(row.native_question, list_records.NoQuestionItem.ORDINARY)
 
     def test_studio_valid_route_requires_a_native_row_when_the_keeper_is_lost(self) -> None:
         self.check_studio_question_fallback_with_an_ordinary_report("valid")
@@ -3849,8 +3852,8 @@ addEventListener('DOMContentLoaded', async () => {
         _ = backup.rename(route)
         row, = the_list.records(destination.keeper, include_closed=True)
         self.assertEqual(row.number, destination.number)
-        self.assertIsInstance(row.report, the_list.ListReport)
-        self.assertIs(row.native_question, the_list.NoQuestionItem.ORDINARY)
+        self.assertIsInstance(row.report, list_records.ListReport)
+        self.assertIs(row.native_question, list_records.NoQuestionItem.ORDINARY)
 
         _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         self.assertIsNone(record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot()))
@@ -3879,12 +3882,12 @@ addEventListener('DOMContentLoaded', async () => {
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
-        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.QUESTION, owner=owner.id, producer=owner.id, unit="",
+        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=list_records.ItemType.QUESTION, owner=owner.id, producer=owner.id, unit="",
             words=saved.words, evidence=review_page.PAGE_PATH + "#" + urlencode({"jump": review_key}),
             review_key=review_key, source="nate via New item", reservation=self.root / "legacy-number")
-        destination = investigation.ListDestination(keeper.id, number)
+        destination = list_destination.ListDestination(keeper.id, number)
         key = f"submission/question/{saved.request_id}"
-        native = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE, key)
+        native = list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE, key)
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "initial",
             list_exchange.Direction.ANSWER_TO_NATE, saved.words, the_list.now(), list_exchange.Nate.USER,
             owner.id, list_exchange.QuestionWithoutAnswer.OPEN)
@@ -3906,7 +3909,7 @@ addEventListener('DOMContentLoaded', async () => {
         restarted = change_page.DeliveryStatus(case.root)
         with (new_item_notice_log(self.root, keeper.id) as log,
               patch.object(restarted, "write_slots", wraps=restarted.write_slots) as claim):
-            with (patch.object(the_list, "load", side_effect=the_list.ListError("The row read failed.")) as load,
+            with (patch.object(list_records, "load", side_effect=list_records.ListError("The row read failed.")) as load,
                   redirect_stderr(StringIO()) as errors):
                 review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
                 load.assert_called_once_with(keeper.id, row.id)
@@ -3943,11 +3946,11 @@ addEventListener('DOMContentLoaded', async () => {
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
-        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.QUESTION, owner=owner.id, producer=owner.id, unit="",
+        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=list_records.ItemType.QUESTION, owner=owner.id, producer=owner.id, unit="",
             words=saved.words, evidence=review_page.PAGE_PATH + "#" + urlencode({"jump": review_key}),
             review_key=review_key, source="nate via New item", reservation=self.root / "legacy-number")
         identity = f"L{number}"
-        folder = the_list.folder(keeper.id)
+        folder = list_records.folder(keeper.id)
         row = folder / f"{identity}.md"
         before = row.read_bytes()
         counter = (folder / ".next-number").read_bytes()
@@ -3957,7 +3960,7 @@ addEventListener('DOMContentLoaded', async () => {
         restarted = change_page.DeliveryStatus(case.root)
         if failure == "invalid row":
             _ = row.write_bytes(b"Invalid List row.\n")
-        failing_read = (patch.object(the_list, "load", side_effect=PermissionError("The row read failed."))
+        failing_read = (patch.object(list_records, "load", side_effect=PermissionError("The row read failed."))
                         if failure == "read error" else nullcontext())
         with (new_item_notice_log(self.root, keeper.id) as log,
               patch.object(restarted, "write_slots", wraps=restarted.write_slots) as claim):
@@ -3979,8 +3982,8 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
         item, = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(item.id, identity)
-        self.assertEqual(item.native_question, the_list.NativeQuestionItem(
-            the_list.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
+        self.assertEqual(item.native_question, list_records.NativeQuestionItem(
+            list_records.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
         self.assertEqual((folder / ".next-number").read_bytes(), counter)
         notice, = read_new_item_notices(log)
         self.assertEqual(notice["rows"], [identity])
@@ -3999,7 +4002,7 @@ addEventListener('DOMContentLoaded', async () => {
         before = route.read_bytes()
         original = saved.path.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
-        folder = the_list.folder(keeper.id)
+        folder = list_records.folder(keeper.id)
         folder.parent.mkdir(parents=True, exist_ok=True)
         target = self.root / "missing-list-folder"
         folder.symlink_to(target, target_is_directory=True)
@@ -4065,7 +4068,7 @@ addEventListener('DOMContentLoaded', async () => {
             _ = the_list.unlink(distinct.id, row.id, (key,), source="nate")
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
-        self.assertEqual(the_list.review_reservation(reservation), investigation.ListDestination(former.id, 1))
+        self.assertEqual(the_list.review_reservation(reservation), list_destination.ListDestination(former.id, 1))
         self.assertEqual(len(read_new_item_notices(log)), 1)
 
     def test_numeric_studio_reservation_keeps_its_item_after_another_item_links(self) -> None:
@@ -4083,8 +4086,8 @@ addEventListener('DOMContentLoaded', async () => {
         other = the_list.add(keeper.id, "Other item", owner=owner.id, source="nate", changes={})
         other = the_list.link(keeper.id, other.id, (review_items.submission_review_key(saved),), source="nate")
         self.assertEqual(other.number, 2)
-        destination = investigation.ListDestination(keeper.id, original.number)
-        linked = investigation.ListDestination(keeper.id, other.number)
+        destination = list_destination.ListDestination(keeper.id, original.number)
+        linked = list_destination.ListDestination(keeper.id, other.number)
         self.assertEqual(the_list.review_reservation(reservation, source_destinations=(destination,),
                                                      current_links=(destination, linked)), destination)
 
@@ -4106,7 +4109,7 @@ addEventListener('DOMContentLoaded', async () => {
                                   page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
                 saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
                 reservation = review_submissions.list_filing_reservation(saved)
-                destination = investigation.ListDestination(keeper.id, 1)
+                destination = list_destination.ListDestination(keeper.id, 1)
                 pending, = review_submissions.pending_initial_deliveries(case.root)
                 restarted = change_page.DeliveryStatus(case.root)
                 with new_item_notice_log(self.root, keeper.id) as log:
@@ -4129,8 +4132,8 @@ addEventListener('DOMContentLoaded', async () => {
                 item, linked = the_list.records(keeper.id, include_closed=True)
                 self.assertEqual(the_list.review_reservation(reservation), destination)
                 self.assertEqual(item.number, destination.number)
-                self.assertEqual(item.native_question, the_list.NativeQuestionItem(
-                    the_list.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
+                self.assertEqual(item.native_question, list_records.NativeQuestionItem(
+                    list_records.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
                 self.assertEqual(linked, other)
                 notice, = read_new_item_notices(log)
                 self.assertEqual(notice["rows"], [item.id, other.id])
@@ -4146,20 +4149,20 @@ addEventListener('DOMContentLoaded', async () => {
         review_actions.ensure_submission_list_item(saved.address)
         row, = the_list.records(keeper.id, include_closed=True)
         reservation = review_submissions.list_filing_reservation(saved)
-        destination = investigation.ListDestination(keeper.id, row.number)
+        destination = list_destination.ListDestination(keeper.id, row.number)
         before = reservation.read_bytes()
         alias = staff.StaffId("000-list-alias")
-        alias_folder = the_list.folder(alias)
+        alias_folder = list_records.folder(alias)
         alias_folder.parent.mkdir(parents=True)
-        alias_folder.symlink_to(the_list.folder(keeper.id), target_is_directory=True)
+        alias_folder.symlink_to(list_records.folder(keeper.id), target_is_directory=True)
         entry, = list_page.records(include_closed=True)
         self.assertEqual(entry.keeper, alias)
         file_source = answer_sources.file_source
 
         def readback(plan: answer_sources.FilingPlan, members: staff.StaffSnapshot,
-                     reload: answer_sources.ReloadExchanges) -> investigation.ListDestination | answer_sources.NoExchangeFiling:
+                     reload: answer_sources.ReloadExchanges) -> list_destination.ListDestination | answer_sources.NoExchangeFiling:
             filed = file_source(plan, members, reload)
-            self.assertIsInstance(filed, investigation.ListDestination)
+            self.assertIsInstance(filed, list_destination.ListDestination)
             return entry.destination
 
         restarted = change_page.DeliveryStatus(case.root)
@@ -4199,9 +4202,9 @@ addEventListener('DOMContentLoaded', async () => {
                 review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
             claim.assert_not_called()
             destination = the_list.review_reservation(reservation)
-            assert isinstance(destination, investigation.ListDestination)
+            assert isinstance(destination, list_destination.ListDestination)
             number = destination.number
-            folder = the_list.folder(keeper.id)
+            folder = list_records.folder(keeper.id)
             counter = (folder / ".next-number").read_bytes()
             row = folder / f"L{number}.md"
             self.assertEqual(list(folder.glob("L*.md")), [])
@@ -4226,8 +4229,8 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
         item, = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(item.number, number)
-        self.assertEqual(item.native_question, the_list.NativeQuestionItem(
-            the_list.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
+        self.assertEqual(item.native_question, list_records.NativeQuestionItem(
+            list_records.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
         self.assertEqual((folder / ".next-number").read_bytes(), counter)
         notice, = read_new_item_notices(log)
         self.assertEqual(notice["rows"], [item.id])
@@ -4272,10 +4275,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [pending])
 
         row, = the_list.records(keeper.id, include_closed=True)
-        self.assertEqual(the_list.review_reservation(reservation), investigation.ListDestination(keeper.id, row.number))
-        self.assertEqual(row.native_question, the_list.NativeQuestionItem(
-            the_list.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
-        self.assertIs(row.state, the_list.ItemState.WORKING)
+        self.assertEqual(the_list.review_reservation(reservation), list_destination.ListDestination(keeper.id, row.number))
+        self.assertEqual(row.native_question, list_records.NativeQuestionItem(
+            list_records.QuestionItemKind.FROM_NATE, f"submission/question/{saved.request_id}"))
+        self.assertIs(row.state, list_records.ItemState.WORKING)
         self.assertEqual(saved.path.read_bytes(), before)
         with new_item_notice_log(self.root, keeper.id) as log:
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
@@ -4377,7 +4380,7 @@ addEventListener('DOMContentLoaded', async () => {
 
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
-            answered_rows: list[the_list.ListItem] = []
+            answered_rows: list[list_records.ListItem] = []
             if answered_marker:
                 waiting = case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id)
                 answered = review_submissions.submit(waiting, initial_delivery=review_submissions.InitialDelivery())
@@ -4435,12 +4438,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(row, before[0])
         else:
             self.assertEqual(row.number, 1)
-        destination = investigation.ListDestination(morty.id, row.number)
+        destination = list_destination.ListDestination(morty.id, row.number)
         self.assertEqual(investigation.records(owner.id), [
             replace(record, list_destination=destination) if record.id == original.id else record
             for record in expected_records
         ])
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual((receipt["list_number"], receipt["key"]), (row.number, row.report.evidence_key))
 
     def test_list_draft_retries_after_failed_delivery_setup(self) -> None:
@@ -4816,7 +4819,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual([record.id for record in investigation.records(producer.id)], [saved["id"]])
         row, = the_list.records(keeper.id)
         self.assertEqual(row.reviews, ())
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
 
     def test_f014_standard_new_replays_the_item_filed_for_the_new_producer(self) -> None:
@@ -5071,7 +5074,7 @@ addEventListener('DOMContentLoaded', async () => {
                 assert isinstance(handoff, review_items.FiledReviewExchange)
                 self.assertEqual((card.status, card.headers.get("location")),
                                  (303, review_page.report_url(handoff.destination)))
-                row = the_list.load(handoff.destination.keeper, f"L{handoff.destination.number}")
+                row = list_records.load(handoff.destination.keeper, f"L{handoff.destination.number}")
                 self.assertEqual([exchange.answer.text for exchange in row.filed_exchanges
                                   if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [words])
             else:
@@ -5959,7 +5962,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(the_list.records(request.recipient_id), [])
             row, = the_list.records(keeper.id)
             self.assertEqual(row.owner, request.recipient_id)
-            assert isinstance(row.report, the_list.ListReport)
+            assert isinstance(row.report, list_records.ListReport)
             self.assertEqual(row.report.evidence_key, confirmed["key"])
             deliver.assert_called_once()
 
@@ -6020,7 +6023,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(rows), 14)
             self.assertEqual({row.owner for row in rows}, {request.recipient_id})
             self.assertEqual({row.report.evidence_key for row in rows
-                              if isinstance(row.report, the_list.ListReport)}, keys)
+                              if isinstance(row.report, list_records.ListReport)}, keys)
 
     def test_restart_recovers_a_staged_snapshot_before_the_receipt_exists(self) -> None:
         from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
@@ -6534,8 +6537,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.records(owner.id), [])
         row, = the_list.records(keeper.id)
         self.assertEqual(row.number, lost['list_number'])
-        assert isinstance(row.report, the_list.ListReport)
-        self.assertEqual((row.report.kind, row.report.evidence_key), (the_list.ReportKind.INVESTIGATION, key))
+        assert isinstance(row.report, list_records.ListReport)
+        self.assertEqual((row.report.kind, row.report.evidence_key), (list_records.ReportKind.INVESTIGATION, key))
         self.assertEqual(self.request(review_page.ATTACHMENT_PATH + "?" + urlencode(
             {"key": key, "id": review_submissions.PAGE_SCREENSHOT.id})), preview)
 
@@ -6583,7 +6586,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.records(owner.id), [])
         row, = the_list.records(keeper.id)
         self.assertEqual(row.owner, owner.id)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, fields["key"])
         attachment = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode(
             {"key": fields["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
@@ -7577,7 +7580,7 @@ addEventListener('DOMContentLoaded', async () => {
             response = self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
-            item = the_list.load(morty.id, saved["id"])
+            item = list_records.load(morty.id, saved["id"])
             self.assertEqual((item.producer, item.owner, item.unit), (producer.id, case.fixture.unit.id, case.fixture.unit.name))
             repeated = cast(dict[str, str], json.loads(self.new_item_http(body, finished=True).body))
             self.assertEqual(repeated["id"], saved["id"])
@@ -7851,15 +7854,15 @@ addEventListener('DOMContentLoaded', async () => {
                                 response = self.new_item_http(encoded, finished=True)
                                 self.assertEqual(response.status, 200, response.body)
                                 result = cast(dict[str, object], json.loads(response.body))
-                                item = the_list.load(morty.id, str(result["id"]))
+                                item = list_records.load(morty.id, str(result["id"]))
                                 self.assertEqual((item.owner, item.producer, item.state, item.log[0].source),
                                                  (owner, morty.id if owner == morty.id else producer.id,
-                                                  the_list.ItemState.SCHEDULED, "nate via /new_item"))
+                                                  list_records.ItemState.SCHEDULED, "nate via /new_item"))
                                 origin = item.new_item_draft_id
                                 assert isinstance(origin, review_submissions.NewItemDraft)
                                 self.assertEqual((origin.id.value, item.evidence), (scheduled["request_id"], ""))
                                 series = item.schedule
-                                assert isinstance(series, the_list.ScheduledSeries)
+                                assert isinstance(series, list_records.ScheduledSeries)
                                 self.assertEqual((series.first.words, series.rule.rrule),
                                                  ("Check the Scheduled item.", "FREQ=DAILY"))
                                 self.assertEqual(result["readback"], [
@@ -8040,7 +8043,7 @@ addEventListener('DOMContentLoaded', async () => {
 
             unrelated = next(investigation.folder(showrunner.id).glob("I*.md"))
             legacy = cache.create_submission(replace(legacy_bug, page="list", request_id="r2-" + uuid4().hex)).saved.path
-            unrelated_list = next(the_list.folder(morty.id).glob("L*.md"))
+            unrelated_list = next(list_records.folder(morty.id).glob("L*.md"))
             read_text = Path.read_text
             read_bytes = Path.read_bytes
 
@@ -8069,12 +8072,12 @@ addEventListener('DOMContentLoaded', async () => {
             add = the_list.add
             intervening: list[str] = []
 
-            def add_after_intervening_item(keeper: staff.StaffId, title: str, *, owner: the_list.ItemOwner,
+            def add_after_intervening_item(keeper: staff.StaffId, title: str, *, owner: list_records.ItemOwner,
                                           source: str, changes: the_list.ItemChanges,
-                                          requested_by: the_list.ListRequester,
+                                          requested_by: list_records.ListRequester,
                                           new_item_draft_id: review_submissions.ListDraftOrigin,
                                           assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy,
-                                          before_save: Callable[[int], None] | None) -> the_list.ListItem:
+                                          before_save: Callable[[int], None] | None) -> list_records.ListItem:
                 if not intervening:
                     other = add(keeper, "Intervening item", owner=owner, source=source, changes={})
                     intervening.append(other.id)
@@ -8155,13 +8158,13 @@ addEventListener('DOMContentLoaded', async () => {
                     if lose_index_receipt:
                         (index_folder(draft_folder) / "receipt.json").unlink()
                         _ = the_list.update(morty.id, existing, {"evidence": evidence}, source="morty")
-                    damaged = the_list.folder(morty.id) / "L9999.md"
+                    damaged = list_records.folder(morty.id) / "L9999.md"
                     _ = damaged.write_bytes(b"\xff")
                     attempts_before_retry = attempts.copy()
                     with ExitStack() as restore:
                         _ = restore.callback(damaged.unlink)
                         if retry_kind in ("record without draft field", "damaged body"):
-                            store = record_store.NumberedRecords(morty.id, "list", "L", "list item", the_list.ListError)
+                            store = record_store.NumberedRecords(morty.id, "list", "L", "list item", list_records.ListError)
                             header, record_body = store.read(existing)
                             if retry_kind == "record without draft field":
                                 del header["new_item_draft_id"]
@@ -8179,7 +8182,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(retry.status, 503, retry.body)
                         self.assertEqual(attempts, attempts_before_retry)
                         self.assertEqual({item.id for item in the_list.records(morty.id)}, before | {existing})
-                        self.assertEqual(the_list.load(morty.id, existing).evidence, evidence)
+                        self.assertEqual(list_records.load(morty.id, existing).evidence, evidence)
                         continue
                     response = cast(dict[str, object], json.loads(retry.body))
                     self.assertEqual(response["id"], existing)
@@ -8191,7 +8194,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual((retry.status, response["code"]), (409, "already_filed"))
                     self.assertEqual({item.id for item in the_list.records(morty.id)}, before | {existing})
                     if lose_index_receipt:
-                        recovered_item = the_list.load(morty.id, existing)
+                        recovered_item = list_records.load(morty.id, existing)
                         recovered_origin = recovered_item.new_item_draft_id
                         assert isinstance(recovered_origin, review_submissions.NewItemDraft)
                         self.assertEqual(response["readback"], list(recovered_origin.claim.readback))
@@ -8427,8 +8430,8 @@ addEventListener('DOMContentLoaded', async () => {
                         fields.update(('list_number', 'list_owner', 'list_producer', 'list_url'))
                         self.assertEqual((saved['list_owner'], saved['list_producer']), (owner.name, owner.name))
                         keeper = fixture_member('producer', name='morty')
-                        row = the_list.load(keeper.id, f"L{saved['list_number']}")
-                        assert isinstance(row.report, the_list.ListReport)
+                        row = list_records.load(keeper.id, f"L{saved['list_number']}")
+                        assert isinstance(row.report, list_records.ListReport)
                         self.assertEqual(row.report.evidence_key, saved['key'])
                         self.assertEqual((row.number, row.owner, row.producer),
                                          (saved['list_number'], owner.id, owner.id))
@@ -8474,7 +8477,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(set(saved), {"id", "key", "version", "list_number", "reply_owner"})
         self.assertEqual(saved["reply_owner"], owner.id)
         self.assertEqual(saved["list_number"], row.number)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
         send.assert_called_once()
         self.assertEqual(send.call_args.args[0], owner.id)
@@ -8510,7 +8513,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(set(saved), {"id", "key", "version", "reply_owner"})
         self.assertEqual(saved["reply_owner"], owner.id)
         row, = the_list.records(keeper.id)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual(row.report.evidence_key, saved["key"])
         send.assert_called_once()
         self.assertEqual(send.call_args.args[0], owner.id)
@@ -8564,15 +8567,15 @@ addEventListener('DOMContentLoaded', async () => {
             with patch.object(cache, 'get', return_value=rebuilt):
                 card = self.request(review_page.PAGE_PATH+'?'+urlencode({'body': key}))
             target = rebuilt.records[key].moved_report
-            assert isinstance(target, investigation.ListDestination)
+            assert isinstance(target, list_destination.ListDestination)
             fields = cast(dict[str, object], json.loads(response.body))
             self.assertEqual(fields['list_number'], target.number)
             destination = review_page.filed_item_target(target, rebuilt.item_targets).studio_url()
             self.assertEqual((card.status, card.headers.get('location')), (303, destination))
             self.assertEqual(fields['studio_report'], destination)
             case.assert_studio_report(rebuilt, key, destination)
-            row = the_list.load(target.keeper, f"L{target.number}")
-            self.assertEqual(the_list.item_type(row), the_list.ItemType.PROPOSAL)
+            row = list_records.load(target.keeper, f"L{target.number}")
+            self.assertEqual(list_records.item_type(row), list_records.ItemType.PROPOSAL)
             self.assertIn(request.words.encode(), self.studio_detail(target.keeper, row).body)
 
     def test_new_item_proposal_records_the_requester_and_selected_unit(self) -> None:
@@ -8614,12 +8617,12 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(json.loads(retry.body)["list_number"], saved["list_number"])
                     self.assertGreater(deliveries, 0)
                     self.assertEqual(send.call_count, deliveries)
-                    item = the_list.load(keeper.id, f"L{saved['list_number']}")
+                    item = list_records.load(keeper.id, f"L{saved['list_number']}")
                     self.assertEqual(item.requested_by, caller.id)
                     self.assertEqual((item.owner, item.producer, item.unit), (owner, recipient.id, unit.name))
-                    assert isinstance(item.report, the_list.ListReport)
+                    assert isinstance(item.report, list_records.ListReport)
                     self.assertEqual((item.report.kind, item.report.evidence_key),
-                                     (the_list.ReportKind.PROPOSAL, saved["key"]))
+                                     (list_records.ReportKind.PROPOSAL, saved["key"]))
         self.assertEqual(len(the_list.records(keeper.id)), 2)
 
     def test_new_item_proposal_requires_a_list_keeper_before_delivery(self) -> None:
@@ -8712,8 +8715,8 @@ check();
         case = self.review_fixture()
         owner = case.fixture.unit.id
         members = staff.snapshot()
-        for purpose, kind in ((investigation.InvestigationPurpose.ENHANCEMENT, the_list.ReportKind.ENHANCEMENT),
-                              (investigation.InvestigationPurpose.TASK, the_list.ReportKind.TASK)):
+        for purpose, kind in ((investigation.InvestigationPurpose.ENHANCEMENT, list_records.ReportKind.ENHANCEMENT),
+                              (investigation.InvestigationPurpose.TASK, list_records.ReportKind.TASK)):
             with self.subTest(kind=kind):
                 words = f'Read the {kind} report.'
                 with investigation.file_for_list(purpose):
@@ -8724,15 +8727,15 @@ check();
                     current, kind, members, route=review_submissions.NoListFiling(),
                     reservation=the_list.NextNumber.AVAILABLE, source='nate'))
                 destination = filed.list_destination
-                assert isinstance(destination, investigation.ListDestination)
+                assert isinstance(destination, list_destination.ListDestination)
                 key = review_items.investigation_record_key(native)
                 cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
                 self.addCleanup(cache.close)
                 snapshot = cache.get()
                 url = review_page.filed_item_target(destination, snapshot.item_targets).studio_url()
                 self.assertTrue(review_items.on_list(snapshot.records[key]))
-                row = the_list.load(destination.keeper, f'L{destination.number}')
-                self.assertEqual(row.report, the_list.ListReport(kind, key, words))
+                row = list_records.load(destination.keeper, f'L{destination.number}')
+                self.assertEqual(row.report, list_records.ListReport(kind, key, words))
                 with patch.object(self.server, 'review_cache', cache):
                     for query in ({'body': key}, {'body': key, 'view': 'card'},
                                   {'body': key, 'view': 'card', 'index': '1'}):
@@ -8746,7 +8749,7 @@ check();
                     self.assertEqual(studio_card.status, 200)
                     self.assertIn(words.encode(), studio_card.body)
                     self.assertIn(words.encode(), self.studio_detail(destination.keeper, row).body)
-                self.assertEqual(the_list.load(destination.keeper, row.id), row)
+                self.assertEqual(list_records.load(destination.keeper, row.id), row)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_report_preserves_efficiency_actions(self) -> None:
@@ -8794,7 +8797,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         finally:
             connection.close()
 
-    def studio_detail(self, keeper: staff.StaffId, item: the_list.ListItem) -> HttpReply:
+    def studio_detail(self, keeper: staff.StaffId, item: list_records.ListItem) -> HttpReply:
         query = urlencode({"item": f"{keeper}/{item.id}", "detail": "1"})
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
@@ -8802,7 +8805,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertTrue(detail.body.endswith(list_page.STUDIO_DETAIL_END.encode()), detail.body[-100:])
         return detail
 
-    def studio_mark_read_fields(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
+    def studio_mark_read_fields(self, keeper: staff.StaffId, item: list_records.ListItem) -> dict[str, str]:
         detail = self.studio_detail(keeper, item)
         panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
         assert panel is not None
@@ -8818,7 +8821,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         origin = f"http://127.0.0.1:{self.port}"
         keeper, item = self.list_keeper_item("Current Studio delivery")
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((keeper,))):
-            item = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+            item = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
         delivered = item.state_entered
         assert isinstance(delivered, datetime)
         key = f"{keeper.id}/{item.id}/{delivered.isoformat()}"
@@ -8841,7 +8844,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
     def test_legacy_delivered_refresh_keeps_published_keys_until_repair(self) -> None:
         keeper = self.configure_list_keeper()
-        item = the_list.add(keeper.id, "A List item", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         self.server.publish_list_projections()
         headers = {"Accept": "*/*"}
@@ -8973,7 +8976,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
  check(filter().getAttribute('aria-pressed')==='true','The producer filter stays active.');
  check(closed() && !closed().hidden && visible().length===52,'The Closed row stays visible after Tell saves.');
 """), undo_seconds=1, show_closed=True)
-        item = the_list.load(keeper, "L504")
+        item = list_records.load(keeper, "L504")
         self.assertEqual([entry.words for entry in the_list.feedback_requests(item).values()],
                          ["Tell from the filtered row."])
         send.assert_called_once()
@@ -9018,7 +9021,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
  location.reload();
  await new Promise(()=>{});
 """), undo_seconds=5)
-        item = the_list.load(keeper, "L504")
+        item = list_records.load(keeper, "L504")
         self.assertEqual([entry.words for entry in the_list.feedback_requests(item).values()],
                          ["Save these words after reload."])
         send.assert_called_once()
@@ -9106,7 +9109,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
    }
   }
 """.replace(b"PROBE_OPTIONS", options.encode())), undo_seconds=seconds + 3)
-        item = the_list.load(keeper, "L504")
+        item = list_records.load(keeper, "L504")
         saved_words = [entry.words for entry in the_list.feedback_requests(item).values()]
         if undo:
             self.assertNotIn(words, saved_words)
@@ -9225,20 +9228,20 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             (504, "The Studio filters stay in view."),
         ):
             changes_for_item: the_list.ItemChanges = {"next_step": "Read the change in the console."}
-            item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
+            item = the_list.add(keeper.id, title, owner=list_records.UnassignedOwner.NATE, source="nate", number=number,
                                 changes=changes_for_item)
             if number == 493:
                 _ = the_list.close(keeper.id, item.id, "The List item is closed.", source="nate")
             if number == 504:
                 _ = the_list.link(keeper.id, item.id, (change.key,), source="nate")
                 if delivered_item:
-                    _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="nate")
+                    _ = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="nate")
         if delivered_item:
             self.server.publish_list_projections()
         if show_closed:
             _ = settings_page.save_studio_closed(case.root, "on")
             for number in range(600, 649):
-                _ = the_list.add(keeper.id, f"Producer item {number}", owner=the_list.UnassignedOwner.NATE,
+                _ = the_list.add(keeper.id, f"Producer item {number}", owner=list_records.UnassignedOwner.NATE,
                                  source="nate", number=number, changes={})
 
         class FirefoxExited(Exception):
@@ -10617,9 +10620,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         page = change_page.page_at(case.root, path)
         with (patch.object(self.server, 'root', case.root),
               patch.object(self.server, 'delivery_status', case.status)):
-            for row, outcome, kind in (('C1', 'not works', the_list.ReportKind.CHANGE),
-                                       ('C2', 'feedback', the_list.ReportKind.CHANGE),
-                                       ('C3', 'validate', the_list.ReportKind.VALIDATION)):
+            for row, outcome, kind in (('C1', 'not works', list_records.ReportKind.CHANGE),
+                                       ('C2', 'feedback', list_records.ReportKind.CHANGE),
+                                       ('C3', 'validate', list_records.ReportKind.VALIDATION)):
                 with self.subTest(outcome=outcome):
                     words = f'Check the result of {row}.'
                     form = urlencode({'row': row, 'token': page.token, 'outcome': outcome, 'feedback': words})
@@ -10631,7 +10634,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     report = next(entry.report for entry in the_list.records(keeper.id) if key in entry.reviews)
                     validation_log = (review_items.ValidationLogStart(1) if outcome == 'validate'
                                       else review_items.LegacyValidationLog.MOVE_MARKER)
-                    self.assertEqual(report, the_list.ListReport(kind, key, words, validation_log=validation_log))
+                    self.assertEqual(report, list_records.ListReport(kind, key, words, validation_log=validation_log))
             self.assertNotIn(b'name="outcome" value="feedback"', self.request(path).body)
         moved = review_items.read(case.root, kinds=(review_items.ReviewType.CHANGE,))
         self.assertEqual(len(moved), 3)
@@ -10819,7 +10822,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 list_key = f'{morty.id}/L{number}'
                 self.assertEqual(parse_qs(target.fragment), {'item': [list_key], 'key': [list_key]})
                 self.assertNotEqual(bug.id, 'I556')
-                item = the_list.load(morty.id, f'L{number}')
+                item = list_records.load(morty.id, f'L{number}')
                 self.assertEqual((item.title, item.owner, item.producer, item.reviews),
                                  (bug.title, morty.id, morty.id, (review_items.investigation_record_key(bug),)))
                 self.assertEqual(item.latest_status, bug.question)
@@ -10894,7 +10897,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         original, = investigation.records(morty.id)
         item, = the_list.records(morty.id)
         self.assertEqual((status, first_report['bug']), (200, self.review_bug_link(original)))
-        _ = the_list.close(morty.id, item.id, 'Removed by nate on the List page.', source=the_list.PAGE_SOURCE)
+        _ = the_list.close(morty.id, item.id, 'Removed by nate on the List page.', source=list_records.PAGE_SOURCE)
         self.assertEqual(investigation.load(morty.id, original.id).state, investigation.InvestigationState.OPEN)
 
         status, second_report = refuse(second, second_attempt)
@@ -12458,7 +12461,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         fields = urlencode({"item": shown_id.lower(), "item-kind": "id"})
         legacy = review_page.PAGE_PATH
         places = (legacy + "?" + fields, legacy + "#" + fields,
-                  console.place_url("review", legacy + "#" + fields))
+                  console_paths.console_place_url("review", legacy + "#" + fields))
         with patch.object(self.server, "review_cache", cache):
             for place in places:
                 with self.subTest(place=place):
@@ -12570,8 +12573,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(status, 200, answer)
         self.assert_studio_question_message(send, row, "Use the wide layout.")
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
-        stored = the_list.load(row.keeper, row.item.id)
-        self.assertEqual(stored.state, the_list.ItemState.WORKING)
+        stored = list_records.load(row.keeper, row.item.id)
+        self.assertEqual(stored.state, list_records.ItemState.WORKING)
         exchange, = stored.filed_exchanges
         self.assertIsInstance(exchange.answer, list_exchange.ExchangeAnswer)
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
@@ -12602,7 +12605,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
     def test_detail_write_failures_log_each_started_response_once(self) -> None:
         case, question, row = self.filed_studio_team_question(changes=1)
         change = "page-owner/C1"
-        linked = the_list.add(row.keeper, "Check the linked change", owner=the_list.UnassignedOwner.NATE,
+        linked = the_list.add(row.keeper, "Check the linked change", owner=list_records.UnassignedOwner.NATE,
                               source="nate", changes={})
         change_review.save_item_link(case.fixture.review_list, "C1", linked.id, case.fixture.production)
         _ = the_list.link(row.keeper, linked.id, (change,), source="nate")
@@ -12687,7 +12690,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
             self.assert_studio_question_message(send, row, "Wait for the desktop check.")
             self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
-            item = the_list.load(row.keeper, row.item.id)
+            item = list_records.load(row.keeper, row.item.id)
             self.assertEqual(item.parked_until, later)
             self.assertIn("Later: Wait for the desktop check.", [entry.what for entry in item.log])
 
@@ -12725,7 +12728,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                         status, reply = self.post(path, body, headers={send_hold.REPLAY_HEADER: "1"})
                         self.assertEqual(status, 409, reply)
         send.assert_not_called()
-        self.assertEqual(the_list.load(row.keeper, row.item.id), reassigned)
+        self.assertEqual(list_records.load(row.keeper, row.item.id), reassigned)
 
     def test_studio_question_rechecks_owner_when_saving_after_validation(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -12750,7 +12753,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(status, 409, reply)
             self.assertEqual(save.call_count, 2)
         send.assert_not_called()
-        self.assertEqual(the_list.load(row.keeper, row.item.id).filed_exchanges, row.item.filed_exchanges)
+        self.assertEqual(list_records.load(row.keeper, row.item.id).filed_exchanges, row.item.filed_exchanges)
 
     def test_review_links_a_pending_studio_question_to_its_list_item(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -12773,7 +12776,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
     def test_studio_later_delivers_new_words_at_the_same_deadline(self) -> None:
         case, key, row = self.filed_studio_team_question()
         until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
-        _ = the_list.park(row.keeper, row.item.id, until, source=the_list.PAGE_SOURCE)
+        _ = the_list.park(row.keeper, row.item.id, until, source=list_records.PAGE_SOURCE)
         data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
         shown = re.search(rb'name="revision" value="([^"]+)"', data)
         assert shown is not None
@@ -12783,7 +12786,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(status, 200, reply)
         self.assert_studio_question_message(send, row, words)
-        saved = the_list.load(row.keeper, row.item.id)
+        saved = list_records.load(row.keeper, row.item.id)
         self.assertEqual(saved.parked_until, until)
         notice, = the_list.feedback_requests(saved).values()
         self.assertEqual((notice.form_words, notice.state), (words, "sent"))
@@ -12802,7 +12805,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
-            saved = the_list.load(row.keeper, row.item.id)
+            saved = list_records.load(row.keeper, row.item.id)
             self.assertEqual(saved.parked_until, until)
             notice, = the_list.feedback_requests(saved).values()
             self.assertEqual(notice.state, "pending")
@@ -12812,7 +12815,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(send.call_count, tries + 1)
         self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
         route.assert_not_called()
-        self.assertEqual(the_list.feedback_requests(the_list.load(row.keeper, row.item.id))[notice.request].state, "sent")
+        self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id))[notice.request].state, "sent")
 
     def test_submit_snapshot_returns_the_studio_later_delivery(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -12827,7 +12830,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         delivery = saved_action.delivery
         assert isinstance(delivery, review_actions.ListFeedbackDelivery)
         self.assertEqual((delivery.keeper, delivery.identity), (row.keeper, row.item.id))
-        saved = the_list.load(row.keeper, row.item.id)
+        saved = list_records.load(row.keeper, row.item.id)
         self.assertEqual(the_list.feedback_requests(saved)[delivery.request].form_words, words)
 
     def test_studio_later_save_survives_delivery_write_error_and_retry(self) -> None:
@@ -12842,7 +12845,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         save = the_list._save  # pyright: ignore[reportPrivateUsage]
         fail_result = True
 
-        def save_item(store: record_store.NumberedRecords, item: the_list.ListItem, **options: object) -> None:
+        def save_item(store: record_store.NumberedRecords, item: list_records.ListItem, **options: object) -> None:
             notice = the_list.feedback_requests(item).get(request)
             if fail_result and notice is not None and notice.state == "sent":
                 raise OSError("The delivery result could not save.")
@@ -12854,14 +12857,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
-            parked = the_list.load(row.keeper, row.item.id)
+            parked = list_records.load(row.keeper, row.item.id)
             self.assertEqual(parked.parked_until, until)
             self.assertEqual(the_list.feedback_requests(parked)[request].state, "pending")
             fail_result = False
             self.server.retry_studio_notices()
         first, second = send.call_args_list
         self.assertEqual(cast(object, first.kwargs["key"]), cast(object, second.kwargs["key"]))
-        saved = the_list.load(row.keeper, row.item.id)
+        saved = list_records.load(row.keeper, row.item.id)
         self.assertEqual(list(the_list.feedback_requests(saved)), [request])
         self.assertEqual(the_list.feedback_requests(saved)[request].state, "sent")
 
@@ -12883,7 +12886,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
-            saved = the_list.load(row.keeper, row.item.id)
+            saved = list_records.load(row.keeper, row.item.id)
             self.assertEqual(the_list.feedback_requests(saved)[request].state, "alerted")
             status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
             self.assertEqual(status, 200, reply)
@@ -12896,7 +12899,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(send.call_args_list[1].args[0], team.id)
         self.assertIn("Wait for the desktop check.", cast(str, send.call_args_list[1].args[2]))
         route.assert_called_once()
-        self.assertEqual(the_list.feedback_requests(the_list.load(row.keeper, row.item.id))[request].state, "sent")
+        self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id))[request].state, "sent")
 
     def test_studio_later_returns_the_same_delivery_from_submit_and_cache(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -13256,7 +13259,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         record = update_registration.read_question_record(first.page.review_list)
         self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
                           for pair in record.item.get("followups", [])], [(first_id, first_words, answer)])
-        stored = the_list.load(row.keeper, row.item.id)
+        stored = list_records.load(row.keeper, row.item.id)
         self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                           if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(first_words, answer)])
 
@@ -13394,7 +13397,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                                   linked=the_list.NextNumber.AVAILABLE,
                                                   owner=morty.id, members=staff.snapshot())
         keeper = destination.keeper
-        item = the_list.load(keeper, f"L{destination.number}")
+        item = list_records.load(keeper, f"L{destination.number}")
         address = self.studio_mark_read_fields(keeper, item)
         words = "I will use the wide layout."
         body = urlencode({**address, "action": "read", "words": words, "until": ""})
@@ -13443,13 +13446,13 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         if list_saved:
             self.assertEqual((first[0], first[2]), (200, {"outcome": "saved", "words_saved": True}))
             self.assertEqual(investigation.records(morty.id), [])
-            self.assertIs(the_list.load(keeper, item.id).state, the_list.ItemState.CLOSED)
+            self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.CLOSED)
             return
         self.assertEqual((first[0], first[2]["outcome"]), (200, "missing"))
         bug, = investigation.records(morty.id)
         self.assertEqual(first[2]["bug"], self.review_bug_link(bug))
         self.assertTrue(bug.question.endswith(words))
-        self.assertEqual(the_list.load(keeper, item.id), item)
+        self.assertEqual(list_records.load(keeper, item.id), item)
 
     def test_studio_question_returns_as_answered_and_mark_read_sends_words_once(self) -> None:
         case = self.review_fixture()
@@ -13468,8 +13471,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             sent = cast(dict[str, str], json.loads(created.body))
             key = sent["key"]
             working, = the_list.records(keeper.id)
-            self.assertIs(working.state, the_list.ItemState.WORKING)
-            self.assertEqual(working.log[-1].what, the_list.FieldChange("Updated", {"state": working.state}))
+            self.assertIs(working.state, list_records.ItemState.WORKING)
+            self.assertEqual(working.log[-1].what, list_records.FieldChange("Updated", {"state": working.state}))
             self.assertNotIn(key, {entry["key"] for entry in review_page.build_snapshot(case.root).entries})
             origin = review_items.submission_origin(cache.get().records[key])
             assert isinstance(origin, new_item_dialog.ReviewSubmission)
@@ -13477,10 +13480,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertTrue(change_page.answer_item(reply, "Use the wide layout.", origin.reply_token, case.status))
             answered, = the_list.records(keeper.id)
             self.assertEqual(answered.id, working.id)
-            self.assertIs(answered.state, the_list.ItemState.ANSWERED)
+            self.assertIs(answered.state, list_records.ItemState.ANSWERED)
             self.assertIsInstance(answered.unread_since, datetime)
-            self.assertEqual(answered.log[-1].what, the_list.FieldChange("Updated", {"state": answered.state}))
-            self.assertEqual(sum(isinstance(entry.what, the_list.ReturnedAnswer) for entry in answered.log), 1)
+            self.assertEqual(answered.log[-1].what, list_records.FieldChange("Updated", {"state": answered.state}))
+            self.assertEqual(sum(isinstance(entry.what, list_records.ReturnedAnswer) for entry in answered.log), 1)
             with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
                 address = self.studio_mark_read_fields(keeper.id, answered)
             words = "I will use that layout."
@@ -13503,7 +13506,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             status, mark, held = self.held_http("POST", studio_page.PAGE_PATH, body.encode(), headers=headers)
             self.assertEqual((status, mark), (202, "held"), held)
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
-            self.assertEqual(the_list.load(keeper.id, answered.id), answered)
+            self.assertEqual(list_records.load(keeper.id, answered.id), answered)
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
             status, _, result = self.held_http("GET", endpoint)
             self.assertEqual(status, 200, result)
@@ -13528,11 +13531,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             result = cast(dict[str, object], json.loads(response))
             self.assertIs(result["words_saved"], True)
             send.assert_called_once_with(owner.id, change_page.SENDER, words)
-            closed = the_list.load(keeper.id, answered.id)
-            self.assertIs(closed.state, the_list.ItemState.CLOSED)
+            closed = list_records.load(keeper.id, answered.id)
+            self.assertIs(closed.state, list_records.ItemState.CLOSED)
             self.assertEqual(closed.closing_words, "Read by nate")
-            self.assertEqual(the_list.unread_answer_ids(closed), frozenset())
-            self.assertEqual(sum(isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"
+            self.assertEqual(list_records.unread_answer_ids(closed), frozenset())
+            self.assertEqual(sum(isinstance(entry.what, list_records.FieldChange) and entry.what.action == "Closed"
                                  for entry in closed.log), 1)
 
     def test_studio_mark_read_saves_at_once_when_undo_turns_off(self) -> None:
@@ -13548,8 +13551,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             destination = the_list.file_exchanges(source, (exchange,), exchange.question,
                                                   linked=the_list.NextNumber.AVAILABLE,
                                                   owner=owner.id, members=staff.snapshot())
-        answered = the_list.load(keeper.id, f"L{destination.number}")
-        self.assertTrue(the_list.unread_answer_ids(answered))
+        answered = list_records.load(keeper.id, f"L{destination.number}")
+        self.assertTrue(list_records.unread_answer_ids(answered))
         address = self.studio_mark_read_fields(keeper.id, answered)
         body = urlencode({**address, "action": "read", "words": "", "until": ""}).encode()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
@@ -13561,7 +13564,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual((status, hold, reply.get("state")), (200, "", "read"), reply)
         self.assertIs(reply.get("words_saved"), True)
         self.assertEqual(self.hold_states(), [])
-        self.assertFalse(the_list.unread_answer_ids(the_list.load(keeper.id, answered.id)))
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
     def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
@@ -13577,9 +13580,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
               redirect_stdout(StringIO())):
             for index, (online, recipient) in enumerate(((True, producer), (True, owner), (False, keeper)), 1):
                 available.return_value = online
-                request = the_list.PageRequest(uuid4().hex, "question", f"Which layout fits for case {index}?")
+                request = list_records.PageRequest(uuid4().hex, "question", f"Which layout fits for case {index}?")
                 change_page.deliver(list_question_delivery.ask_question(keeper.id, item.id, request, status), status)
-                saved = the_list.load(keeper.id, item.id)
+                saved = list_records.load(keeper.id, item.id)
                 self.assertEqual(saved.owner, owner.id)
                 self.assertEqual(saved.questions[-1].recipient_id(keeper.id), recipient.id)
                 if not online:
@@ -13600,19 +13603,19 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               redirect_stdout(StringIO())):
             for words in ("Which width fits?", "Which margin fits?"):
-                request = the_list.PageRequest(uuid4().hex, "question", words)
+                request = list_records.PageRequest(uuid4().hex, "question", words)
                 change_page.deliver(list_question_delivery.ask_question(keeper.id, item.id, request, status), status)
             with patch.object(staff, "caller_identity", return_value=keeper.current_session):
                 for question, words in (("Q1", "Use 800 pixels."), ("Q2", "Use 16 pixels.")):
                     self.assertEqual(the_list.main(["answer", item.id, "--question", question, "--text", words]), 0)
-            answered = the_list.load(keeper.id, item.id)
-            self.assertEqual(the_list.unread_answer_ids(answered), {"Q1", "Q2"})
-            followup = the_list.PageRequest(uuid4().hex, "question", "What fits on a phone?")
+            answered = list_records.load(keeper.id, item.id)
+            self.assertEqual(list_records.unread_answer_ids(answered), {"Q1", "Q2"})
+            followup = list_records.PageRequest(uuid4().hex, "question", "What fits on a phone?")
             change_page.deliver(list_question_delivery.ask_question(keeper.id, item.id, followup, status), status)
-        pending = the_list.load(keeper.id, item.id)
-        self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
-        self.assertNotIn(the_list.ItemMark.NEW_ANSWER, pending.marks)
-        self.assertIs(pending.unread_since, the_list.NoTimestamp.UNSET)
+        pending = list_records.load(keeper.id, item.id)
+        self.assertEqual(list_records.unread_answer_ids(pending), frozenset())
+        self.assertNotIn(list_records.ItemMark.NEW_ANSWER, pending.marks)
+        self.assertIs(pending.unread_since, list_records.NoTimestamp.UNSET)
         self.assertTrue(the_list.has_open_followup(pending))
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
         self.assertEqual(self.list_filter_markup("?show=answered")[0], [])
@@ -13636,7 +13639,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
               patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               redirect_stdout(StringIO())):
             initial_words = "Which layout fits?"
-            initial = the_list.PageRequest(uuid4().hex, "question", initial_words)
+            initial = list_records.PageRequest(uuid4().hex, "question", initial_words)
             change_page.deliver(list_question_delivery.ask_question(keeper.id, item.id, initial, server_status), server_status)
             answers = ("Use a wide layout.", "Use 800 pixels.", "Use 600 pixels on a phone.")
             questions = (initial_words, "Which width fits?", "What fits on a phone?")
@@ -13644,8 +13647,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 answerer = keeper if index == 0 else owner
                 with patch.object(staff, "caller_identity", return_value=answerer.current_session):
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index + 1}", "--text", answer]), 0)
-                answered = the_list.load(keeper.id, item.id)
-                self.assertIs(answered.state, the_list.ItemState.ANSWERED)
+                answered = list_records.load(keeper.id, item.id)
+                self.assertIs(answered.state, list_records.ItemState.ANSWERED)
                 self.assertEqual(self.list_filter_markup("?show=answered")[0], [str(item.number)])
                 if index + 1 == len(questions):
                     break
@@ -13657,10 +13660,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 status, hold, fields = self.held_http("POST", studio_page.PAGE_PATH, body, headers=marked)
                 self.assertEqual((status, hold), (202, "held"), fields)
                 endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
-                self.assertEqual(the_list.load(keeper.id, item.id), answered)
+                self.assertEqual(list_records.load(keeper.id, item.id), answered)
                 if index == 0:
                     self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
-                    self.assertEqual(the_list.load(keeper.id, item.id), answered)
+                    self.assertEqual(list_records.load(keeper.id, item.id), answered)
                     status, _, fields = self.held_http("POST", studio_page.PAGE_PATH, body, headers=marked)
                     self.assertEqual(status, 202, fields)
                     endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
@@ -13701,8 +13704,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         origin = review_items.submission_origin(cache.get().records[key])
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         working, = the_list.records(keeper.id)
-        self.assertIs(working.state, the_list.ItemState.WORKING)
-        question = the_list.NativeQuestionItem(the_list.QuestionItemKind.FROM_NATE,
+        self.assertIs(working.state, list_records.ItemState.WORKING)
+        question = list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE,
                                                f"submission/question/{request.request_id}")
         self.assertEqual(working.native_question, question)
         _ = the_list.unlink(keeper.id, working.id, (key,), source="nate")
@@ -13710,10 +13713,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertTrue(change_page.answer_item(reply, "Use the wide layout.", origin.reply_token, case.status))
         answered, = the_list.records(keeper.id)
         self.assertEqual((answered.id, answered.reviews, answered.native_question), (working.id, (), question))
-        self.assertIs(answered.state, the_list.ItemState.ANSWERED)
-        self.assertTrue(the_list.unread_answer_ids(answered))
+        self.assertIs(answered.state, list_records.ItemState.ANSWERED)
+        self.assertTrue(list_records.unread_answer_ids(answered))
 
-    def working_studio_question(self, keeper: staff.StaffId, owner: staff.StaffId) -> the_list.ListItem:
+    def working_studio_question(self, keeper: staff.StaffId, owner: staff.StaffId) -> list_records.ListItem:
         key = "submission/question/studio-workflow"
         exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
             list_exchange.Direction.ANSWER_TO_NATE, "Which layout?", datetime.now(timezone.utc),
@@ -13722,7 +13725,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
                                           owner=owner, members=staff.snapshot())
         self.assertEqual(row.keeper, keeper)
-        return the_list.load(keeper, f"L{row.number}")
+        return list_records.load(keeper, f"L{row.number}")
 
     def test_studio_marks_a_second_linked_question_read_without_closing_the_item(self) -> None:
         case = self.review_fixture()
@@ -13735,11 +13738,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertTrue(change_page.answer_item(question.key, words, question.details.reply_token, case.status))
         snapshot = review_page.build_snapshot(case.root)
         self.assertNotIn(key, {entry["key"] for entry in snapshot.entries})
-        current = the_list.load(keeper.id, item.id)
-        self.assertIs(current.state, the_list.ItemState.WORKING)
+        current = list_records.load(keeper.id, item.id)
+        self.assertIs(current.state, list_records.ItemState.WORKING)
         self.assertEqual(current.native_question, item.native_question)
-        answer, = the_list.unread_answer_ids(current)
-        self.assertEqual(answer, the_list.ReturnedAnswerId(f"submission/question/{question.request_id}", "followup:1"))
+        answer, = list_records.unread_answer_ids(current)
+        self.assertEqual(answer, list_records.ReturnedAnswerId(f"submission/question/{question.request_id}", "followup:1"))
         page = self.request(f"{studio_page.PAGE_PATH}?show=answered")
         self.assertEqual(page.status, 200, page.body)
         summary = re.search(rb'<tbody data-list-item[^>]*data-state="Working"[^>]*>', page.body)
@@ -13750,19 +13753,19 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         body = urlencode({**address, "action": "read", "words": "", "until": ""})
         status, response = self.post(studio_page.PAGE_PATH, body)
         self.assertEqual(status, 200, response)
-        saved = the_list.load(keeper.id, item.id)
+        saved = list_records.load(keeper.id, item.id)
         self.assertEqual((saved.state, saved.native_question), (item.state, item.native_question))
-        self.assertFalse(the_list.unread_answer_ids(saved))
+        self.assertFalse(list_records.unread_answer_ids(saved))
         self.assertFalse(change_page.answer_item(question.key, words, question.details.reply_token, case.status))
-        self.assertEqual(the_list.load(keeper.id, item.id), saved)
+        self.assertEqual(list_records.load(keeper.id, item.id), saved)
 
     def test_question_state_rejects_ordinary_close_remove_and_update(self) -> None:
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
-        with self.assertRaisesRegex(the_list.ListError, r"A question from nate cannot be closed this way\."):
+        with self.assertRaisesRegex(list_records.ListError, r"A question from nate cannot be closed this way\."):
             _ = the_list.close(keeper.id, item.id, "Cancel the work.", source="fixture")
-        with self.assertRaisesRegex(the_list.ListError, "You cannot set a question's state directly"):
-            _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="fixture")
+        with self.assertRaisesRegex(list_records.ListError, "You cannot set a question's state directly"):
+            _ = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="fixture")
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
@@ -13773,7 +13776,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
         self.assertIn(b"You cannot close a question from the Studio.", response)
-        self.assertEqual(the_list.load(keeper.id, item.id), item)
+        self.assertEqual(list_records.load(keeper.id, item.id), item)
 
     def test_question_ask_and_tell_use_their_own_signed_recipients_on_retry(self) -> None:
         keeper = self.configure_list_keeper()
@@ -13809,7 +13812,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 list_page.deliver(list_page.submit(self.root, tell_body, status))
         tell_send.assert_called_once()
         self.assertEqual(tell_send.call_args.args[0], owner.id)
-        saved = the_list.load(keeper.id, item.id)
+        saved = list_records.load(keeper.id, item.id)
         self.assertEqual(saved.questions[0].recipient_id(keeper.id), producer.id)
         self.assertEqual(the_list.feedback_requests(saved)[tell].recipient, owner.id)
 
@@ -13852,7 +13855,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         assert isinstance(handoff, review_items.FiledReviewExchange)
         self.assertEqual(handoff.exchange_ids, {"followup:1"})
         self.assertEqual(len(handoff.answer_events), 1)
-        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, the_list.load(keeper.id, item.id)),
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, list_records.load(keeper.id, item.id)),
                                              status=case.status, review_records={})
         log_html = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertEqual(log_html.count(words.encode()), 1)
@@ -13905,8 +13908,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         card = after.body(key)
         self.assertIn(unmatched.words.encode(), card)
         self.assertNotIn(words.encode(), card)
-        saved = the_list.load(keeper.id, item.id)
-        returned, = (entry.what for entry in saved.log if isinstance(entry.what, the_list.ReturnedAnswer))
+        saved = list_records.load(keeper.id, item.id)
+        returned, = (entry.what for entry in saved.log if isinstance(entry.what, list_records.ReturnedAnswer))
         self.assertEqual(returned.words, words)
 
     def test_review_answer_returns_to_the_linked_list_log_once(self) -> None:
@@ -13927,7 +13930,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         key = sent["key"]
         item, = the_list.records(keeper.id)
         self.assertEqual((item.number, item.reviews), (sent["list_number"], (key,)))
-        _ = the_list.park(keeper.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
+        _ = the_list.park(keeper.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
         origin = review_items.submission_origin(cache.get().records[key])
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         reply = new_item_dialog.submission_key(kind, owner.id, sent["id"], origin.request_id)
@@ -13943,14 +13946,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn("Could not save the List receipt.", errors.getvalue())
         first, = the_list.records(keeper.id)
         self.assertEqual(first.id, item.id)
-        self.assertIs(first.state, the_list.ItemState.ANSWERED)
-        self.assertIs(first.parked_until, the_list.ParkUntilDelivered.DELIVERED)
+        self.assertIs(first.state, list_records.ItemState.ANSWERED)
+        self.assertIs(first.parked_until, list_records.ParkUntilDelivered.DELIVERED)
         exchange, = first.filed_exchanges
-        answer_id = the_list.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
-        saved_answer, = (entry for entry in first.log if isinstance(entry.what, the_list.ReturnedAnswer))
-        self.assertEqual((saved_answer.what, saved_answer.source), (the_list.ReturnedAnswer(answer_id, words), owner.id))
+        answer_id = list_records.ReturnedAnswerId(exchange.source_key, exchange.exchange_id)
+        saved_answer, = (entry for entry in first.log if isinstance(entry.what, list_records.ReturnedAnswer))
+        self.assertEqual((saved_answer.what, saved_answer.source), (list_records.ReturnedAnswer(answer_id, words), owner.id))
 
-        destination = investigation.ListDestination(keeper.id, item.number)
+        destination = list_destination.ListDestination(keeper.id, item.number)
         self.assertFalse(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)))
         snapshot = review_page.build_snapshot(case.root)
         self.assertIn(key, {row["key"] for row in snapshot.entries})
@@ -13970,18 +13973,18 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(detail.count(words.encode()), 1)
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
-        self.assertEqual(the_list.load(keeper.id, item.id), first)
+        self.assertEqual(list_records.load(keeper.id, item.id), first)
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
         snapshot, _ = cache.publish_record(cache.get(), key)
         self.assertNotIn(key, {row["key"] for row in snapshot.entries})
         self.assertEqual(snapshot.filed_item_url(case.root, key), review_page.report_url(destination) + "&reveal=1")
 
-        read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
+        read = the_list.mark_read(keeper.id, item.id, source=list_records.PAGE_SOURCE)
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
-        self.assertEqual(the_list.load(keeper.id, item.id), read)
-        self.assertEqual(the_list.unread_answer_ids(read), frozenset())
-        self.assertIs(read.state, the_list.ItemState.CLOSED)
-        self.assertIs(read.parked_until, the_list.NoTimestamp.UNSET)
+        self.assertEqual(list_records.load(keeper.id, item.id), read)
+        self.assertEqual(list_records.unread_answer_ids(read), frozenset())
+        self.assertIs(read.state, list_records.ItemState.CLOSED)
+        self.assertIs(read.parked_until, list_records.NoTimestamp.UNSET)
         self.assertEqual(read.closing_words, "Read by nate")
         query = urlencode({"item-state": item.id, "keeper": keeper.id})
         response = self.request(f"{studio_page.PAGE_PATH}?{query}")
@@ -14031,11 +14034,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(the_list, "write_text_atomic", side_effect=fail_receipt), redirect_stderr(StringIO()) as errors:
             self.assertTrue(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertIn("Could not save the List receipt.", errors.getvalue())
-        destination = investigation.ListDestination(keeper.id, item.number)
-        first = the_list.load(keeper.id, item.id)
+        destination = list_destination.ListDestination(keeper.id, item.number)
+        first = list_records.load(keeper.id, item.id)
         exchange, = first.filed_exchanges
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), frozenset())
-        answer, = (entry.what for entry in first.log if isinstance(entry.what, the_list.ReturnedAnswer))
+        answer, = (entry.what for entry in first.log if isinstance(entry.what, list_records.ReturnedAnswer))
         self.assertEqual(answer.words, words)
         snapshot = review_page.build_snapshot(case.root)
         self.assertNotIn(key, {row["key"] for row in snapshot.entries})
@@ -14044,7 +14047,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
-        self.assertEqual(the_list.load(keeper.id, item.id), first)
+        self.assertEqual(list_records.load(keeper.id, item.id), first)
         snapshot = review_page.build_snapshot(case.root)
         self.assertNotIn(key, {row["key"] for row in snapshot.entries})
         self.assertFalse(snapshot.records[key].unread_answer)
@@ -15099,7 +15102,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         picture = image_store.register_file(shot, directory, 'Layout')
         other = image_store.register_file(shot, directory, 'Unlinked picture')
         link = f'{images.PAGE_PATH}#image={picture["id"]}'
-        item = the_list.add(keeper.id, 'Check the layout', owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper.id, 'Check the layout', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={'evidence': link})
         request = uuid4().hex
         token = list_page.request_token(self.root, keeper.id, item.id, request)
@@ -15122,7 +15125,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             saved = self.request(images.PAGE_PATH + '?' + urlencode({'image': picture['id']}))
             self.assertIn(f'id="image-{picture["id"]}"'.encode(), saved.body)
             self.assertIn(b'data-linked-picture>', saved.body)
-        self.assertEqual(the_list.load(keeper.id, item.id), item)
+        self.assertEqual(list_records.load(keeper.id, item.id), item)
 
     def test_studio_refresh_changes_the_detail_version_after_picture_removal(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -15132,7 +15135,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         _ = shot.write_bytes(base64.b64decode(PNG))
         picture = image_store.register_file(shot, images.images_root(self.root), "Layout")
         link = f'{images.PAGE_PATH}#image={picture["id"]}'
-        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper.id, "Check the layout", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={"evidence": link})
         route = studio_page.PAGE_PATH
         detail_route = route + '?' + urlencode({"item": f"{keeper.id}/{item.id}", "detail": 1})
@@ -15152,7 +15155,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(after.status, 200)
             self.assertNotEqual(version(before.body), version(after.body))
             self.assertNotIn(picture_row, self.request(detail_route).body)
-        self.assertEqual(the_list.load(keeper.id, item.id), item)
+        self.assertEqual(list_records.load(keeper.id, item.id), item)
 
     def test_studio_picture_delete_holds_join_and_share_undo(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -15163,7 +15166,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         directory = images.images_root(self.root)
         picture = image_store.register_file(shot, directory, "Layout")
         link = f'{images.PAGE_PATH}#image={picture["id"]}'
-        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper.id, "Check the layout", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={"evidence": link})
         route = studio_page.PAGE_PATH
         first_id, second_id = send_hold.new_hold_id(), send_hold.new_hold_id()
@@ -15203,7 +15206,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         directory = images.images_root(self.root)
         picture = image_store.register_file(shot, directory, "Layout")
         link = f'{images.PAGE_PATH}#image={picture["id"]}'
-        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper.id, "Check the layout", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={"evidence": link})
         request = uuid4().hex
         token = list_page.request_token(self.root, keeper.id, item.id, request)
@@ -15228,12 +15231,12 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         directory = images.images_root(self.root)
         picture = image_store.register_file(shot, directory, "Layout")
         link = f'{images.PAGE_PATH}#image={picture["id"]}'
-        first, second = (the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", changes={})
+        first, second = (the_list.add(keeper.id, title, owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
                          for title in ("First item", "Second item"))
         for item in (first, second):
             _ = the_list.refresh_evidence(keeper.id, item.id, link)
 
-        def fields(item: the_list.ListItem) -> dict[str, str]:
+        def fields(item: list_records.ListItem) -> dict[str, str]:
             request = uuid4().hex
             return {"keeper": keeper.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, keeper.id, item.id, request),
@@ -15276,15 +15279,15 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         status, _, joined = self.post_picture_delete_hold(second)
         self.assertEqual((status, joined.get("hold")), (202, original["hold"]))
 
-        load = the_list.load
+        load = list_records.load
 
-        def load_source(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> the_list.ListItem:
+        def load_source(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> list_records.ListItem:
             if (keeper, identity) == (first["keeper"], first["id"]):
                 raise PermissionError("The first item cannot be read.")
             return load(keeper, identity, sources=sources)
 
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
-        with patch.object(the_list, "load", side_effect=load_source):
+        with patch.object(list_records, "load", side_effect=load_source):
             self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
             status, _, result = self.held_http("GET", held)
         self.assertEqual(status, 200, result)
@@ -15753,14 +15756,14 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
     def test_for_you_uses_the_review_target_for_an_aliased_list(self) -> None:
         _ = change_page.console_folder(self.root)
         keeper = self.configure_list_keeper()
-        _ = the_list.add(keeper.id, "Check the action link", owner=the_list.UnassignedOwner.NATE, source="nate",
+        _ = the_list.add(keeper.id, "Check the action link", owner=list_records.UnassignedOwner.NATE, source="nate",
                          number=2403, changes={})
         main = fixture_member("producer", name="main-list")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={main.id}\n")
         alias = staff.StaffId("000-list-alias")
-        alias_folder = the_list.folder(alias)
+        alias_folder = list_records.folder(alias)
         alias_folder.parent.mkdir(parents=True)
-        alias_folder.symlink_to(the_list.folder(keeper.id), target_is_directory=True)
+        alias_folder.symlink_to(list_records.folder(keeper.id), target_is_directory=True)
         _ = ActionStore().add(title="Confirm the requester layout", machine="natedev", command="yes",
                               cwd="/fixture/admin-console", requested_by=keeper.id, reason="Check the link.",
                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
@@ -15773,13 +15776,13 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
     def test_main_list_alias_wins_over_the_same_number_in_a_legacy_folder(self) -> None:
         _ = change_page.console_folder(self.root)
         main = self.configure_list_keeper()
-        item = the_list.add(main.id, "Main List item", owner=the_list.UnassignedOwner.NATE, source="nate",
+        item = the_list.add(main.id, "Main List item", owner=list_records.UnassignedOwner.NATE, source="nate",
                             number=2403, changes={})
         alias = staff.StaffId("000-list-alias")
-        alias_folder = the_list.folder(alias)
+        alias_folder = list_records.folder(alias)
         alias_folder.parent.mkdir(parents=True)
-        alias_folder.symlink_to(the_list.folder(main.id), target_is_directory=True)
-        legacy_folder = the_list.folder(staff.StaffId("legacy-list"))
+        alias_folder.symlink_to(list_records.folder(main.id), target_is_directory=True)
+        legacy_folder = list_records.folder(staff.StaffId("legacy-list"))
         legacy_folder.mkdir(parents=True)
         filename = f"{item.id}.md"
         saved = (alias_folder / filename).read_text()
@@ -15975,7 +15978,7 @@ check();
 """}))
                 self.assertIs(opened["value"], True)
                 if not keep_link:
-                    (the_list.folder(producer.id) / "L2403.md").unlink()
+                    (list_records.folder(producer.id) / "L2403.md").unlink()
                 _ = store.add(title="Confirm the requester layout", machine="natedev", command="yes",
                               cwd="/fixture/admin-console", requested_by=unit.id,
                               reason="The action with the link changed." if keep_link else "The List item is gone.",
@@ -16805,7 +16808,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
         self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields)), (200, b'{"state": "read"}'))
         self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.READ)
-        item = the_list.add(morty.id, "Read the List page", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Read the List page", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         response = self.request(studio_page.PAGE_PATH)
         self.assertEqual(response.status, 200)
@@ -16834,7 +16837,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
         keeper, item = self.list_keeper_item("Read the Studio page")
         _, stable = self.list_keeper_item("Keep the second Studio row")
-        _ = the_list.update(keeper.id, item.id, {"item_type": the_list.ItemType.BUG}, source="morty")
+        _ = the_list.update(keeper.id, item.id, {"item_type": list_records.ItemType.BUG}, source="morty")
         encoding = {"Accept-Encoding": "gzip"}
         response = self.request(studio_page.PAGE_PATH, headers=encoding)
         self.assertEqual(response.status, 200, response.body)
@@ -16963,13 +16966,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_studio_closed_detail_shows_an_unread_answer_without_marking_it_read(self) -> None:
         keeper = self.configure_list_keeper()
-        item = the_list.add(keeper.id, "Check the result", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper.id, "Check the result", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         closed = the_list.close(keeper.id, item.id, "The report is retired.", source="nate")
         assert isinstance(item.updated, datetime)
         assert isinstance(closed.updated, datetime)
         question = question_record.Question("Q1", item.updated.isoformat(), "Which check passed?")
-        path = the_list.folder(keeper.id) / f"{item.id}.md"
+        path = list_records.folder(keeper.id) / f"{item.id}.md"
         fields = json.dumps(json.dumps([question_record.stored(question)]))
         _ = path.write_text(path.read_text().replace("\n---\n", f"\nquestions: {fields}\n---\n", 1))
         answer = "The page check passed."
@@ -16978,8 +16981,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(the_list, "now", return_value=answered_at),
               redirect_stdout(StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id, "--text", answer]), 0)
-        saved = the_list.load(keeper.id, item.id)
-        self.assertEqual(the_list.unread_answer_ids(saved), frozenset({question.question_id}))
+        saved = list_records.load(keeper.id, item.id)
+        self.assertEqual(list_records.unread_answer_ids(saved), frozenset({question.question_id}))
         stored = path.read_bytes()
 
         query = urlencode({"item-state": item.id, "keeper": keeper.id})
@@ -16996,12 +16999,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_keeps_a_list_row_and_its_review_link_when_one_record_is_bad(self) -> None:
         case = self.review_fixture(changes=1)
         keeper = the_list.producer_id(staff.snapshot(), 'morty')
-        open_item = the_list.add(keeper, 'Check the readable List item', owner=the_list.UnassignedOwner.NATE,
+        open_item = the_list.add(keeper, 'Check the readable List item', owner=list_records.UnassignedOwner.NATE,
                                  source='nate', changes={})
         _ = the_list.link(keeper, open_item.id, ('page-owner/C1',), source='nate')
-        damaged = the_list.add(keeper, 'Check the unreadable List item', owner=the_list.UnassignedOwner.NATE,
+        damaged = the_list.add(keeper, 'Check the unreadable List item', owner=list_records.UnassignedOwner.NATE,
                                source='nate', changes={})
-        path = the_list.folder(keeper) / f'{damaged.id}.md'
+        path = list_records.folder(keeper) / f'{damaged.id}.md'
         original = path.read_bytes()
         _ = path.write_bytes(b'---\n\xff\n')
         with patch.object(self.server, 'root', case.root):
@@ -17037,7 +17040,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         def current_record(*_arguments: object, **_options: object) -> staff.StaffSnapshot:
             return record[0]
 
-        def fields(entry: the_list.ListItem) -> dict[str, str]:
+        def fields(entry: list_records.ListItem) -> dict[str, str]:
             request = uuid4().hex
             return {"keeper": morty.id, "id": entry.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, entry.id, request),
@@ -17103,7 +17106,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     self.assertIn('<span class="list-top-mark" role="img" aria-label="Top priority"', page)
                     self.assertIn(top_link, page)
 
-    def studio_clear_form(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
+    def studio_clear_form(self, keeper: staff.StaffId, item: list_records.ListItem) -> dict[str, str]:
         query = urlencode({"item-state": item.id, "keeper": keeper})
         response = self.request(f"{studio_page.PAGE_PATH}?{query}")
         self.assertEqual(response.status, 200, response.body)
@@ -17118,7 +17121,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_remove_updates_both_producer_bands_after_reassignment(self) -> None:
         morty = self.configure_list_keeper()
         dwight = fixture_member("producer", name="dwight")
-        item = the_list.add(morty.id, "Remove the reassigned item", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Remove the reassigned item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -17146,11 +17149,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_remove_confirms_the_close_with_an_unreadable_top_item(self) -> None:
         morty = self.configure_list_keeper()
         dwight = fixture_member("producer", name="dwight")
-        top = the_list.add(morty.id, "Damaged top item", owner=the_list.UnassignedOwner.NATE,
+        top = the_list.add(morty.id, "Damaged top item", owner=list_records.UnassignedOwner.NATE,
                            source="nate", changes={})
-        item = the_list.add(morty.id, "Remove another item", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Remove another item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
-        _ = (the_list.folder(morty.id) / f"{top.id}.md").write_text("Invalid item\n", encoding="utf-8")
+        _ = (list_records.folder(morty.id) / f"{top.id}.md").write_text("Invalid item\n", encoding="utf-8")
         _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         fields = self.studio_clear_form(morty.id, item) | {"action": "remove"}
         _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
@@ -17171,7 +17174,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_studio_clear_replay_keeps_the_new_priority_on_the_same_item(self) -> None:
         morty = self.configure_list_keeper()
-        item = the_list.add(morty.id, "Clear this priority", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Clear this priority", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -17184,7 +17187,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_remove_readback_reports_closed_without_a_receipt(self) -> None:
         morty = self.configure_list_keeper()
         dwight = fixture_member("producer", name="dwight")
-        item = the_list.add(morty.id, "Close the reassigned item", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Close the reassigned item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         fields = self.studio_clear_form(morty.id, item)
@@ -17202,7 +17205,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_studio_clear_refuses_an_item_reassigned_after_render(self) -> None:
         morty = self.configure_list_keeper()
         dwight = fixture_member("producer", name="dwight")
-        item = the_list.add(morty.id, "Reassign this item", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Reassign this item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -17216,9 +17219,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_studio_clear_priority_checks_the_signed_item_and_saves_without_delivery(self) -> None:
         morty = self.configure_list_keeper()
-        item = the_list.add(morty.id, "Clear this priority", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Clear this priority", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
-        newer = the_list.add(morty.id, "New priority", owner=the_list.UnassignedOwner.NATE,
+        newer = the_list.add(morty.id, "New priority", owner=list_records.UnassignedOwner.NATE,
                              source="nate", changes={})
         item = the_list.mark_read(morty.id, item.id, source="nate")
         named = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
@@ -17240,7 +17243,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertNotIn("priority_bands", response)
             self.assertIn(b"No top priority item", self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(staff.by_id(morty.id), morty)
-            self.assertEqual(the_list.load(morty.id, item.id), item)
+            self.assertEqual(list_records.load(morty.id, item.id), item)
             latest = staff.set_producer_top_item(morty.id, staff.TopItem(newer.number))
             self.assertEqual(self.post(studio_page.PAGE_PATH, urlencode(fields))[0], 400)
             self.assertEqual(staff.by_id(morty.id), latest)
@@ -17281,7 +17284,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         snapshot = cache.get()
         change = next(item for item in snapshot.records.values() if item.type == review_items.ReviewType.CHANGE)
         owner = fixture_member("producer", name="morty").id
-        item = the_list.add(owner, "Read the published review", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(owner, "Read the published review", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, (change.key,), source="nate")
         footer = '<aside class="list-counts">2 questions</aside>'
@@ -17313,10 +17316,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             for number, producer, parked, unread in (
                     (1, "pa", True, True), (2, "pb", True, True), (3, "pa", True, False),
                     (4, "pa", False, True), (5, "pb", False, True)):
-                item = the_list.add(keeper.id, f"Task {number}", owner=the_list.UnassignedOwner.NATE,
+                item = the_list.add(keeper.id, f"Task {number}", owner=list_records.UnassignedOwner.NATE,
                                     source="nate", changes={"producer": staff.StaffId(producer)}, number=number)
                 if parked:
-                    _ = the_list.park(keeper.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
+                    _ = the_list.park(keeper.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
                 if not unread:
                     _ = the_list.mark_read(keeper.id, item.id, source="nate")
         return keeper.id
@@ -17358,16 +17361,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_list_search_shows_a_parked_item_with_an_unread_answer_before_javascript_runs(self) -> None:
         morty = self.configure_list_keeper()
-        item = the_list.add(morty.id, "Check the result", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(morty.id, "Check the result", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={}, number=1)
-        _ = the_list.park(morty.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
-        _ = the_list.add(morty.id, "Read the next result", owner=the_list.UnassignedOwner.NATE,
+        _ = the_list.park(morty.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
+        _ = the_list.add(morty.id, "Read the next result", owner=list_records.UnassignedOwner.NATE,
                          source="nate", changes={}, number=2)
         status = self.server.delivery_status
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=morty.current_session),
               redirect_stdout(StringIO())):
-            question = the_list.PageRequest(uuid4().hex, "question", "Which check passed?")
+            question = list_records.PageRequest(uuid4().hex, "question", "Which check passed?")
             change_page.deliver(list_question_delivery.ask_question(morty.id, item.id, question, status), status)
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The gate passed."]), 0)
 
@@ -17442,7 +17445,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         case = self.unrouted_change_fixture()
         listing = case.fixture.review_list
         keeper = self.configure_list_keeper().id
-        item = the_list.add(keeper, 'Read the unrouted change', owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the unrouted change', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         item = the_list.link(keeper, item.id, ('page-owner/C1',), source='nate')
         with (production_staff_record(), patch.object(self.server, 'root', case.root),
@@ -17471,7 +17474,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
         owner = fixture_member("producer", name="morty").id
-        item = the_list.add(owner, "Read the omitted review", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(owner, "Read the omitted review", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, (change.key,), source="nate")
         with patch.dict(os.environ, {"NEXT_STATE_DIR": str(self.root / "fixture-next")}):
@@ -17523,7 +17526,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         members = staff.snapshot()
         change, = list_page.read_linked_reviews(case.root, members=members)
         owner = fixture_member("producer", name="morty").id
-        item = the_list.add(owner, "Read the linked review", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(owner, "Read the linked review", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, (change.key,), source="nate")
         path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
@@ -17554,7 +17557,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
         owner = fixture_member("producer", name="morty").id
-        item = the_list.add(owner, "Read the linked review", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(owner, "Read the linked review", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, (change.key,), source="nate")
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
@@ -17588,7 +17591,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.addCleanup(cache.close)
         snapshot = cache.get()
         self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), current.path)
-        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
         detail = list_page.render_item_detail(case.root, entry, status=case.status, review_records=snapshot.records)
         self.assertIn(b'1 review for you', detail)
         link = re.search(rb'<a href="([^"]+)" data-list-review-card', detail)
@@ -17682,7 +17685,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         path = investigation.review_record_path(owner, report.id)
         opened = path.read_bytes()
         _ = investigation.mark_read(owner, report.id)
-        _ = investigation.file_on_list(path, lambda _: investigation.ListDestination(keeper, item.number))
+        _ = investigation.file_on_list(path, lambda _: list_destination.ListDestination(keeper, item.number))
         archive = path.parent / 'archive' / 'completed.md'
         archive.parent.mkdir()
         _ = archive.write_bytes(path.read_bytes().replace(report.title.encode(), b'Completed investigation copy', 1))
@@ -17726,7 +17729,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = archive.write_bytes(re.sub(rb'(?m)^review_submission: [^\r\n]*\r?\n', b'', open_bytes)
                                 .replace(native.filed.encode(), b'2025-01-01T12:00:00+00:00', 1))
         key = review_items.investigation_record_key(native)
-        report = the_list.ListReport(the_list.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
+        report = list_records.ListReport(list_records.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
         destination = the_list.file_report(keeper, report, native.title, owner=owner, producer=keeper,
                                            unit='', source='test')
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
@@ -17761,10 +17764,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         archive.parent.mkdir()
         _ = archive.write_bytes(re.sub(rb'(?m)^review_submission: [^\r\n]*\r?\n', b'', saved.path.read_bytes())
                                 .replace(native.filed.encode(), b'2027-01-01T12:00:00+00:00', 1))
-        report = the_list.ListReport(the_list.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
+        report = list_records.ListReport(list_records.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
         destination = the_list.file_report(keeper, report, native.title, owner=keeper, producer=keeper,
                                            unit='', source='test')
-        reported = the_list.load(keeper, f'L{destination.number}')
+        reported = list_records.load(keeper, f'L{destination.number}')
         ordinary = the_list.add(keeper, 'Read the ordinary link', owner=keeper, source='test', changes={})
         ordinary = the_list.link(keeper, ordinary.id, (key,), source='test')
         snapshot = review_page.build_snapshot(case.root)
@@ -17792,7 +17795,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = archive.write_bytes(re.sub(rb'(?m)^review_submission: [^\r\n]*\r?\n', b'', saved.path.read_bytes())
                                 .replace(native.filed.encode(), b'2027-01-01T12:00:00+00:00', 1)
                                 .replace(native.title.encode(), b'Other open copy', 1))
-        report = the_list.ListReport(the_list.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
+        report = list_records.ListReport(list_records.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
         destination = the_list.file_report(keeper, report, native.title, owner=keeper, producer=keeper,
                                            unit='', source='test')
         item = the_list.add(keeper, 'Read the ordinary link', owner=keeper, source='test', changes={})
@@ -18033,7 +18036,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         case = self.review_fixture(changes=1)
         members = staff.snapshot()
         keeper = fixture_member('producer', name='morty').id
-        item = the_list.add(keeper, 'Read the linked review', owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the linked review', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         # The read loads only the List rows that the handoff index names for a Review key (List 391).
         index: the_list.HandoffIndex = {'version': 1, 'rows': {item.id: {
@@ -18264,7 +18267,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = git('switch', 'main')
 
         keeper = fixture_member('producer', name='morty').id
-        item = the_list.add(keeper, 'Read the linked Question', owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the linked Question', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         item = the_list.link(keeper, item.id, (key,), source='nate')
         members = staff.snapshot()
@@ -18317,7 +18320,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         former = git('rev-parse', 'HEAD')
         _ = git('update-ref', 'refs/heads/main', first)
         keeper = fixture_member('producer', name='morty').id
-        item = the_list.add(keeper, 'Read the missing Proposal', owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the missing Proposal', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         item = the_list.link(keeper, item.id, (key,), source='nate')
         cache = list_page.LinkedReviewCache()
@@ -18356,7 +18359,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                 + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nKeep the former proposal.\n')
         key = review_items.proposal_record_key(proposal)
         keeper = fixture_member('producer', name='morty').id
-        item = the_list.add(keeper, 'Read the former proposal', owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the former proposal', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         item = the_list.link(keeper, item.id, (key,), source='nate')
         members = staff.snapshot()
@@ -18386,10 +18389,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
         owner = fixture_member("producer", name="morty").id
-        linked = the_list.add(owner, "Show the linked change", owner=the_list.UnassignedOwner.NATE,
+        linked = the_list.add(owner, "Show the linked change", owner=list_records.UnassignedOwner.NATE,
                               source="nate", changes={})
         _ = the_list.link(owner, linked.id, (change.key,), source="nate")
-        lost = the_list.add(owner, "Keep a key that has no row", owner=the_list.UnassignedOwner.NATE,
+        lost = the_list.add(owner, "Keep a key that has no row", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, lost.id, ("retired/C9",), source="nate")
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
@@ -18412,7 +18415,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
         owner = fixture_member("producer", name="morty").id
-        item = the_list.add(owner, "Read the malformed review list", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(owner, "Read the malformed review list", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         _ = the_list.link(owner, item.id, ("page-owner/C1",), source="nate")
         _ = case.fixture.review_list.write_text("# Missing review table\n", encoding="utf-8")
@@ -18446,7 +18449,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         for saved in (legacy, bad, current):
             assert isinstance(saved.record, investigation.Investigation)
             keys.append(review_items.investigation_record_key(saved.record))
-        row = the_list.add(keeper.id, "Read the linked reports", owner=the_list.UnassignedOwner.NATE,
+        row = the_list.add(keeper.id, "Read the linked reports", owner=list_records.UnassignedOwner.NATE,
                            source="nate", changes={})
         _ = the_list.link(keeper.id, row.id, (*keys, "page-owner/C1", "page-owner/C2"), source="nate")
         path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
@@ -18501,7 +18504,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         directory.mkdir()
         producer = fixture_member("producer", name="brain", doc=staff.LiveDoc(local_machine(), directory))
         keeper = fixture_member("producer", name="morty").id
-        item = the_list.add(keeper, "Read the linked changes", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, "Read the linked changes", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={"producer": producer.id})
         _ = the_list.link(keeper, item.id, ("page-owner/C1", "page-owner/C2"), source="nate")
         with patch.object(self.server, "root", case.root):
@@ -18554,9 +18557,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         before = cache.get()
         change = next(item for item in before.records.values() if item.type == review_items.ReviewType.CHANGE)
         item = the_list.add(keeper, "Finish the remaining work", owner=change.owner, source="morty",
-                            changes={"state": the_list.ItemState.WORKING})
+                            changes={"state": list_records.ItemState.WORKING})
         _ = the_list.link(keeper, item.id, (change.key,), source="morty")
-        parked = the_list.park(keeper, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
+        parked = the_list.park(keeper, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
 
         cache.invalidate()
         cache.start()
@@ -18566,9 +18569,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIsNot(after, before)
         self.assertNotIn(change.key, after.unavailable_cards)
         self.assertTrue(after.records[change.key].for_you(the_list.now()))
-        saved = the_list.load(keeper, item.id)
-        self.assertIs(saved.state, the_list.ItemState.WORKING)
-        self.assertIs(saved.parked_until, the_list.ParkUntilDelivered.DELIVERED)
+        saved = list_records.load(keeper, item.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertIs(saved.parked_until, list_records.ParkUntilDelivered.DELIVERED)
         self.assertEqual(saved, parked)
 
     def test_delivery_park_retries_after_list_ask_and_busy_review_locks(self) -> None:
@@ -18577,9 +18580,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
         keeper = fixture_member("producer", name="morty").id
         item = the_list.add(keeper, "Keep the park after Ask", owner=change.owner, source="morty",
-                            changes={"state": the_list.ItemState.WORKING})
+                            changes={"state": list_records.ItemState.WORKING})
         _ = the_list.link(keeper, item.id, (change.key,), source="morty")
-        parked = the_list.park(keeper, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
+        parked = the_list.park(keeper, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
         list_locked, finish_ask = threading.Event(), threading.Event()
         ask = page_question.ask
 
@@ -18596,7 +18599,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               ExitStack() as running):
             pool = running.enter_context(ThreadPoolExecutor(max_workers=1))
             status = change_page.DeliveryStatus(case.root)
-            question = the_list.PageRequest("ask", "question", "Which check passed?")
+            question = list_records.PageRequest("ask", "question", "Which check passed?")
             asked = pool.submit(list_question_delivery.ask_question, keeper, item.id, question, status)
             try:
                 self.assertTrue(list_locked.wait(TEST_HANG_GUARD_SECS))
@@ -18604,7 +18607,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     serve.ReviewLinksServer(("127.0.0.1", 0), case.root, initialize_review=True))
                 snapshot = server.review_cache.get()
                 self.assertIn(change.key, snapshot.records)
-                self.assertEqual(the_list.load(keeper, item.id), parked)
+                self.assertEqual(list_records.load(keeper, item.id), parked)
                 with change_review.review_delivery_lock(case.root, wait=False) as lock:
                     self.assertIs(lock, file_lock.LockResult.BUSY)
                 self.assertFalse(asked.done(), "Ask must still be paused.")
@@ -18614,34 +18617,34 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             with change_review.review_delivery_lock(case.root, wait=False) as lock:
                 self.assertIs(lock, file_lock.LockResult.ACQUIRED)
             change_page.deliver(delivery, status)
-            pending = the_list.load(keeper, item.id)
+            pending = list_records.load(keeper, item.id)
             self.assertEqual([saved.words for saved in pending.questions], [question.words])
-            self.assertIs(pending.parked_until, the_list.ParkUntilDelivered.DELIVERED)
+            self.assertIs(pending.parked_until, list_records.ParkUntilDelivered.DELIVERED)
 
             with change_review.review_delivery_lock(case.root):
                 server.review_cache.invalidate()
                 server.review_cache.synchronize()
-                self.assertEqual(the_list.load(keeper, item.id), pending)
+                self.assertEqual(list_records.load(keeper, item.id), pending)
 
             directory = os.open(case.fixture.review_list.parent, os.O_RDONLY)
             try:
                 fcntl.flock(directory, fcntl.LOCK_EX)
                 server.review_cache.invalidate()
                 server.review_cache.synchronize()
-                self.assertEqual(the_list.load(keeper, item.id), pending)
+                self.assertEqual(list_records.load(keeper, item.id), pending)
             finally:
                 os.close(directory)
 
             server.review_cache.invalidate()
             server.review_cache.synchronize()
-            self.assertEqual(the_list.load(keeper, item.id), pending)
-            delivered = the_list.update(keeper, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
-            self.assertIs(delivered.parked_until, the_list.NoTimestamp.UNSET)
-            self.assertEqual(delivered.log[-1].what, the_list.UnparkedForDelivery(the_list.ItemDelivered.RECORDED))
+            self.assertEqual(list_records.load(keeper, item.id), pending)
+            delivered = the_list.update(keeper, item.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
+            self.assertIs(delivered.parked_until, list_records.NoTimestamp.UNSET)
+            self.assertEqual(delivered.log[-1].what, list_records.UnparkedForDelivery(list_records.ItemDelivered.RECORDED))
             self.assertEqual(delivered.questions, pending.questions)
             server.review_cache.invalidate()
             server.review_cache.synchronize()
-            self.assertEqual(the_list.load(keeper, item.id), delivered)
+            self.assertEqual(list_records.load(keeper, item.id), delivered)
 
     def test_list_feedback_saves_before_delivery_and_recovers_at_server_start(self) -> None:
         morty, item = self.list_keeper_item("The feedback item")
@@ -18676,15 +18679,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                         self.assertEqual(
                             self.post(list_page.PAGE_PATH, urlencode({**fields, "action": action, "words": words}))[0],
                             400)
-            self.assertEqual(the_list.load(morty.id, item.id), item)
+            self.assertEqual(list_records.load(morty.id, item.id), item)
             delivery.assert_not_called()
             for action in ("read", "park", "tell", "remove"):
                 fields["action"] = action
                 fields["words"] = "" if action in ("read", "park") else "Explain this simply."
                 with self.subTest(action=action):
-                    before = the_list.load(morty.id, item.id)
+                    before = list_records.load(morty.id, item.id)
                     self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, "token": "bad"}))[0], 400)
-                    self.assertEqual(the_list.load(morty.id, item.id), before)
+                    self.assertEqual(list_records.load(morty.id, item.id), before)
                     sent.clear()
                     completed.clear()
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
@@ -18709,7 +18712,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                 "nate closed item 1." if action == "remove" else
                                 f"nate parked item 1 until {until}.")
                         self.assertIn(expected, cast(str, delivery.call_args.args[2]))
-            self.assertEqual(the_list.load(morty.id, item.id).state, the_list.ItemState.CLOSED)
+            self.assertEqual(list_records.load(morty.id, item.id).state, list_records.ItemState.CLOSED)
             fields["action"] = "tell"
             fields["request"] = uuid4().hex
             fields["token"] = list_page.request_token(self.root, morty.id, item.id, fields["request"])
@@ -18741,10 +18744,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
         native = investigation.write_record(owner.id, "Check the menu", "The menu hides a choice.",
                                     waiting_why="The owner checks the menu.")
-        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        report = list_records.ListReport(list_records.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
         target = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
-                                     unit="", source="nate", state=the_list.ItemState.WORKING)
-        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.DELIVERED,
+                                     unit="", source="nate", state=list_records.ItemState.WORKING)
+        item = the_list.update(keeper.id, f"L{target.number}", {"state": list_records.ItemState.DELIVERED,
                                                               "next_step": "Check the menu."}, source=keeper.name)
         request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
                                                       list_page.form_secret(self.root))
@@ -18826,11 +18829,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         owner = fixture_member("showrunner", name="sdlc")
         members = staff.StaffSnapshot((keeper, producer, owner))
         words = "The menu shows the choice again."
-        states = the_list.ItemState
+        states = list_records.ItemState
         for state, assigned_owner, recipient in (
             (states.WORKING, owner.id, owner.id),
             (states.DELIVERED, owner.id, owner.id),
-            (states.WORKING, the_list.UnassignedOwner.NOT_RECORDED, producer.id),
+            (states.WORKING, list_records.UnassignedOwner.NOT_RECORDED, producer.id),
         ):
             with (self.subTest(state=state, owner=assigned_owner),
                   patch.object(staff, "snapshot", return_value=members),
@@ -18838,7 +18841,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                   capture_sender("send_to_staff") as send):
                 item = the_list.add(keeper.id, f"Fix the {state} menu", owner=assigned_owner, source="nate",
-                                    changes={"item_type": the_list.ItemType.BUG, "state": state,
+                                    changes={"item_type": list_records.ItemType.BUG, "state": state,
                                              "producer": producer.id})
                 request, token = list_page.signed_item_request(
                     list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
@@ -18847,17 +18850,17 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
                 self.assertTrue(self.list_posts.wait_until_none_run(), "The List delivery did not finish.")
                 self.assertEqual(code, 200, reply)
-                self.assertIs(the_list.load(keeper.id, item.id).state, the_list.ItemState.CLOSED)
+                self.assertIs(list_records.load(keeper.id, item.id).state, list_records.ItemState.CLOSED)
                 self.assertTrue(any(call.args[0] == recipient and words in call.args[2]
                                     for call in send.call_args_list), send.call_args_list)
-                if isinstance(assigned_owner, the_list.UnassignedOwner):
+                if isinstance(assigned_owner, list_records.UnassignedOwner):
                     send.assert_called_once()
 
     def test_list_refuses_both_verdicts_on_a_closed_bug(self) -> None:
         keeper = self.configure_list_keeper()
         owner = fixture_member("showrunner", name="sdlc")
         item = the_list.add(keeper.id, "Fix the closed menu", owner=owner.id, source="nate",
-                            changes={"item_type": the_list.ItemType.BUG, "state": the_list.ItemState.DELIVERED})
+                            changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.DELIVERED})
         closed = the_list.close(keeper.id, item.id, "The menu works.", source="nate")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(change_page, "send_to_staff") as send):
@@ -18870,21 +18873,21 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                             "action": action, "words": "Check this choice.", "until": ""})
                         code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
                         self.assertEqual(code, 400, reply)
-                        self.assertEqual(the_list.load(keeper.id, item.id), closed)
+                        self.assertEqual(list_records.load(keeper.id, item.id), closed)
                         send.assert_not_called()
 
     def test_list_not_fixed_sends_words_or_the_notice(self) -> None:
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         owner = fixture_member("showrunner", name="sdlc")
-        states = the_list.ItemState
+        states = list_records.ItemState
         members = staff.StaffSnapshot((keeper, producer, owner))
         words_about_menu = "The choice is still missing."
         for state, assigned_owner, words, expected_words in (
             (states.DELIVERED, owner.id, "", ""),
             (states.DELIVERED, owner.id, "\x85\x1c\t\u2028\u3000", ""),
             (states.WORKING, owner.id, words_about_menu, words_about_menu),
-            (states.WORKING, the_list.UnassignedOwner.NOT_RECORDED,
+            (states.WORKING, list_records.UnassignedOwner.NOT_RECORDED,
              words_about_menu, words_about_menu),
             (states.QUEUED, owner.id, words_about_menu, words_about_menu),
         ):
@@ -18896,7 +18899,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 if state is states.DELIVERED:
                     native = investigation.write_record(owner.id, "Fix the menu", "The menu omits a choice.",
                                                 waiting_why="sdlc checks the menu.")
-                    report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
+                    report = list_records.ListReport(list_records.ReportKind.BUG, review_items.investigation_record_key(native),
                                                  native.question)
                     destination = the_list.file_report(
                         keeper.id, report, native.title, owner=owner.id, producer=producer.id,
@@ -18906,7 +18909,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     }, source="dwight")
                 else:
                     item = the_list.add(keeper.id, "Fix the menu", owner=assigned_owner, source="nate",
-                                        changes={"item_type": the_list.ItemType.BUG, "state": states.WORKING,
+                                        changes={"item_type": list_records.ItemType.BUG, "state": states.WORKING,
                                                  "producer": producer.id})
                     if state is states.QUEUED:
                         first = the_list.add(keeper.id, "Check the toolbar", owner=owner.id,
@@ -18914,7 +18917,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                         item = the_list.queue_item(keeper.id, item.id, top=False, source="nate")
                         _ = the_list.queue_item(keeper.id, first.id, top=True, source="nate")
                         expected_queue = [(first.id, 1), (item.id, 2)]
-                if isinstance(assigned_owner, the_list.UnassignedOwner):
+                if isinstance(assigned_owner, list_records.UnassignedOwner):
                     detail = self.studio_detail(keeper.id, item)
                     self.assertRegex(detail.body, rb'<button[^>]*data-send-receiver="dwight"[^>]*>Not fixed</button>')
                 request, token = list_page.signed_item_request(
@@ -18933,7 +18936,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     self.assertEqual(code, 200)
                     self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt)
                     recipients = [producer.id]
-                    if not isinstance(assigned_owner, the_list.UnassignedOwner):
+                    if not isinstance(assigned_owner, list_records.UnassignedOwner):
                         recipients.append(assigned_owner)
                     self.assertCountEqual([sent.args[0] for sent in send.call_args_list], recipients)
                     for sent in send.call_args_list:
@@ -18943,7 +18946,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                         else:
                             self.assertEqual(message, f"Studio: Not fixed for item {item.number}")
 
-                saved = the_list.load(keeper.id, item.id)
+                saved = list_records.load(keeper.id, item.id)
                 self.assertIs(saved.state, states.WORKING if state is states.DELIVERED else state)
                 if expected_queue:
                     rows = the_list.owner_queue(owner.id, the_list.records(keeper.id), members)
@@ -18960,7 +18963,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         members = staff.StaffSnapshot((keeper, owner))
         native = investigation.write_record(owner.id, "Check the menu", "The menu hides a choice.",
                                     waiting_why="The owner checks the menu.")
-        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        report = list_records.ListReport(list_records.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(staff, "authority_snapshot", return_value=members),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -18968,10 +18971,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             destination = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
                                                unit="", source="nate")
             identity = f"L{destination.number}"
-            _ = the_list.update(keeper.id, identity, {"state": the_list.ItemState.WORKING}, source=keeper.name)
+            _ = the_list.update(keeper.id, identity, {"state": list_records.ItemState.WORKING}, source=keeper.name)
             for words in ("", "\x85", "\x1c\t\u2028\u3000"):
                 with self.subTest(words=words):
-                    repaired = the_list.update(keeper.id, identity, {"state": the_list.ItemState.DELIVERED,
+                    repaired = the_list.update(keeper.id, identity, {"state": list_records.ItemState.DELIVERED,
                                                "next_step": "Check the menu."}, source=keeper.name)
                     request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, repaired),
                                                                   list_page.form_secret(self.root))
@@ -18982,8 +18985,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     result = cast(dict[str, object], json.loads(reply))
                     self.assertEqual(result["not_fixed_receipt"], {"request": request, "state": "delivered"})
                     self.assertFalse(result["delivery_pending"])
-                    saved = the_list.load(keeper.id, identity)
-                    self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
+                    saved = list_records.load(keeper.id, identity)
+                    self.assertEqual((saved.state, saved.next_step), (list_records.ItemState.WORKING, ""))
                     self.assertEqual(the_list.feedback_requests(saved)[request].words, "")
                     notice = f"Studio: Not fixed for item {destination.number}"
                     self.assertEqual([(call.args[0], call.args[2]) for call in send.call_args_list],
@@ -18992,7 +18995,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def go_fixture(self, *, waiting: bool = False, producer: staff.StaffRow | None = None, target: staff.StaffRow | None = None,
                    page_path: str = list_page.PAGE_PATH
-                   ) -> tuple[staff.StaffRow, staff.StaffRow, the_list.ListItem, the_list.Ask, str]:
+                   ) -> tuple[staff.StaffRow, staff.StaffRow, list_records.ListItem, list_records.Ask, str]:
         """Open one Go ask for a unit row; return the signed Go form body.
 
         The test client is a loopback address on natedev; a Go from natedev counts (List 1083).
@@ -19009,17 +19012,17 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         if waiting:
-            _ = the_list.update(morty.id, item.id, {"marks": frozenset({the_list.ItemMark.NEEDS_ME})}, source="morty")
+            _ = the_list.update(morty.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME})}, source="morty")
         if producer is not None:
             with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)):
                 _ = the_list.move_open_producer(morty.id, item.id, morty.id, producer.id, source="morty")
         item = the_list.mark_read(morty.id, item.id, source="morty")
-        ask = the_list.add_ask(morty.id, item.id, kind=the_list.AskKind.GO, target=unit.id, what="Merge needsme to main.",
+        ask = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Merge needsme to main.",
                                why="The merge needs nate's go.", config=False, requester=morty.id, source="morty")
         token = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id, go_ledger.token_prefix(ask.ask_id))
         body = urlencode({"keeper": morty.id, "id": item.id, "ask": ask.ask_id, "token": token,
                           "page": f"http://127.0.0.1:{self.port}{page_path}"})
-        return morty, unit, the_list.load(morty.id, item.id), ask, body
+        return morty, unit, list_records.load(morty.id, item.id), ask, body
 
     def go_ledger_records(self) -> list[Path]:
         return sorted((self.root / go_ledger.LEDGER_FOLDER).glob("*.json"))
@@ -19073,10 +19076,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertTrue(message.startswith(f"Studio: nate pressed Go for item {item.number}."))
         self.assertIn("What: Merge needsme to main.", message)
         self.assertIn(f"{go_ledger.CHECK_COMMAND} {go_id}", message)
-        saved = the_list.load(morty.id, item.id)
+        saved = list_records.load(morty.id, item.id)
         closed, = saved.asks
         self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
-        self.assertEqual(saved.log[-1].what, the_list.GoGiven(closed))
+        self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
         again, reply = self.post(go_ledger.GO_PATH, body)
@@ -19116,7 +19119,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertTrue(main.startswith("Studio: nate pressed Go"))
         entry, = self.go_ledger_records()
         self.assertEqual(go_ledger.read(self.root, entry.stem)["sent"], {unit.id: True})
-        saved, = the_list.load(morty.id, item.id).asks
+        saved, = list_records.load(morty.id, item.id).asks
         self.assertEqual((saved.is_open, saved.go_id), (False, entry.stem))
         line, = [line for line in errors.getvalue().splitlines() if "cannot route go-copies" in line]
         self.assertIn("no unique staff row", line)
@@ -19145,10 +19148,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             for _ in range(2):
                 self.assertIsInstance(self.server.deliver_list_notice(submission.words), change_page.DeliveryConfirmed)
         self.assertEqual(calls, calls[:1] * 2)
-        saved = the_list.load(member.id, item.id)
+        saved = list_records.load(member.id, item.id)
         self.assertEqual(saved.owner, member.id)
         self.assertEqual(saved.log[0].source, "fixture author")
-        self.assertIs(saved.requested_by, the_list.RequestedBy.NATE)
+        self.assertIs(saved.requested_by, list_records.RequestedBy.NATE)
 
     def test_list_words_http_retries_the_saved_delivery_once_without_parking(self) -> None:
         morty, item = self.list_keeper_item("Park with words")
@@ -19217,7 +19220,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(json.loads(payload)["words_delivery"], "delivered")
             self.assertEqual(self.post(list_page.PAGE_PATH, retry), (code, payload))
         self.assertEqual(send.call_args_list, first_send.call_args_list)
-        self.assertIs(the_list.load(morty.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
+        self.assertIs(list_records.load(morty.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
 
     def test_list_go_on_the_last_ask_of_a_waiting_item_clears_needs_me_and_sends_the_producer_one_message(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture(waiting=True)
@@ -19235,7 +19238,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(f"{go_ledger.CHECK_COMMAND} {go_id}", to_producer)
         self.assertIn(command, to_producer)
         self.assertNotIn(command, to_target)
-        saved = the_list.load(morty.id, item.id)
+        saved = list_records.load(morty.id, item.id)
         self.assertEqual((saved.state, saved.marks), (item.state, set()))
         self.assertNotIsInstance(saved.unread_since, datetime)
         notice = the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)]
@@ -19280,7 +19283,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(code, 200)
         go_id = self.go_ledger_records()[0].stem
         request = the_list.go_next_step_request(go_id)
-        notice = lambda: the_list.feedback_requests(the_list.load(morty.id, item.id))[request]
+        notice = lambda: the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
         self.assertEqual((notice().state, go_ledger.read(self.root, go_id)["sent"]), ("pending", {unit.id: True, morty.id: False}))
         # A List Tell recovery that runs beside the click leaves the notice to the Go path.
         with patch.object(change_page, "send_to_staff") as delivery:
@@ -19342,7 +19345,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             entry = go_ledger.read(self.root, go_id)
             self.assertEqual(entry["sent"], {unit.id: True, morty.id: True})
             self.assertEqual(entry["reported"], {unit.id: False, morty.id: False})
-            saved = the_list.load(morty.id, item.id)
+            saved = list_records.load(morty.id, item.id)
             next_step = the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)]
             self.assertEqual(next_step.state, "sent")
             message = cast(str, initial.call_args.args[2])
@@ -19359,7 +19362,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=status")
                 self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "delivered"))
             self.assertEqual(retry.call_args_list, [initial.call_args])
-            self.assertEqual(the_list.load(morty.id, item.id), saved)
+            self.assertEqual(list_records.load(morty.id, item.id), saved)
         alert.assert_not_called()
 
     def test_server_restart_resends_pending_park_and_go_words(self) -> None:
@@ -19382,8 +19385,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         code, reply, go_send = self.post_go(body, send_error=pending_morty)
         self.assertEqual(code, 200, reply)
         go_id = self.go_ledger_records()[0].stem
-        go_before = the_list.load(morty.id, go_item.id)
-        park_before = the_list.load(morty.id, parked.id)
+        go_before = list_records.load(morty.id, go_item.id)
+        park_before = list_records.load(morty.id, parked.id)
         self.assertTrue(the_list.feedback_requests(park_before)[request].action_words_unconfirmed)
         self.assertEqual(go_ledger.read(self.root, go_id).get("words_unconfirmed"), [morty.id])
         finished = threading.Event()
@@ -19409,8 +19412,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(send.call_count, 2)
         self.assertTrue(send.call_args_list == [go_send.call_args, park_send.call_args])
         alert.assert_not_called()
-        self.assertEqual(the_list.load(morty.id, go_item.id), go_before)
-        park_after = the_list.load(morty.id, parked.id)
+        self.assertEqual(list_records.load(morty.id, go_item.id), go_before)
+        park_after = list_records.load(morty.id, parked.id)
         self.assertEqual(park_after.parked_until, park_before.parked_until)
         self.assertFalse(the_list.feedback_requests(park_after)[request].action_words_unconfirmed)
         self.assertFalse(go_ledger.read(self.root, go_id).get("words_unconfirmed"))
@@ -19427,7 +19430,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         (to_producer,) = messages[bob.id]
         self.assertIn(f"update --id {item.id} --source bob --next-step", to_producer)
         self.assertNotIn(go_id, to_producer)
-        saved = the_list.load(morty.id, item.id)
+        saved = list_records.load(morty.id, item.id)
         self.assertEqual((saved.state, saved.marks), (item.state, set()))
         self.assertEqual(the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)].state, "sent")
 
@@ -19441,7 +19444,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(status, 200, reply)
                 entry, = set(self.go_ledger_records()) - before
                 self.assertEqual(go_ledger.read(self.root, entry.stem)["client"], client)
-                self.assertFalse(the_list.load(morty.id, item.id).asks[0].is_open)
+                self.assertFalse(list_records.load(morty.id, item.id).asks[0].is_open)
 
     def test_list_go_removes_the_ledger_record_when_the_list_save_fails(self) -> None:
         morty, _unit, item, _ask, body = self.go_fixture()
@@ -19451,26 +19454,26 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [])
-        self.assertEqual(the_list.load(morty.id, item.id), item)
+        self.assertEqual(list_records.load(morty.id, item.id), item)
 
     def test_server_start_removes_a_go_record_that_no_ask_holds(self) -> None:
         morty, unit, item, ask, body = self.go_fixture()
-        load = the_list.load
+        load = list_records.load
         reads: list[str] = []
-        def load_fails_after_the_click_read(keeper: staff.StaffId, identity: str) -> the_list.ListItem:
+        def load_fails_after_the_click_read(keeper: staff.StaffId, identity: str) -> list_records.ListItem:
             reads.append(identity)
             if len(reads) > 1:
                 raise OSError("The read failed.")
             return load(keeper, identity)
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
-              patch.object(the_list, "load", side_effect=load_fails_after_the_click_read)):
+              patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
             code, reply, _delivery = self.post_go(body)
         self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
         kept, = self.go_ledger_records()
         self.assertTrue(load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(go_ledger.check(self.root, kept.stem, unit.id),
                          {"ok": False, "text": "the List has no closed ask for this Go."})
-        with patch.object(the_list, "load", side_effect=OSError("The read failed.")):
+        with patch.object(list_records, "load", side_effect=OSError("The read failed.")):
             self.assertEqual(self.restart_and_recover_goes(), [])
         self.assertEqual(self.go_ledger_records(), [kept])
         self.assertEqual(self.restart_and_recover_goes(), [])
@@ -19520,14 +19523,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         record = go_ledger.read(self.root, go_id)
         self.assertEqual((record["sent"], record["reported"]), ({unit.id: False, morty.id: True}, {unit.id: True, morty.id: False}))
         self.assertEqual(go_ledger.unsent(self.root), (go_id,))
-        closed = the_list.load(morty.id, item.id).asks[0]
+        closed = list_records.load(morty.id, item.id).asks[0]
         legacy = {name: value for name, value in record.items() if name != "origin"}
         _ = entry.write_text(json.dumps(legacy))
         retried_messages.clear()
-        not_delivered = lambda: [change.what for change in the_list.load(morty.id, item.id).log
-                                 if isinstance(change.what, the_list.GoNotDelivered)]
-        self.assertEqual(not_delivered(), [the_list.GoNotDelivered(closed, unit.id)])
-        open_ask = the_list.add_ask(morty.id, item.id, kind=the_list.AskKind.APPROVAL, target=unit.id, what="Publish.",
+        not_delivered = lambda: [change.what for change in list_records.load(morty.id, item.id).log
+                                 if isinstance(change.what, list_records.GoNotDelivered)]
+        self.assertEqual(not_delivered(), [list_records.GoNotDelivered(closed, unit.id)])
+        open_ask = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.APPROVAL, target=unit.id, what="Publish.",
                                     why="It needs nate.", config=True, requester=morty.id, source="morty")
         waiting = go_ledger.record(self.root, ask=open_ask, item=f"{morty.id}/{item.id}", recipients=(unit.id, morty.id),
                                    client="192.0.2.9", page="page", moment=the_list.now())
@@ -19535,9 +19538,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(self.restart_and_recover_goes(unit_offline), [unit.id] * 3, "no new alert to the showrunner")
         original = cast(str, delivery.call_args_list[0].args[2])
         self.assertEqual(retried_messages, [original.replace("Studio:", "List page:", 1)] * 3)
-        self.assertEqual(not_delivered(), [the_list.GoNotDelivered(closed, unit.id)])
+        self.assertEqual(not_delivered(), [list_records.GoNotDelivered(closed, unit.id)])
         self.assertEqual(go_ledger.unsent(self.root), (go_id,), "no ask holds the waiting go id, so the start removed it")
-        self.assertTrue(the_list.load(morty.id, item.id).asks[1].is_open)
+        self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)
         self.assertEqual(self.restart_and_recover_goes(), [unit.id])
         self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
         self.assertEqual(go_ledger.unsent(self.root), ())
@@ -19545,7 +19548,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_list_go_keeps_the_go_when_the_save_cannot_confirm_durability(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
         save = the_list._save  # pyright: ignore[reportPrivateUsage]
-        def save_then_fail(store: record_store.NumberedRecords, changed: the_list.ListItem, *,
+        def save_then_fail(store: record_store.NumberedRecords, changed: list_records.ListItem, *,
                            previous_producer: staff.StaffId | None = None) -> None:
             save(store, changed, previous_producer=previous_producer)
             raise atomic_file.AtomicDurabilityUnconfirmed("The folder sync is unconfirmed.")
@@ -19553,12 +19556,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             code, reply, delivery = self.post_go(body)
         self.assertEqual(code, 200, reply)
         entry, = self.go_ledger_records()
-        closed = the_list.load(morty.id, item.id).asks[0]
+        closed = list_records.load(morty.id, item.id).asks[0]
         self.assertEqual((closed.is_open, closed.go_id), (False, entry.stem))
         self.assertEqual(sorted(cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list),
                          sorted([unit.id, morty.id]))
         self.assertEqual(go_ledger.read(self.root, entry.stem)["sent"], {unit.id: True, morty.id: True})
-        other = the_list.add_ask(morty.id, item.id, kind=the_list.AskKind.GO, target=unit.id, what="Merge again.",
+        other = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Merge again.",
                                  why="It needs nate.", config=False, requester=morty.id, source="morty")
         token = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id, go_ledger.token_prefix(other.ask_id))
         body = urlencode({"keeper": morty.id, "id": item.id, "ask": other.ask_id, "token": token, "page": "page"})
@@ -19567,30 +19570,30 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(code, 503)
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [entry])
-        self.assertTrue(the_list.load(morty.id, item.id).asks[1].is_open)
+        self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)
 
     def test_list_go_keeps_the_ledger_record_when_the_reload_after_the_save_fails(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
         save = the_list._save  # pyright: ignore[reportPrivateUsage]
-        load = the_list.load
+        load = list_records.load
         saved = threading.Event()
-        def save_then_fail(store: record_store.NumberedRecords, changed: the_list.ListItem, *,
+        def save_then_fail(store: record_store.NumberedRecords, changed: list_records.ListItem, *,
                            previous_producer: staff.StaffId | None = None) -> None:
             save(store, changed, previous_producer=previous_producer)
             saved.set()
             raise atomic_file.AtomicDurabilityUnconfirmed("The folder sync is unconfirmed.")
-        def load_fails_after_save(keeper: staff.StaffId, identity: str) -> the_list.ListItem:
+        def load_fails_after_save(keeper: staff.StaffId, identity: str) -> list_records.ListItem:
             if saved.is_set():
                 raise OSError("The read failed.")
             return load(keeper, identity)
         with (patch.object(the_list, "_save", side_effect=save_then_fail),
-              patch.object(the_list, "load", side_effect=load_fails_after_save)):
+              patch.object(list_records, "load", side_effect=load_fails_after_save)):
             code, reply, delivery = self.post_go(body)
         self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]),
                          (503, "The Go is saved. It is sent at the next server start."))
         delivery.assert_not_called()
         entry, = self.go_ledger_records()
-        closed = the_list.load(morty.id, item.id).asks[0]
+        closed = list_records.load(morty.id, item.id).asks[0]
         self.assertEqual((closed.is_open, closed.go_id), (False, entry.stem))
         self.assertEqual(go_ledger.unsent(self.root), (entry.stem,))
         self.assertEqual(sorted(self.restart_and_recover_goes()), sorted([unit.id, morty.id]))
@@ -19684,7 +19687,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(check(unit.current_session, go_id), (1, "go refused: this Go was already used.\n"))
         self.assertIs(go_ledger.read(self.root, go_id)["used"], True)
         self.assertIs(go_ledger.read(self.root, forged)["used"], False)
-        self.assertEqual(the_list.load(morty.id, item.id).asks[0].go_id, go_id)
+        self.assertEqual(list_records.load(morty.id, item.id).asks[0].go_id, go_id)
         for query in ("", "?id=" + go_id, f"?id={go_id}&caller={unit.id}&caller={unit.id}", f"?id={go_id}&caller={unit.id}&x=1"):
             with self.subTest(query=query):
                 reply = self.request(go_ledger.GO_CHECK_PATH + query)
@@ -19697,7 +19700,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _, missing = self.list_keeper_item("Remove this record")
         before = (missing.number, target.number)
         _ = the_list.update(keeper.id, item.id, {"related_to": before}, source="morty")
-        (the_list.folder(keeper.id) / f"{missing.id}.md").unlink()
+        (list_records.folder(keeper.id) / f"{missing.id}.md").unlink()
 
         def action(request: str, name: str, words: str) -> tuple[int, dict[str, object]]:
             token = list_page.request_token(self.root, keeper.id, item.id, request)
@@ -19717,25 +19720,25 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
             self.assertIn(f'data-sequence-number="{target.number}"', str(saved["sequence_html"]))
             self.assertNotIn("not found", str(saved["sequence_html"]))
-            removed = the_list.load(keeper.id, item.id)
+            removed = list_records.load(keeper.id, item.id)
             self.assertEqual(removed.related_to, (target.number,))
-            self.assertEqual(the_list.load(keeper.id, target.id), target)
+            self.assertEqual(list_records.load(keeper.id, target.id), target)
             self.assertEqual(action(request, "unlink-item", words)[0], 200)
-            self.assertEqual(the_list.load(keeper.id, item.id), removed)
+            self.assertEqual(list_records.load(keeper.id, item.id), removed)
             self.assertEqual(action(uuid4().hex, "unlink-item", json.dumps([target.number, before]))[0], 400)
-            self.assertEqual(the_list.load(keeper.id, item.id), removed)
+            self.assertEqual(list_records.load(keeper.id, item.id), removed)
 
             undo = uuid4().hex
             status, saved = action(undo, "undo-unlink-item", request)
             self.assertEqual(status, 200, saved)
             self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
             self.assertIn(f"#{missing.number} not found", str(saved["sequence_html"]))
-            restored = the_list.load(keeper.id, item.id)
+            restored = list_records.load(keeper.id, item.id)
             self.assertEqual(restored.related_to, before)
             self.assertEqual(action(undo, "undo-unlink-item", request)[0], 200)
-            self.assertEqual(the_list.load(keeper.id, item.id), restored)
+            self.assertEqual(list_records.load(keeper.id, item.id), restored)
 
-    def post_sequence_hold(self, keeper: staff.StaffId, item: the_list.ListItem, number: int, *,
+    def post_sequence_hold(self, keeper: staff.StaffId, item: list_records.ListItem, number: int, *,
                            token_override: str = "", hold_id: str = "") -> tuple[int, str, dict[str, object]]:
         links, _ = the_list.folder_sequence_links(keeper)
         hold_id = hold_id or send_hold.new_hold_id()
@@ -19757,7 +19760,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             status, hold, reply = self.post_sequence_hold(keeper.id, source, target.number)
             self.assertEqual((status, hold, reply.get("seconds")), (202, "held", 5), reply)
             self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{reply['hold']}/undo")[0], 200)
-        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+        self.assertEqual(list_records.load(keeper.id, source.id).related_to, (target.number,))
 
     def test_sequence_unlink_joins_the_same_hold_from_each_member(self) -> None:
         keeper, source = self.list_keeper_item("Check the links")
@@ -19766,7 +19769,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
             self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number)[0], 400)
-            after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+            after = list_records.ItemDependency(target.number, the_list.AFTER_CONDITION)
             _ = the_list.update(keeper.id, source.id, {"related_to": (), "blocked_by": (after,)}, source="morty")
             status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
             self.assertEqual((status, state), (202, "held"), first)
@@ -19777,12 +19780,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
             self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
             self.assertCountEqual(self.hold_states(), ["joined", "undone"])
-        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
+        self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
     def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
         keeper, source = self.list_keeper_item("Check the links")
         _, target = self.list_keeper_item("Keep the other item")
-        after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+        after = list_records.ItemDependency(target.number, the_list.AFTER_CONDITION)
         _ = the_list.update(keeper.id, source.id, {"blocked_by": (after,)}, source="morty")
         joined_request = send_hold.new_hold_id()
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -19801,13 +19804,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
                 self.assertEqual((status, result.get("hold_state")), (404, "undone"))
                 self.assertEqual(reopened.sequence_unlinks(), {})
-        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
+        self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
     def test_sequence_unlink_joins_when_a_card_shows_an_extra_related_link(self) -> None:
         keeper, before = self.list_keeper_item("Complete the first item")
         _, after = self.list_keeper_item("Open the second item")
         _, related = self.list_keeper_item("Keep the Related item")
-        dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+        dependency = list_records.ItemDependency(before.number, the_list.AFTER_CONDITION)
         _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,), "related_to": (related.number,)},
                             source="morty")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -19819,7 +19822,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
             self.assertEqual(self.held_http("GET", endpoint)[0], 200)
-        saved = the_list.load(keeper.id, after.id)
+        saved = list_records.load(keeper.id, after.id)
         self.assertEqual(the_list.after_numbers(saved), ())
         self.assertEqual(saved.related_to, (related.number,))
 
@@ -19828,7 +19831,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _, middle = self.list_keeper_item("Unlink the middle item")
         _, last = self.list_keeper_item("Keep the last item")
         for before, after in ((first, middle), (middle, last)):
-            dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+            dependency = list_records.ItemDependency(before.number, the_list.AFTER_CONDITION)
             _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,)}, source="morty")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
@@ -19840,8 +19843,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
             self.assertEqual(self.held_http("GET", endpoint)[0], 200)
-        self.assertEqual(the_list.load(keeper.id, first.id).related_to, (last.number,))
-        self.assertEqual(the_list.load(keeper.id, last.id).related_to, ())
+        self.assertEqual(list_records.load(keeper.id, first.id).related_to, (last.number,))
+        self.assertEqual(list_records.load(keeper.id, last.id).related_to, ())
 
     def test_sequence_unlink_projection_uses_server_state_through_replay(self) -> None:
         keeper, source = self.list_keeper_item("Check the links")
@@ -19850,13 +19853,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         started, finish = threading.Event(), threading.Event()
         unlink = the_list.save_sequence_unlink
 
-        def slow_unlink(owner: staff.StaffId, identity: str, request: the_list.PageRequest) -> the_list.ListItem:
+        def slow_unlink(owner: staff.StaffId, identity: str, request: list_records.PageRequest) -> list_records.ListItem:
             saved = unlink(owner, identity, request)
             started.set()
             self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
             return saved
 
-        def detail(item: the_list.ListItem) -> bytes:
+        def detail(item: list_records.ListItem) -> bytes:
             query = urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
             answer = self.request(f"{studio_page.PAGE_PATH}?{query}")
             self.assertEqual(answer.status, 200)
@@ -19909,30 +19912,30 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 with self.subTest(text=text):
                     code, response = self.post(studio_page.PAGE_PATH, urlencode({**addition, "words": text}))
                     self.assertEqual((code, json.loads(response)["reason"]), (400, reason))
-            self.assertEqual(the_list.load(morty.id, item.id).tags, ())
+            self.assertEqual(list_records.load(morty.id, item.id).tags, ())
             code, response = self.post(studio_page.PAGE_PATH, urlencode(addition))
             saved_tags = cast(dict[str, object], json.loads(response))
             self.assertEqual((code, saved_tags["state"], saved_tags["delivery_pending"], saved_tags["tags"]),
                              (200, "saved", False, ["review flow"]))
-            tag = the_list.Tag("review flow")
-            add.assert_called_once_with(morty.id, item.id, tag, source=the_list.PAGE_SOURCE)
-            self.assertEqual(the_list.load(morty.id, item.id).tags, (tag,))
+            tag = list_records.Tag("review flow")
+            add.assert_called_once_with(morty.id, item.id, tag, source=list_records.PAGE_SOURCE)
+            self.assertEqual(list_records.load(morty.id, item.id).tags, (tag,))
             removal = urlencode({**fields, "action": "remove-tag", "words": "review flow"})
             code, response = self.post(studio_page.PAGE_PATH, removal)
             saved_tags = cast(dict[str, object], json.loads(response))
             self.assertEqual((code, saved_tags["state"], saved_tags["delivery_pending"], saved_tags["tags"]),
                              (200, "saved", False, []))
             self.assertEqual(saved_tags["removed_tags"], ["review flow"])
-            saved = the_list.load(morty.id, item.id)
-            self.assertTrue(saved.log[-1].source.startswith(the_list.PAGE_SOURCE + " tag removal "))
+            saved = list_records.load(morty.id, item.id)
+            self.assertTrue(saved.log[-1].source.startswith(list_records.PAGE_SOURCE + " tag removal "))
             remove.assert_called_once_with(morty.id, item.id, tag, source=saved.log[-1].source)
             self.assertEqual(saved.tags, ())
-            self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)][-2:],
-                             [the_list.TagsChanged((tag,)), the_list.TagsChanged(())])
+            self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, list_records.TagsChanged)][-2:],
+                             [list_records.TagsChanged((tag,)), list_records.TagsChanged(())])
             code, response = self.post(studio_page.PAGE_PATH, removal)
             unchanged = cast(dict[str, object], json.loads(response))
             self.assertEqual((code, unchanged["tags"], unchanged["removed_tags"]), (200, [], []))
-            self.assertEqual(the_list.load(morty.id, item.id), saved)
+            self.assertEqual(list_records.load(morty.id, item.id), saved)
 
     def test_list_unpark_retry_after_expiry_preserves_new_parking(self) -> None:
         start = datetime(2026, 11, 18, tzinfo=timezone.utc)
@@ -19962,13 +19965,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(json.loads(response)["parked"], "false")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "expired")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
-                saved = the_list.load(morty.id, item.id)
+                saved = list_records.load(morty.id, item.id)
                 self.assertEqual(saved.parked_until, expiry)
                 self.assertEqual(saved.log[:-1], parked.log)
                 self.assertEqual(saved.log[-1].what,
-                                 the_list.UnparkNoChangeReceipt(
-                                     the_list.PageRequest(request, "unpark", "Studio: nate unparked item 1."),
-                                     the_list.UnparkNoChangeReason.EXPIRED))
+                                 list_records.UnparkNoChangeReceipt(
+                                     list_records.PageRequest(request, "unpark", "Studio: nate unparked item 1."),
+                                     list_records.UnparkNoChangeReason.EXPIRED))
                 reparked = the_list.park(morty.id, item.id, new_time, source="morty")
                 delivered.clear()
                 code, response = self.post(list_page.PAGE_PATH, body)
@@ -19976,7 +19979,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(json.loads(response)["parked"], "true")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "expired")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
-                self.assertEqual(the_list.load(morty.id, item.id), reparked)
+                self.assertEqual(list_records.load(morty.id, item.id), reparked)
                 expired = list_page.ListUnparkSubmission(list_page.UnparkOutcome.EXPIRED,
                                                          change_page.NoMessageDelivery())
                 self.assertEqual([call.args for call in deliver.call_args_list],
@@ -20005,11 +20008,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(json.loads(response)["parked"], "true")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "cleared_newer_parking_active")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
-                self.assertEqual(the_list.load(morty.id, item.id), newer)
+                self.assertEqual(list_records.load(morty.id, item.id), newer)
 
                 park_request = uuid4().hex
                 delayed = new_time + timedelta(hours=2)
-                _ = the_list.park(morty.id, item.id, delayed, source=the_list.PAGE_SOURCE,
+                _ = the_list.park(morty.id, item.id, delayed, source=list_records.PAGE_SOURCE,
                     notice=the_list.PageItemNotice(park_request, "Park from the List.", "park"))
                 for checked, saved in ((park_request, True), (fresh, False), (uuid4().hex, False)):
                     with self.subTest(park_request=checked):
@@ -20026,7 +20029,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         fields = {"keeper": morty.id, "id": item.id, "request": request,
                   "token": list_page.request_token(self.root, morty.id, item.id, request),
                   "action": "remove", "words": "", "until": ""}
-        folder = the_list.folder(morty.id)
+        folder = list_records.folder(morty.id)
         sync_folder = atomic_file.sync_folder
         delivered = threading.Event()
 
@@ -20043,8 +20046,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(atomic_file, "sync_folder", side_effect=fail_list_sync),
               patch.object(list_page, "deliver", side_effect=finish_delivery) as deliver):
             code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
-            saved = the_list.load(morty.id, item.id)
-            self.assertEqual(saved.state, the_list.ItemState.CLOSED)
+            saved = list_records.load(morty.id, item.id)
+            self.assertEqual(saved.state, list_records.ItemState.CLOSED)
             self.assertEqual(the_list.feedback_requests(saved)[request].state, "pending")
             self.assertEqual(code, 200)
             payload = cast(list_page.SavedActionState, json.loads(body))
@@ -20137,11 +20140,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 raise TimeoutError("The test did not resume the send claim.")
             return claim_question(status, delivery)
         deliveries: list[tuple[staff.StaffId, str]] = []
-        saved_at_send: list[the_list.ListItem] = []
+        saved_at_send: list[list_records.ListItem] = []
 
         def send(recipient: staff.StaffId, message: str, _message_id: str
                  ) -> tuple[send_result.ConfirmedSendOutcome, str]:
-            saved_at_send.append(the_list.load(morty.id, item.id))
+            saved_at_send.append(list_records.load(morty.id, item.id))
             deliveries.append((recipient, message))
             started.set()
             if len(deliveries) == 1:
@@ -20210,7 +20213,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(deliveries[0][0], morty.id)
             self.assertEqual(len(deliveries), 1)
-            self.assertEqual(the_list.load(morty.id, item.id), opened)
+            self.assertEqual(list_records.load(morty.id, item.id), opened)
             for different in ({"action": "tell"}, {"words": "What else changed?"}):
                 self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, **different}))[0], 400)
             finished.clear()
@@ -20222,7 +20225,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   redirect_stdout(StringIO())):
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The gate passed."]), 0)
             self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
-            saved = the_list.load(morty.id, item.id)
+            saved = list_records.load(morty.id, item.id)
             self.assertEqual([question.question_id for question in saved.questions], ["Q1"])
             self.assertEqual(len(deliveries), 1)
             new_request = uuid4().hex
@@ -20231,7 +20234,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 "token": list_page.request_token(self.root, morty.id, item.id, new_request), "words": "What else changed?"}))[0], 200)
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(len(deliveries), 2)
-            self.assertEqual([question.question_id for question in the_list.load(morty.id, item.id).questions], ["Q1", "Q2"])
+            self.assertEqual([question.question_id for question in list_records.load(morty.id, item.id).questions], ["Q1", "Q2"])
             closed = the_list.close(morty.id, item.id, "This report is retired.", source="nate")
             code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
             self.assertEqual((code, json.loads(body)["state"]), (200, "saved"))
@@ -20240,11 +20243,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             current = self.request(list_page.PAGE_PATH + "?" + urlencode({"item-state": item.id, "keeper": morty.id}))
             self.assertEqual(current.status, 200)
             self.assertEqual(json.loads(current.body)["item_state"], "Closed")
-            self.assertEqual(the_list.load(morty.id, item.id), closed)
+            self.assertEqual(list_records.load(morty.id, item.id), closed)
             self.assertEqual(len(deliveries), 2)
 
             with self.subTest(recovery="live retry takes the claim"):
-                item = the_list.add(morty.id, "The retry item", owner=the_list.UnassignedOwner.NATE,
+                item = the_list.add(morty.id, "The retry item", owner=list_records.UnassignedOwner.NATE,
                                     source="nate", changes={})
                 recovery_root = self.root.parent / "live-retry-recovery"
                 deliveries.clear()
@@ -20294,12 +20297,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     self.assertEqual(len(deliveries), 1)
 
             with self.subTest(recovery="result lock fails"):
-                item = the_list.add(morty.id, "The lock failure item", owner=the_list.UnassignedOwner.NATE,
+                item = the_list.add(morty.id, "The lock failure item", owner=list_records.UnassignedOwner.NATE,
                                     source="nate", changes={})
                 recovery_root = self.root.parent / "lock-failure-recovery"
                 previous = change_page.DeliveryStatus(recovery_root)
                 pending_question = list_question_delivery.ask_question(morty.id, item.id,
-                    the_list.PageRequest(uuid4().hex, "question", "Did the build finish?"), previous)
+                    list_records.PageRequest(uuid4().hex, "question", "Did the build finish?"), previous)
                 assert isinstance(pending_question, change_page.PageQuestionSend)
                 assert isinstance(pending_question.job, change_page.QuestionJob)
                 pending_question.job.release()
@@ -20345,10 +20348,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_list_question_claim_failure_and_deferred_recovery(self) -> None:
         keeper = self.configure_list_keeper().id
-        item = the_list.add(keeper, "Check the queue", owner=the_list.UnassignedOwner.NATE, source="nate", changes={})
+        item = the_list.add(keeper, "Check the queue", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
         status = change_page.DeliveryStatus(self.root)
         words = "Which check passed?"
-        request = the_list.PageRequest(uuid4().hex, "question", words)
+        request = list_records.PageRequest(uuid4().hex, "question", words)
         with (patch.object(process_start, "process_start",
                            return_value=process_start.Unreadable("fixture read error")),
               redirect_stderr(StringIO()) as errors):
@@ -20361,7 +20364,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
 
         # A new Ask can try the same saved question after a confirmed refusal.
-        request = the_list.PageRequest(uuid4().hex, "question", words)
+        request = list_records.PageRequest(uuid4().hex, "question", words)
         pending = list_question_delivery.ask_question(keeper, item.id, request, status)
         assert isinstance(pending, change_page.PageQuestionSend)
         assert isinstance(pending.job, change_page.QuestionJob)
@@ -20383,10 +20386,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         keeper = self.configure_list_keeper().id
         for fault in ("read", "write"):
             with self.subTest(fault=fault):
-                item = the_list.add(keeper, "Check the queue", owner=the_list.UnassignedOwner.NATE,
+                item = the_list.add(keeper, "Check the queue", owner=list_records.UnassignedOwner.NATE,
                                     source="nate", changes={})
                 status = change_page.DeliveryStatus(self.root)
-                request = the_list.PageRequest(uuid4().hex, "question", "Which check passed?")
+                request = list_records.PageRequest(uuid4().hex, "question", "Which check passed?")
                 delivery = list_question_delivery.ask_question(keeper, item.id, request, status)
                 assert isinstance(delivery, change_page.PageQuestionSend)
                 path = status.path(delivery.page, delivery.row)
@@ -20420,9 +20423,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
     def test_list_question_shows_a_failed_saved_message_mismatch(self) -> None:
         keeper = self.configure_list_keeper().id
-        item = the_list.add(keeper, "Check the queue", owner=the_list.UnassignedOwner.NATE, source="nate", changes={})
+        item = the_list.add(keeper, "Check the queue", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
         status = change_page.DeliveryStatus(self.root)
-        request = the_list.PageRequest(uuid4().hex, "question", "Which check passed?")
+        request = list_records.PageRequest(uuid4().hex, "question", "Which check passed?")
         pending = list_question_delivery.ask_question(keeper, item.id, request, status)
         assert isinstance(pending, change_page.PageQuestionSend)
         assert isinstance(pending.job, change_page.QuestionJob)
@@ -20435,7 +20438,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             change_page.recover_review_messages(status)
         send.assert_not_called()
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
-        saved = the_list.load(keeper, item.id)
+        saved = list_records.load(keeper, item.id)
         view = list_question_delivery.question_visibility(keeper, saved, status)
         self.assertEqual(view, list_question_delivery.QuestionAttention(frozenset({"Q1"})))
 
@@ -20463,7 +20466,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
                 self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
             send.assert_called_once()
-        self.assertEqual([(question.question_id, question.words) for question in the_list.load(morty.id, item.id).questions],
+        self.assertEqual([(question.question_id, question.words) for question in list_records.load(morty.id, item.id).questions],
                          [("Q1", words)])
 
     def test_exhausted_list_question_saves_failure_for_the_team(self) -> None:
@@ -20498,7 +20501,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(json.loads(response)["waiting_for_answer"], "true")
             self.assertEqual(json.loads(response)["open_question"], "true")
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
-            saved = the_list.load(morty.id, item.id)
+            saved = list_records.load(morty.id, item.id)
             self.assertEqual([(question.question_id, question.words) for question in saved.questions], [("Q1", words)])
             opened = self.request(studio_page.PAGE_PATH)
             self.assertEqual(opened.status, 200)
@@ -20510,7 +20513,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertNotIn("ready to send", markup)
             code, _ = self.post(list_page.PAGE_PATH, urlencode({**fields, "action": "resend-Q1"}))
             self.assertEqual(code, 400)
-            self.assertEqual(the_list.load(morty.id, item.id), saved)
+            self.assertEqual(list_records.load(morty.id, item.id), saved)
             self.assertEqual(send.call_count, tries)
             self.assertEqual(len(messages), 1)
             self.assertIn(f"\n{words}\n", messages[0])
@@ -24469,7 +24472,7 @@ class ServerStartupTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {**environment, "REVIEW_LINKS_ROOT": str(store),
                                                  "SHOWRUNNER_STATE_DIR": str(store / "records"),
                                                  "STAFF_FILE": str(staff_file)}))
-        item = the_list.add(keeper, "Private List item", owner=the_list.UnassignedOwner.NATE,
+        item = the_list.add(keeper, "Private List item", owner=list_records.UnassignedOwner.NATE,
                             source="morty", changes={})
         self.enterContext(contextlib.chdir(store))
         server = self.enterContext(serve.ReviewLinksServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
@@ -24572,7 +24575,7 @@ class ServerStartupTests(unittest.TestCase):
                     self.assertTrue(expiry_checked.wait(TEST_HANG_GUARD_SECS))
                     pending = (store / send_hold.HOLD_FOLDER / f"{hold_id}.json").read_text(encoding="utf-8")
                     self.assertEqual(json.loads(pending)["state"], "pending")
-                self.assertEqual(the_list.load(keeper, item.id).state, item.state)
+                self.assertEqual(list_records.load(keeper, item.id).state, item.state)
                 finish_studio.set()
                 self.assertEqual(reading.result(timeout=TEST_HANG_GUARD_SECS),
                                  (200, page_frame.complete_detail(studio_page_body)))
@@ -24581,7 +24584,7 @@ class ServerStartupTests(unittest.TestCase):
                 if undo_error != "none":
                     status, reply = request("POST", endpoint + "/send")
                     self.assertEqual(status, 200, reply)
-                    self.assertEqual(the_list.load(keeper, item.id).state, item.state)
+                    self.assertEqual(list_records.load(keeper, item.id).state, item.state)
                     finish_undo.set()
                 if changing is not None:
                     status, reply = changing.result(timeout=TEST_HANG_GUARD_SECS)
@@ -24592,10 +24595,10 @@ class ServerStartupTests(unittest.TestCase):
                 if action == "undo" and undo_error != "write":
                     self.assertEqual(status, 404, reply)
                     self.assertEqual(json.loads(reply)["hold_state"], "undone")
-                    self.assertEqual(the_list.load(keeper, item.id).state, item.state)
+                    self.assertEqual(list_records.load(keeper, item.id).state, item.state)
                 else:
                     self.assertEqual(status, 200, reply)
-                    self.assertEqual(the_list.load(keeper, item.id).state, the_list.ItemState.CLOSED)
+                    self.assertEqual(list_records.load(keeper, item.id).state, list_records.ItemState.CLOSED)
                 if undo_error == "sync":
                     scheduling.assert_called_once()
                     sending.assert_not_called()
@@ -24627,9 +24630,9 @@ class ServerStartupTests(unittest.TestCase):
                                  f"roots.build={build_root}\nroots.build.natedev={build_root}\n")
         with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(store / "records"),
                                      "STAFF_FILE": str(staff_file), "CONF_DIR": str(configuration)}):
-            item = the_list.add(keeper, "Private List item", owner=the_list.UnassignedOwner.NATE,
+            item = the_list.add(keeper, "Private List item", owner=list_records.UnassignedOwner.NATE,
                                 source="morty", changes={})
-            pending_item = the_list.add(keeper, "Another private item", owner=the_list.UnassignedOwner.NATE,
+            pending_item = the_list.add(keeper, "Another private item", owner=list_records.UnassignedOwner.NATE,
                                         source="morty", changes={})
 
         tailscale = temporary / "tailscale"

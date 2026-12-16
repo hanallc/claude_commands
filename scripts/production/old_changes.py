@@ -13,7 +13,7 @@ import argparse
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import re
 import subprocess
@@ -21,7 +21,9 @@ import sys
 import tempfile
 
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import change_reasons, change_review, item_refs, staff, the_list
+from scripts.lib.user_zone import user_zone
+from scripts.production import change_reasons, change_review, item_refs, list_destination, list_records, staff, the_list
+from scripts.review_links import review_events
 
 OLD_VERDICT = "before Dec 16, no check"
 NO_CHECK = "No check steps were recorded for this old change."
@@ -33,7 +35,8 @@ DEFAULT_LIST = "sdlc"
 REPOSITORIES = {Path.home() / ".claude": "sdlc", Path.home() / "rust" / "hana": "hana",
                 Path.home() / "rust" / "cargo-liner": "cargo-liner"}
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
-_MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:)")
+# A "Join <branch> into <branch>" subject is a merge subject too (sdlc C131 and C303).
+_MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:|Join\b.*\binto\b)")
 _PREFIX = re.compile(r"^[A-Za-z]+(\([^)]*\))?!?:\s*")
 _REFERENCE = re.compile(r"\s*\((?:List\s+|L)\d+[^)]*\)|\bL\d+(?:/\S+)?\s*[—–-]\s*|\bList\s+\d+:?\s*|\bL\d+(?:/\S+)?\b:?\s*")
 # Closing words that are a note about the close, not a result (rule b).
@@ -126,7 +129,7 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def whole_item_change(item: the_list.ListItem) -> str:
+def whole_item_change(item: list_records.ListItem) -> str:
     """What an item changed: its Done when line, else closing words that state a result, else its title (rule b)."""
     if done := _words(item.done_when):
         return done
@@ -149,7 +152,7 @@ def _item(row: Mapping[str, str]) -> str:
     return change_review._plain(row.get(change_review.ITEM, "")).strip().removeprefix("L")  # pyright: ignore[reportPrivateUsage]
 
 
-def producer_lists(items: Sequence[the_list.ListItem], rows: Sequence[tuple[str, dict[str, str]]]) -> dict[str, str]:
+def producer_lists(items: Sequence[list_records.ListItem], rows: Sequence[tuple[str, dict[str, str]]]) -> dict[str, str]:
     """Each producer and the list that holds the most rows of its items."""
     producer = {str(item.number): str(item.producer) for item in items}
     counts: dict[str, Counter[str]] = {}
@@ -165,7 +168,7 @@ class Plan:
     skipped: Counter[str]
 
 
-def _merge_row(item: the_list.ListItem, sha: str, text: MergeText, owner: str) -> OldChange:
+def _merge_row(item: list_records.ListItem, sha: str, text: MergeText, owner: str) -> OldChange:
     """A merge row. A check with the same words as the change says NO_CHECK (List 2929 rule 1)."""
     change = text.change or whole_item_change(item)
     check = text.check or _words(item.done_when)
@@ -179,7 +182,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     """
     items = the_list.records(KEEPER, include_closed=True, tolerate_read_errors=True)
     finished = sorted((item for item in items
-                       if item.state in (the_list.ItemState.DELIVERED, the_list.ItemState.CLOSED)),
+                       if item.state in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)),
                       key=lambda item: item.number)
     existing = _rows(paths)
     linked = {_item(row) for _, row in existing}
@@ -223,6 +226,9 @@ def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: dat
         number = change_review.next_number("".join(lines))
         for offset, row in enumerate(rows):
             cells = _cells(row, number + offset)
+            # The backfill entry makes the verdict read as closed, not as nate's "not works".
+            change_review.append_row_review_log(cells, review_events.ReviewLog(
+                datetime.now(user_zone()), change_review.BACKFILL_CLOSER, f"closed: {OLD_VERDICT}"))
             change_review._move_to_reviewed(path, lines, dict(cells), OLD_VERDICT, day)  # pyright: ignore[reportPrivateUsage]
             written.append(cells)
         return bool(rows)
@@ -236,6 +242,20 @@ def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: dat
         return written
     _ = change_review._edit(path, production, day, write, lambda _: "List 2929 old changes")  # pyright: ignore[reportPrivateUsage]
     return written
+
+
+def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
+    """Put each written row on its List item, as a new change row is. Return the links made."""
+    records = the_list.change_item_records()
+    linked = 0
+    for cells in written:
+        key = f"{owner}/{cells['#']}"
+        record = records.get(cells[change_review.ITEM])
+        if record is None or key in record.item.reviews:
+            continue
+        the_list.link_published_change(list_destination.ListDestination(record.keeper, record.item.number), key)
+        linked += 1
+    return linked
 
 
 def run(production: Path, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
@@ -256,6 +276,8 @@ def run(production: Path, *, write: bool, examples: int, every_item: bool = Fals
         rehearsal = None if write else change_review.ListRehearsal.of(Path(scratch))
         for owner, rows in sorted(by_list.items()):
             cells = write_rows(change_review.list_file(owner), rows, production, day, rehearsal)
+            if write:
+                _ = link_rows(owner, cells)
             report.append(f"{owner}: {len(cells)} rows, {cells[0]['#']} to {cells[-1]['#']}" if cells else f"{owner}: 0 rows")
             shown.extend(" | ".join((f"{owner}/{row['#']}", row["Merged"], row[change_review.ITEM], row["Change"],
                                      row[change_review.CHECK])) for row in cells)

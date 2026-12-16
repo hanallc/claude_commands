@@ -19,6 +19,7 @@ from unittest.mock import PropertyMock, patch
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.accounts import account_colors
 from scripts.accounts import accounts, next_moves, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import pane_record, remote
@@ -536,7 +537,7 @@ class StatusBoardTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
               patch("socket.gethostname", return_value="fixture.example.invalid")):
             _, value = conf.effective_line(colors, key)
-            table = accounts.models_board(reading, accounts.role_colors())
+            table = accounts.models_board(reading, account_colors.role_colors())
         self.assertEqual(value, "#123456")
         self.assertEqual(table.rows[0]["cells"]["model"], [
             {"text": model.model, "tone": "default", "kind": "bold", "color": value, "color_key": key},

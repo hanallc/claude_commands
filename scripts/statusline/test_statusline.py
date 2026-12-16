@@ -1,6 +1,7 @@
 """Tests for statusline.sh and statusline.jq: the role, the usage line, its reset times, and their zone."""
 from __future__ import annotations
 
+from scripts.accounts import account_colors
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -26,7 +27,7 @@ from typing import ClassVar, NotRequired, TypedDict, cast, final, override
 from unittest.mock import ANY, Mock, patch
 from zoneinfo import ZoneInfo
 
-from scripts.accounts import accounts, new_account
+from scripts.accounts import new_account
 from scripts.direct import recorder_state
 from scripts.for_you.action import ActionStore
 from scripts.lib import conf, conf_reads, file_lock, peer_reach
@@ -383,9 +384,9 @@ class ColorTests(unittest.TestCase):
     def test_account_palette_has_distinct_hues(self) -> None:
         eligible = [color for color in new_account.STATUSLINE_PALETTE
                     if color not in new_account.STATUSLINE_EXCLUDED_COLORS]
-        colors = [accounts.account_color(color) for color in eligible]
-        self.assertTrue(all(isinstance(color, accounts.AccountColor) for color in colors))
-        visible = [color.css for color in colors if isinstance(color, accounts.AccountColor)]
+        colors = [account_colors.account_color(color) for color in eligible]
+        self.assertTrue(all(isinstance(color, account_colors.AccountColor) for color in colors))
+        visible = [color.css for color in colors if isinstance(color, account_colors.AccountColor)]
         self.assertEqual(len(visible), len(set(visible)))
         self.assertTrue({"white", "bright-white", "black", "bright-black"}.issubset(new_account.STATUSLINE_EXCLUDED_COLORS))
         for color in eligible:

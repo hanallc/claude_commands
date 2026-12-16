@@ -6,7 +6,7 @@ import re
 import sys
 from typing import cast
 
-from scripts.production import change_routing, the_list
+from scripts.production import change_routing, list_records
 from scripts.review_links import go_ledger, public_yes
 
 _WHAT_ITEM = re.compile(r"`([^`]+)`")
@@ -28,8 +28,8 @@ def _approved_names(accepted_names: Collection[Collection[str]]) -> set[str]:
         if found is None:
             continue
         _, item, ask = found
-        if (ask.kind is the_list.AskKind.APPROVAL and isinstance(ask.status, the_list.AskGiven)
-                and any(isinstance(change.what, the_list.GoGiven) and change.what.ask == ask and change.source == "nate"
+        if (ask.kind is list_records.AskKind.APPROVAL and isinstance(ask.status, list_records.AskGiven)
+                and any(isinstance(change.what, list_records.GoGiven) and change.what.ask == ask and change.source == "nate"
                         for change in item.log)):
             approved.update(matches)
             if all(not approved.isdisjoint(names) for names in accepted_names):

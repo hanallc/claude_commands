@@ -80,15 +80,19 @@ def placement_request(fixture: AdmissionFixture, *, session: placement.Submittin
                                  code_version=local.code_version)
 
 
-def with_route_fields(request: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
-    """The request with the fields that give the route: a pin asks for its machine, a Mac-only route claims macOS.
+def gate_names(names: tuple[str, ...]) -> placement.GateTargets:
+    """Gate targets with these names and no exclusion, as a test's configuration gives them (L2602 part a)."""
+    return placement.GateTargets(names, ())
 
-    The queue builds the route from the asked and facts fields, never from the route the caller sends (List 2760).
+
+def with_route_fields(request: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
+    """The request with the fields that give the route: a Mac-only route claims macOS.
+
+    The queue builds the route from the facts field, never from the route the caller sends (List 2760).
+    A pin comes only from a producer permission, so a pinned route sends no field (L2602 part a).
     """
     identity = request.identity
-    if isinstance(route, PinnedTarget):
-        identity = replace(identity, asked=wire.AskedMachines((route.target,)))
-    elif isinstance(route, target_config.MacOnly):
+    if isinstance(route, target_config.MacOnly):
         identity = replace(identity, facts=("macos",))
     return replace(request, route=route, identity=identity)
 

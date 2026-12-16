@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.agents import remote
 
 import hashlib
@@ -104,7 +105,7 @@ class RegistrationTests(RegistrationFixture):
 
     def test_studio_filing_distinguishes_the_list_write_lock(self) -> None:
         busy = BlockingIOError(EAGAIN, "The lock is busy.")
-        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", the_list.ListError)
+        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", list_records.ListError)
         with mock.patch.object(record_store, "exclusive", side_effect=busy), self.assertRaises(OSError) as held:
             with store.locked():
                 self.fail("The List lock must fail before the write.")

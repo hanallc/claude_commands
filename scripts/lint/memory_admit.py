@@ -2698,6 +2698,15 @@ def gpu_floor_wait(row: Waiter, reason: records.WaitingStepReason) -> bool:
     return "gpu_claim" in row and isinstance(cause, NeedsMemory)
 
 
+def numbered_waiting_view(reading: records.QueueRead) -> records.QueueRead:
+    """Keep only numbered waiters for reason and blocker lookup."""
+    floor_waits = gpu_floor_waits(reading)
+    if not floor_waits:
+        return reading
+    waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in floor_waits)
+    return replace(reading, view=replace(reading.view, waiting=waiting))
+
+
 def gpu_floor_waits(reading: QueueRead) -> set[tuple[int, float]]:
     reasons = {(step.pid, step.since): step.reason for step in reading.view.waiting}
     return {key for _, row in reading.ordered if (key := (row["pid"], row["since"])) in reasons
