@@ -93,6 +93,26 @@ class PublicYesTests(TestCase):
                 self.assertIn(repr(words), text)
         self.assertEqual(list((self.root / "review").glob("**/*.json")), [])
 
+    def test_a_question_or_a_review_word_without_a_question_mark_is_not_a_yes(self) -> None:
+        self.show(f"Item 3 adds {NAME}.", SHOWN)
+        for minute, words in enumerate(("okay - so what's your concern - state it simply", "sure - what does this mean",
+                                        "good question", "ok next"), start=1):
+            with self.subTest(words=words):
+                self.typed(words, SHOWN + timedelta(minutes=minute))
+                code, text = self.run_record(NAME)
+                self.assertEqual(code, 1)
+                self.assertIn(repr(words), text)
+        self.assertEqual(list((self.root / "review").glob("**/*.json")), [])
+
+    def test_the_screen_reaches_back_over_a_question_to_the_names(self) -> None:
+        self.show(f"Item 3 adds {NAME} and {METHOD}.", SHOWN)
+        self.typed("what does this mean: settle", SHOWN + timedelta(minutes=1))
+        self.show("It ends the cable motion.\nThe cable then holds its place.", SHOWN + timedelta(minutes=2))
+        self.typed("ok, approved", SHOWN + timedelta(minutes=3))
+        code, text = self.run_record(NAME, METHOD)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(public_yes.approved_names({NAME, METHOD}), {NAME, METHOD})
+
     def test_a_peer_message_or_an_unrecorded_prompt_is_not_a_yes(self) -> None:
         self.show(f"Item 3 adds {NAME}.", SHOWN)
         self.rows.append({"type": "user", "timestamp": (SHOWN + timedelta(minutes=1)).isoformat(),

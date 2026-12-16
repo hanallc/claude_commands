@@ -6,7 +6,8 @@ prompt again from the session record:
 
 1. The prompt record (prompt_ledger) has a line for the prompt, so the prompt is one nate typed.
 2. The words are a clear yes with no part-yes words.
-3. The assistant text before the prompt, which nate saw, names each public name.
+3. The assistant text before the prompt, which nate saw, names each public name. The text starts after
+   the last earlier prompt of the session that is a clear yes, so a question and its answer stay in it.
 
 A pointer that fails a check approves nothing, so a record written by a claim alone does nothing.
 """
@@ -39,7 +40,11 @@ WORD = re.compile(r"[a-z']+")
 YES_WORDS = frozenset(("yes", "y", "yep", "yeah", "approve", "approved", "ok", "okay", "fine", "good", "lgtm",
                        "sure", "agreed"))
 PART_WORDS = frozenset(("no", "not", "nope", "never", "don't", "dont", "except", "but", "without", "instead",
-                        "rename", "change", "wait", "later", "hold"))
+                        "rename", "change", "wait", "later", "hold", "next", "skip", "show", "simplify",
+                        "elaborate", "more"))
+# nate often asks with no question mark.
+QUESTION_WORDS = frozenset(("what", "what's", "whats", "why", "how", "which", "who", "where", "when", "does",
+                            "mean", "explain", "concern", "question"))
 ASK_AGAIN = "No record. Ask nate again in this sitting."
 
 
@@ -60,8 +65,9 @@ class SessionPrompts:
     screens: tuple[tuple[datetime, str], ...]
 
     def screen(self, prompt: NateWords) -> str:
-        """Join the assistant text after the prompt before this one and before this prompt."""
-        start = max((other.time for other in self.prompts if other.time < prompt.time), default=None)
+        """Join the assistant text before this prompt and after the last earlier clear yes."""
+        start = max((other.time for other in self.prompts
+                     if other.time < prompt.time and not words_problem(other.text)), default=None)
         return "\n".join(text for moment, text in self.screens
                          if moment < prompt.time and (start is None or moment > start))
 
@@ -70,7 +76,9 @@ def words_problem(text: str) -> str:
     """Return the empty string for a clear yes, or the reason the words are not one."""
     if "?" in text:
         return "The words ask a question."
-    words = set(cast(list[str], WORD.findall(text.lower())))
+    words = set(cast(list[str], WORD.findall(text.lower().replace("\u2019", "'"))))
+    if asks := sorted(words & QUESTION_WORDS):
+        return f"The words hold {', '.join(repr(word) for word in asks)}, so they can ask a question."
     if part := sorted(words & PART_WORDS):
         return f"The words hold {', '.join(repr(word) for word in part)}, so they can be a part yes."
     if not words & YES_WORDS:

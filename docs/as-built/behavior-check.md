@@ -33,7 +33,11 @@ The check requires Nate's saved Studio Go, a typed yes record, or an entry in `s
 A typed yes comes from the dwight tab: dwight shows the names, Nate types a clear yes, and dwight runs
 `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/public_yes.py record --names-file <file>`.
 The names file holds one name a line in the check form. `--at <ISO time with zone>` selects a past yes, and `--session` selects another session.
-The tool refuses a question, a part yes (for example "but" or "rename"), no yes word, a prompt not in the prompt record, and assistant text before the yes that does not show each name.
+The tool refuses a question, a part yes, no yes word, and a prompt not in the prompt record.
+A question is a question mark or a question word, for example "what", "does", "mean" or "concern".
+A part yes holds a word such as "but", "rename", "next", "skip" or "more".
+The assistant text before the yes must show each name.
+That text starts after the last earlier clear yes in the session, so it holds a question of Nate and its answer.
 A refusal makes no record and tells dwight to ask Nate again.
 Each record in `typed-yes` under the review root keeps the session, the time, Nate's exact words and the names.
 The check verifies each record again against the session record and the prompt record, so a changed or hand-written record approves nothing.
