@@ -1629,6 +1629,7 @@ class CliArguments(argparse.Namespace):
         self.result: str | None = None
         self.settings: str = ""
         self.target: str = ""
+        self.old_copy_target: str = ""
         self.last_decline: str = ""
         self.copy: bool = False
         self.nextest_words: list[str] = []
@@ -5775,6 +5776,8 @@ def parser() -> argparse.ArgumentParser:
     _ = run.add_argument("--call-id", required=True)
     _ = run.add_argument("--run-id", default="")
     _ = run.add_argument("--settings", default="")
+    # A verify copy made before L2602 part a still sends --target; the assignment names the machine, so it is not read.
+    _ = run.add_argument("--target", dest="old_copy_target", default="", help=argparse.SUPPRESS)
     _ = run.add_argument("--assignment-file", default="")
     _ = run.add_argument("--last-decline", choices=("busy", "blocked"), default="")
     _ = run.add_argument("--filter-run", action="store_true")

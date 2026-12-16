@@ -4936,5 +4936,14 @@ class BackoffReadTests(unittest.TestCase):
                     offload.record_reachable("mac", probe_started_ns=started)
                     self.assertFalse(path.exists(), f"attempt {attempt} kept the older backoff")
 
+
+class OldCopyTargetTest(unittest.TestCase):
+    def test_a_verify_copy_from_before_part_a_can_send_target_and_the_queue_names_the_machine(self) -> None:
+        words = ["run", "--repo-root", "/repo", "--call-id", "call", "--target", "natedev", "--assignment-file", "/a"]
+        arguments = offload.parser().parse_args(words, namespace=offload.CliArguments())
+        self.assertEqual(arguments.old_copy_target, "natedev")
+        self.assertEqual(arguments.target, "")
+
+
 if __name__ == "__main__":
     _ = unittest.main()
