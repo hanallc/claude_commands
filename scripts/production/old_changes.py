@@ -22,7 +22,7 @@ import tempfile
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_review, investigation, item_refs, staff, the_list
+from scripts.production import change_reasons, change_review, investigation, item_refs, staff, the_list
 from scripts.review_links import review_events
 
 OLD_VERDICT = "before Dec 16, no check"
@@ -34,14 +34,7 @@ DEFAULT_LIST = "sdlc"
 # Each repository and the list that takes its merges.
 REPOSITORIES = {Path.home() / ".claude": "sdlc", Path.home() / "rust" / "hana": "hana",
                 Path.home() / "rust" / "cargo-liner": "cargo-liner"}
-# Kinds that change nothing, so they get no whole-item row.
-NO_CHANGE_TYPES = frozenset({"Question", "Proposal", "Investigation"})
-# Closing words of an item that closed with no work of its own.
-NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate removed|removed by|test item)"
-                     + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
-                     re.IGNORECASE)
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
-# "item N" alone also names other numbers, such as a Hanadocs backlog item, so only "List item N" counts.
 # A "Join <branch> into <branch>" subject is a merge subject too (sdlc C131 and C303).
 _MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:|Join\b.*\binto\b)")
 _PREFIX = re.compile(r"^[A-Za-z]+(\([^)]*\))?!?:\s*")
@@ -49,6 +42,7 @@ _REFERENCE = re.compile(r"\s*\((?:List\s+|L)\d+[^)]*\)|\bL\d+(?:/\S+)?\s*[—–
 # Closing words that are a note about the close, not a result (rule b).
 _CLOSE_NOTE = re.compile(r"^(delete|remove|closed|nate|bob|morty|dwight|brain|the efficiency ledger|done\b|you |read by|removed|question closed)"
                          + r"|\b(tracking|retire|on the Studio)\b", re.IGNORECASE)
+# "item N" alone also names other numbers, such as a Hanadocs backlog item, so only "List item N" counts.
 _NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bList\s+item\s+(\d+)\b")
 
 
@@ -135,13 +129,6 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def _kind(item: the_list.ListItem) -> str:
-    kind = item.item_type
-    if isinstance(item.report, the_list.ListReport) and kind is the_list.NoItemType.ABSENT:
-        kind = the_list.TYPE_BY_REPORT[item.report.kind]
-    return str(kind.value)
-
-
 def whole_item_change(item: the_list.ListItem) -> str:
     """What an item changed: its Done when line, else closing words that state a result, else its title (rule b)."""
     if done := _words(item.done_when):
@@ -149,18 +136,9 @@ def whole_item_change(item: the_list.ListItem) -> str:
     if (closing := _words(item.closing_words)) and not _CLOSE_NOTE.search(closing):
         return closing
     title = _words(item.title)
-    if _kind(item) == "Bug":
+    if change_reasons.kind(item) == "Bug":
         return "Repaired: " + re.sub(r"^Bug:\s*", "", title)
     return "Done: " + title
-
-
-def no_work(item: the_list.ListItem) -> str:
-    """Why a finished item has no change of its own, or empty when it has one."""
-    if (name := _kind(item)) in NO_CHANGE_TYPES:
-        return name
-    if NO_WORK.search(" ".join(item.closing_words.split())):
-        return "closed with no work"
-    return ""
 
 
 def _rows(paths: Sequence[Path]) -> list[tuple[str, dict[str, str]]]:
@@ -225,7 +203,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
             rows.extend(_merge_row(item, sha, text, owner) for sha, (text, owner) in sorted(found.items()))
         elif number in later:
             skipped["only merges from Dec 4 on (add-entries)"] += 1
-        elif not every_item and (reason := no_work(item)):
+        elif not every_item and (reason := change_reasons.no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
             rows.append(OldChange(number, "", whole_item_change(item), NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))

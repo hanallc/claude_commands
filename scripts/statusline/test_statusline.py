@@ -1668,6 +1668,32 @@ class RoleTests(ConfiguredShellTests):
                         line = self.command_lines({"session_id": UNIT.id, "workspace": {"current_dir": str(current)}}, shell=shell)[0]
                         self.assertEqual(ANSI.sub("", line), expected)
 
+    def test_unit_branch_rows_hold_through_git_writes_until_head_changes(self) -> None:
+        # Index and ref writes change the Git folder times; only a HEAD change rebuilds the branch row.
+        common = self.home / "repo/.git"
+        registration = common / "worktrees/feature"
+        registration.mkdir(parents=True)
+        _ = (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        _ = (registration / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+        _ = (registration / "commondir").write_text("../..\n", encoding="utf-8")
+        folder = self.home / "feature"
+        folder.mkdir()
+        _ = (folder / ".git").write_text(f"gitdir: {registration}\n", encoding="utf-8")
+        for name, checkout in (("worktree", folder), ("main checkout", common.parent)):
+            with self.subTest(checkout=name):
+                sources = assignment.RenderSources()
+                branch = assignment.current_branch({"cwd": str(checkout)}, "/tmp", sources)
+                self.assertEqual(branch, "feature" if checkout == folder else "main")
+                self.assertTrue(sources.complete)
+                for written in (common / "index", common / "refs/heads/feature", registration / "index"):
+                    written.parent.mkdir(parents=True, exist_ok=True)
+                    _ = written.write_text(name, encoding="utf-8")
+                self.assertTrue(all(assignment.file_stamp(path) == stamp for path, stamp in sources.stamps.items()))
+                head = registration / "HEAD" if checkout == folder else common / "HEAD"
+                _ = head.write_text(head.read_text(encoding="utf-8"), encoding="utf-8")
+                os.utime(head, ns=(1, 1))
+                self.assertFalse(all(assignment.file_stamp(path) == stamp for path, stamp in sources.stamps.items()))
+
     def test_unit_branch_uses_the_displayed_folder(self) -> None:
         _ = self.write_staff(OWNER, UNIT)
         (self.home / ".git").mkdir()

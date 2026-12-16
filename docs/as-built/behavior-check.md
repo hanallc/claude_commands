@@ -36,6 +36,11 @@ Review of the start file is the guard for changes to the start approvals.
 The check lists the crate, file, and declaration for each missing approval.
 The stop message directs the caller to ask the item's producer to open an Approval ask that names each item.
 
+The check counts only names that another crate can reach.
+A `pub` item in a private module counts only when a `pub use` names it, its type, or one of its modules, or a glob `pub use` names one of its modules.
+A member counts when its type is public in a reachable module or a `pub use` names the type, so an impl in a private module still counts.
+A module file that no `mod` declaration reaches counts as reachable.
+A library whose `crate-type` holds only `cdylib` or `staticlib` has no public names.
 The check reads added public names. Dwight's review covers changed signatures, new trait impls, enum variants, and trait methods.
 The check skips macro output.
 

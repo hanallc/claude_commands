@@ -681,7 +681,7 @@ class TuneTests(PublicationTestCase):
         registry = (scripts.parent / "config/live_settings.conf").read_text()
         _ = (repo.config.parent / "live_settings.conf").write_text(registry.replace("readers=", "readers=example:quota other:notes "))
         notes = (str(scripts / "maintenance/agent_notes_job.py"), "--now", "quota")
-        aws = (str(scripts / "aws_target/aws_page.py"), "publish", "--quiet")
+        aws = (str(scripts / "aws_target/aws_page.py"), "publish", "--quiet", "--notice-route=private")
         builds = (str(scripts / "build_queue/memory_feed.py"), "refresh-report")
         for system, stems, commands, lines in (
             ("Linux", ("example",), (notes,), ["started now: the quota pass"]),
