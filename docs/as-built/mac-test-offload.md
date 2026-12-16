@@ -546,7 +546,7 @@ Workspace verbs use the same manifest-based Linux-only check as eligibility.
 The queue's assignment names the target; a direct call with no assignment runs on the Mac.
 The target record gives the settings for both the platform choice and the copy host.
 A `--settings` path that resolves to another file is refused before any copy. A Mac run keeps its own `--settings` file.
-`offload.py` accepts `--target` and does not read it. A verify copy made before L2602 part a still sends it.
+`offload.py` accepts `--target`, does not read it, and prints one stderr line that says so. A verify copy made before L2602 part a still sends it. Remove the option when no such copy runs.
 `--last-decline` suppresses an unchanged retry notice.
 
 `write_result` writes `mac`, `reason`, and `seconds` from the typed run outcome.

@@ -4938,11 +4938,17 @@ class BackoffReadTests(unittest.TestCase):
 
 
 class OldCopyTargetTest(unittest.TestCase):
-    def test_a_verify_copy_from_before_part_a_can_send_target_and_the_queue_names_the_machine(self) -> None:
-        words = ["run", "--repo-root", "/repo", "--call-id", "call", "--target", "natedev", "--assignment-file", "/a"]
+    def test_an_old_copy_call_with_target_and_no_assignment_runs_on_the_mac_and_says_target_is_ignored(self) -> None:
+        # A verify copy made before L2602 part a sends --target; the target does not pick the machine.
+        repo = str(Path(__file__).resolve().parents[2])
+        words = ["run", "--repo-root", repo, "--call-id", "call", "--settings", "", "--target", "natedev"]
         arguments = offload.parser().parse_args(words, namespace=offload.CliArguments())
-        self.assertEqual(arguments.old_copy_target, "natedev")
-        self.assertEqual(arguments.target, "")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            request = offload.request_from_arguments(arguments)
+        self.assertEqual(request.target, "mac")
+        self.assertEqual(errors.getvalue(),
+                         "offload.py: --target natedev is ignored; the queue's assignment names the machine\n")
 
 
 if __name__ == "__main__":

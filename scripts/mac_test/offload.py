@@ -5814,6 +5814,10 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
     elif arguments.last_decline == "blocked":
         last_decline = PriorMacDecline("blocked")
     assigned: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
+    if arguments.old_copy_target:
+        # Remove --target when no verify copy made before 21:16 +07 Dec 16 runs (L2602 part a).
+        print(f"offload.py: --target {arguments.old_copy_target} is ignored; the queue's assignment names the machine",
+              file=sys.stderr, flush=True)
     if arguments.assignment_file:
         from scripts.build_queue import admission_client, admission_protocol as wire
 
