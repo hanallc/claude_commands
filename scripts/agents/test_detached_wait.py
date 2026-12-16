@@ -44,10 +44,10 @@ def locale_environment(environment: dict[str, str]) -> dict[str, str]:
 @contextmanager
 def fixture_launchers() -> Generator[None]:
     """Keep each launcher until it releases its private files."""
-    spawn = subprocess.Popen
+    spawn = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
     with ExitStack() as children:
         def launch(command: list[str], **options: object) -> subprocess.Popen[bytes]:
-            process = cast(Callable[..., subprocess.Popen[bytes]], spawn)(command, **options)
+            process = spawn(command, **options)
             _ = children.callback(process.wait, timeout=30)
             return process
 
