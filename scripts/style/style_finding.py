@@ -70,6 +70,14 @@ def applied_check(value: object) -> approved_renames.AppliedCheck:
     row = json_object(value)
     match row["status"]:
         case "applied_in_code":
+            if "inline_module" in row:
+                inline = json_object(row["inline_module"])
+                pair = json_object(inline["pair"])
+                return approved_renames.AppliedInlineModuleRename(
+                    approved_renames.ApprovedRename(tuple(map(text, json_list(pair["qualifier"]))),
+                                                    text(pair["parent"]), text(pair["old"]), text(pair["new"])),
+                    tuple(map(text, json_list(inline["parent_modules"]))),
+                )
             return approved_renames.AppliedInCode()
         case "not_applied":
             return approved_renames.RenameNotApplied(text(row["path"]))
