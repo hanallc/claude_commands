@@ -1462,8 +1462,7 @@ finally:
         status = self.command("status")
         self.assertEqual(status.stdout.splitlines()[0], f"running: copy of nextest hana ({hana}) since "
                          + self.local_time(record["since"]))
-        # A copy holds the scope only for another copy.
-        self.assert_command(self.command("free-now", "--repo-root", str(hana)), 0, "free\n")
+        self.assert_command(self.command("free-now", "--repo-root", str(hana)), 1, "busy\n")
         self.assert_command(self.command("free-now", "--repo-root", str(hana), "--copy"), 1, "busy\n")
         self.assert_command(self.release_claim(owner.pid), 0, "")
         self.assert_command(self.claim_in(owner.pid, "hana tests", hana), 0, "claimed\n")
@@ -3297,6 +3296,48 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         with mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as opened:
             _ = mac_test.read_config()
         self.assertEqual([call.args[0] for call in opened.call_args_list], [selected])
+
+    def test_free_now_and_adoption_obey_the_live_lane_check(self) -> None:
+        from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.mac_test import eligibility
+
+        key = "https://github.com/hanallc/hana"
+        scope = claim_state.RepositoryScope("hana", key)
+        other: claim_state.ProcessBoundClaim = {
+            "claim_id": "other", "episode": "other", "attempt": "other", "submitting_session": "",
+            "pid": os.getpid(), "proc_start": "ended-start", "what": "other tests", "worktree": str(self.root),
+            "since": self.now.isoformat(),
+        }
+        mac_test.write_json(self.paths.run, other)
+        self.assertEqual(mac_test.free_now(self.paths, eligibility.DEFAULT_MAC_SETTINGS, self.root, mac_scope=scope), "free")
+        with mock.patch.object(mac_test, "claim_lane_status", return_value=mac_test.LaneClaimStatus.HELD):
+            self.assertEqual(mac_test.free_now(self.paths, eligibility.DEFAULT_MAC_SETTINGS,
+                                               self.root, mac_scope=scope), "busy")
+
+        path = mac_test.claim_path(self.paths, scope)
+        path.parent.mkdir(parents=True)
+        mirror = claim_state.MacRepositoryIdentity(key, scope.name, path.name, path.stem,
+                                                   claim_state.KnownMacHistoryKey(key))
+        wait: claim_state.ProcessBoundClaim = {
+            **other, "claim_id": "wait", "episode": "waiting", "attempt": "first", "proc_start": "owner-start",
+            "repo_name": scope.name, "repo_key": key, "mac_repository": mirror.record(),
+        }
+        mac_test.write_json(path, wait)
+        args = mac_test.CliArguments()
+        args.pid = args.from_pid = os.getpid()
+        args.claim_id, args.episode, args.attempt = wait["claim_id"], wait["episode"], wait["attempt"]
+        args.remote, args.worktree = "fixture-mac", str(self.root)
+        with claim_state.locked(self.paths.lock):
+            with mock.patch.object(mac_test, "claim_lane_status", return_value=mac_test.LaneClaimStatus.HELD):
+                result = mac_test.adopt_wait_claim(args, self.paths, scope, session=NoOwningSession())
+            self.assertEqual(result, mac_test.ClaimBusy(other))
+            kept: claim_state.RemoteJobClaim = {**other, "remote_host": "fixture-mac"}
+            mac_test.write_json(self.paths.run, kept)
+            result = mac_test.adopt_wait_claim(args, self.paths, scope, session=NoOwningSession())
+            self.assertEqual(result, mac_test.ClaimBusy(kept))
+            self.paths.run.unlink()
+            result = mac_test.adopt_wait_claim(args, self.paths, scope, session=NoOwningSession())
+        self.assertIsInstance(result, mac_test.ClaimFinished)
 
     def write_claim(self, **changes: object) -> dict[str, object]:
         record: dict[str, object] = {

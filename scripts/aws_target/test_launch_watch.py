@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import cast, final
 from unittest.mock import patch
 
+from scripts.alerts import active
 from scripts.aws_target import cloud_gate, launch_watch
 from scripts.buildlog import store
 from scripts.lib.file_lock import LockResult, exclusive
@@ -50,7 +51,8 @@ class LaunchJournal:
         self.notices: list[Notice] = []
         self.accept_notices = True
         (self.directory / launch_watch.JOURNAL).touch()
-        with patch("scripts.aws_target.launch_watch.time.time", return_value=0):
+        with (patch.dict(os.environ, self.environment),
+              patch("scripts.aws_target.launch_watch.time.time", return_value=0)):
             self.watch()
 
     def append(self, *rows: dict[str, object]) -> None:
@@ -74,6 +76,10 @@ def suite_refusal(word: str, at: float, *, step: str = "merge_gate", unit: str =
             "mode": "gate", "gate_job": {"kind": "StepJob", "step": step, "unit": unit, "branch": "", "modules": 0}}
 
 
+def launch_refusal(at: float, *, code: str = 'AuthFailure', region: str = 'us-east-2') -> dict[str, object]:
+    return {'time': at, 'result': 'refused', 'error_code': code, 'region': region, 'instance_type': 'm7a.4xlarge'}
+
+
 class LaunchWatchTests(unittest.TestCase):
     @cached_property
     def journal(self) -> LaunchJournal:
@@ -81,6 +87,37 @@ class LaunchWatchTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))
         _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((NOTICE_HOLDER, COST_HOLDER))))
         return journal
+
+    def test_launch_notices_follow_region_and_type_until_a_confirmed_launch(self) -> None:
+        east, west = 'us-east-2', 'us-west-2'
+        large, small = 'm7a.8xlarge', 'm7a.4xlarge'
+        cases = ((east, large, 'refused', 'InsufficientInstanceCapacity', False, 0, 0),
+                 (east, large, 'refused', 'VcpuLimitExceeded', False, 0, 0),
+                 (east, large, 'refused', 'SpotMaxPriceTooLow', False, 0, 0),
+                 (east, large, 'fallback', 'Blocked', False, 0, 0),
+                 (east, large, 'refused', 'Blocked', False, 1, 1),
+                 (east, large, 'refused', 'InternalError', False, 1, 1),
+                 (east, large, 'launched', '', False, 1, 1),
+                 (west, large, 'refused', 'UnauthorizedOperation', False, 2, 2),
+                 (east, small, 'refused', '', False, 3, 3),
+                 (east, large, 'launched', '', True, 3, 2),
+                 (east, large, 'refused', 'Blocked', False, 4, 3),
+                 (west, large, 'launched', '', True, 4, 2),
+                 (east, small, 'launched', '', True, 4, 1),
+                 (east, large, 'launched', '', True, 4, 0))
+        for at, (region, size, result, code, confirmed, sends, open_streaks) in enumerate(cases, 100):
+            with self.subTest(at=at, result=result, code=code):
+                self.journal.append({'time': at, 'region': region, 'instance_type': size, 'result': result,
+                                     'error_code': code, 'reason': 'Private diagnostic', 'launch_confirmed': confirmed})
+                self.journal.watch()
+                self.assertEqual(len(self.journal.notices), sends)
+                alert = active.active().get(70)
+                self.assertEqual(len(alert.notice.splitlines()) if alert else 0, open_streaks)
+        first, _, unknown, again = self.journal.notices
+        self.assertEqual(first.text, 'AWS failed to launch m7a.8xlarge in us-east-2 (Blocked). Check the launch log.')
+        self.assertIn('(unknown code)', unknown.text)
+        self.assertEqual(again.text, first.text)
+        self.assertNotEqual(again.key, first.key)
 
     def test_first_run_saves_the_end_and_skips_existing_rows(self) -> None:
         journal = self.journal.directory / launch_watch.JOURNAL
@@ -94,7 +131,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual(state["causes"], {})
         self.assertEqual(self.journal.notices, [])
 
-        new = suite_refusal("test-named", 110, step="test_named")
+        new = launch_refusal(110)
         self.journal.append(new)
         self.journal.watch()
         _ = journal.rename(journal.with_suffix(".old"))
@@ -110,7 +147,8 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         state = launch_watch.read_state(self.journal.directory)
         old_cause, = state["causes"].values()
-        self.assertIn("pending_notice", old_cause)
+        old_cause["pending_notice"] = "earlier-cause"
+        _ = state.pop("streaks", None)
         del state["replay_after"]
         launch_watch.save_state(self.journal.directory, state)
         self.journal.notices.clear()
@@ -128,14 +166,15 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.append({"time": 110, "result": "fallback", "error_code": "The",
                              "reason": "The result differs from the current attempt"})
         self.journal.watch()
-        notice, = self.journal.notices
-        self.assertIn("fallback · The result differs from the current attempt", notice.text)
+        self.assertEqual(self.journal.notices, [])
+        self.assertIn("The result differs from the current attempt",
+                      [cause["reason"] for cause in self.journal.causes().values()])
 
     def test_aws_call_groups_request_details_by_operation(self) -> None:
         for index, retries in enumerate(("", " (reached max retries: 2)")):
             header = "aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the RunInstances operation"
             self.journal.append({
-                "time": 100 + index, "result": "refused", "error_code": "UnauthorizedOperation",
+                **launch_refusal(100 + index, code="UnauthorizedOperation"),
                 "reason": (f"{header}{retries}: User is not authorized. Request ID: fixture-{index}. "
                            + f"Encoded authorization failure message: fixture-message-{index}"),
             })
@@ -143,16 +182,16 @@ class LaunchWatchTests(unittest.TestCase):
         cause, = self.journal.causes().values()
         notice, = self.journal.notices
         self.assertEqual((cause["reason"], cause["count"]), ("RunInstances", 2))
-        self.assertIn("refused · UnauthorizedOperation · RunInstances", notice.text)
+        self.assertIn("(UnauthorizedOperation). Check the launch log.", notice.text)
         self.assertNotIn("fixture-", notice.text)
 
         self.journal.append({
-            "time": 102, "result": "refused", "error_code": "UnauthorizedOperation",
+            **launch_refusal(102, code="UnauthorizedOperation"),
             "reason": "An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: fixture",
         })
         self.journal.watch()
         self.assertEqual(len(self.journal.causes()), 2)
-        self.assertEqual(len(self.journal.notices), 2)
+        self.assertEqual(len(self.journal.notices), 1)
 
     def test_replay_groups_suite_refusals_and_skips_capacity_and_success(self) -> None:
         sample = suite_refusal("merge-gate", 100)
@@ -174,22 +213,20 @@ class LaunchWatchTests(unittest.TestCase):
             {"time": 132, "result": "fallback", "reason": cloud_gate.NO_LIVE_SPOT_OFFER},
         )
         self.journal.watch()
-        (key, cause), = self.journal.causes().items()
+        cause, = self.journal.causes().values()
         self.assertEqual((cause["count"], cause["first_at"], cause["last_at"]), (2, 100, 110))
         self.assertEqual(cause["sample"], sample)
         self.assertEqual(cause.get("unit"), "aws")
-        notice, = self.journal.notices
-        self.assertEqual(notice.receiver, f"staff:{NOTICE_HOLDER.id}")
-        for text in (key, "<word> is not a valid SuiteMode", "Count: 2", "First: 1970-01-01T00:01:40.000Z",
-                     "Steps: merge_gate, test_named", "Unit: aws"):
-            self.assertIn(text, notice.text)
+        self.assertEqual(cause["reason"], "<word> is not a valid SuiteMode")
+        self.assertEqual(cause["steps"], ["merge_gate", "test_named"])
+        self.assertEqual(self.journal.notices, [])
 
         self.journal.append(suite_refusal("another-suite", 130, step="test_named"))
         self.journal.watch()
         self.journal.watch()
         updated, = self.journal.causes().values()
         self.assertEqual((updated["count"], updated["last_at"]), (3, 130))
-        self.assertEqual(self.journal.notices, [notice])
+        self.assertEqual(self.journal.notices, [])
 
     def test_a_replacement_replays_only_unseen_occurrences(self) -> None:
         row = suite_refusal("merge-gate", 100)
@@ -201,7 +238,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         cause, = self.journal.causes().values()
         self.assertEqual((cause["count"], cause["first_at"], cause["last_at"]), (4, 90, 100))
-        self.assertEqual(len(self.journal.notices), 1)
+        self.assertEqual(self.journal.notices, [])
 
     def test_in_place_truncation_and_refill_read_the_new_rows(self) -> None:
         row = suite_refusal("merge-gate", 100)
@@ -217,7 +254,7 @@ class LaunchWatchTests(unittest.TestCase):
                 self.journal.watch()
                 cause, = self.journal.causes().values()
                 self.assertEqual((cause["count"], cause["last_at"]), (expected_count, 100 + index))
-        self.assertEqual(len(self.journal.notices), 1)
+        self.assertEqual(self.journal.notices, [])
 
     def test_legacy_state_reads_new_rows_without_recounting_old_rows(self) -> None:
         row = suite_refusal("merge-gate", 100)
@@ -237,7 +274,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         updated, = self.journal.causes().values()
         self.assertEqual((updated["count"], updated["last_at"]), (2, 110))
-        self.assertEqual(len(self.journal.notices), 1)
+        self.assertEqual(self.journal.notices, [])
 
     def test_refill_checks_the_last_4096_bytes_at_the_same_offset(self) -> None:
         journal = self.journal.directory / launch_watch.JOURNAL
@@ -257,16 +294,17 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         cause, = self.journal.causes().values()
         self.assertEqual(cause["count"], 1)
-        self.assertEqual(len(self.journal.notices), 1)
+        self.assertEqual(self.journal.notices, [])
 
     def test_saved_cause_and_notice_redact_aws_identifiers(self) -> None:
-        self.journal.append({"time": 100, "result": "refused", "error_code": "AuthFailure",
+        self.journal.append({**launch_refusal(100),
                              "reason": "Account 123456789012 cannot use ami-0123456789abcdef0",
                              "sample_only": "private detail", "details": [{"account": 987654321098, "image": "ami-12345678"}]})
         self.journal.watch()
         notice, = self.journal.notices
-        self.assertIn("refused · AuthFailure · Account [redacted] cannot use [redacted]", notice.text)
+        self.assertIn("(AuthFailure). Check the launch log.", notice.text)
         saved = (self.journal.directory / launch_watch.PROBLEMS).read_text()
+        self.assertIn("Account [redacted] cannot use [redacted]", saved)
         for text in ("123456789012", "ami-0123456789abcdef0", "987654321098", "ami-12345678"):
             self.assertNotIn(text, notice.text)
             self.assertNotIn(text, saved)
@@ -286,20 +324,20 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual(self.journal.causes(), {})
 
     def test_notices_send_in_order_and_leave_state_available(self) -> None:
-        self.journal.append(suite_refusal("merge-gate", 100),
-                            {"time": 101, "result": "refused", "error_code": "AuthFailure"})
+        self.journal.append(launch_refusal(100, code="Blocked"), launch_refusal(101, region="us-west-2"))
 
         def send(receiver: str, text: str, key: str) -> bool:
             with exclusive(self.journal.directory / launch_watch.PROBLEMS_LOCK, wait=False) as lock:
                 self.assertIs(lock, LockResult.ACQUIRED)
-                pending = [cause for cause in self.journal.causes().values() if "pending_notice" in cause]
+                streaks = launch_watch.read_state(self.journal.directory).get("streaks", {})
+                pending = [streak for streak in streaks.values() if "pending_notice" in streak]
                 self.assertEqual(len(pending), 2 - len(self.journal.notices))
             self.journal.watch()
             return self.journal.send(receiver, text, key)
 
         launch_watch.watch_once(self.journal.directory, send=send)
         first, second = self.journal.notices
-        self.assertIn("SuiteMode", first.text)
+        self.assertIn("Blocked", first.text)
         self.assertIn("AuthFailure", second.text)
         self.assertTrue(all("pending_notice" not in cause for cause in self.journal.causes().values()))
 
@@ -317,10 +355,10 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         cause, = self.journal.causes().values()
         self.assertEqual(cause["count"], 1)
-        self.assertEqual(len(self.journal.notices), 1)
+        self.assertEqual(self.journal.notices, [])
 
     def test_failed_send_retries_the_same_notice_without_recounting(self) -> None:
-        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.append(launch_refusal(100))
         self.journal.accept_notices = False
         self.journal.watch()
         first, = self.journal.notices
@@ -334,44 +372,44 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertNotIn("pending_notice", cause)
 
     def test_send_timeout_uses_config_and_keeps_the_notice_pending(self) -> None:
-        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.append(launch_refusal(100))
         with (patch("scripts.aws_target.launch_watch.send_budget.seconds", return_value=9) as budget,
               patch("scripts.aws_target.launch_watch.session_send_argv", return_value=["send.py"]),
               patch("scripts.aws_target.launch_watch.subprocess.run", side_effect=subprocess.TimeoutExpired("send.py", 9)) as run):
             launch_watch.watch_once(self.journal.directory)
         budget.assert_called_once_with()
         self.assertEqual(cast(object, run.call_args.kwargs["timeout"]), 9)
-        cause, = self.journal.causes().values()
-        self.assertIn("pending_notice", cause)
+        streak, = launch_watch.read_state(self.journal.directory).get("streaks", {}).values()
+        self.assertIn("pending_notice", streak)
 
     def test_notice_uses_the_duty_in_aws_target_config(self) -> None:
         _ = write_config_fixture(self.journal.config / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
-        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.append(launch_refusal(100))
         self.journal.watch()
         notice, = self.journal.notices
         self.assertEqual(notice.receiver, f"staff:{COST_HOLDER.id}")
 
     def test_missing_duty_sends_the_notice_to_the_console_owner(self) -> None:
         _ = write_config_fixture(self.journal.config / "console.conf", f"owner.default={COST_HOLDER.name}\n")
-        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.append(launch_refusal(100))
         with staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER,))):
             self.journal.watch()
         notice, = self.journal.notices
         self.assertEqual(notice.receiver, f"staff:{COST_HOLDER.id}")
         self.assertTrue(notice.text.startswith("No staff row holds aws-notices;"))
-        self.assertIn("AWS launch problem:", notice.text)
+        self.assertIn("AWS failed to launch", notice.text)
 
     def test_unavailable_route_keeps_the_same_notice_pending(self) -> None:
         settings = self.journal.config / "aws_target.conf"
         _ = write_config_fixture(self.journal.config / "console.conf", "owner.default=absent-owner\n")
-        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.append(launch_refusal(100))
         with staff.supplied_snapshot(staff.StaffSnapshot(())), redirect_stderr(StringIO()) as errors:
             self.journal.watch()
         line, = errors.getvalue().splitlines()
         self.assertIn("no unique staff row", line)
-        cause, = self.journal.causes().values()
-        assert "pending_notice" in cause
-        token = cause["pending_notice"]
+        streak, = launch_watch.read_state(self.journal.directory).get("streaks", {}).values()
+        assert "pending_notice" in streak
+        token = streak["pending_notice"]
         self.assertEqual(self.journal.notices, [])
 
         _ = write_config_fixture(settings, "notification_recipient=invalid-duty\n")
@@ -379,23 +417,23 @@ class LaunchWatchTests(unittest.TestCase):
             self.journal.watch()
         line, = errors.getvalue().splitlines()
         self.assertIn("unknown staff duty", line)
-        cause, = self.journal.causes().values()
-        self.assertEqual(cause.get("pending_notice"), token)
+        streak, = launch_watch.read_state(self.journal.directory).get("streaks", {}).values()
+        self.assertEqual(streak.get("pending_notice"), token)
         self.assertEqual(self.journal.notices, [])
 
         _ = write_config_fixture(settings, "notification_recipient=aws-notices\n")
         self.journal.watch()
         notice, = self.journal.notices
         self.assertEqual(notice.key, token)
-        cause, = self.journal.causes().values()
-        self.assertNotIn("pending_notice", cause)
+        streak, = launch_watch.read_state(self.journal.directory).get("streaks", {}).values()
+        self.assertNotIn("pending_notice", streak)
 
     def test_switch_off_keeps_the_cause_and_silences_its_notice(self) -> None:
         _ = write_config_fixture(self.journal.config / "alerts.conf", "off=70\n")
-        self.journal.append(suite_refusal("merge-gate", 100))
+        self.journal.append(launch_refusal(100))
         self.journal.watch()
         _ = write_config_fixture(self.journal.config / "alerts.conf", "off=none\n")
-        self.journal.append(suite_refusal("targeted-test", 110))
+        self.journal.append(launch_refusal(110))
         self.journal.watch()
 
         cause, = self.journal.causes().values()

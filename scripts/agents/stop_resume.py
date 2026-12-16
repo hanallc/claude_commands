@@ -3833,6 +3833,10 @@ def notify_ready(ready_fd: int | None, *, systemd: bool, acknowledge: bool = Fal
             _ = notifier.send(b"READY=1")
 
 
+# A detached child is no caller session: a check of its own session must not find the caller.
+_CALLER_IDS = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+
+
 def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PROGRAM, log: Path | None = None,
             log_fd: int | None = None, initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> Path:
     """Run lifecycle work outside the caller's stop boundary."""
@@ -3848,7 +3852,8 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
         logs.mkdir(parents=True, exist_ok=True)
         log = logs / f"{task}-{uuid4().hex}.log"
     environment = dict(os.environ)
-    _ = environment.pop("CLAUDE_CODE_SESSION_ID", None)
+    for caller in _CALLER_IDS:
+        _ = environment.pop(caller, None)
     origin: tuple[str, ...] = ()
     if initiator is moves.MoveInitiator.CONSOLE:
         environment[_MOVE_INITIATOR_ENV] = initiator.value
@@ -3870,7 +3875,8 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
                 _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--service-type=notify",
                                     "--expand-environment=no", *(f"--setenv={setting}" for setting in origin),
                                     f"--property=StandardOutput=append:{source}",
-                                    "--property=StandardError=journal", "--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID",
+                                    "--property=StandardError=journal",
+                                    *(f"--property=UnsetEnvironment={caller}" for caller in _CALLER_IDS),
                                     *_with_options(command, "--notify-systemd")], env=environment, stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, errors="replace" if batch_launch else None,
                                    check=True, timeout=_DETACHED_START_SECONDS)
@@ -3897,7 +3903,7 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
     else:
         try:
             _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
-                                "env", "-u", "CLAUDE_CODE_SESSION_ID", *origin, *command],
+                                "env", *(option for caller in _CALLER_IDS for option in ("-u", caller)), *origin, *command],
                                env=environment, stdin=subprocess.DEVNULL, capture_output=True,
                                text=True, check=True, timeout=_DETACHED_START_SECONDS)
         except subprocess.TimeoutExpired:

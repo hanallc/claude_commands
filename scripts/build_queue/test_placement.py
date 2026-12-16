@@ -8138,7 +8138,7 @@ class MacOrderTests(unittest.TestCase):
                 self.assertTrue(pending.exists())
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
-    def test_a_yielding_copy_allows_a_normal_hana_grant(self) -> None:
+    def test_a_normal_hana_grant_waits_for_the_copy_claim_to_end(self) -> None:
         for gives_way in (False, True):
             with self.subTest(gives_way=gives_way), PlacementFixture() as fixture:
                 parent = fixture.request(run=fixture.run_owner())
@@ -8159,8 +8159,22 @@ class MacOrderTests(unittest.TestCase):
                 _ = publish_candidate(fixture, younger)
                 self.assertEqual(fixture.server.current_assignments[copy.episode],
                                  execution_identity.attempt_key(assignment.episode, assignment.attempt))
-                reply, = fixture.server.handle_request(younger)
-                self.assertIsInstance(reply, wire.Assignment if gives_way else wire.PlacementWait)
+                with mock.patch.object(mac_test, "stop_copy") as stop:
+                    reply, = fixture.server.handle_request(younger)
+                self.assertIsInstance(reply, wire.PlacementWait)
+                if gives_way:
+                    paths = claim_state.state_paths(assignment.destination.target)
+                    path = mac_test.claim_path(paths, scope)
+                    stop.assert_called_once_with(claim_state.read_run(path))
+                    path.unlink()
+                    fixture.clock.advance(1)
+                    _ = publish_candidate(fixture, younger)
+                    _ = fixture.run_pass()
+                    reply, = fixture.server.handle_request(younger)
+                    assert isinstance(reply, wire.Assignment), reply
+                    self.assertEqual(reply.assignment.destination, assignment.destination)
+                else:
+                    stop.assert_not_called()
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_mac_holder_exit_allows_the_next_hana_grant(self) -> None:

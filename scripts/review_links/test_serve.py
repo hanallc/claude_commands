@@ -22802,7 +22802,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"amounts": document["amounts"]})
             self.assertEqual(quota_amounts.read(folder), document["amounts"])
-            publish.assert_called_once_with()
+            publish.assert_called_once_with(notice_sender=aws_reads.send_notice)
 
     def test_aws_image_read_requires_the_origin_and_one_read_action(self) -> None:
         path = serve.AWS_IMAGE_READ_PATH
@@ -22826,7 +22826,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             publish.assert_not_called()
             status, response = self.post(path, "read_images=now", origin=origin)
             self.assertEqual((status, json.loads(response)), (200, {"state": "read"}))
-            publish.assert_called_once_with(force_image_read=True)
+            publish.assert_called_once_with(force_image_read=True, notice_sender=aws_reads.send_notice)
             publish.side_effect = OSError("Private diagnostic")
             status, response = self.post(path, "read_images=now", origin=origin)
             self.assertEqual((status, json.loads(response)), (503, {"reason": "Image storage could not be read. Try again."}))

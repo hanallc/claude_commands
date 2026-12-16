@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -22,10 +23,13 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
-from scripts.production import staff
+from scripts.production import broadcast, staff
+from scripts.worktree import worktree_links
 from scripts.production.development_roles import base_kind, is_test_kind
 
-TEMPLATE = Path(__file__).resolve().parents[2] / "templates/producer/README.md"
+REPOSITORY = Path(__file__).resolve().parents[2]
+TEMPLATE = REPOSITORY / "templates/producer/README.md"
+AGENTS_PROGRAM = REPOSITORY / "scripts/agents/shutdown.py"
 RETIRE_SOURCE = "agents retire"
 
 
@@ -84,13 +88,14 @@ def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapsho
 
 def require_free_name(name: str, record: staff.StaffSnapshot, *,
                        own: staff.StaffRow | None = None, pane: str = "") -> None:
-    """Refuse a name that a staff row or a live session of a machine that answers holds.
+    """Refuse a name that a staff row holds now or held before, or that a live session holds.
 
     A machine that is not reached (the Mac is off, for example) does not stop the launch: its named
     sessions have staff rows, and the staff record is read first.
     """
     key = name.casefold()
-    if any(row.name.casefold() == key and (own is None or row.id != own.id) for row in record.all_rows):
+    if any(key in (held.casefold() for held in row.current_and_former_names) and (own is None or row.id != own.id)
+           for row in record.all_rows):
         raise ValueError(f"{name}: another staff row has this name")
     report = roster.roster(os.environ, roster.AllMachines(), membership=record)
     for row in report.entries:
@@ -218,9 +223,13 @@ def _require_no_admission(name: str) -> None:
 
 
 def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], bool], *, journal_reference: str) -> int:
-    """Rename the row and repair displays without moving the document."""
+    """Move the document folder and the conversation to the new name, then rename the row.
+
+    The journal keeps each step, so a rerun after an interruption continues from the first step not done.
+    """
     producer_creation.check_name(new)
     path = _path("rename", journal_reference)
+    hand_off = False
     with staff.slot_operation("producer-lifecycle", journal_reference):
         record = staff.initial_snapshot()
         saved = _read(path)
@@ -260,22 +269,140 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
                 require_free_name(new, record, own=row)
             elif row.name != new:
                 require_free_name(new, record, own=row)
-                _write(path, {"staff": row.id, "name": new, "old": row.name, "folder": str(folder)})
+                destination = folder.with_name(new) if folder.name == row.name else folder
+                if destination != folder and os.path.lexists(destination):
+                    raise ValueError(f"{destination}: the folder exists")
+                live = bool(restart.live_members([row], record))
+                journal: dict[str, object] = {"staff": row.id, "name": new, "old": row.name, "folder": str(folder),
+                                              "destination": str(destination), "live": live, "notice": uuid4().hex}
+                saved = journal
+                _write(path, saved)
             else:
                 _ = repair_displays(row, previous)
                 print(f"{row.name}: the document folder remains {folder}")
                 return 0
-            if row.name != new:
-                row = staff.rename(row.id, new)
-            _ = repair_displays(row, previous)
-            path.unlink(missing_ok=True)
-        print(f"{new}: the document folder remains {folder}")
+            destination = Path(value) if isinstance(value := saved.get("destination"), str) else folder
+            # The stop ends the session that runs this command, so that session hands the rest to a detached process.
+            hand_off = _runs_in(row) and destination != folder and os.path.lexists(folder)
+            if not hand_off:
+                row = _move_and_rename(row, path, saved, destination, repair_displays)
+                _notify_rename(row, path, saved, previous, destination)
+                path.unlink(missing_ok=True)
+    if hand_off:
+        # The locks are free now, so the detached process can take them.
+        log = stop_resume.detach(["rename", old, new], "rename", program=AGENTS_PROGRAM)
+        print(f"{previous}: this session runs the rename, so a detached process continues it. "
+              + f"This session stops, and the same conversation starts as {new}. Log: {log}")
         return 0
+    print(f"{new}: the document folder is {destination}")
+    return 0
 
 
-def _send(recipient: str, text: str, key: str) -> None:
+def _runs_in(row: staff.StaffRow) -> bool:
+    """Tell if the session of the row runs this command."""
+    callers = {os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CODEX_THREAD_ID")} - {None, ""}
+    return str(row.current_session) in callers
+
+
+def _move_and_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], destination: Path,
+                     repair_displays: Callable[[staff.StaffRow, str], bool]) -> staff.StaffRow:
+    """Stop the session, move its folders, publish the paths, rename, and start the same conversation."""
+    folder = Path(_text(saved, "folder"))
+    previous = _text(saved, "old")
+    client = herdr.Herdr(herdr.shared_session())
+    if destination != folder and os.path.lexists(folder):
+        if restart.live_members([row], staff.snapshot()):
+            if saved.get("live") is not True:
+                saved["live"] = True
+                _write(path, saved)
+            if not restart.stop_row(row, client):
+                raise ValueError(f"{row.name}: the conversation did not stop")
+        moves = worktree_links.transcript_moves(folder, destination, session=str(row.current_session))
+        with moves.renaming():
+            if os.path.lexists(destination):
+                raise ValueError(f"{destination}: the folder exists")
+            os.rename(folder, destination)
+    row = _current(row)
+    if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and row.doc.path == folder != destination:
+        row = staff.set_doc(row.id, replace(row.doc, path=destination), expected=row.doc)
+    if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.path == folder != destination:
+        row = staff.set_worktree(row.id, replace(row.worktree, path=destination), expected=row.worktree)
+    if row.name != _text(saved, "name"):
+        row = staff.rename(row.id, _text(saved, "name"))
+    _ = repair_displays(row, previous)
+    if saved.get("live") is True and not restart.live_members([row], staff.snapshot()):
+        _ = restart.start_row(row, staff.snapshot(), client)
+    return row
+
+
+def _current(row: staff.StaffRow) -> staff.StaffRow:
+    current = staff.snapshot().by_id(row.id)
+    if current is None:
+        raise ValueError(f"{row.name}: the producer row is missing")
+    return current
+
+
+def old_name_files(name: str) -> tuple[str, ...]:
+    """List the tracked files that hold the name as a whole word."""
+    result = subprocess.run(["git", "-C", str(REPOSITORY), "grep", "-l", "-w", "-F", "-e", name],
+                            check=False, capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(f"{REPOSITORY}: git grep failed: {result.stderr.strip()}")
+    return tuple(result.stdout.splitlines())
+
+
+def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
+    """List the tracked vault files that link to the old document folder, by its full or vault path."""
+    top = subprocess.run(["git", "-C", str(destination.parent), "rev-parse", "--show-toplevel"],
+                         check=False, capture_output=True, text=True)
+    if top.returncode:
+        return ()
+    vault = Path(top.stdout.strip())
+    paths = [str(folder)]
+    if folder.is_relative_to(vault):
+        paths.append(folder.relative_to(vault).as_posix())
+    patterns = [arg for text in paths for arg in ("-e", r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text) + "/")]
+    result = subprocess.run(["git", "-C", str(vault), "grep", "-l", "-E", *patterns],
+                            check=False, capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(f"{vault}: git grep failed: {result.stderr.strip()}")
+    return tuple(str(vault / line) for line in result.stdout.splitlines())
+
+
+_ERE_SPECIAL = re.compile(r"[.\[\]()*+?{}|^$\\]")
+
+
+def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:
+    """Send the old-name and old-folder file lists to the renamed session, then tell each live session the new name."""
+    notice = _text(saved, "notice")
+    if saved.get("listed") is not True:
+        folder = Path(_text(saved, "folder"))
+        files = old_name_files(previous)
+        links = old_folder_files(folder, destination) if folder != destination else ()
+        lines = ([f"These tracked files still name {previous}:", *files] if files else []) + (
+            [f"These tracked vault files link to {folder}/:", *links] if links else [])
+        if lines:
+            _send(_address(row), "\n".join((f"{previous} is now {row.name}. {lines[0]}", *lines[1:],
+                                            "Correct them in your own commit.")),
+                  f"producer-rename-files:{notice}", summary="producer rename")
+        saved["listed"] = True
+        _write(path, saved)
+    if saved.get("notified") is not True:
+        deliveries = broadcast.broadcast("agents rename", {broadcast.AllRoles(): f"{previous} is now {row.name}"},
+                                         delivery_id=f"producer-rename:{notice}")
+        _ = broadcast.report(deliveries)
+        saved["notified"] = True
+        _write(path, saved)
+
+
+def _address(row: staff.StaffRow) -> str:
+    prefix = "codex:" if models_registry.producer_launch_settings().kind == "codex" else "session:"
+    return prefix + row.current_session
+
+
+def _send(recipient: str, text: str, key: str, *, summary: str = "producer retirement") -> None:
     try:
-        outcome = restart_support.send_message(recipient, "producer retirement", text, key=key, repeat_minutes=1440)
+        outcome = restart_support.send_message(recipient, summary, text, key=key, repeat_minutes=1440)
     except RuntimeError as error:
         raise ValueError(f"{recipient}: {error}") from error
     if outcome["kind"] not in ("sent", "queued", "kept", "acknowledged", "window skipped"):
@@ -289,8 +416,7 @@ def _request_handoff(row: staff.StaffRow, handoff: Path) -> None:
         saved = {"notice": uuid4().hex}
         _write(receipt, saved)
     if saved.get("sent") is not True:
-        address = "codex:" if models_registry.producer_launch_settings().kind == "codex" else "session:"
-        _send(address + row.current_session,
+        _send(_address(row),
               f"Write {handoff}. List each item, its state, and its open design points.",
               f"producer-handoff:{_text(saved, 'notice')}")
         _write(receipt, {**saved, "sent": True})

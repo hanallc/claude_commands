@@ -5929,6 +5929,8 @@ class NamedProfileRenameTests(StaffTestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.registry),
                                                                       "MODELS_CONFIG_TIER_ONLY": "1"})))
         _ = self.enterContext(mock.patch.object(shutdown, "rename_send_notice"))
+        _ = self.enterContext(mock.patch.object(producer_lifecycle, "old_name_files", return_value=()))
+        _ = self.enterContext(mock.patch("scripts.production.broadcast.broadcast", return_value=[]))
 
     def invoke_rename(self, old: str, new: str) -> subprocess.CompletedProcess[str]:
         arguments = ["rename", old, new]
@@ -5987,7 +5989,7 @@ print(json.dumps(profiles))
         self.assertFalse(any(line.startswith((source + "=", child_source + "=")) for line in saved))
         self.assertIn("showrunner.control-old.model=claude:sonnet:high", saved)
         self.assertFalse(any(line.startswith("showrunner.control-new.model=") for line in saved))
-        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
+        self.assertEqual(staff.by_id(control.id), replace(control, former_names=(*control.former_names, control.name), name="control-new"))
         self.assertEqual(self.resolve_profiles(owner, child, inherited, other, namesake), [
             [destination, "claude:opus:high", ""], [child_destination, "codex:gpt-test:xhigh", "fast"],
             ["unit.model", "claude:sonnet:low", ""], [f"showrunner.{literal_key}.model", "claude:haiku:low", ""],
@@ -6117,7 +6119,7 @@ print(json.dumps(profiles))
         ])
         result = self.invoke_rename(control.name, "control-new")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
+        self.assertEqual(staff.by_id(control.id), replace(control, former_names=(*control.former_names, control.name), name="control-new"))
         self.assertEqual(self.registry.read_bytes(), before)
 
     def test_showrunner_rename_recovers_the_profile_and_log_after_a_staff_write_failure(self) -> None:
@@ -6207,7 +6209,7 @@ print(json.dumps(profiles))
             self.assertIn(f"showrunner: {target}\n", change_review.list_file(target).read_text())
         self.assertFalse(log.exists())
         self.assertEqual((checkout / f"{new}-log.log").read_text(encoding="utf-8"), "Keep the log entry.\n")
-        self.assertEqual(staff.by_id(control.id), replace(control, name="control-new"))
+        self.assertEqual(staff.by_id(control.id), replace(control, former_names=(*control.former_names, control.name), name="control-new"))
         self.assertIn("showrunner.control-old.model=claude:haiku:low", self.registry.read_text(encoding="utf-8"))
         self.assertEqual(self.resolve_profiles(owner), [[f"showrunner.{new}.model", "claude:opus:high", ""]])
 
@@ -6235,7 +6237,7 @@ print(json.dumps(profiles))
                     failed = self.invoke_rename(member.id, target)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout)
                 self.assertIn("interrupted profile completion", failed.stderr)
-                self.assertEqual(staff.by_id(member.id), replace(member, name=target))
+                self.assertEqual(staff.by_id(member.id), replace(member, former_names=(*member.former_names, member.name), name=target))
                 self.assertEqual(staff.pending_profile_rename(member.id, target), member)
                 self.assertTrue(producer_lifecycle.pending_rename(member.id))
 
@@ -6255,7 +6257,7 @@ print(json.dumps(profiles))
             result = self.invoke_rename(control.id, control_target)
         recover.assert_not_called()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(staff.by_id(control.id), replace(control, name=control_target))
+        self.assertEqual(staff.by_id(control.id), replace(control, former_names=(*control.former_names, control.name), name=control_target))
         self.assertIn(f"producer.{control.name}.model={profile}", self.registry.read_text().splitlines())
 
     def test_refused_producer_rename_keeps_the_original_profile(self) -> None:
@@ -6625,7 +6627,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         result = self.run_command("old-pr", NEW)
         self.assert_success(result)
         self.assertNotIn("Suggested", result.stdout)
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log))
+        self.assertEqual(staff.by_id(row.id), replace(row, former_names=(*row.former_names, row.name), name=NEW, showrunner_log=self.renamed_log))
         self.assertFalse(log.exists())
         self.assertEqual(read_production(row.id).log.read_text(), "Keep this log entry.\n")
         self.assertTrue(self.doc.is_file())
@@ -6646,7 +6648,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertEqual(self.file_versions(), before)
 
         self.assert_success(self.run_command(*shlex.split(command)[2:]))
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log,
+        self.assertEqual(staff.by_id(row.id), replace(row, former_names=(*row.former_names, row.name), name=NEW, showrunner_log=self.renamed_log,
                                                     doc=replace(row.doc, path=self.new_doc)))
         self.assertFalse(self.doc.exists())
         self.assertTrue(self.new_doc.is_file())
@@ -6907,7 +6909,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         with (displays.installed(), mock.patch.object(sessions, "running_session", return_value=True),
               mock.patch.object(session_records, "running_session", return_value=True)):
             self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", branch))
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log))
+        self.assertEqual(staff.by_id(row.id), replace(row, former_names=(*row.former_names, row.name), name=NEW, showrunner_log=self.renamed_log))
         self.assertEqual((displays.pane, displays.tab, displays.workspace), (NEW,) * 3)
         self.assertEqual(json.loads(path.read_text())["name"], NEW)
         self.assertEqual((self.doc.read_bytes(), self.doc.stat().st_mtime_ns), document)
@@ -6949,7 +6951,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assert_success(self.run_command(OLD, NEW,
                 "--to-doc", str(self.new_doc), "--to-branch", NEW))
         published.assert_called_once_with(row.id, staff.LiveDoc("natedev", self.new_doc), expected=row.doc)
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log,
+        self.assertEqual(staff.by_id(row.id), replace(row, former_names=(*row.former_names, row.name), name=NEW, showrunner_log=self.renamed_log,
                                                     doc=staff.LiveDoc("natedev", self.new_doc)))
         self.assertEqual(self.git("branch", "--show-current"), NEW)
         before = self.file_versions()
@@ -7016,7 +7018,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertIn(f"--staff-id {row.id} check", job.read_text())
         self.assertIn(f"FROM=bevy-upgrade-{row.id}\n", job.read_text())
         self.assertEqual(json.loads(run.read_text()), {"owner_staff_id": row.id})
-        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log))
+        self.assertEqual(staff.by_id(row.id), replace(row, former_names=(*row.former_names, row.name), name=NEW, showrunner_log=self.renamed_log))
         self.assertEqual(staff.by_id(child.id), child)
         self.assertEqual(child.parent, staff.ReportsTo(row.id))
 
@@ -7045,7 +7047,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                     self.assert_success(self.run_command(OLD, NEW,
                         "--to-doc", str(self.new_doc), "--to-branch", NEW))
                     self.assertEqual(journal.read_bytes(), legacy)
-                    self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, showrunner_log=self.renamed_log,
+                    self.assertEqual(staff.by_id(row.id), replace(row, former_names=(*row.former_names, row.name), name=NEW, showrunner_log=self.renamed_log,
                         doc=staff.LiveDoc("natedev", self.new_doc)))
                     before = self.file_versions()
                     self.assert_success(self.run_command(OLD, NEW,
@@ -7867,7 +7869,7 @@ class UnitRenameTests(UnitRenameFixture):
                         moved = self.invoke(["rename", str(promoted.id), "omega", "--to-doc", str(new_document),
                                              "--to-branch", "promoted-omega"])
                         self.assert_ok(moved)
-                        self.assertEqual(staff.by_id(row.id), replace(promoted, name="omega",
+                        self.assertEqual(staff.by_id(row.id), replace(promoted, former_names=(*promoted.former_names, promoted.name), name="omega",
                             showrunner_log=staff.ShowrunnerLog(Path("omega-log.log")),
                             doc=staff.LiveDoc("natedev", new_document)))
                         self.assertEqual(new_document.read_bytes(), content)

@@ -8,15 +8,17 @@ A rename sets the staff name and the display labels before it moves the folder.
 A same-name request sets the session, tab, and pane names to the staff name.
 A finished rename prints `unchanged`.
 
-## Former unit names
+## Former names
 
-The staff row keeps former unit names in order from oldest to newest.
+A unit, producer, or showrunner row keeps its former names in order from oldest to newest.
 Older rows without a saved history start with an empty history.
-Admission and rename refuse a new unit name that matches another row's former name.
+Admission and rename refuse a new name that matches another row's former name.
 This comparison ignores case.
 The staff row records the previous name even if another row still uses it.
+A `send.py` send to a name that matches only a former name fails with "<old> is now <new>; send to <new>".
 
-For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <unit staff id> --name=<former name>`.
+For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <staff id> --name=<former name>`.
+The staff id names a unit, producer, or showrunner.
 The staff owner writes the name under the staff lock.
 The command refuses names that another row holds and leaves a repeat request unchanged.
 For multiple backfills, enter the newest former name first.

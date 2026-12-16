@@ -4427,10 +4427,9 @@ sys.exit(7)
         failure, = saved.charge_read_failures
         self.assertEqual((failure.at, failure.query_usd), (self.now, Decimal('0.02')))
         self.assertIn('AccessDeniedException', failure.reason)
-        self.assertEqual(saved.charge_read_notice, ledger.ChargeReadNoticeDelivered(self.now))
-        allowed.assert_called_once_with(73)
-        sender.assert_called_once()
-        self.assertEqual(sender.call_args.args[1], f'aws-cost-read-failed:{self.now}')
+        self.assertEqual(saved.charge_read_notice, ledger.NoChargeReadNotice())
+        allowed.assert_not_called()
+        sender.assert_not_called()
         self.assertIn('get-cost-and-usage: fail (AccessDeniedException)', output.getvalue())
 
     def test_gate_setup_reports_the_daily_cost_read_cap_and_utc_reset(self) -> None:

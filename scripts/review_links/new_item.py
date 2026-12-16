@@ -56,7 +56,7 @@ def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
     members = staff.snapshot()
     owner = producer_map.find_member("morty", members, ("producer",))
     if isinstance(owner, producer_map.UnknownMember) or owner.name != "morty":
-        raise record_store.SubmissionError("The Bug needs one active producer named morty.")
+        raise record_store.SubmissionError("The Bug needs one active List producer.")
     bug = review_submissions.file_review_save_bug(failure, owner.id, members)
     origin = bug.submission
     assert isinstance(origin, new_item_dialog.ReviewSubmission)

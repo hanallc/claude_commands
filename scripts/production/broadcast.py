@@ -731,12 +731,13 @@ def _broadcast(
 
 def broadcast(
     sender: str, texts: Mapping[BroadcastGroup, str], *, scope: roster.RosterScope = roster.ALL_MACHINES,
+    delivery_id: str = "",
 ) -> list[Delivery]:
-    """The same local and peer orchestration used by the command line."""
+    """The same local and peer orchestration used by the command line; one delivery id keys every send."""
     identity = roster.sender_identity(os.environ)
     membership = _broadcast_membership(any(isinstance(group, (Producers, UnitsOfProduction)) for group in texts))
     return _orchestrate(sender, texts, recipients(membership), identity, scope, membership,
-                        SessionMessageKind.ORDINARY, uuid4().hex)
+                        SessionMessageKind.ORDINARY, delivery_id or uuid4().hex)
 
 
 def report(deliveries: list[Delivery]) -> bool:

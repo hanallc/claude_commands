@@ -23,6 +23,7 @@ from scripts.review_links import go_ledger, list_page
 _HANA = "git@github.com:hanallc/hana.git"
 _CRATE = "crates/sample"
 _LIB = f"{_CRATE}/src/lib.rs"
+_INNER = f"{_CRATE}/src/inner.rs"
 
 
 class Approval(StrEnum):
@@ -44,6 +45,7 @@ class PromotionCase:
     package: str = "sample"
     source_file: str = _LIB
     autolib: bool = True
+    manifest_extra: str = ""
     approval: Approval = Approval.NO_ASK
     ask_words: str = ""
     stop_text: str = ""
@@ -162,7 +164,34 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                           ask_words="Approve `other struct Remote` and `sample struct Local`."),
             PromotionCase("test builds", '#[cfg(test)]\npub fn test_only() {}\n' +
                           '#[cfg(any(test, feature = "test"))]\nmod test_code { pub type TestType = i32; }\n',
-                          ("sample fn test_only", "sample type TestType")),
+                          ("sample fn test_only",)),
+            PromotionCase("a public item in a private module with no pub use",
+                          "mod hidden { pub struct Secret; pub fn helper() {} struct Inner { pub size: i32 } }\n"),
+            PromotionCase("a public item in a private module file with no pub use", "pub fn helper() {}\n",
+                          before={_LIB: "mod inner;\n", _INNER: ""}, source_file=_INNER),
+            PromotionCase("a pub use still finds a new item of a private module",
+                          "pub struct Shown;\npub struct Unshown;\n",
+                          ("sample struct Shown",),
+                          before={_LIB: "mod inner;\npub use inner::Shown;\n", _INNER: ""},
+                          source_file=_INNER),
+            PromotionCase("a glob pub use exposes the private module", "pub struct Shown;\n",
+                          ("sample struct Shown",),
+                          before={_LIB: "mod inner;\npub use self::inner::*;\n", _INNER: ""},
+                          source_file=_INNER),
+            PromotionCase("a public module path stays reachable",
+                          "mod nested { pub fn unseen() {} }\npub fn seen() {}\n", ("sample fn seen",),
+                          before={_LIB: "pub mod inner;\n", _INNER: ""}, source_file=_INNER),
+            PromotionCase("an impl in a private module adds a method to a public type",
+                          "impl crate::Widget { pub fn grow(&self) {} pub const MAX: u8 = 1; }\n" +
+                          "impl Hidden { pub fn hide(&self) {} }\nstruct Hidden;\n",
+                          ("sample const MAX", "sample method Widget::grow"),
+                          before={_LIB: "pub struct Widget;\nmod inner;\n", _INNER: ""},
+                          source_file=_INNER),
+            PromotionCase("a cdylib with no Rust crate type has no public items",
+                          "pub mod api { pub fn call() {} }\npub fn entry() {}\n",
+                          manifest_extra='[lib]\ncrate-type = ["cdylib"]\n'),
+            PromotionCase("a cdylib that is also a Rust library keeps its public items", "pub fn entry() {}\n",
+                          ("sample fn entry",), manifest_extra='[lib]\ncrate-type = ["cdylib", "rlib"]\n'),
             PromotionCase("binary-only crate", "pub fn binary_helper() {}\nfn main() {}\n",
                           source_file=f"{_CRATE}/src/runner.rs", autolib=False),
             PromotionCase("move in the same crate", "pub struct Moved;\n",
@@ -199,7 +228,7 @@ class PublicItemsTests(ScriptRepositoryTestCase):
             with self.subTest(case=case.title):
                 if case.approval is not Approval.NO_ASK:
                     _ = self.ask(case.approval, case.ask_words)
-                manifest = f'[package]\nname = "{case.package}"\n'
+                manifest = f'[package]\nname = "{case.package}"\n' + case.manifest_extra
                 if not case.autolib:
                     manifest += 'autolib = false\n[[bin]]\nname = "runner"\npath = "src/runner.rs"\n'
                 base = self.commit({f"{_CRATE}/Cargo.toml": manifest, _LIB: "", **case.before})

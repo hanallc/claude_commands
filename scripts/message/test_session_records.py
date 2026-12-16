@@ -108,7 +108,7 @@ class SessionRegistryFolderTests(unittest.TestCase):
                     self.assertEqual(reading.unreadable, ())
                     entry, = reading.entries
                     self.assertEqual(entry.record["updatedAt"], expected)
-                    self.assertEqual(entry.record["procStart"], "77")
+                    self.assertEqual(entry.record.get("procStart"), "77")
 
     def test_unreadable_record_prevents_proof_of_absence_or_a_complete_pid_list(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory()))

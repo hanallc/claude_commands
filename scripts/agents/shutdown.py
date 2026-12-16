@@ -163,6 +163,8 @@ class CommandLine(argparse.Namespace):
     new: str = ""
     to_doc: str | None = None
     to_branch: str | None = None
+    log: Path | None = None
+    requester: str = ""
     target: str = ""
     producer: str = ""
     model: str = ""
@@ -1062,6 +1064,9 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("new")
     _ = command.add_argument("--to-doc")
     _ = command.add_argument("--to-branch")
+    # A self-rename continues in a detached process, which writes its output to --log.
+    _ = command.add_argument("--log", type=Path, help=argparse.SUPPRESS)
+    _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
     command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
                                   epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
@@ -5497,6 +5502,10 @@ def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str 
 
 
 def _rename_command(options: CommandLine) -> int:
+    if options.log is not None:
+        with options.log.open("ab", buffering=0) as log:
+            _ = sys.stdout.flush(), sys.stderr.flush()
+            _ = os.dup2(log.fileno(), 1), os.dup2(log.fileno(), 2)
     old, new = options.old, options.new
     journal_reference = old
     if not (producer_lifecycle.pending_rename(old) or producer_lifecycle.pending_admission(old)):
@@ -5507,7 +5516,7 @@ def _rename_command(options: CommandLine) -> int:
                 return rename_named_member(old, new, to_doc=options.to_doc or "", to_branch=options.to_branch or "")
             journal_reference = pending
     if options.to_doc or options.to_branch:
-        raise ValueError("producer rename keeps the document folder and has no branch option")
+        raise ValueError("producer rename moves the document folder to the new name; it takes no --to-doc or --to-branch")
 
     def repair_producer_displays(row: staff.StaffRow, previous: str) -> bool:
         if previous != row.name and is_test_kind(row.kind):

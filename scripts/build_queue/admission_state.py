@@ -292,6 +292,21 @@ class MacOutageFence:
 
 
 @dataclass(frozen=True)
+class NoMacOffReading:
+    """No off-switch Mac probe result is saved."""
+
+
+@dataclass(frozen=True)
+class MacOffReading:
+    """The last probe of the physical Mac while its switch was off."""
+
+    host: str
+    finished_at: float
+    answered: bool
+    pending_alert: bool = False
+
+
+@dataclass(frozen=True)
 class ServiceState:
     reservations: dict[str, ReservationRecord]
     places: dict[str, WaiterPlace]
@@ -324,6 +339,7 @@ class ServiceState:
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
+    mac_off_reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading, kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
 
