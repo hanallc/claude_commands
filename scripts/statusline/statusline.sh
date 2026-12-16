@@ -102,6 +102,12 @@ render_fresh() {
   printf '%s' "${result%.}"
 }
 
+if [ -n "${STATUSLINE_FIELDS:-}" ]; then
+  # The Codex footer server checked the saved rows with render_cache.py and passes their fields (List 2924).
+  payload=$(cat) || exit 1
+  exec jq -n --argjson payload "$payload" --argjson render "$STATUSLINE_FIELDS" "$@"
+fi
+
 if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
   # Keep trailing newlines from the input for the Python fallback.
   prepared=$(jq -Rrs --arg pwd "$PWD" --arg staff "$staff" --arg runtime "$statusline" '
@@ -124,6 +130,8 @@ if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
   payload=${payload%.}
   state="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}"
   if [ -n "$session" ]; then
+    # The Codex footer server keeps the key to check the saved rows itself (List 2924).
+    [ -z "${STATUSLINE_KEY_FD:-}" ] || printf '%s\n' "$render_key" >&"$STATUSLINE_KEY_FD"
     render_fresh "$state/counts/statusline-render-v2/$session" "$@" && exit 0
   else
     render_key=

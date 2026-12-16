@@ -1470,7 +1470,7 @@ print("placement image", flush=True)
             self.assertEqual(mac.eligibility, placement.FixedExclusion("full gate runs on natedev"))
             routes = target_availability.MacRoutes((), {}, UTC)
             shown = memory_feed.step_runs_on(submitted.route, routes, "check", str(fixture.root), "sample")
-            self.assertEqual(shown.text(), "natedev only")
+            self.assertEqual(shown.text(), "natedev")
             self.assertEqual(shown.reason, "full gate runs on natedev")
             waiter = records.WaitingStep(request.owner.pid, "", "", "check", str(fixture.root),
                 request.since, GIB, records.NeedsMemory(), route=submitted.route)

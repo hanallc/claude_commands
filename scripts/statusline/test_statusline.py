@@ -37,7 +37,7 @@ from scripts.rebuild import need
 from scripts.review_links import for_you
 from scripts.agents import remote
 from scripts.review_links.test_for_you import comparison_cache_details
-from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row
+from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row, render_cache
 from scripts.whoami.note_file import note_name
 
 PROGRAM = Path(__file__).with_name("statusline.jq")
@@ -104,7 +104,8 @@ def fixture_command(root: Path, *, rebuild_cache: str = "~/.local/state/showrunn
     folder.mkdir(parents=True, exist_ok=True)
     configuration = fixture_colors(root / "config/statusline.conf")
     with configuration.open("a", encoding="utf-8") as settings:
-        _ = settings.write("# whole: 1..\ncounts.retry_seconds=7\n" + fixture_rebuild_settings(rebuild_cache))
+        _ = settings.write("# whole: 1..\ncounts.retry_seconds=7\n# whole: 1..\ncodex.render_timeout=30\n"
+                           + fixture_rebuild_settings(rebuild_cache))
     _ = write_config_fixture(configuration.with_name("user_zone.conf"), f"zone={USER_ZONE.key}\n")
     for name in ("statusline.sh", "statusline.jq", "assignment.py", "rebuild_row.py"):
         _ = shutil.copyfile(PROGRAM.parent / name, folder / name)
@@ -504,7 +505,7 @@ class ForYouStatusTests(unittest.TestCase):
                 assignment.main()
             request.assert_called_once_with()
             refresh.assert_called_once()
-            self.assertEqual(refresh.call_args.args[0][-3:], ["refresh", "--config", str(config)])
+            self.assertEqual(refresh.call_args.args[0][-5:-1], ["refresh", "--config", str(config), "--locked-fd"])
             render.assert_called_once()
             arguments = cast(list[str], render.call_args.args[1])
             self.assertEqual(arguments[arguments.index("for_you") + 1], "3")
@@ -593,6 +594,41 @@ class ForYouStatusTests(unittest.TestCase):
                 self.assertEqual(failed.value.other_count, "unavailable")
                 self.assertFalse(failed.sources.complete)
 
+    def test_expired_comparison_keeps_the_count_while_one_refresh_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / "statusline.conf"
+            _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"))
+            seed_rebuild_cache(home, config)
+            environment = {"HOME": directory, "FOR_YOU_ACTIONS_DIR": str(fixture_actions(home)), "CONF_DIR": directory}
+            with (patch.dict(os.environ, environment, clear=True),
+                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(()))):
+                cache = rebuild_row.cache_path(config)
+                _ = cache.write_text(cache.read_text(encoding="utf-8").replace("\n9999999999\n", "\n1\n"),
+                                     encoding="utf-8")
+                with (file_lock.exclusive(cache.with_suffix(".lock")),
+                      patch.object(subprocess, "Popen") as refresh):
+                    running = assignment.read_actions(remote=False)
+                refresh.assert_not_called()
+                self.assertEqual((running.value.other_count, running.value.refresh_due), ("0", False))
+                self.assertTrue(running.sources.complete)
+                self.assertGreater(running.sources.deadline, time.time())
+                self.assertEqual(running.sources.stamps[cache], assignment.file_stamp(cache))
+                with patch.object(subprocess, "Popen") as refresh:
+                    started = assignment.read_actions(remote=False)
+                refresh.assert_called_once()
+                self.assertEqual(refresh.call_args.args[0][-5:-1], ["refresh", "--config", str(config), "--locked-fd"])
+                self.assertEqual(started.value.other_count, "0")
+
+    def test_refresh_uses_the_lock_that_its_reader_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / "lock"
+            with lock.open("a") as held, patch.object(rebuild_row, "write") as write, \
+                    patch.object(rebuild_row, "write_changes"):
+                self.assertEqual(rebuild_row.main(["refresh", "--config", str(lock), "--locked-fd",
+                                                   str(os.dup(held.fileno()))]), 0)
+            self.assertTrue(write.call_args.kwargs["locked"])
+
     def test_linux_checks_the_rebuild_deadline_with_a_busy_summary_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -622,9 +658,9 @@ class ForYouStatusTests(unittest.TestCase):
                 with patch.object(for_you, "read_for_status_line", side_effect=read_actions):
                     assignment.main()
             arguments = cast(list[str], render.call_args.args[1])
-            self.assertEqual(arguments[arguments.index("for_you") + 1], "unavailable")
+            self.assertEqual(arguments[arguments.index("for_you") + 1], "0")
             refresh.assert_called_once()
-            self.assertEqual(refresh.call_args.args[0][-3:], ["refresh", "--config", str(config)])
+            self.assertEqual(refresh.call_args.args[0][-5:-1], ["refresh", "--config", str(config), "--locked-fd"])
 
     def test_summary_checks_config_changes_during_cache_path_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1175,8 +1211,36 @@ class RoleTests(ConfiguredShellTests):
             capture_output=True, text=True, check=True, timeout=30,
         )
         modules, kind = reply.stdout.splitlines()
-        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer"])
+        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer",
+                                               "scripts.statusline.render_cache"])
         self.assertEqual(kind, "col")
+
+    def test_codex_footer_reuses_the_saved_rows_without_assignment(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
+        first = self.codex_tree(snapshot)
+        with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
+            second = self.codex_tree(snapshot)
+        environment = cast(dict[str, str], shell.call_args.args[1])
+        self.assertIn("STATUSLINE_FIELDS", environment)
+        self.assertEqual(second, first)
+
+    def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
+        watched = self.home / "watched"
+        _ = watched.write_text("one", encoding="utf-8")
+        sources = assignment.RenderSources()
+        sources.watch(render_cache.IMPLEMENTATION)
+        sources.watch(watched)
+        sources.watch(self.home / "absent")
+        sources.deadline = int(time.time()) + 60
+        target = self.home / "rows"
+        assignment.publish_render(target, "fixture-key", {"for_you": "0"}, sources)
+        saved = render_cache.fresh_rows(target)
+        assert saved is not None
+        self.assertEqual((saved.key, saved.fields), ("fixture-key", {"for_you": "0"}))
+        _ = watched.write_text("two", encoding="utf-8")
+        self.assertIsNone(render_cache.fresh_rows(target))
 
     def test_codex_account_change_replaces_the_saved_rows(self) -> None:
         _ = self.prepare_codex_footer()

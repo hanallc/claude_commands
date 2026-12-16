@@ -505,9 +505,11 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         targets = restrict_local_gate_targets(targets, flag)
     local = replace(_program_request(command, source, owner, position, run, replaces=replaces).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
-    tree_key = treekey.tree_key(str(source))
-    source_key = (execution_identity.SourceKeyKnown(tree_key) if tree_key
-                  else execution_identity.SourceKeyUnavailable('source key is unavailable'))
+    # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
+    tree_key = treekey.read_tree_key(str(source))
+    if isinstance(tree_key, treekey.KeyUnread):
+        raise FirstStepRefused(f'The source tree key cannot be read: {tree_key.reason}')
+    source_key = execution_identity.SourceKeyKnown(tree_key)
     session = claim_state.submitting_session(claim_state.CALLING_SESSION)
     built = gate_placement(source, arguments, targets, session, source_key)
     if isinstance(built, str):

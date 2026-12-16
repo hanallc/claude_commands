@@ -1,6 +1,7 @@
 """Serve the shared status line as a Codex MCP resource.
 
-The server holds only the standard library; statusline.sh reads and saves the session rows.
+The server holds only the standard library and render_cache.py. It reuses the saved session rows itself and runs
+statusline.sh to format them, or to read and save them when they are out of date.
 """
 from __future__ import annotations
 
@@ -12,11 +13,15 @@ import sys
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.statusline import render_cache
+
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
-# A render with no saved rows runs assignment.py, which takes about two seconds.
-RENDER_TIMEOUT_SECONDS = 5
+# The render time limit in statusline.conf, the config file that statusline.sh reads.
+RENDER_TIMEOUT_KEY = "codex.render_timeout"
+# The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
+SAVED_KEYS: dict[tuple[str, str], str] = {}
 TOOL_NAME = "statusline"
 TOOL: dict[str, object] = {
     "name": TOOL_NAME,
@@ -137,20 +142,50 @@ def styled_row(row: str) -> dict[str, object]:
     return {"type": "text", "props": {"preserveWhitespace": True}, "children": children}
 
 
+def render_timeout() -> int:
+    """Read the render time limit from the config folder of statusline.sh."""
+    folder = Path(os.environ.get("CONF_DIR") or Path(__file__).parents[2] / "config")
+    with (folder / "statusline.conf").open(encoding="utf-8") as config:
+        for line in config:
+            name, separator, value = line.rstrip("\n").partition("=")
+            if separator and name == RENDER_TIMEOUT_KEY and value.isdecimal() and int(value) > 0:
+                return int(value)
+    raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
+
+
+def run_status_line(folder: Path, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
+        input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
+        timeout=render_timeout(), check=False,
+    )
+
+
 def render(state: dict[str, object]) -> dict[str, object]:
-    """Render the rows through statusline.sh, the reader the Claude footer uses."""
+    """Reuse the saved rows when they hold; else statusline.sh reads and saves them, as for the Claude footer."""
     payload = footer_payload(state)
     account_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     folder = Path(payload["cwd"])
     if not folder.is_dir():
         folder = Path.cwd()
-    env = {name: value for name, value in os.environ.items() if name != "CONF_READ_LOG"}
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("CONF_READ_LOG", "STATUSLINE_FIELDS", "STATUSLINE_KEY_FD")}
     env.update(STATUSLINE_CODEX_HOME=str(account_home), PWD=str(folder))
-    result = subprocess.run(
-        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
-        input=json.dumps(payload), cwd=folder, env=env, capture_output=True, text=True,
-        timeout=RENDER_TIMEOUT_SECONDS, check=False,
-    )
+    reader = (payload["session_id"], str(folder))
+    rows_file = render_cache.cache_file(payload["session_id"]) if payload["session_id"] else None
+    saved = render_cache.fresh_rows(rows_file) if rows_file is not None and reader in SAVED_KEYS else None
+    if saved is not None and saved.key == SAVED_KEYS[reader]:
+        env["STATUSLINE_FIELDS"] = json.dumps(saved.fields)
+    key_read, key_write = os.pipe()
+    env["STATUSLINE_KEY_FD"] = str(key_write)
+    try:
+        result = run_status_line(folder, env, json.dumps(payload), key_write)
+    finally:
+        os.close(key_write)
+        with os.fdopen(key_read, encoding="utf-8") as told:
+            key = told.readline().rstrip("\n")
+    if key:
+        SAVED_KEYS[reader] = key
     if result.returncode:
         return {"type": "text", "children": ["Status line unavailable"]}
     return {"type": "col", "props": {"gap": 0}, "children": [

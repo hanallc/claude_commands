@@ -13,10 +13,12 @@ Claude applies the deny rules to its tool calls.
 from __future__ import annotations
 
 import ast
+import json
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 import re
+from typing import cast
 from unittest import TestCase
 
 
@@ -97,6 +99,9 @@ class DenyRuleReachTests(TestCase):
         from scripts.production.stall_watch import TOP_PRIORITY_ASK_RULE
 
         self.assertEqual(TOP_PRIORITY_ASK_RULE, "Bash(*the_list.py top-priority*--id*)")
+        settings = cast(dict[str, dict[str, list[str]]],
+                        json.loads((SCRIPTS.parent / "settings.json").read_text(encoding="utf-8")))
+        self.assertIn(TOP_PRIORITY_ASK_RULE, settings["permissions"]["ask"])
         glob = TOP_PRIORITY_ASK_RULE[5:-1]
         for prefix in (f"{PYTHON} ~/.claude/scripts/production/",
                        "/home/user/.claude/scripts/lib/py /home/user/.claude/scripts/production/",
