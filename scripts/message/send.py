@@ -1058,7 +1058,11 @@ class WorkerResultNotReady(Result):
 
 
 class WorkerInputBoxNotReady(WorkerResultNotReady):
-    """The Codex input box is not shown or holds other text; the detail names the reason and the screen."""
+    """Codex does not show an empty input box."""
+
+
+class WorkerInputDraft(WorkerInputBoxNotReady):
+    """The worker has a draft in its input box."""
 
 
 class WorkerResultUnconfirmed(Result):
@@ -4952,7 +4956,9 @@ def resolve_recipient(
             return QueuedStaffRecipient(address, member.name, str(member.current_session))
         if to.startswith("session:"):
             return ClaudeRecipient(to)
-        reason = f"no staff row or live session for {to!r}"
+        renamed = [row for row in membership.rows if to in row.former_names]
+        reason = (f"{to} is now {renamed[0].name}; send to {renamed[0].name}" if len(renamed) == 1
+                  else f"no staff row or live session for {to!r}")
         print(f"send.py: {reason}", file=sys.stderr)
         raise RecipientNameMissing(reason)
 
@@ -8130,7 +8136,7 @@ class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
 
 
 class _CodexInputBoxFailure(_WorkerResultReadinessFailure):
-    """The Codex input box is not shown or holds other text."""
+    """The Codex input box is not shown."""
 
 
 _CODEX_INPUT_OCCUPIED = "the Codex input box holds other text"
@@ -8147,7 +8153,7 @@ def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
     if isinstance(composer, herdr.NoComposer):
         raise _CodexInputBoxFailure("the Codex input box is not shown")
     if composer.text.strip():
-        raise _CodexInputBoxFailure(_CODEX_INPUT_OCCUPIED)
+        raise herdr.CodexInputOccupied(_CODEX_INPUT_OCCUPIED)
 
 
 def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
@@ -8278,6 +8284,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         current = _current_staff_session(selection, ExpectedStaffSession(worker.current_session))
                         if isinstance(current, RecipientLookupFailed):
                             return Result("failed", current.reason)
+                    if isinstance(receipt, WorkerResultSubmission) and isinstance(staff.backend(worker), staff.CodexBackend):
+                        _require_empty_codex_input(prompt_client, state.pane)
                     checking_target = True
                     prompt_text = review_text or text
                     proof = herdr.SubmitStarts(int(timeout * 1000))
@@ -8301,8 +8309,12 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) or type(error).__name__
-                    if isinstance(receipt, WorkerResultSubmission) and isinstance(error, herdr.CodexInputOccupied):
-                        return WorkerInputBoxNotReady("retry", _CODEX_INPUT_OCCUPIED)
+                    draft_blocks_target = (checking_target and isinstance(staff.backend(worker), staff.CodexBackend)
+                        and isinstance(error, herdr_types.HerdrFailure) and error.code == "wrong_target"
+                        and reason.startswith("would overwrite unsaved input in session "))
+                    if isinstance(receipt, WorkerResultSubmission) and (
+                            isinstance(error, herdr.CodexInputOccupied) or draft_blocks_target):
+                        return WorkerInputDraft("retry", _CODEX_INPUT_OCCUPIED)
                     if isinstance(receipt, WorkerResultSubmission) and isinstance(error, _CodexInputBoxFailure):
                         return WorkerInputBoxNotReady("retry", reason)
                     if isinstance(receipt, WorkerResultSubmission) and (

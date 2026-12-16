@@ -41,10 +41,11 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 STARTED_NS = time.time_ns()
 
 from scripts.accounts import accounts, moves, next_moves
-from scripts.disks import disks_page, sessions
+from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
+from scripts.disks import disks_page, sessions
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -4687,7 +4688,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The amounts could not be saved.", error)
             return
         try:
-            _ = aws_page.publish_configured()
+            _ = aws_page.publish_configured(notice_sender=aws_reads.send_notice)
         except (OSError, ValueError) as error:
             print(f"review-links AWS page publish after a save: {error}", file=sys.stderr)
         self.json_response(200, {"amounts": saved})
@@ -4710,7 +4711,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"reason": str(error)})
             return
         try:
-            _ = aws_page.publish_configured(force_image_read=True)
+            _ = aws_page.publish_configured(force_image_read=True, notice_sender=aws_reads.send_notice)
         except (OSError, ValueError) as error:
             self.browser_failure(503, "Image storage could not be read. Try again.", error)
             return
