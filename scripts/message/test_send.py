@@ -3661,6 +3661,41 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(len(self.relayed), index + 1)
                 self.assertIn(body, self.relayed[-1].text)
 
+    def test_due_group_precedes_a_waiting_sender_and_the_callback_cannot_repeat_it(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        timer, = FakeProducerTimers(self.root).active_callbacks()
+        waiting = Event()
+        flock = fcntl.flock
+
+        def observe_wait(fd: int | TextIO, operation: int) -> None:
+            try:
+                flock(fd, operation)
+            except BlockingIOError:
+                waiting.set()
+                raise
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+              mock.patch.object(review_hold, "_start_release") as wake,
+              ThreadPoolExecutor(1) as pool):
+            with review_hold.try_pause_lock(identity) as acquired:
+                self.assertTrue(acquired)
+                self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
+                with mock.patch.object(fcntl, "flock", side_effect=observe_wait):
+                    sender = pool.submit(self.send_director, "Second report.", "--key", "second-report")
+                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(self.relayed, [])
+            self.assertEqual(sender.result().outcome, "sent")
+            group, direct = self.relayed
+            self.assertIn("First report.", group.text)
+            self.assertEqual(direct.text, "Second report.")
+            for callback in wake.call_args_list:
+                command = cast(list[str], callback.args[0])
+                self.assertEqual(send.main(command[2:]), send.EXIT["skipped"])
+            self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
+            self.assertEqual(len(self.relayed), 2)
+
     def test_director_unlock_retries_when_process_creation_fails(self) -> None:
         at = self.director_batch()
         key = review_hold.BatchRecipientKey.director("recipient")

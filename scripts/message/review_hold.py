@@ -777,6 +777,8 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
             held = True
             token = _pause_locks.set(active | {owner})
             try:
+                if _director_message_lock_wait.get() is None:
+                    _release_before_sender(identity)
                 yield
             finally:
                 _pause_locks.reset(token)
@@ -839,14 +841,23 @@ def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_
         yield
 
 
+def _release_before_sender(identity: StaffId) -> None:
+    """Give marked groups the first turn under the new holder's lock."""
+    for mark in sorted(_director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*")):
+        from scripts.message import send
+
+        # The normal release checks the owner and receipt and reuses this thread's lock.
+        _ = send.release_director_batch(mark.name.removeprefix(DIRECTOR_BATCH_PREFIX))
+
+
 def _after_pause_lock_release(identity: StaffId) -> None:
     """Start work that waited for this lock."""
-    if kept_marker(identity).exists():
-        start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
             _start_release(_release_command(key))
+    if kept_marker(identity).exists():
+        start_kept_delivery(identity)
 
 
 class NoDirectorPause:

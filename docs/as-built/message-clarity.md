@@ -94,6 +94,11 @@ A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
+If the conversation lock is busy, the release marks the due group for the next holder.
+The next sender checks the marks under the lock and releases due groups before its own message.
+This rule also applies to `deliver-kept`.
+The unlock callback still starts a release if no sender takes the lock.
+The callback and sender check the same saved group and receipt to prevent duplicate delivery.
 A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.
