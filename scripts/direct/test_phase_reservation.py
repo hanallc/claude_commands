@@ -678,6 +678,39 @@ class WorktreeAttributionTests(unittest.TestCase):
         result = self.run_cli(self.run_arguments(*command), caller, inherited="some-other-work")
         self.assertEqual((result.returncode, result.stdout.strip()), (0, key), result.stderr)
 
+    def test_run_worker_uses_the_owning_units_work_name(self) -> None:
+        directory, caller, key = self.run_fixture()
+        owner = staff.local_snapshot().by_current_session(caller)
+        assert owner is not None
+        worker = fixture_member("worker", name="merge", parent=owner.id)
+        arguments = self.run_arguments(sys.executable, "-c", "import os, sys; print(os.environ[sys.argv[1]])",
+                                       phase_reservation.SESSION_ENVIRONMENT)
+        inherited = work_name.legacy_work_name(caller, "earlier")
+        result = self.run_cli(arguments, worker.current_session, inherited=inherited)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, key), result.stderr)
+
+        (directory / work_name.WORK_NAME_FILE).unlink()
+        fallback = work_name.legacy_work_name(caller, directory.name)
+        result = self.run_cli(arguments, worker.current_session, inherited=inherited)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, fallback), result.stderr)
+
+    def test_run_refuses_a_worker_of_another_unit(self) -> None:
+        _, caller, key = self.run_fixture()
+        record = staff.local_snapshot()
+        owner = record.by_current_session(caller)
+        assert owner is not None
+        showrunner = record.parent_of(owner)
+        assert showrunner is not None
+        other = fixture_unit_location(showrunner, "another-unit", self.second)
+        worker = fixture_member("worker", name="merge", parent=other.id)
+        arguments = self.run_arguments("git", "rev-parse", "--show-toplevel")
+        result = self.run_cli(arguments, worker.current_session, inherited=key)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(f"belongs to another session, {caller}", result.stderr)
+        self.assertEqual(result.stdout, "")
+        retry = self.run_retry(result, caller)
+        self.assertEqual((retry.returncode, retry.stdout.strip()), (0, str(self.first)), retry.stderr)
+
     def test_run_uses_the_legacy_fallback_and_mapping(self) -> None:
         directory, caller, saved = self.run_fixture()
         (directory / work_name.WORK_NAME_FILE).unlink()

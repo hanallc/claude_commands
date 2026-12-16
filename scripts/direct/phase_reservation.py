@@ -3192,11 +3192,15 @@ def _run_phase_command(args: argparse.Namespace) -> int:
         if not command or not command[0]:
             raise StateRefused(f"No command follows --. Run `{retry(root)}` for a status check.")
         caller = staff.caller_identity()
-        owner = _run_unit(run, staff.local_snapshot())
-        if not caller or caller != owner.current_session:
+        record = staff.local_snapshot()
+        owner = _run_unit(run, record)
+        worker = record.by_current_session(caller) if caller else None
+        owns_worker = (base_kind(owner.kind) == "unit" and worker is not None
+                       and base_kind(worker.kind) == "worker" and worker.reports_to(owner.id))
+        if not caller or (caller != owner.current_session and not owns_worker):
             raise StateRefused(f"Phase {phase} belongs to another session, {owner.current_session}. "
                                + f"Run `{retry(root)}` from that session.")
-        key = _require_work_name(run, caller, phase)
+        key = _require_work_name(run, owner.current_session, phase)
     return subprocess.run(command, cwd=root, env={**os.environ, SESSION_ENVIRONMENT: key}, check=False).returncode
 
 
