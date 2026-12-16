@@ -2634,7 +2634,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                             self.studio_wait(form)
                         else:
                             self.studio_wait(f'{row}.dataset.unreadAnswer==="false"')
-                            self.assertFalse(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)))
+                            self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
                     else:
                         pointer("mouseMoved", {"x": 0, "y": 0})
                         self.studio_wait("window.redrawApplied===true")
