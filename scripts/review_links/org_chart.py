@@ -171,8 +171,11 @@ def _node_html(person: Person, names: staff_names.StaffNames, open_id: str) -> s
 def chart_html(columns: Iterable[Column], names: staff_names.StaffNames, open_id: str, pictures: Path) -> str:
     """Render one card with one column for each producer and its tree of people."""
     covered = pause_tree.paused_descendants(names.members, producer_map.read_rows())
+    has_switches = False
 
     def member(person: Person, body: str) -> str:
+        nonlocal has_switches
+        has_switches = True
         row = person.row
         running = pause_tree.can_run(row)
         checked = setting_controls.switch(f"Run {row.name}", on=running, disabled=row.id in covered,
@@ -206,7 +209,8 @@ def chart_html(columns: Iterable[Column], names: staff_names.StaffNames, open_id
                 + '<progress aria-label="Sessions processed"></progress><span role="status"></span></div>' + tree + '</div>')
 
     body = ''.join(column_html(column) for column in columns)
-    return f'<p class="org-failure" data-org-pause-error role="alert" hidden></p><div class="org-chart">{body}</div>'
+    style = f'<style>{setting_controls.SWITCH_STYLE}</style>' if has_switches else ''
+    return style + f'<p class="org-failure" data-org-pause-error role="alert" hidden></p><div class="org-chart">{body}</div>'
 
 
 @dataclass(frozen=True)

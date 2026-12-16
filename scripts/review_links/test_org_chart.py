@@ -24,6 +24,7 @@ from scripts.review_links import (
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OTHER, OWNER, ListPageFixture
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 
 
 def unit(identity: str, name: str, parent: staff.StaffId = OWNER.id) -> staff.StaffRow:
@@ -233,6 +234,7 @@ class OrgChartTests(ListPageFixture):
         markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
         parts = re.findall(r'data-org-part="([A-Za-z]+)"', markup)
         self.assertEqual(parts, ["Working", "Queued", "New"])
+        assert_shared_switches(self, markup.encode())
         self.assertIn('<span class="org-count">3</span>', markup)
         rows = {found[1]: found[2] for found in re.finditer(r'data-org-row="(L\d+)"(.*?)</li>', markup, re.DOTALL)}
         self.assertIn('class="org-eta"', rows[working.id])

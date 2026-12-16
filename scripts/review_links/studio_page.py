@@ -10,7 +10,7 @@ from random import choice
 
 from scripts.lib import conf
 from scripts.production import staff, the_list
-from scripts.review_links import change_page, page_frame, pause_actions, record_table, setting_controls
+from scripts.review_links import change_page, page_frame, pause_actions, record_table
 
 PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
@@ -93,7 +93,7 @@ def tabs(chips: Iterable[record_table.Chip], selected: str) -> str:
     return '<div class="studio-tabs">' + row + '</div>'
 
 
-STYLE = '<style>' + setting_controls.SWITCH_STYLE + '''
+STYLE = '''<style>
 [data-list]{--studio-tab-size:88px;--studio-tab-bottom:12px;--studio-search-width:300px;--studio-search-gap:12px}
 [data-page-top-controls]{display:flow-root;margin-top:20px}
 @media(max-width:640px){[data-page-top-controls]{margin-top:0}}
