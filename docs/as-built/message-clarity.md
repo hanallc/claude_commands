@@ -116,7 +116,10 @@ A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 The worker scans the saved batches at startup and tries each group without an active timer.
 It waits for each conversation in turn for up to `director_batch_retry_seconds`.
-It exits after two retry intervals without a request.
+The worker replaces old timers with timers that check the worker lock.
+If the timer that started the worker still has work, the worker sets a separate retry timer.
+A busy producer without a timer gets a new timer after the first bounded wait.
+The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 It tries the shared lock without a wait while it holds those locks.
 Send checks staff records and relay transcripts outside the shared lock.
@@ -238,7 +241,8 @@ A paused director receives the queue with the pause continuation.
 The process clears the mark and claims the staff member’s rows across all queues.
 It releases the conversation lock before it waits for the shared message lock.
 It checks the original keys and saves one receipt for the group.
-The claim in `message/kept-claims` lists each new row ID and the group receipt.
+The claim in `message/kept-claims` lists each row ID and the group receipt.
+For old rows, Send derives the ID from the file name, row contents and occurrence number.
 The relay runs outside both locks.
 Send rewrites each affected queue once when it removes the group.
 A single message keeps its sender, key and urgency.
@@ -248,9 +252,13 @@ If any message is urgent, the group is urgent.
 After delivery, the process settles the original keys and removes the rows.
 After a failure, the rows stay in the queue for the next attempt or `send.py pending`.
 The process sets the mark again for the next unlock.
-After `session_batch_minutes`, a failed attempt sends one failure notice per late row to its sender.
+The worker checks the notice deadline even if the conversation lock stays busy.
+After `session_batch_minutes`, it sends one failure notice per late row to its sender.
 Each notice has its own key to prevent duplicate notices.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
+It releases the conversation lock before it waits for shared state.
+It releases both locks before it prints the messages.
+After output succeeds, it removes only the selected rows and keeps new arrivals.
 After a crash before delivery, the next attempt or `send.py pending` can deliver the rows.
 A pause message has its own store, so its send fails with the reason.
 A director group that goes to the staff mailbox is a kept message. The next unlock for that director sends it as one plain message.

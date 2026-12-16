@@ -123,6 +123,7 @@ def lock_message_state(directory: Path) -> Generator[None]:
     path = directory / ".lock"
     wait = _director_message_lock_wait.get()
     if wait is not None and _pause_locks.get():
+        operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
             if acquired is file_lock.LockResult.BUSY:
                 raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
@@ -1350,10 +1351,11 @@ def release_request(command: list[str]) -> tuple[Path, str]:
 _TIMER_GATE = r"""
 use Fcntl qw(:flock O_WRONLY O_NONBLOCK);
 my ($root, $path, $request) = splice @ARGV, 0, 3;
-open my $out, '>', "$path.tmp.$$" or die $!;
+use File::Temp qw(tempfile);
+my ($out, $temp) = tempfile(DIR => $root);
 print $out $request or die $!;
 close $out or die $!;
-rename "$path.tmp.$$", $path or die $!;
+rename $temp, $path or die $!;
 if (sysopen my $wake, "$root/wake", O_WRONLY | O_NONBLOCK) {
     syswrite $wake, "x";
 }
@@ -1369,7 +1371,7 @@ def timer_gate(command: list[str]) -> list[str]:
     return [perl, "-e", _TIMER_GATE, str(path.parent), str(path), payload, *command]
 
 
-def wait_for_release_turn(key: BatchRecipientKey) -> None:
+def wait_for_release_turn(key: BatchRecipientKey) -> bool:
     """Wait for one conversation at a time without the message lock."""
     identity = key.value
     if identity.startswith(DIRECTOR_BATCH_PREFIX):
@@ -1378,8 +1380,29 @@ def wait_for_release_turn(key: BatchRecipientKey) -> None:
             identity = owner
     path = _pause_lock_path(cast("StaffId", identity))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with file_lock.exclusive_within(path, batch_retry_seconds()):
-        pass
+    with file_lock.exclusive_within(path, batch_retry_seconds()) as result:
+        return result is file_lock.LockResult.ACQUIRED
+
+
+def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
+    """Replace the service that owns the worker or restore a missing timer."""
+    with _locked(key.state_path):
+        state = _read_state(key.state_path)
+        if not (state.messages or state.reservations or _pause_transfer_needs_recovery(key, state)):
+            return
+        if not unit:
+            _ = _schedule_pending(key, state, time())
+            return
+        for is_open, timer in ((False, state.timer), (True, state.open_timer)):
+            if isinstance(timer, ScheduledProducerTimer) and timer.unit == unit:
+                due = ProducerReleaseTime(max(timer.release.epoch, time() + batch_retry_seconds()))
+                _ = _schedule(key, state, due, replace_active=True, for_open_batch=is_open)
+                return
+
+
+def enqueue_old_timer(key: BatchRecipientKey, unit: str) -> None:
+    """A timer from an older checkout has no launch gate."""
+    _start_release([*_release_command(key), unit])
 
 
 def batches_without_timers() -> list[BatchRecipientKey]:
@@ -1391,6 +1414,10 @@ def batches_without_timers() -> list[BatchRecipientKey]:
             state = _read_state(path)
             if not (state.messages or state.reservations or _pause_transfer_needs_recovery(key, state)):
                 continue
+            for timer in (state.timer, state.open_timer):
+                if (isinstance(timer, ScheduledProducerTimer) and matches_producer_timer(key, timer.unit)
+                        and not timer.unit.startswith(_timer_prefix(key) + "worker-") and _timer_active(timer.unit)):
+                    renew_release_timer(key, timer.unit)
             if not any(isinstance(timer, ScheduledProducerTimer) and _timer_active(timer.unit)
                        for timer in (state.timer, state.open_timer)):
                 waiting.append(key)
@@ -1420,12 +1447,12 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
               for_open_batch: bool = False) -> RecipientBatchState:
     timer = state.open_timer if for_open_batch else state.timer
     if (not replace_active and isinstance(timer, ScheduledProducerTimer)
-            and timer.unit.startswith(_timer_prefix(key))
+            and timer.unit.startswith(_timer_prefix(key) + "worker-")
             and (timer.release == release or (not for_open_batch and (timer.release.epoch <= time()
                  or (state.ready or state.reservations) and timer.release.epoch <= release.epoch)))
             and _timer_active(timer.unit)):
         return state
-    unit = _timer_prefix(key) + uuid4().hex
+    unit = _timer_prefix(key) + "worker-" + uuid4().hex
     if not _launch_timer(unit, release, [*_release_command(key), unit], calendar=for_open_batch):
         if require_timer:
             raise DirectorTimerUnavailable()
@@ -1732,7 +1759,7 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
 
 
 def matches_producer_timer(key: BatchRecipientKey, unit: str) -> bool:
-    return re.fullmatch(re.escape(_timer_prefix(key)) + r"[0-9a-f]{32}", unit) is not None
+    return re.fullmatch(re.escape(_timer_prefix(key)) + r"(?:worker-)?[0-9a-f]{32}", unit) is not None
 
 
 def stop_producer_timer(unit: str) -> None:

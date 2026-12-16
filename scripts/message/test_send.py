@@ -13790,19 +13790,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def crash_at_the_removal(self, member: staff.StaffRow) -> None:
         """Run deliver-kept and stop it after the send, before it removes the entry."""
-        real = send._rewrite_queue  # pyright: ignore[reportPrivateUsage]
-        writes: list[Path] = []
-
-        def rewrite(path: Path, rows: list[send.QueueRow]) -> None:
-            writes.append(path)
-            if len(writes) == 2:
-                raise RuntimeError("crash")
-            real(path, rows)
-
-        with (mock.patch.object(send, "_rewrite_queue", side_effect=rewrite),
+        with (mock.patch.object(send, "_rewrite_queue", side_effect=RuntimeError("crash")),
               mock.patch.object(review_hold, "start_kept_delivery")):
             with self.assertRaises(RuntimeError):
                 _ = send.deliver_kept(member.id)
+        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(len(self.kept_entries(member)), 1)
 
     def test_a_send_while_the_conversation_lock_is_held_past_the_limit_is_delivered_when_the_lock_is_free(self) -> None:
         member = self.staff_rows["recipient"]
@@ -13838,6 +13831,136 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             send.release_waiting_batches()
         message, = self.relayed
         self.assertIn("Saved report.", self.batch_text(message))
+
+    def test_old_timer_joins_the_worker_and_the_scan_replaces_it(self) -> None:
+        _ = self.producer_batch()
+        self.assertEqual(self.send_producer("Old timer.").outcome, "kept")
+        key = review_hold.BatchRecipientKey("recipient")
+        timers = FakeProducerTimers(self.root)
+        timer, = timers.active_callbacks()
+        old = timer.unit.replace("-worker-", "-")
+        self.assertNotEqual(timer.unit, old)
+        timers.stop(timer)
+        (self.root / f"{old}.timer").touch()
+        write_text_atomic(key.state_path, key.state_path.read_text().replace(timer.unit, old))
+        inbox = review_hold.release_inbox()
+        with file_lock.exclusive(inbox / "owner"), mock.patch.object(subprocess, "Popen") as launch:
+            self.assertEqual(send.release_entry(["release-producer-batch", key.value, old]), 0)
+            launch.assert_not_called()
+            request, = inbox.glob("*.json")
+            self.assertEqual(json.loads(request.read_text()), ["release-producer-batch", key.value, old])
+        send.release_waiting_batches()
+        self.assertFalse((self.root / f"{old}.timer").exists())
+        new, = timers.active_callbacks()
+        self.assertIn("-worker-", new.unit)
+        self.assertIn("-e", new.arguments)
+        self.assertEqual(self.relayed, [])
+
+    def test_start_scan_reschedules_a_busy_producer_without_a_second_wait(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Busy producer.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        timer, = timers.active_callbacks()
+        timers.stop(timer)
+        with (review_hold.try_pause_lock(self.staff_rows["recipient"].id) as held,
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)),
+              self.expire_lock_waits(), mock.patch.object(send, "release_producer_batch") as release):
+            self.assertTrue(held)
+            send.release_waiting_batches()
+            release.assert_not_called()
+        retry, = timers.active_callbacks()
+        self.run_producer_callback(at + timedelta(seconds=100), retry)
+        self.assertIn("Busy producer.", self.batch_text(self.relayed[0]))
+
+    def test_worker_rearms_its_own_timer_for_an_independent_retry(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Retry this group.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        timer, = timers.active_callbacks()
+        inbox = review_hold.release_inbox()
+        with file_lock.exclusive(inbox / "owner"):
+            write_text_atomic(inbox / "request.json", json.dumps(timer.callback))
+            with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)),
+                  mock.patch.object(review_hold, "wait_for_release_turn", return_value=False)):
+                _ = send.drain_release_requests(inbox, timer.unit)
+            retry, = timers.active_callbacks()
+            self.assertNotEqual(retry.unit, timer.unit)
+            write_text_atomic(inbox / "request.json", json.dumps(retry.callback))
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=3)):
+                _ = send.drain_release_requests(inbox, timer.unit)
+        message, = self.relayed
+        self.assertIn("Retry this group.", self.batch_text(message))
+        self.assertEqual(timers.active_callbacks(), [])
+
+    def test_pending_releases_both_locks_before_output_and_preserves_new_rows(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        address = f"session:{member.current_session}"
+        send.enqueue(send.Message(address, "fixture", "", "First row.", None), "offline", send.now())
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}),
+              file_lock.exclusive(send.STATE / ".lock"), mock.patch.object(send, "locked") as blocking):
+            self.assertEqual(send.pending(None), "")
+            blocking.assert_not_called()
+
+        def output(value: str, *, flush: bool) -> None:
+            self.assertTrue(flush)
+            self.assertIn("First row.", value)
+            with (review_hold.try_pause_lock(member.id) as free,
+                  file_lock.exclusive(send.STATE / ".lock", wait=False) as acquired):
+                self.assertTrue(free)
+                self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+            send.enqueue(send.Message(address, "fixture", "", "New row.", None), "offline", send.now())
+
+        with mock.patch.object(builtins, "print", side_effect=output):
+            self.assertIn("First row.", send.pending(member.name, emit=True))
+        remaining = send.pending(member.name)
+        self.assertIn("New row.", remaining)
+        self.assertNotIn("First row.", remaining)
+
+    def test_busy_kept_recipient_gets_a_notice_check_without_an_unlock(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        self.session("id-1", "id-1")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        at = send.now()
+        owner = send.StableRecipient(send.staff_queue_key(member.id))
+        message = send.Message(member.name, "id-1", "", "Busy report.", None, stamp=send.ClaudeSender("id-1"))
+        send.enqueue(message, "busy", at, recipient=owner, kept_after_busy=True)
+        folder = review_hold.release_inbox()
+        write_text_atomic(folder / "request.json", json.dumps(["deliver-kept", member.id]))
+        with (review_hold.try_pause_lock(member.id) as held,
+              mock.patch.object(send, "now", return_value=at) as clock):
+            self.assertTrue(held)
+            notices = {identity: 0.0 for identity in send.drain_release_requests(folder)}
+            self.assertEqual(send.next_kept_notice(notices), at.timestamp() + 60)
+            self.assertEqual(self.relayed, [])
+            clock.return_value = at + timedelta(minutes=1)
+            self.assertIsNone(send.next_kept_notice(notices))
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        notice, = self.relayed
+        self.assertIn("Busy report.", notice.text)
+        self.assertIn("missed the release time", notice.text)
+        self.assertEqual(len(self.kept_entries(member)), 1)
+
+    def test_one_queue_rewrite_for_a_single_row_and_for_old_identical_rows(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        owner = send.staff_queue_key(member.id)
+        path = send.queue_path(owner)
+        path.parent.mkdir(exist_ok=True)
+        rewrite = send._rewrite_queue  # pyright: ignore[reportPrivateUsage]
+        for count in (1, 3):
+            row: dict[str, object] = {"to": owner, "from": "fixture", "summary": "", "time": send.now().isoformat(),
+                   "stable_recipient": owner, "text": f"Report {count}.", "kept_after_busy": True,
+                   "key": None, "reason": "busy"}
+            if count == 1:
+                row["kept_id"] = uuid4().hex
+            write_text_atomic(path, (json.dumps(row) + "\n") * count)
+            with mock.patch.object(send, "_rewrite_queue", wraps=rewrite) as writes:
+                self.assertEqual(send.deliver_kept(member.id), 0)
+                self.assertEqual(writes.call_count, 1)
+            self.assertFalse(path.exists())
+            self.assertEqual(self.relayed[-1].text.count(f"Report {count}."), count)
 
     def test_release_launches_one_process_for_many_wakes(self) -> None:
         folder = review_hold.release_inbox()
