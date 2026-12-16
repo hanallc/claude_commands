@@ -1,0 +1,244 @@
+"""List 2929: put old changes on old finished items, as closed rows that ask nothing of nate.
+
+Each Delivered or Closed item with no change row gets its changes. A merge on main before Dec 4 that names the
+item gets one row. An item with no such merge gets one row for the whole item, made from its Done text. Every
+row goes straight to Reviewed with OLD_VERDICT, so it raises no count, no push and no Needs me mark (rule 4).
+Without --write the run writes copies of the lists and reports the rows (the rehearsal).
+Run merge_records.py add-entries first: an item whose merges are all from Dec 4 on is its work, not this tool's.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.production import change_review, staff, the_list
+
+OLD_VERDICT = "before Dec 16, no check"
+WHOLE_ITEM = "whole item"
+BEFORE = "2026-12-04"
+KEEPER = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
+DEFAULT_LIST = "sdlc"
+# Each repository and the list that takes its merges.
+REPOSITORIES = {Path.home() / ".claude": "sdlc", Path.home() / "rust" / "hana": "hana",
+                Path.home() / "rust" / "cargo-liner": "cargo-liner"}
+# Kinds that change nothing, so they get no whole-item row.
+NO_CHANGE_TYPES = frozenset({"Question", "Proposal", "Investigation"})
+# Closing words of an item that closed with no work of its own.
+NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate removed|removed by|test item)"
+                     + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
+                     re.IGNORECASE)
+_TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
+_NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bitem\s+(\d+)\b")
+
+
+@dataclass(frozen=True)
+class OldChange:
+    """One closed row to add. merge is empty for a whole-item row."""
+    item: str
+    merge: str
+    change: str
+    check: str
+    owner: str
+
+
+def named_items(subject: str, body: str) -> set[str]:
+    """The items a message names. A message that names several items keeps only its trailer and subject items."""
+    found = {next(group for group in match.groups() if group) for match in _NAMED.finditer(subject + "\n" + body)}
+    trailer = set(_TRAILER.findall(body))
+    if len(found | trailer) <= 1:
+        return found | trailer
+    return trailer | {next(group for group in match.groups() if group) for match in _NAMED.finditer(subject)}
+
+
+def _git(repository: Path, *arguments: str) -> str:
+    return subprocess.run(["git", "-C", str(repository), *arguments], capture_output=True, text=True,
+                          check=True).stdout
+
+
+def merge_items(repository: Path, branch: str = "origin/main") -> dict[str, dict[str, bool]]:
+    """Each item, and each first-parent commit of main that names it with True when it is before BEFORE.
+
+    A commit names an item in its own message or in the messages of the commits it merges.
+    """
+    found: dict[str, dict[str, bool]] = {}
+    log = _git(repository, "log", "--first-parent", "--format=%H%x00%P%x00%cI%x00%s%x00%b%x01", branch)
+    for record in filter(None, (chunk.strip("\n") for chunk in log.split("\x01"))):
+        sha, parents, when, subject, body = record.split("\x00", 4)
+        names = named_items(subject, body)
+        if len(merged := parents.split()) == 2:
+            inner = _git(repository, "log", "--format=%s%x00%b%x01", f"{merged[0]}..{merged[1]}")
+            for message in filter(None, (chunk.strip("\n") for chunk in inner.split("\x01"))):
+                names |= named_items(*message.split("\x00", 1))
+        for item in names:
+            found.setdefault(item, {})[sha] = when[:10] < BEFORE
+    return found
+
+
+def _done_text(item: the_list.ListItem) -> str:
+    """The words that say what nate sees: the Done when line, else the closing words, else the title."""
+    return " ".join((item.done_when or item.closing_words or item.title).split())
+
+
+def no_work(item: the_list.ListItem) -> str:
+    """Why a finished item has no change of its own, or empty when it has one."""
+    kind = item.item_type
+    if isinstance(item.report, the_list.ListReport) and kind is the_list.NoItemType.ABSENT:
+        kind = the_list.TYPE_BY_REPORT[item.report.kind]
+    if (name := str(kind.value)) in NO_CHANGE_TYPES:
+        return name
+    if NO_WORK.search(" ".join(item.closing_words.split())):
+        return "closed with no work"
+    return ""
+
+
+def _rows(paths: Sequence[Path]) -> list[tuple[str, dict[str, str]]]:
+    """Each row of each list that is not withdrawn, with the name of its list."""
+    return [(change_review._owner(path), row) for path in paths  # pyright: ignore[reportPrivateUsage]
+            for row in change_review.review_rows(path)
+            if not change_review._withdrawn(row)]  # pyright: ignore[reportPrivateUsage]
+
+
+def _item(row: Mapping[str, str]) -> str:
+    return change_review._plain(row.get(change_review.ITEM, "")).strip().removeprefix("L")  # pyright: ignore[reportPrivateUsage]
+
+
+def producer_lists(items: Sequence[the_list.ListItem], rows: Sequence[tuple[str, dict[str, str]]]) -> dict[str, str]:
+    """Each producer and the list that holds the most rows of its items."""
+    producer = {str(item.number): str(item.producer) for item in items}
+    counts: dict[str, Counter[str]] = {}
+    for owner, row in rows:
+        if (found := producer.get(_item(row))) is not None:
+            counts.setdefault(found, Counter())[owner] += 1
+    return {found: count.most_common(1)[0][0] for found, count in counts.items()}
+
+
+@dataclass(frozen=True)
+class Plan:
+    rows: list[OldChange]
+    skipped: Counter[str]
+
+
+def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
+    """The rows to add, and the count of finished items that get none, by reason.
+
+    every_item gives a whole-item row also to the items that no_work names (nate decides, List 2929).
+    """
+    items = the_list.records(KEEPER, include_closed=True, tolerate_read_errors=True)
+    finished = sorted((item for item in items
+                       if item.state in (the_list.ItemState.DELIVERED, the_list.ItemState.CLOSED)),
+                      key=lambda item: item.number)
+    existing = _rows(paths)
+    linked = {_item(row) for _, row in existing}
+    lists = producer_lists(items, existing)
+    merges: dict[str, dict[str, str]] = {}
+    later: set[str] = set()
+    for repository, owner in REPOSITORIES.items():
+        for item, found in merge_items(repository).items():
+            merges.setdefault(item, {}).update((sha, owner) for sha, before in found.items() if before)
+            later.update(item for before in found.values() if not before)
+    rows: list[OldChange] = []
+    skipped: Counter[str] = Counter()
+    for item in finished:
+        number = str(item.number)
+        if number in linked:
+            skipped["has a change row"] += 1
+        elif found := merges.get(number):
+            rows.extend(OldChange(number, sha, item.title, _done_text(item), owner) for sha, owner in sorted(found.items()))
+        elif number in later:
+            skipped["only merges from Dec 4 on (add-entries)"] += 1
+        elif not every_item and (reason := no_work(item)):
+            skipped[f"no change: {reason}"] += 1
+        else:
+            rows.append(OldChange(number, "", item.title, _done_text(item), lists.get(str(item.producer), DEFAULT_LIST)))
+    return Plan(rows, skipped)
+
+
+def _cells(row: OldChange, number: int) -> dict[str, str]:
+    cell = change_review._cell  # pyright: ignore[reportPrivateUsage]
+    return {"#": f"C{number}", "Change": cell(row.change), "Merged": row.merge[:change_review.SHORT] or WHOLE_ITEM,
+            change_review.CHECK: cell(row.check), change_review.ITEM: f"L{row.item}"}
+
+
+def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: date,
+               rehearsal: change_review.ListRehearsal | None = None) -> list[dict[str, str]]:
+    """Add each row straight to Reviewed with OLD_VERDICT in one list edit. Return the cells of each row."""
+    written: list[dict[str, str]] = []
+
+    def write(lines: list[str]) -> bool:
+        written.clear()
+        number = change_review.next_number("".join(lines))
+        for offset, row in enumerate(rows):
+            cells = _cells(row, number + offset)
+            change_review._move_to_reviewed(path, lines, dict(cells), OLD_VERDICT, day)  # pyright: ignore[reportPrivateUsage]
+            written.append(cells)
+        return bool(rows)
+
+    if rehearsal is not None:
+        # The rehearsal edits its copy of the list and commits nothing (change_review.append_rows does the same).
+        copy = rehearsal.copy(path)
+        lines = change_review.read(copy).splitlines(keepends=True)
+        if write(lines):
+            write_text_atomic(copy, "".join(lines))
+        return written
+    _ = change_review._edit(path, production, day, write, lambda _: "List 2929 old changes")  # pyright: ignore[reportPrivateUsage]
+    return written
+
+
+def run(production: Path, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
+    """Plan and write the rows (or rehearse them). Return the report lines."""
+    folder = change_review.lists_directory()
+    paths = sorted(folder.glob(change_review.PREFIX + "*.md"))
+    plan = planned(paths, every_item=every_item)
+    day = change_review.today()
+    by_list: dict[str, list[OldChange]] = {}
+    for row in plan.rows:
+        by_list.setdefault(row.owner, []).append(row)
+    items = len({row.item for row in plan.rows})
+    whole = sum(1 for row in plan.rows if not row.merge)
+    report = [f"{'written' if write else 'rehearsal'}: {len(plan.rows)} rows on {items} items ({whole} whole-item rows)"]
+    report.extend(f"skipped {count}: {reason}" for reason, count in plan.skipped.most_common())
+    shown: list[str] = []
+    with tempfile.TemporaryDirectory() as scratch:
+        rehearsal = None if write else change_review.ListRehearsal.of(Path(scratch))
+        for owner, rows in sorted(by_list.items()):
+            cells = write_rows(change_review.list_file(owner), rows, production, day, rehearsal)
+            report.append(f"{owner}: {len(cells)} rows, {cells[0]['#']} to {cells[-1]['#']}" if cells else f"{owner}: 0 rows")
+            shown.extend(" | ".join((f"{owner}/{row['#']}", row["Merged"], row[change_review.ITEM], row["Change"],
+                                     row[change_review.CHECK])) for row in cells)
+    step = max(1, len(shown) // max(1, examples))
+    report.extend(shown[::step][:examples])
+    return report
+
+
+class _Options(argparse.Namespace):
+    production: Path = Path()
+    write: bool = False
+    examples: int = 5
+    every_item: bool = False
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    _ = parser.add_argument("--production", type=Path, required=True, help="the production document")
+    _ = parser.add_argument("--write", action="store_true", help="write the lists; without it, rehearse on copies")
+    _ = parser.add_argument("--examples", type=int, default=5)
+    _ = parser.add_argument("--every-item", action="store_true",
+                            help="give a whole-item row also to items with no change of their own")
+    options = parser.parse_args(argv, namespace=_Options())
+    for line in run(options.production, write=options.write, examples=options.examples,
+                    every_item=options.every_item):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
