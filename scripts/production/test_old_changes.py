@@ -41,7 +41,27 @@ class TextTest(unittest.TestCase):
 
     def test_a_message_with_no_change_review_line_gives_its_subject(self) -> None:
         self.assertEqual(old_changes._text("7", "fix: keep the order (L7)", "words"),  # pyright: ignore[reportPrivateUsage]
-                         ("fix: keep the order (L7)", "", False))
+                         ("Keep the order", "", False))
+
+
+class PlainSubjectTest(unittest.TestCase):
+    def test_the_prefix_and_item_references_go(self) -> None:
+        self.assertEqual(old_changes.plain_subject("fix(notifier): health reports a failed job (List 341)"),
+                         "Health reports a failed job")
+        self.assertEqual(old_changes.plain_subject("fix(worktrees): L714 — a folder move leaves nothing"),
+                         "A folder move leaves nothing")
+
+    def test_an_item_reference_with_a_second_name_goes(self) -> None:
+        self.assertEqual(old_changes.plain_subject("test(review-links): L853/I211 Not fixed tests wait"),
+                         "Not fixed tests wait")
+
+    def test_a_merge_type_subject_gives_no_change_words(self) -> None:
+        self.assertEqual(old_changes._text("442", "merge(x): origin/main eb52c39e50 before the run (L442)", ""),  # pyright: ignore[reportPrivateUsage]
+                         ("", "", False))
+
+    def test_a_merge_subject_gives_no_change_words(self) -> None:
+        self.assertEqual(old_changes._text("945", "Merge origin/main (33d48c437f, List 945 fix) into countsfast", ""),  # pyright: ignore[reportPrivateUsage]
+                         ("", "", False))
 
 
 class MergeItemsTest(unittest.TestCase):
@@ -56,7 +76,7 @@ class MergeItemsTest(unittest.TestCase):
             _git(repository, "merge", "-q", "--no-ff", "-m", "merge work", "work")
             _git(repository, "commit", "-q", "--allow-empty", "-m", "fix: List 8 later", when="2026-12-05T10:00:00+00:00")
             found = old_changes.merge_items(repository, "main")
-        self.assertEqual([(text.before, text.change) for text in found["7"].values()], [(True, "fix: the order (L7)")])
+        self.assertEqual([(text.before, text.change) for text in found["7"].values()], [(True, "The order")])
         self.assertEqual([text.before for text in found["8"].values()], [False])
 
 

@@ -40,6 +40,12 @@ NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate remo
                      re.IGNORECASE)
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
 # "item N" alone also names other numbers, such as a Hanadocs backlog item, so only "List item N" counts.
+_MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:)")
+_PREFIX = re.compile(r"^[A-Za-z]+(\([^)]*\))?!?:\s*")
+_REFERENCE = re.compile(r"\s*\((?:List\s+|L)\d+[^)]*\)|\bL\d+(?:/\S+)?\s*[—–-]\s*|\bList\s+\d+:?\s*|\bL\d+(?:/\S+)?\b:?\s*")
+# Closing words that are a note about the close, not a result (rule b).
+_CLOSE_NOTE = re.compile(r"^(delete|remove|closed|nate|bob|morty|dwight|brain|the efficiency ledger|done\b|you |read by|removed|question closed)"
+                         + r"|\b(tracking|retire|on the Studio)\b", re.IGNORECASE)
 _NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bList\s+item\s+(\d+)\b")
 
 
@@ -82,7 +88,14 @@ def _text(item: str, subject: str, body: str) -> tuple[str, str, bool]:
         if isinstance(entry, item_refs.Visible) and (not isinstance(named, item_refs.WorkListItem)
                                                      or named.identity.removeprefix("L") == item):
             return _words(entry.change), _words(entry.how()), True
-    return _words(subject), "", False
+    # A merge subject says where work went, not what changed: the row takes the item's words (rule c).
+    return ("" if _MERGE.match(subject) else plain_subject(subject)), "", False
+
+
+def plain_subject(subject: str) -> str:
+    """A commit subject without its type prefix and item references, starting with a capital (rule a)."""
+    text = _words(_REFERENCE.sub("", _PREFIX.sub("", subject, count=1))).strip(" -—:;,")
+    return text[:1].upper() + text[1:]
 
 
 def merge_items(repository: Path, branch: str = "origin/main") -> dict[str, dict[str, MergeText]]:
@@ -107,7 +120,8 @@ def merge_items(repository: Path, branch: str = "origin/main") -> dict[str, dict
         for message_subject, message_body in messages:
             for item in named_items(message_subject, message_body):
                 text = _text(item, message_subject, message_body)
-                if item not in texts or text[2] and not texts[item][2]:
+                # A Change-Review line wins over a subject, and a subject wins over a merge subject.
+                if item not in texts or (text[2], bool(text[0])) > (texts[item][2], bool(texts[item][0])):
                     texts[item] = text
         for item, (change, check, _) in texts.items():
             found.setdefault(item, {})[sha] = MergeText(when[:10] < BEFORE, change, check)
@@ -118,12 +132,28 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def no_work(item: the_list.ListItem) -> str:
-    """Why a finished item has no change of its own, or empty when it has one."""
+def _kind(item: the_list.ListItem) -> str:
     kind = item.item_type
     if isinstance(item.report, the_list.ListReport) and kind is the_list.NoItemType.ABSENT:
         kind = the_list.TYPE_BY_REPORT[item.report.kind]
-    if (name := str(kind.value)) in NO_CHANGE_TYPES:
+    return str(kind.value)
+
+
+def whole_item_change(item: the_list.ListItem) -> str:
+    """What an item changed: its Done when line, else closing words that state a result, else its title (rule b)."""
+    if done := _words(item.done_when):
+        return done
+    if (closing := _words(item.closing_words)) and not _CLOSE_NOTE.search(closing):
+        return closing
+    title = _words(item.title)
+    if _kind(item) == "Bug":
+        return "Repaired: " + re.sub(r"^Bug:\s*", "", title)
+    return "Done: " + title
+
+
+def no_work(item: the_list.ListItem) -> str:
+    """Why a finished item has no change of its own, or empty when it has one."""
+    if (name := _kind(item)) in NO_CHANGE_TYPES:
         return name
     if NO_WORK.search(" ".join(item.closing_words.split())):
         return "closed with no work"
@@ -183,15 +213,14 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
             skipped["has a change row"] += 1
         elif found := merges.get(number):
             done = _words(item.done_when)
-            rows.extend(OldChange(number, sha, text.change, text.check or done or NO_CHECK, owner)
+            rows.extend(OldChange(number, sha, text.change or whole_item_change(item), text.check or done or NO_CHECK, owner)
                         for sha, (text, owner) in sorted(found.items()))
         elif number in later:
             skipped["only merges from Dec 4 on (add-entries)"] += 1
         elif not every_item and (reason := no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
-            change = _words(item.done_when) or _words(item.title)
-            rows.append(OldChange(number, "", change, NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))
+            rows.append(OldChange(number, "", whole_item_change(item), NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))
     return Plan(rows, skipped)
 
 
