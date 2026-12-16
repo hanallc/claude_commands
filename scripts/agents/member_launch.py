@@ -392,11 +392,14 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
         return models_registry.resolve_profile(
             "worker", row.name, "", row.id, row.role.value, configuration, kind=row.kind,
             requested_family=worker_family).settings
-    if kind == "showrunner" or kind == "unit" and isinstance(row.parent, staff.ReportsTo):
+    if kind == "unit" and not isinstance(row.parent, staff.ReportsTo):
+        if not is_test_kind(row.kind) or not any(
+                item.section == "roles" and models_registry.is_named_profile_key(item.key, kind)
+                for item in configuration.rows):
+            return director_launch_settings(kind, configuration)
+    if kind in ("showrunner", "unit"):
         owner = models_registry.resolve_profile_owner(kind, row.id, record)
         return models_registry.resolve_owned_profile(owner, configuration).settings
-    if kind == "unit":
-        return director_launch_settings(kind, configuration)
     raise LaunchConfigurationRefused("the session has no configured role")
 
 

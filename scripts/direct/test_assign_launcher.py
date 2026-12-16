@@ -55,6 +55,11 @@ def fail_worker_after_prompt() -> None:
     raise SystemExit(1)
 
 
+def retry_assignment(run: Path, role: str, instance: str) -> subprocess.CompletedProcess[str]:
+    arguments = ["--role", role, "--session-dir", str(run), "--retry-pass", instance]
+    return invoke_assignment(arguments, os.environ.copy())
+
+
 def record_worker_assignments(test: unittest.TestCase) -> list[Callable[[], subprocess.CompletedProcess[str]]]:
     """Save the worker commands so a test can retry the same pass ID."""
     recorded: list[Callable[[], subprocess.CompletedProcess[str]]] = []
@@ -753,7 +758,6 @@ with ExitStack() as cleanup:
                     self.assertEqual((reply.read_bytes(), reply.stat().st_mtime_ns), saved)
 
     def test_review_stage_two_uses_its_own_done_line_and_reuses_both_receipts(self) -> None:
-        commands = record_worker_assignments(self)
         summary = self.phase / "review_summary_1.txt"
         summary.parent.mkdir(parents=True)
         write_text_atomic(summary, "The previous full report.\n")
@@ -790,14 +794,14 @@ with ExitStack() as cleanup:
         saved = summary.read_bytes(), (self.phase / "review_status_1").read_bytes()
         notices = self.fixture.agent.notices.copy()
         self.fixture.agent.notice_failures = 1
-        settled = commands[0]()
+        settled = retry_assignment(self.fixture.run_dir, "review", dispatch_id)
         self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
         self.assertEqual(self.fixture.agent.notice_failures, 1)
         self.assertEqual((self.phase / "review_status_1").read_bytes(), saved[1])
         self.assertEqual(summary.read_bytes(), saved[0])
         self.assertEqual(self.fixture.agent.submitted, [first, second])
         self.assertEqual(self.fixture.agent.notices, notices)
-        repeated = commands[0]()
+        repeated = retry_assignment(self.fixture.run_dir, "review", dispatch_id)
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.fixture.agent.submitted, [first, second])
         self.assertEqual(self.fixture.agent.notices, notices)
@@ -805,15 +809,16 @@ with ExitStack() as cleanup:
         self.assertEqual(self.fixture.prompt.read_bytes(), prompt)
 
     def test_review_stage_two_retry_waits_for_the_submitted_turn_without_another_prompt(self) -> None:
-        commands = record_worker_assignments(self)
         first = self.launch_review()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        row = self.fixture.agent.row(self.fixture.agent.submitted[0][0])
+        dispatch_id = str(worker_panes.worker_pass(row, self.fixture.run_dir)["instance_id"])
         write_text_atomic(self.ready, "ready\n")
         self.fixture.agent.finish_after = 1
         self.assertEqual(self.fixture.finish("review", turn_end.EventKind.STAGE_READY), turn_end.TurnOutcome.SUBMITTED)
         submitted = self.fixture.agent.submitted.copy()
         self.assertEqual(len(submitted), 2)
-        repeated = commands[0]()
+        repeated = retry_assignment(self.fixture.run_dir, "review", dispatch_id)
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.fixture.agent.submitted, submitted)
         self.assertEqual(self.fixture.agent.waited, [])
@@ -1491,8 +1496,21 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.turn_starts, 1)
 
-    def test_incomplete_dispatch_rerun_keeps_its_pass_and_only_waits(self) -> None:
+    def test_admitted_worker_refuses_the_original_new_worker_receipt(self) -> None:
         commands = record_worker_assignments(self)
+        self.native.agent.finish_after = 100
+        _ = self.successful("implement", "--to", "impl")
+        submitted = self.native.agent.submitted.copy()
+        self.assertEqual(len(submitted), 1)
+        row = self.native.agent.row(submitted[0][0])
+        identity = worker_panes.worker_pass(row, self.session_dir)["instance_id"]
+        replay = commands[0]()
+        self.assertEqual(replay.returncode, worker.ExitCode.REFUSED, replay.stdout + replay.stderr)
+        self.assertIn("the selected worker launch changed before admission", replay.stderr)
+        self.assertEqual(self.native.agent.submitted, submitted)
+        self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["instance_id"], identity)
+
+    def test_incomplete_dispatch_rerun_keeps_its_pass_and_only_waits(self) -> None:
         self.native.agent.without_done = True
         first = self.launch()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -1507,7 +1525,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.native.fixture.world.locations[pane]["agent_status"] = "working"
         self.native.agent.without_done = False
         self.native.agent.finish_after = 1
-        repeated = commands[0]()
+        repeated = retry_assignment(self.session_dir, "implement", str(identity))
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.native.agent.complete(pane)
         self.assertEqual(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
@@ -2315,7 +2333,6 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["instance_id"], passed["instance_id"])
 
     def test_scratch_cleanup_keeps_only_prompts_that_a_dispatch_can_retry(self) -> None:
-        commands = record_worker_assignments(self)
         self.native.agent.finish_after = 100
         first = self.launch("implement", "--to", "impl")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -2330,7 +2347,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         remove_run_scratch.remove_assignment_prompts(self.session_dir)
         self.assertFalse(stale.exists())
         self.assertEqual(prompt.read_bytes(), saved)
-        retry = commands[0]()
+        retry = retry_assignment(self.session_dir, "implement", str(passed["instance_id"]))
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(len(self.native.agent.submitted), 1)
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["prompt_file"], str(prompt))

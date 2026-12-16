@@ -9942,9 +9942,8 @@ class WorkerCommandTests(unittest.TestCase):
                       patch.object(accounts, "prepare_claude_launch") as prepare):
                     for arguments in commands:
                         with self.subTest(command=arguments[0]):
-                            code, output, error = case.command(*arguments)
-                            case.assertEqual((code, output), (worker.ExitCode.REFUSED, ""))
-                            case.assertIn(reason, error)
+                            prefix = "staff: review: not opened" if scope == "account:claude2" else "worker.py"
+                            case.assertEqual(case.command(*arguments), (worker.ExitCode.REFUSED, "", f"{prefix}: {reason}\n"))
                 prepare.assert_not_called()
                 case.assertEqual(len(case.fixture.world.launches), launches)
                 case.assertEqual(case.agent.submitted, [])

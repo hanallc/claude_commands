@@ -2903,21 +2903,12 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
         def override(settings: models_registry.LaunchSettings) -> models_registry.LaunchSettings:
             return settings._replace(model=model or settings.model, effort=effort or settings.effort)
 
-        def admitted_retry(identity: StaffId) -> bool:
-            if new_pass_instance_id is None:
-                return False
-            try:
-                return progress_history.assignment_launch_worker_id(session_dir, new_pass_instance_id) == identity
-            except SystemExit:
-                return False
-
         explicit = bool(model or effort)
         binding: worker_panes.WorkerLaunchBinding | worker_panes.BaseWorkerLaunch | worker_panes.StartRefused
         if owner is not None:
             binding = worker_panes.bind_worker_launch(record, owner, chosen, role, policy,
                 model_override=override if explicit else None,
-                configuration=configuration or models_registry.FRESH_LAUNCH_CONFIGURATION,
-                admitted_retry=admitted_retry)
+                configuration=configuration or models_registry.FRESH_LAUNCH_CONFIGURATION)
         else:
             binding = worker_panes.BaseWorkerLaunch.CURRENT
         if isinstance(binding, worker_panes.StartRefused):

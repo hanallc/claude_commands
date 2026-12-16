@@ -962,6 +962,14 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
+        row = replace(self.row, kind="test_unit")
+        record = staff.StaffSnapshot((row,))
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nunit.fixture=claude:opus:high\n")
+        configuration = models_registry.launch_snapshot()
+        with self.assertRaisesRegex(ValueError, "has no verified showrunner"):
+            _ = member_launch.staff_launch_settings(row, record, configuration)
+
     def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
         from scripts.lib import registry_rows
 

@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
-from typing import NamedTuple, TYPE_CHECKING, Protocol, Literal, cast, final
+from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
@@ -1830,7 +1830,6 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
                        model_override: Callable[[models_registry.LaunchSettings], models_registry.LaunchSettings] | None = None,
                        configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                        models_registry.FRESH_LAUNCH_CONFIGURATION,
-                       admitted_retry: Callable[[StaffId], bool] | None = None,
                        ) -> WorkerLaunchBinding | BaseWorkerLaunch | StartRefused:
     if role.startswith("astra-"):
         return BaseWorkerLaunch.ASTRA
@@ -1862,10 +1861,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
         policy = replace(policy, settings=settings, configuration=configuration)
         slot = worker_admission.ExistingWorkerSlot(row) if row is not None else worker_admission.NewWorkerSlot()
         bound = WorkerLaunchBinding(owner.id, name, role, slot, policy, configuration, configured)
-        if (receipt := os.environ.get(WORKER_LAUNCH_BINDING_ENV)) and receipt != bound.receipt() and not (
-                row is not None and admitted_retry is not None
-                and receipt == replace(bound, slot=worker_admission.NewWorkerSlot()).receipt()
-                and admitted_retry(row.id)):
+        if (receipt := os.environ.get(WORKER_LAUNCH_BINDING_ENV)) and receipt != bound.receipt():
             raise ValueError("the selected worker launch changed before admission")
         return bound
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1874,7 +1870,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
 
 def _configured_worker_profile(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings, *,
-                               local_only: bool = False, test_role: bool = False) -> member_launch.ConfiguredLaunch:
+                               test_role: bool = False) -> member_launch.ConfiguredLaunch:
     if row is None and test_role:
         group = "workers" if settings.kind == "codex" else "showrunners"
         pin = moves.test_member_account(group)
@@ -1883,42 +1879,12 @@ def _configured_worker_profile(row: staff.StaffRow | None,
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
         test_pin = development_roles.is_test_kind(row.kind)
-        if local_only:
-            if not role_map.is_role_map_host():
-                raise ValueError(f"{row.id}: worker account pins are unavailable locally")
         pin = moves.member_pin(row.id, group, test_pin=test_pin)
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))
     return member_launch._launch_settings(  # pyright: ignore[reportPrivateUsage]
         settings, role_map.read_role_map(), "showrunners", claude_worker=True)
-
-
-def _worker_profile_for_preview(row: staff.StaffRow | None,
-                               settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
-    """Resolve a worker profile from local account data."""
-    if row is not None and is_test_kind(row.kind):
-        row = None
-    with role_map.stored_role_map():
-        return _configured_worker_profile(row, settings, local_only=True)
-
-
-def _claude_member_pin_for_preview(row: staff.StaffRow) -> str:
-    """Read the Claude member pin from local data."""
-    if is_test_kind(row.kind):
-        return ""
-    if not role_map.is_role_map_host():
-        raise ValueError(f"{row.id}: member account pins are unavailable locally")
-    pin = moves.member_pin(row.id, moves.member_group(row), test_pin=False)
-    return pin.label if isinstance(pin, note_file.NumberedAccountLabel) else ""
-
-
-class _MigrationWorkerAccounts(NamedTuple):
-    worker_profile: Callable[[staff.StaffRow | None, models_registry.LaunchSettings], member_launch.ConfiguredLaunch]
-    claude_member_pin: Callable[[staff.StaffRow], str]
-
-
-_migration_worker_accounts = _MigrationWorkerAccounts(_worker_profile_for_preview, _claude_member_pin_for_preview)
 
 
 def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]

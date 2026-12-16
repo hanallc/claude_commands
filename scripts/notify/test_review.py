@@ -127,10 +127,11 @@ class ProcessCall:
 class FakeReviewer:
     def __init__(self, value: VerdictJSON, *,
                  failure: Literal["none", "timeout", "missing", "exit", "json", "quota"] = "none",
-                 guide_ok: bool = True) -> None:
+                 guide_ok: bool = True, assignment_ok: bool = True) -> None:
         self.value = value
         self.failure = failure
         self.guide_ok = guide_ok
+        self.assignment_ok = assignment_ok
         self.calls: list[ProcessCall] = []
 
     def __call__(self, argv: list[str], *, timeout: float,
@@ -140,7 +141,8 @@ class FakeReviewer:
             return subprocess.CompletedProcess(argv, 0 if self.guide_ok else 1,
                                                "Loaded push rules" if self.guide_ok else "", "")
         if argv[0] == "bash":
-            return subprocess.CompletedProcess(argv, 1, "", "")
+            return subprocess.CompletedProcess(argv, 0 if self.assignment_ok else 1,
+                                               "task=message_review.reviewer agent=sonnet effort=high", "")
         if Path(argv[0]).name != "claude":
             raise AssertionError(f"unexpected process: {argv}")
         if self.failure == "timeout":
@@ -3002,7 +3004,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(guide_calls[0].argv[-2:], ["--tags", "push,all"])
         command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
         self.assertEqual(command[0], str(self.root / "bin/claude"))
-        for flag, value in (("--model", "opus"), ("--effort", "medium"), ("--output-format", "json"),
+        for flag, value in (("--model", "sonnet"), ("--effort", "high"), ("--output-format", "json"),
                             ("--tools", ""), ("--setting-sources", "")):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertIn("-p", command)
@@ -3061,7 +3063,7 @@ class LocalReviewTests(unittest.TestCase):
                         "provider_alias_targets": {"opus": {"default": target}},
                         "models": [{"id": target, "min_claude_code_version": "2.1.319"}],
                     }}}))
-                runner = FakeReviewer(verdict(self.draft))
+                runner = FakeReviewer(verdict(self.draft), assignment_ok=False)
                 _ = review.review(self.draft, False, runner=runner)
                 command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
                 self.assertEqual(command[command.index("--model") + 1], target)
@@ -3181,7 +3183,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(cast(dict[str, object], entry["sent"])["body"], "Choose whether to retry.")
         self.assertIsNotNone(datetime.fromisoformat(str(entry["time"])).utcoffset())
         self.assertGreaterEqual(cast(float, entry["seconds"]), 0)
-        self.assertEqual((entry["account"], entry["model"]), ("claude2", "opus"))
+        self.assertEqual((entry["account"], entry["model"]), ("claude2", "sonnet"))
 
     def held(self, created: float = 1000) -> review.Held:
         return review.Held(self.draft.source, created, self.draft,
