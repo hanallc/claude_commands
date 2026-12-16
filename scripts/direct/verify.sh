@@ -1453,7 +1453,7 @@ verify_helper() {
             mapfile -d '' -t verify_helper_environment
         } < <(command env -0 && printf '\0')
     fi
-    local input="" helper_mode=$1 status output errors entry
+    local input="" helper_mode=$1 status output errors="" entry sent=0
     local forwarded=()
     shift
     if [[ "$helper_mode" == --stdin ]]; then
@@ -1482,19 +1482,30 @@ verify_helper() {
             printf '\0%s\0' "$input"
             if [[ ${#forwarded[@]} -gt 0 ]]; then printf '%s\0' "${forwarded[@]}"; fi
             printf '\0'
-        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null \
-            && IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
-            && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
-            && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
-            exec 72>&-
-            if [[ "$status" =~ ^[0-9]+$ ]]; then
-                printf '%s' "$output"
-                printf '%s' "$errors" >&2
-                return "$status"
+        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null; then
+            # The helper has the whole request, so the call can have run.
+            sent=1
+            if IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
+                if [[ "$status" =~ ^[0-9]+$ ]]; then
+                    exec 72>&-
+                    printf '%s' "$output"
+                    printf '%s' "$errors" >&2
+                    return "$status"
+                fi
+                # The helper returns fallback only when the program did not start.
+                [[ "$status" != fallback ]] || sent=0
             fi
-        else
-            exec 72>&-
         fi
+        exec 72>&-
+    fi
+    if [[ "$sent" == 1 ]]; then
+        # A second run can repeat a change, and its error hides the first error.
+        printf 'verify.sh: the Python helper stopped during %s %s; the call was not run again\n' \
+            "${1##*/}" "${2:-}" >&2
+        printf '%s' "$errors" >&2
+        return 2
     fi
     if [[ "$helper_mode" == --require-helper ]]; then
         printf 'verify.sh: the Python helper could not run %s %s\n' "${1##*/}" "${2:-}" >&2

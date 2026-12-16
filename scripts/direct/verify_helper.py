@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import contextvars
 from dataclasses import dataclass
 import hashlib
@@ -355,7 +355,18 @@ def main() -> int:
                 break
             sources.refresh(programs)
             started = time.time_ns()
-            result = run_call(call, programs)
+            try:
+                result = run_call(call, programs)
+            except Exception:
+                # The call can have run, and the helper state is not known. Report the error and stop.
+                # Close the request pipe first, so that verify.sh runs each later call in its own process.
+                source.close()
+                with suppress(OSError):
+                    os.close(0)
+                _ = reply.write(b"".join(os.fsencode(value) + b"\0"
+                                         for value in ("stopped", "", traceback.format_exc())))
+                reply.flush()
+                break
             sources.record(started)
             _ = reply.write(b"".join(os.fsencode(value) + b"\0" for value in result))
             reply.flush()

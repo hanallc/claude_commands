@@ -1043,6 +1043,10 @@ Shell fixtures and scripts with no line that starts `def main(` use their origin
 The helper finds that line with a text search, not a parse.
 The helper changes only the environment names that differ between calls.
 A failed helper request also uses that path. A `SystemExit` while the helper loads a program is a failed request.
+Only a call that the helper did not start uses that path: the helper is gone before the request, or the helper replies `fallback`.
+When the helper gets a request and then stops with no status, `verify.sh` does not run the call again.
+It prints `the Python helper stopped during <program> <command>; the call was not run again` and the helper's traceback, and returns 2.
+The helper closes its request pipe before it sends that traceback, so each later call uses its own process.
 The change does not wrap or re-execute `verify.sh`.
 
 `VERIFY_PY_TRACE` retains one timing row for each helper call.
