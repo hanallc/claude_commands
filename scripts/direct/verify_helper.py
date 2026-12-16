@@ -29,6 +29,8 @@ PARENT_CHECK_INTERVAL_SECONDS = 1
 # One request carries the caller's whole environment, so a large read takes it in a few calls.
 READ_SIZE = 65536
 PR_SET_PDEATHSIG = 1
+# The helper waits here between calls. A call can remove the folder that the helper started in.
+HELPER_DIRECTORY = "/"
 # A top-level main marks a program that the helper runs inside the helper process.
 TOP_LEVEL_MAIN = re.compile(rb"^def main\(", re.MULTILINE)
 
@@ -210,7 +212,7 @@ def replace_environment(values: dict[str, str]) -> None:
 
 def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProcess]) -> tuple[str, str, str]:
     environment = os.environ.copy()
-    arguments, directory, search = sys.argv, os.getcwd(), sys.path[:]
+    arguments, search = sys.argv, sys.path[:]
     streams = sys.stdin, sys.stdout, sys.stderr
     temporary_parent = tempfile.tempdir
     status = "fallback"
@@ -276,7 +278,7 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
                 os.close(descriptor)
             sys.stdin, sys.stdout, sys.stderr = streams
             sys.argv, sys.path[:] = arguments, search
-            os.chdir(directory)
+            os.chdir(HELPER_DIRECTORY)
             replace_environment(environment)
             tempfile.tempdir = temporary_parent
             keep_for_cleanup()
@@ -335,6 +337,7 @@ def main() -> int:
             _ = target.write("verify_helper.py\t0\t0\n")
     parent = os.getppid()
     stop_when_parent_exits(parent)
+    os.chdir(HELPER_DIRECTORY)
     keep_for_cleanup()
     programs: dict[str, LoadedProgram | SeparateProcess] = {}
     sources = LoadedSources()

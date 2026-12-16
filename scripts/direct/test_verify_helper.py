@@ -60,9 +60,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ''')
 
-    def start_helper(self) -> subprocess.Popen[bytes]:
+    def start_helper(self, directory: Path | None = None) -> subprocess.Popen[bytes]:
         process = subprocess.Popen([sys.executable, str(DIRECT / "verify_helper.py")],
-                                   env=verify_test_environment(),
+                                   env=verify_test_environment(), cwd=directory,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.stop_helper, process)
         return process
@@ -208,6 +208,22 @@ def main():
         process = self.start_helper()
         self.assertEqual(self.request(process, "first", "", "update"), (0, dict(value="old"), ""))
         self.assertEqual(self.request(process, "second", "", "read"), (0, dict(value="new"), ""))
+
+    def test_a_call_that_removes_the_start_folder_keeps_the_helper_ready(self) -> None:
+        # Verify can start the helper inside a lint copy, and return-copy removes that copy.
+        start = self.root / "lint-copy"
+        start.mkdir()
+        remover = self.root / "remove_folder.py"
+        _ = remover.write_text("import json, shutil, sys\ndef main():\n    shutil.rmtree(sys.argv[1])\n"
+                               + "    print(json.dumps(dict(removed=sys.argv[1])))\n    return 0\n")
+        process = self.start_helper(start)
+        assert process.stdin is not None
+        _ = process.stdin.write(self.encode("remove", "", str(start), directory=start, program=remover))
+        process.stdin.flush()
+        self.assertEqual(self.reply(process)[:2], (0, dict(removed=str(start))))
+        self.assertFalse(start.exists())
+        status, output, _ = self.request(process, "after", "")
+        self.assertEqual((status, output["value"], output["pid"]), (0, "after", process.pid))
 
     def test_two_requests_in_one_write_each_get_a_reply(self) -> None:
         process = self.start_helper()
