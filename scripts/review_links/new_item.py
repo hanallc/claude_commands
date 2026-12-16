@@ -1016,7 +1016,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                                               load_list_draft=_load_list_draft)
 
 
-def deliver_scheduled_notices(root: Path, draft_id: list_draft.ScheduledDraftId) -> None:
+def deliver_scheduled_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId) -> None:
     review_submissions.deliver_list_notices(root, draft_id, _deliver_scheduled_notice)
 
 
@@ -1145,7 +1145,7 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
 def _command_filing(session: str, words: new_item_dialog.FilingWords,
                     members: staff.StaffSnapshot) -> new_item_dialog.CommandFiling:
     filer = members.by_current_session(session) if session else None
-    identity = session if list_draft.valid_filing_session(session) else list_draft.UNKNOWN_FILING_SESSION
+    identity = session if new_item_dialog.valid_filing_session(session) else new_item_dialog.UNKNOWN_FILING_SESSION
     origin = (new_item_dialog.StaffFiler(filer.id) if filer is not None
               else new_item_dialog.SessionFiler(identity))
     return new_item_dialog.CommandFiling(origin, words)

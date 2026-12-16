@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from scripts.build_queue import admission_state as saved_admission
-from scripts.agents import detached_run_record, detached_run_process
+from scripts.agents import detached_run_process
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_protocol, admission_service, placement
@@ -664,7 +664,7 @@ def stop_waiting_run(
             return False
         if signal_group is None:
             return True
-        command = detached_run_record.command_group(run.path)
+        command = detached_runs.command_group(run.path)
         return command is not None and build_hold.process_start_time(command.group, proc_root) == command.started
 
     ancestors = build_hold.audit_ancestors(process, processes)

@@ -27,7 +27,6 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
-from scripts.review_links import list_draft
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
@@ -387,7 +386,7 @@ class NewItemTests(ServerFixture):
                     self.assertIn(f"List item {number}.", output.splitlines()[2])
             with self.subTest(recovery="closed Scheduled item"):
                 before = the_list.records(MORTY.id, include_closed=True)
-                draft_id = list_draft.ScheduledDraftId("s1-" + "c" * 32)
+                draft_id = new_item_dialog.ScheduledDraftId("s1-" + "c" * 32)
                 request = new_item_dialog.ScheduledSubmission(
                     draft_id, MORTY.id, f"{words} {monday}", "list")
                 saved = new_item.submit_scheduled(request, live_words_limit=100)

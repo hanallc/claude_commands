@@ -244,7 +244,7 @@ class PageItemNotice:
 class ScheduledAssigneeCopy:
     """Send the original New item words to the selected Scheduled assignee."""
 
-    draft: list_draft.ScheduledDraftId
+    draft: new_item_dialog.ScheduledDraftId
     recipient: staff.StaffId
     words: str
 

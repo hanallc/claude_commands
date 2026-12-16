@@ -5802,9 +5802,6 @@ const refresh = createPageRefresh(tick);
         loaded = cast(list[str], json.loads(result.stdout))
         command_modules = {
             "scripts.accounts.accounts",
-            "scripts.agents.detached_runs",
-            "scripts.build_queue.kill_service",
-            "scripts.review_links.new_item_dialog",
             "scripts.aws_target.gpu_size_trial",
             "scripts.build_queue.admission_service",
             "scripts.build_targets.mac_linux",

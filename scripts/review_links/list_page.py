@@ -21,7 +21,6 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from scripts.review_links import list_draft
 from scripts.accounts import account_colors
 from scripts.production import list_destination
 from scripts.production import list_records
@@ -708,7 +707,7 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
     if field == "requested_by":
         requester = cast(list_records.ListRequester, value)
-        if isinstance(requester, list_records.RequestedBy) or requester.endswith(list_draft.NO_STAFF_ROW):
+        if isinstance(requester, list_records.RequestedBy) or requester.endswith(new_item_dialog.NO_STAFF_ROW):
             return html.escape(requester)
         return html.escape(owner_name(names.members, staff.StaffId(requester)))
     if field == "state":
@@ -4572,7 +4571,7 @@ def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) ->
 
 
 def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
-                                    draft: list_draft.ScheduledDraftId) -> change_page.DeliveryOutcome:
+                                    draft: new_item_dialog.ScheduledDraftId) -> change_page.DeliveryOutcome:
     """Send the copy saved with the Scheduled item."""
     notice = the_list.feedback_requests(list_records.load(keeper, identity)).get(draft.value)
     if notice is None or notice.action != "scheduled-assignee" or notice.state == "sent":

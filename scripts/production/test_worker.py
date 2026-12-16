@@ -33,7 +33,7 @@ from uuid import UUID, uuid4
 
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.agents import detached_run_record, detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
+from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
@@ -5650,7 +5650,7 @@ class WorkerCommandTests(unittest.TestCase):
                 atomic_file.write_text_atomic(path, json.dumps(record))
                 self.assertTrue(detached_runs.stop_with_reason(
                     path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=True,
-                    verify_group=lambda: detached_run_record.CommandGroup(1234, "100"), signal_group=lambda _group, _signal: None))
+                    verify_group=lambda: detached_runs.CommandGroup(1234, "100"), signal_group=lambda _group, _signal: None))
                 stopped = cast(detached_runs.RunRecord, cast(object, worker_lifecycle.read_json_object(path)))
                 stopped.update(status="finished", ended="supervisor gone", delivery=detached_runs.PARKED_WORKER_RESULT,
                                completion_pending=True)
@@ -5755,7 +5755,7 @@ class WorkerCommandTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.assertTrue(detached_runs.stop_with_reason(
             path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False,
-            verify_group=lambda: detached_run_record.CommandGroup(pid, "100"),
+            verify_group=lambda: detached_runs.CommandGroup(pid, "100"),
             signal_group=lambda _group, _signal: None))
         saved = worker_lifecycle.read_json_object(path)
         saved.update(status="finished", ended="supervisor gone")
