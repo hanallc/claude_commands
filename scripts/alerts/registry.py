@@ -428,6 +428,10 @@ SECTIONS: tuple[Section, ...] = (
               "scripts/accounts/login_sittings.py"),
         Alert(36, "Codex capacity end", "Codex weekly quota is zero, credits off", NONE, "Session", _fixed("Once"),
               "Capacity back", "scripts/production/worker_capacity.py"),
+        Alert(75, "Accounts fault", "An Accounts page fault stays",
+              (_minutes("accounts", "fault_bug.after_minutes"),), "account-faults duty",
+              (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while the fault stays"),),
+              "After fault_bug.clean_reads_to_close clean reads", "scripts/accounts/account_faults.py"),
     )),
     Section("Sessions", (
         Alert(37, "Permission prompt", "A session waits at a prompt",

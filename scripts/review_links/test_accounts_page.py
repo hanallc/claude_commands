@@ -1529,8 +1529,8 @@ window.fetch=(url,options)=>{{
     def test_page_shows_both_github_unlocks_above_accounts_in_the_page_zone(self) -> None:
         reading = replace(sort_reading(), zone=ZoneInfo("America/Los_Angeles"))
         observations = (
-            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1))),
-            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3))),
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1)), AT),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3)), AT),
         )
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "github_unlock_notice_days=3\n")
@@ -1539,32 +1539,33 @@ window.fetch=(url,options)=>{{
             page = accounts_page.page().decode()
             _ = write_config_fixture(settings, "github_unlock_notice_days=1\n")
             shorter = accounts_page.page().decode()
-        start = page.index('<h2>GitHub unlock</h2>')
+        start = page.index('<h2>GitHub access</h2>')
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
-        self.assertIn('<th class="right" scope="col">days left</th>', card)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac", "natedev"])
-        self.assertIn('>Mon 11-16 07:00 PST</time></td><td class="right">1</td>', card)
-        self.assertIn('>Wed 11-18 07:00 PST</time></td><td class="right">3</td>', card)
-        self.assertEqual(card.count('<span class="warning">Unlocked</span>'), 1)
-        self.assertIn('<td class="left">Unlocked</td>', card)
-        short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
-        self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
+        self.assertNotIn("<table", card)
+        self.assertEqual(re.findall(r'<p class="([^"]+)"[^>]*>([^:]+):', card),
+                         [("warning", "mac"), ("default", "natedev")])
+        self.assertIn('>Mon 11-16 07:00 PST</time>, in 1 day.', card)
+        self.assertIn('>Wed 11-18 07:00 PST</time>, in 3 days.', card)
+        short_card = shorter.split('<h2>GitHub access</h2>', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(re.findall(r'<p[^>]*>([^:]+):', short_card), ["mac"])
+        self.assertEqual(unlocks.call_args_list, [call(AT, include_stale=True), call(AT, include_stale=True)])
 
-    def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
+    def test_github_access_shows_a_locked_machine_and_omits_unknown_machines(self) -> None:
         observations = (
-            github_unlock.MachineUnlock("mac", github_unlock.Locked()),
-            github_unlock.MachineUnlock("natedev", github_unlock.Unknown()),
-            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2))),
+            github_unlock.MachineUnlock("mac", github_unlock.Locked(), AT),
+            github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), AT),
+            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2)), AT),
         )
         with patch.object(github_unlock, "read_all", return_value=observations):
             card = accounts_page.github_unlock_board(sort_reading(), notice_days=1)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac"])
-        self.assertIn('<span class="error">Locked: run <code>github-warmup</code> at a terminal on mac</span>', card)
+        self.assertEqual(re.findall(r'<p class="([^"]+)"[^>]*>([^:]+):', card), [("error", "mac")])
+        self.assertIn("git and gh cannot reach GitHub. Run <code>github-warmup</code> "
+                      + "at a terminal on mac to enter the passphrase.", card)
 
-    def test_github_unlock_hides_the_card_when_no_machine_has_a_row(self) -> None:
-        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)))
+    def test_github_access_hides_the_card_when_no_machine_has_a_line(self) -> None:
+        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)),
+                                          AT - timedelta(hours=13), late=True)
         for observations in ((), (later,)):
             with self.subTest(observations=observations), patch.object(github_unlock, "read_all", return_value=observations):
                 self.assertEqual(accounts_page.github_unlock_board(sort_reading(), notice_days=7), "")
@@ -1579,8 +1580,31 @@ window.fetch=(url,options)=>{{
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "github_unlock_remote_read_minutes=5\n")
         card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
-        self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
+        self.assertEqual(re.findall(r'<p[^>]*>([^:]+):', card), ["natedev"])
+        self.assertIn('Run <code>github-warmup</code> at a terminal on natedev', card)
+
+    def test_github_access_uses_the_readers_age_limit_for_each_machine(self) -> None:
+        _ = write_config_fixture(conf.path("console"), "status.accounts.age_limit_seconds=24\n")
+        _ = write_config_fixture(conf.path("accounts"), "github_unlock_remote_read_minutes=4\n")
+        state = Path.home() / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        local = github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.COLD,
+            AT - timedelta(minutes=12))
+        peer = replace(local, checked_at=AT - timedelta(minutes=817))
+        _ = (state / "natedev.json").write_text(local.json_line())
+        _ = (state / "mac.json").write_text(peer.json_line())
+
+        card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
+        local_line, peer_line = cast(list[str], re.findall(r"<p[^>]*>(.*?)</p>", card))
+        self.assertIn('Run <code>github-warmup</code> at a terminal on natedev', local_line)
+        self.assertEqual(peer_line, 'mac: not known. The last check was 13 h ago.')
+        self.assertIn('<p class="muted">' + peer_line + '</p>', card)
+
+        later = replace(sort_reading(), checked_at=AT + timedelta(microseconds=1))
+        card = accounts_page.github_unlock_board(later, notice_days=7)
+        self.assertIn('<p class="muted">natedev: not known. The last check was 12 min ago.</p>', card)
+        self.assertNotIn('github-warmup', card)
 
     def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
@@ -2048,36 +2072,41 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertNotIn("Steps for you", markup)
         self.assertNotIn("fixture read warning", markup)
 
-    def test_faults_dialog_shows_each_fault_with_its_bug_or_the_time_of_its_bug(self) -> None:
+    def test_faults_dialog_shows_the_alert_time_or_the_hold(self) -> None:
         from scripts.accounts import account_faults
+        from scripts.production.staff_test_support import duty_holder_fixture
 
         zone = timezone.utc
-        filed = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214, 901,
-                                           AT - timedelta(days=2) + timedelta(minutes=10))
-        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, 0,
+        sent = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214,
+                                          AT - timedelta(minutes=2), AT - timedelta(days=2) + timedelta(minutes=10))
+        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, None,
                                           AT + timedelta(minutes=5))
-        unread = account_faults.ActiveFault("Mac status read timed out", "Mac", AT, AT, 1, 902, AT)
+        pending = account_faults.ActiveFault("Mac status read timed out", "Mac", AT - timedelta(minutes=10), AT, 6, None, AT)
 
-        def listed(number: int) -> account_faults.ListedBug | None:
-            return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
-
-        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS, "fixture <holder>")
+        with staff.supplied_snapshot(staff.StaffSnapshot((holder,))):
+            markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
         self.assertIn('<dialog id="accounts-faults-dialog"', markup)
         self.assertIn('<table aria-label="Active faults">', markup)
         self.assertIn("read warning: &lt;pane&gt;", markup)
         self.assertIn('<td class="right">214</td>', markup)
         self.assertIn(f">{(AT - timedelta(days=2)):%a %H:%M}<", markup)
-        self.assertIn('#901 Pane evidence reads warn</a> · accounts', markup)
-        self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
-        self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
-        self.assertIn("<td class=\"left\">#902</td>", markup)
-        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
+        self.assertIn(f"alert sent {(AT - timedelta(minutes=2)):%H:%M}", markup)
+        self.assertIn(f"Alert at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
+        self.assertIn("Alert pending", markup)
+        self.assertIn("A fault that stays 10 minutes sends an alert to fixture &lt;holder&gt;.", markup)
+        renamed = replace(holder, name="new fixture holder")
+        with staff.supplied_snapshot(staff.StaffSnapshot((renamed,))):
+            markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
+        self.assertIn("A fault that stays 10 minutes sends an alert to new fixture holder.", markup)
 
     def test_faults_dialog_without_a_fault_says_so(self) -> None:
-        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7))
         self.assertIn("<p>No active faults.</p>", markup)
         self.assertNotIn("<table", markup)
         self.assertIn("A fault that stays 7 minutes", markup)
+        self.assertIn("No one holds the account-faults duty.", markup)
 
     def test_account_tooltips_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
