@@ -176,6 +176,77 @@ class RetryPlacementTests(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(checkpoint_gate.read_record(path)["result"], "blocked")
 
+    def run_failed_gate(self, root: Path, error: Exception, *, at_tests: bool) -> Path:
+        """Run a bump gate that raises error in copy preparation, or in its test steps when at_tests is True."""
+        path = root / "bump-gate.json"
+        checkpoint_gate.save_record(path, bump_record(root))
+        steps = mock.Mock(side_effect=error) if at_tests else mock.Mock(return_value="passed")
+        tree = mock.Mock(return_value=nullcontext(root)) if at_tests else mock.Mock(side_effect=error)
+        with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+              mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
+              mock.patch.object(copies, "command_tree", tree),
+              mock.patch.object(bump_gate, "run_checkpoint_test_steps", steps),
+              mock.patch.object(checkpoint_gate, "send_result")):
+            self.assertEqual(bump_gate.run_gate(path), 1)
+        return path
+
+    def test_an_admission_prepare_failure_runs_once_more_and_only_once(self) -> None:
+        # L2915: the cargo-liner gate of 7783a78e1d failed before its first test step and was kept as a red.
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            error = copies.CopyError("the first verify step could not prepare its admission request")
+            path = self.run_failed_gate(root, error, at_tests=False)
+            record = checkpoint_gate.read_record(path)
+            self.assertEqual((record["result"], record.get("tests_started")), ("blocked", False))
+            self.assertEqual(record["detail"],
+                             "gate failed before completion: the first verify step could not prepare its admission request")
+            code, launch = self.retry(path)
+            self.assertEqual(code, 0)
+            launch.assert_called_once()
+            # launch_gate saves the record it starts; the mock does not, so read the record from the call.
+            again = cast(checkpoint_gate.BumpGateRecord, launch.call_args.args[1])
+            self.assertEqual((again["result"], again.get("placement_retry"), "tests_started" in again),
+                             ("pending", True, False))
+            again.update(result="blocked", detail=record["detail"], tests_started=False)
+            checkpoint_gate.save_record(path, again)
+            code, launch = self.retry(path)
+            self.assertEqual(code, 2)
+            launch.assert_not_called()
+
+    def test_a_failure_in_the_test_steps_stays_red(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for error in (checkpoint_gate.Stop("test", "failed", "merge test 1 red", "fix it"), OSError("test step")):
+                with self.subTest(error=error):
+                    path = self.run_failed_gate(root, error, at_tests=True)
+                    record = checkpoint_gate.read_record(path)
+                    self.assertEqual((record["result"], record.get("tests_started")), ("red", True))
+                    code, launch = self.retry(path)
+                    self.assertEqual(code, 2)
+                    launch.assert_not_called()
+
+    def test_an_older_red_runs_once_more_only_when_its_log_shows_no_test_step(self) -> None:
+        # A record from before tests_started has no flag; the log that the gate wrote is the proof.
+        detail = "gate failed before completion: the first verify step could not prepare its admission request"
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, log, started in (("no test step", f"nix_env: blocked\n{detail}\n", True),
+                                       ("a test step ended", f"merge_test_1_EXIT=1\n{detail}\n", False),
+                                       ("no log", None, False)):
+                with self.subTest(log=name):
+                    record = bump_record(root)
+                    record.update(result="red", detail=detail, pid=7, proc_start="1")
+                    path = root / "bump-gate.json"
+                    checkpoint_gate.save_record(path, record)
+                    gate_log = Path(record["log"])
+                    if log is None:
+                        gate_log.unlink(missing_ok=True)
+                    else:
+                        _ = gate_log.write_text(log)
+                    code, launch = self.retry(path)
+                    self.assertEqual(code, 0 if started else 2)
+                    self.assertEqual(launch.call_count, 1 if started else 0)
+
     def test_a_gate_with_a_test_result_starts_no_run(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
