@@ -2277,7 +2277,7 @@ def active_faults(reading: accounts.StatusReading) -> str:
     bugs = account_faults.BrainList()
     try:
         producer = bugs.producer_name()
-    except the_list.ListError:
+    except (the_list.ListError, staff.StaffUnreadable):
         producer = ""
     return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold, bugs.listed, producer)
 

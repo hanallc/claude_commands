@@ -21,6 +21,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import vault_commit, vault_save
 from scripts.maintenance.settings import Part
+from scripts.production import staff
 
 
 def job_config_fixture() -> str:
@@ -62,6 +63,7 @@ class VaultSaveTests(unittest.TestCase):
             **fixture_git_environment(root),
             "CONF_DIR": str(root),
         }, clear=True))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
         _ = self.enterContext(patch.object(vault_save, "producer_folders", return_value=tuple(
             self.vault / name for name in ("bob", "brain", "dwight", "morty"))))
         _ = self.git("init", "-q", "-b", "main")
