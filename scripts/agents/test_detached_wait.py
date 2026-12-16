@@ -1,7 +1,8 @@
 """Check the shell waiter's memory, module budgets, and result recovery."""
 
+from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -38,6 +39,20 @@ def locale_environment(environment: dict[str, str]) -> dict[str, str]:
     """The locale variables and the waiter's locale note."""
     return {key: value for key, value in environment.items()
             if key.startswith("LC_") or key in ("LANG", "LANGUAGE", detached_runs.WAIT_LOCALE)}
+
+
+@contextmanager
+def fixture_launchers() -> Generator[None]:
+    """Keep each launcher until it releases its private files."""
+    spawn = subprocess.Popen
+    with ExitStack() as children:
+        def launch(command: list[str], **options: object) -> subprocess.Popen[bytes]:
+            process = cast(Callable[..., subprocess.Popen[bytes]], spawn)(command, **options)
+            _ = children.callback(process.wait, timeout=30)
+            return process
+
+        with patch.object(subprocess, "Popen", new=launch):
+            yield
 
 
 class DetachedWaitTests(unittest.TestCase):
@@ -337,7 +352,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             config.mkdir()
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
             with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
-                  patch.object(detached_runs, "__file__", str(entry))):
+                  patch.object(detached_runs, "__file__", str(entry)), fixture_launchers()):
                 path = self.queue_exit(root, queue, entry, "bad-usage")
                 before = path.read_bytes()
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
@@ -362,7 +377,7 @@ raise SystemExit(2)
             config.mkdir()
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
             with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
-                  patch.object(detached_runs, "__file__", str(entry))):
+                  patch.object(detached_runs, "__file__", str(entry)), fixture_launchers()):
                 path = self.queue_exit(root, queue, old, "old-source")
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
                 self.wait_for_folder_cleanup([path], queue)
@@ -419,8 +434,9 @@ with (runs / '.finish.lock').open('a') as lock:
                 self.assertEqual(index.read_text(), "[]\n")
                 self.assertEqual(child.returncode, 0)
                 self.assertEqual(path.read_bytes(), before)
-                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
-                self.wait_for_folder_cleanup([path], queue)
+                with fixture_launchers():
+                    self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                    self.wait_for_folder_cleanup([path], queue)
                 self.assertFalse((queue / note.name).exists())
                 self.assertEqual((root / "finished").read_text().splitlines(), ["moved"])
 
@@ -497,7 +513,7 @@ if path.stem == 'first':
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
             with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
                   patch.object(detached_runs, "__file__", str(entry)),
-                  socket.socket(socket.AF_UNIX) as blocked):
+                  fixture_launchers(), socket.socket(socket.AF_UNIX) as blocked):
                 blocked.bind(str(address))
                 blocked.listen()
                 blocked.settimeout(20)
@@ -583,7 +599,7 @@ if len(attempts.read_text().splitlines()) == 1:
             config.mkdir()
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
             with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
-                  patch.object(detached_runs, "__file__", str(entry))):
+                  patch.object(detached_runs, "__file__", str(entry)), fixture_launchers()):
                 path = self.queue_exit(root, queue, entry, "deferred")
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
                 self.wait_for_folder_cleanup([path], queue)
