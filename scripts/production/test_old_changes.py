@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, investigation, old_changes, staff, the_list
+from scripts.production import change_review, list_destination, list_records, old_changes, staff, the_list
 from scripts.review_links import list_page
 
 
@@ -23,13 +23,13 @@ def _git(repository: Path, *arguments: str, when: str = "2026-11-20T10:00:00+00:
 
 
 def _item(*, title: str = "Bug: the page stops", done_when: str = "", closing_words: str = "",
-          item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.BUG) -> the_list.ListItem:
+          item_type: list_records.ItemType | list_records.NoItemType = list_records.ItemType.BUG) -> list_records.ListItem:
     owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
-    return the_list.ListItem(
-        number=945, title=title, owner=owner, producer=owner, unit="", state=the_list.ItemState.DELIVERED,
-        next_check=the_list.NoTimestamp.UNSET, eta=the_list.EtaStatus.NOT_ASKED, unread_since=the_list.NoTimestamp.UNSET,
-        parked_until=the_list.NoTimestamp.UNSET, blocked_by=(), related_to=(), requested_by=the_list.RequestedBy.NATE,
-        opened=the_list.NoTimestamp.UNSET, updated=the_list.NoTimestamp.UNSET, closed=the_list.NoTimestamp.UNSET,
+    return list_records.ListItem(
+        number=945, title=title, owner=owner, producer=owner, unit="", state=list_records.ItemState.DELIVERED,
+        next_check=list_records.NoTimestamp.UNSET, eta=list_records.EtaStatus.NOT_ASKED, unread_since=list_records.NoTimestamp.UNSET,
+        parked_until=list_records.NoTimestamp.UNSET, blocked_by=(), related_to=(), requested_by=list_records.RequestedBy.NATE,
+        opened=list_records.NoTimestamp.UNSET, updated=list_records.NoTimestamp.UNSET, closed=list_records.NoTimestamp.UNSET,
         closing_words=closing_words, next_step="", latest_status="", evidence="", done_when=done_when, log=(),
         item_type=item_type)
 
@@ -49,7 +49,7 @@ class RowTextTest(unittest.TestCase):
         self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio.")),
                          "Repaired: the page stops")
         self.assertEqual(old_changes.whole_item_change(_item(title="Bring the tool up to date",
-                                                             item_type=the_list.ItemType.TASK)),
+                                                             item_type=list_records.ItemType.TASK)),
                          "Done: Bring the tool up to date")
 
 
@@ -140,13 +140,13 @@ class WriteRowsTest(unittest.TestCase):
 class LinkRowsTest(unittest.TestCase):
     def test_each_written_row_goes_on_its_item_once(self) -> None:
         held = replace(_item(title="Fix: one control"), reviews=("sdlc/C2",))
-        record = the_list.ScannedListRow(old_changes.KEEPER, held)
+        record = list_records.ScannedListRow(old_changes.KEEPER, held)
         written = [{"#": "C1", change_review.ITEM: "L945"}, {"#": "C2", change_review.ITEM: "L945"},
                    {"#": "C3", change_review.ITEM: "L9999"}]
         with mock.patch.object(the_list, "change_item_records", return_value={"L945": record}), \
                 mock.patch.object(the_list, "link_published_change") as link:
             self.assertEqual(old_changes.link_rows("sdlc", written), 1)
-        link.assert_called_once_with(investigation.ListDestination(old_changes.KEEPER, 945), "sdlc/C1")
+        link.assert_called_once_with(list_destination.ListDestination(old_changes.KEEPER, 945), "sdlc/C1")
 
 
 class OnMainCellTest(unittest.TestCase):

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from scripts.production.the_list import Ask
+    from scripts.production.list_records import Ask
 
 
 def changed(key: str, ask: Ask) -> None:

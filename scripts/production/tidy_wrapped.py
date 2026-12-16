@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.production import list_destination
 from scripts.lib import atomic_file  # noqa: E402
 from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
 from scripts.build_queue import admission_records  # noqa: E402
@@ -300,7 +301,7 @@ def recover_review_moves(root: Path) -> None:
                            else investigation.investigation_numbers())
                 with numbers as locked:
                     plan.apply(locked, later, journal, move, run)
-        except (TidyRefused, OSError, ValueError, investigation.InvestigationError, questions.RegistrationFailure) as error:
+        except (TidyRefused, OSError, ValueError, list_destination.InvestigationError, questions.RegistrationFailure) as error:
             print(f"Review move {journal}: {error}", file=sys.stderr)
 
 
@@ -398,7 +399,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                      if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
         try:
             keep_open_review_items(row, tuple(sorted(units)), document, identities)
-        except (investigation.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
+        except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
             raise TidyRefused(str(error)) from error
     if document is not None and can_hold_questions(document):
         try:

@@ -14,7 +14,9 @@ from unittest.mock import patch
 from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records, execution_identity, head_stall, placement, queue_snapshot
-from scripts.build_queue.admission_service import QueueHeadAnchor, QueuePin, QueueRowAnchor
+from scripts.build_queue.admission_state import QueueHeadAnchor
+from scripts.build_queue.admission_state import QueuePin
+from scripts.build_queue.admission_state import QueueRowAnchor
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
 from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate,

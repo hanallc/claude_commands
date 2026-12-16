@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records
 from scripts.production import list_exchange, staff, the_list
 from scripts.review_links import (
     change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
@@ -62,18 +63,18 @@ class OrgChartTests(ListPageFixture):
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in MEMBERS.rows]}))
 
-    def item(self, title: str, owner: staff.StaffRow, state: the_list.ItemState = the_list.ItemState.NEW, *,
-             dated: bool = True) -> the_list.ListItem:
-        eta: the_list.EtaRange | the_list.EtaStatus = (
-            the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2)) if dated else the_list.EtaStatus.NOT_ASKED)
+    def item(self, title: str, owner: staff.StaffRow, state: list_records.ItemState = list_records.ItemState.NEW, *,
+             dated: bool = True) -> list_records.ListItem:
+        eta: list_records.EtaRange | list_records.EtaStatus = (
+            list_records.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2)) if dated else list_records.EtaStatus.NOT_ASKED)
         return the_list.add(MORTY.id, title, owner=owner.id, source="nate", changes={
             "state": state, "next_step": "Read the page.", "latest_status": "Not started.",
             "done_when": "The checks pass.", "eta": eta})
 
-    def post(self, item: the_list.ListItem, action: str, words: str = "") -> object:
+    def post(self, item: list_records.ListItem, action: str, words: str = "") -> object:
         """Save one queue action with the signed request that the row carries."""
         reviews = self.root / "reviews"
-        current = the_list.load(MORTY.id, item.id)
+        current = list_records.load(MORTY.id, item.id)
         request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, current), list_page.form_secret(reviews))
         return org_chart.save(reviews, urlencode(dict(keeper=MORTY.id, id=item.id, request=request, token=token,
                                                       action=action, words=words, until="")))
@@ -183,7 +184,7 @@ class OrgChartTests(ListPageFixture):
         self.assertIn('<span class="org-picture" aria-hidden="true">M</span>', markup)
 
     def test_queue_buttons_move_and_start_items(self) -> None:
-        working = self.item("Fix the page", ALPHA, the_list.ItemState.WORKING)
+        working = self.item("Fix the page", ALPHA, list_records.ItemState.WORKING)
         first, second, third = (self.item(title, ALPHA) for title in ("First", "Second", "Third"))
         for item, action in ((first, "queue-bottom"), (second, "queue-bottom"), (third, "queue-top")):
             self.assertIsInstance(self.post(item, action), change_page.NoMessageDelivery)
@@ -192,9 +193,9 @@ class OrgChartTests(ListPageFixture):
         _ = self.post(second, "queue-move", third.id)
         _ = self.post(third, "queue-move", "")
         self.assertEqual([identity for identity, _, _ in self.rows(ALPHA)], [working.id, second.id, first.id, third.id])
-        with self.assertRaisesRegex(the_list.ListError, "Move the item onto a row"):
+        with self.assertRaisesRegex(list_records.ListError, "Move the item onto a row"):
             _ = self.post(first, "queue-move", "not an item")
-        with self.assertRaisesRegex(the_list.ListError, "Use a button of the queue view"):
+        with self.assertRaisesRegex(list_records.ListError, "Use a button of the queue view"):
             _ = self.post(first, "queue-done")
 
     def test_start_now_with_no_date_asks_the_owner_for_a_time(self) -> None:
@@ -202,9 +203,9 @@ class OrgChartTests(ListPageFixture):
         delivery = self.post(undated, "queue-start")
         assert isinstance(delivery, review_actions.ListFeedbackDelivery)
         self.assertEqual((delivery.keeper, delivery.identity), (MORTY.id, undated.id))
-        started = the_list.load(MORTY.id, undated.id)
-        self.assertIs(started.state, the_list.ItemState.WORKING)
-        self.assertIs(started.eta, the_list.EtaStatus.NO_ETA_YET)
+        started = list_records.load(MORTY.id, undated.id)
+        self.assertIs(started.state, list_records.ItemState.WORKING)
+        self.assertIs(started.eta, list_records.EtaStatus.NO_ETA_YET)
         markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
         self.assertIn('<span class="org-eta">No ETA yet</span>', markup)
         [feedback] = the_list.feedback_requests(started).values()
@@ -214,13 +215,13 @@ class OrgChartTests(ListPageFixture):
                          + f'start {started.id} --keeper {MORTY.id} --eta "<Mon D HH:MM ZONE>"`.')
         dated = self.item("Start me too", ALPHA)
         _ = self.post(dated, "queue-start")
-        [words] = (row.words for row in the_list.feedback_requests(the_list.load(MORTY.id, dated.id)).values())
+        [words] = (row.words for row in the_list.feedback_requests(list_records.load(MORTY.id, dated.id)).values())
         self.assertEqual(words, f"Studio: nate started item {dated.number} from your queue.")
-        _ = the_list.update(MORTY.id, dated.id, {"marks": frozenset({the_list.ItemMark.PAUSED})}, source="morty")
+        _ = the_list.update(MORTY.id, dated.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="morty")
         paused = org_chart.fragment(self.root / "reviews", ALPHA.id).split(f'data-org-row="{dated.id}"', 1)[1]
         self.assertIn('<span class="list-state state-paused">Paused</span>', paused)
         self.assertIn('<span class="org-eta">—</span>', paused)
-        for eta in (the_list.EtaStatus.NOT_ASKED, the_list.EtaStatus.PENDING, the_list.EtaStatus.DELIVERED):
+        for eta in (list_records.EtaStatus.NOT_ASKED, list_records.EtaStatus.PENDING, list_records.EtaStatus.DELIVERED):
             with self.subTest(eta=eta):
                 _ = the_list.update(MORTY.id, started.id, {"eta": eta}, source="morty")
                 markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
@@ -228,7 +229,7 @@ class OrgChartTests(ListPageFixture):
                 self.assertIn('<span class="org-eta">No ETA yet</span>', row)
 
     def test_fragment_renders_the_open_queue_in_parts(self) -> None:
-        working = self.item("Bug: Fix the page", ALPHA, the_list.ItemState.WORKING)
+        working = self.item("Bug: Fix the page", ALPHA, list_records.ItemState.WORKING)
         queued, new = self.item("Queued one", ALPHA), self.item("New one", ALPHA)
         _ = self.post(queued, "queue-top")
         markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
@@ -273,12 +274,12 @@ class OrgChartTests(ListPageFixture):
         _ = the_list.close(MORTY.id, closed.id, "The checks passed.", source="nate")
         damaged = self.item("A damaged item", BETA)
         empty_log = self.item("An item with an empty log", BETA)
-        folder = the_list.folder(MORTY.id)
+        folder = list_records.folder(MORTY.id)
         parked_path = folder / f"{parked.id}.md"
-        receipt = the_list.PageRequest("parked", "park", "Wait for delivery.", parked_until=the_list.ParkUntilDelivered.DELIVERED)
+        receipt = list_records.PageRequest("parked", "park", "Wait for delivery.", parked_until=list_records.ParkUntilDelivered.DELIVERED)
         saved = parked_path.read_text().replace('parked_until: ""', 'parked_until: "delivered"', 1)
         _ = parked_path.write_text(saved.rstrip("\n") + "\n- " + json.dumps({
-            "time": NOW.isoformat(), "source": the_list.PAGE_SOURCE, "receipt": the_list.request_fields(receipt)}))
+            "time": NOW.isoformat(), "source": list_records.PAGE_SOURCE, "receipt": the_list.request_fields(receipt)}))
         legacy_path = folder / f"{legacy.id}.md"
         legacy_text = legacy_path.read_text().replace('state: "Working"', 'state: "Answered"', 1)
         _ = legacy_path.write_text(legacy_text.rstrip("\n") + "\n- " + json.dumps({
@@ -427,7 +428,7 @@ class OrgChartTests(ListPageFixture):
                 _ = request("/console/studio.html", body=urlencode({
                     "keeper": MORTY.id, "id": large.id, "request": signed_request, "token": signed_token,
                     "action": "queue-top", "words": "", "until": ""}))
-                self.assertIs(the_list.load(MORTY.id, large.id).state, the_list.ItemState.QUEUED)
+                self.assertIs(list_records.load(MORTY.id, large.id).state, list_records.ItemState.QUEUED)
             finally:
                 server.shutdown()
                 thread.join(10)
@@ -453,12 +454,14 @@ class OrgChartTests(ListPageFixture):
 
     def test_a_zone_change_rebuilds_a_legacy_parking_deadline(self) -> None:
         item = self.item("A date-only parking deadline", ALPHA)
-        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
         data = path.read_text()
         _ = path.write_text(data.replace('parked_until: ""', 'parked_until: "2026-12-13"', 1))
-        with patch.object(the_list, "user_zone", return_value=ZoneInfo("America/New_York")):
+        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("America/New_York")),
+              patch.object(list_records, "user_zone", return_value=ZoneInfo("America/New_York"))):
             first = the_list.refresh_list_projections().rows[0].summary.parked_until
-        with patch.object(the_list, "user_zone", return_value=ZoneInfo("America/Los_Angeles")):
+        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("America/Los_Angeles")),
+              patch.object(list_records, "user_zone", return_value=ZoneInfo("America/Los_Angeles"))):
             self.assertTrue(the_list.list_projections().unindexed)
             second = the_list.refresh_list_projections().rows[0].summary.parked_until
         assert isinstance(first, datetime) and isinstance(second, datetime)

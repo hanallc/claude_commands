@@ -12,10 +12,11 @@ from datetime import datetime, timezone
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 from urllib.parse import quote
 from uuid import uuid4
 
+from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
 from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
@@ -25,9 +26,6 @@ from scripts.message import roster
 from scripts.production import broadcast, staff
 from scripts.worktree import worktree_links
 from scripts.production.development_roles import base_kind, is_test_kind
-
-if TYPE_CHECKING:
-    from scripts.production import the_list
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 TEMPLATE = REPOSITORY / "templates/producer/README.md"
@@ -471,10 +469,8 @@ def finish_removed(reference: str, record: staff.StaffSnapshot, *,
     return True
 
 
-def _showrunner(item: the_list.ListItem, record: staff.StaffSnapshot) -> staff.StaffRow | None:
-    from scripts.production import the_list
-
-    row = record.by_id(item.owner) if not isinstance(item.owner, the_list.UnassignedOwner) else None
+def _showrunner(item: list_records.ListItem, record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    row = record.by_id(item.owner) if not isinstance(item.owner, list_records.UnassignedOwner) else None
     while row is not None and base_kind(row.kind) != "showrunner":
         row = record.parent_of(row)
     return row
@@ -610,7 +606,7 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         _write(path, saved)
     _machinery_stop(row)
     open_items = [item.id for item in the_list.read_records_for_write(keeper.id)
-                  if item.state is not the_list.ItemState.CLOSED and item.producer == row.id]
+                  if item.state is not list_records.ItemState.CLOSED and item.producer == row.id]
     pending = list(dict.fromkeys([*_receipt_item_ids(saved, "pending"), *open_items]))
     notified = _receipt_item_ids(saved, "notified")
     saved["pending"] = pending

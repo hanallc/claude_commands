@@ -8,6 +8,7 @@ import shutil
 from unittest import mock
 import unittest
 
+from scripts.copies import remote_copy_records
 from scripts.build_targets.target_config import lane_key
 from scripts.copies import copies
 from scripts.lib import build_folders, conf
@@ -84,20 +85,20 @@ def copies_environment(root: Path, *, repository: str = "",
 
 
 @contextmanager
-def fake_remote_removal(mirrors: Sequence[copies.RemoteMirror]) -> Generator[mock.MagicMock]:
+def fake_remote_removal(mirrors: Sequence[remote_copy_records.RemoteMirror]) -> Generator[mock.MagicMock]:
     for mirror in mirrors:
         copies.register_remote(mirror)
         with copies.remote_lease(mirror):
             pass
 
-    def remove_record(mirror: copies.RemoteMirror) -> None:
-        copies.remote_record_path(mirror).unlink()
+    def remove_record(mirror: remote_copy_records.RemoteMirror) -> None:
+        remote_copy_records.remote_record_path(mirror).unlink()
 
     with mock.patch.object(copies, "remove_remote_mirror", side_effect=remove_record) as remove:
         yield remove
 
 
-def mirror_arguments(mirror: copies.RemoteMirror, action: str) -> copies.CopyArguments:
+def mirror_arguments(mirror: remote_copy_records.RemoteMirror, action: str) -> copies.CopyArguments:
     args = copies.CopyArguments()
     args.path, args.host, args.action = mirror.path, mirror.host, action
     args.owner, args.repository, args.session = mirror.owner, mirror.repository.name, mirror.session
@@ -105,6 +106,6 @@ def mirror_arguments(mirror: copies.RemoteMirror, action: str) -> copies.CopyArg
     return args
 
 
-def publish_mirror(mirror: copies.RemoteMirror) -> int:
+def publish_mirror(mirror: remote_copy_records.RemoteMirror) -> int:
     copies.register_remote(mirror)
     return copies.mirror_run(mirror_arguments(mirror, "mirror-receive"))

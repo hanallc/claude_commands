@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets
@@ -517,9 +518,9 @@ class StyleProposalsTests(unittest.TestCase):
             filed, = ledger.proposal_findings(issue)
             self.assertEqual(filed.finding_id, finding.finding_id)
             item, = the_list.records(keeper.id)
-            assert isinstance(item.report, the_list.ListReport)
+            assert isinstance(item.report, list_records.ListReport)
             self.assertEqual((item.report.kind, item.report.evidence_key),
-                             (the_list.ReportKind.PROPOSAL, review_items.proposal_record_key(issue)))
+                             (list_records.ReportKind.PROPOSAL, review_items.proposal_record_key(issue)))
 
     def test_style_filing_reopens_the_proposal_and_keeps_the_list_row_open(self) -> None:
         keeper = self.configure_list_keeper()
@@ -531,7 +532,7 @@ class StyleProposalsTests(unittest.TestCase):
             self.issue_command("close", str(issue), "--reason", "built in 1")
             self.assertEqual(frontmatter(issue)["status"], ["closed"])
             item, = the_list.records(keeper.id)
-            self.assertIs(item.state, the_list.ItemState.NEW)
+            self.assertIs(item.state, list_records.ItemState.NEW)
 
             later = self.hold(ledger, line=2)
             self.assertEqual(self.file(ledger), (issue,))
@@ -540,7 +541,7 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(filed.state, style_ledger.Filed(issue))
             saved, = the_list.records(keeper.id, include_closed=True)
             self.assertEqual(saved.id, item.id)
-            self.assertIs(saved.state, the_list.ItemState.NEW)
+            self.assertIs(saved.state, list_records.ItemState.NEW)
 
     def test_f080_style_create_files_for_the_standing_production(self) -> None:
         with self.ledger() as ledger:
@@ -1119,9 +1120,9 @@ class StyleProposalsTests(unittest.TestCase):
             items = the_list.records(keeper.id, include_closed=True)
             self.assertEqual(len(items), 1)
             item, = items
-            assert isinstance(item.report, the_list.ListReport)
+            assert isinstance(item.report, list_records.ListReport)
             self.assertEqual((item.report.kind, item.report.evidence_key),
-                             (the_list.ReportKind.PROPOSAL, review_items.proposal_record_key(decision)))
+                             (list_records.ReportKind.PROPOSAL, review_items.proposal_record_key(decision)))
 
     def test_migration_waives_moved_findings_with_the_words_of_a_declined_decision(self) -> None:
         with self.ledger() as ledger:
