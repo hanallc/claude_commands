@@ -4,16 +4,15 @@ description: Review a document with gpt-6-astra.
 
 # astra_review
 
-One Codex turn with gpt-6-astra at reasoning xhigh reads the document read-only
-and reviews it: clarity, correctness, gaps, risks and what it would change, with
-each finding tied to a section or a file and line. The user, showrunners and unit
-directors use it the same way. It runs on the current workers account and
-changes no file.
+The review uses Codex `gpt-6-astra` at `xhigh` on the workers account.
+The reviewer has read-only access to the checkout.
+Each finding names the section or file and line that supports it.
 
 **Usage:** `/astra_review [--run-directory <dir> --phase <id>] <document path> [focus text]`
 
 To read a completed review, use `/astra_review --read <reply path> --run-directory <run folder>`.
 `--read` only reads the saved result.
+Use `/astra_review --retry <run folder>` to continue a fresh job or read its saved result.
 
 ## Steps
 
@@ -25,7 +24,11 @@ To read a completed review, use `/astra_review --read <reply path> --run-directo
 2. Run the review as one command, with `dangerouslyDisableSandbox: true` (it
    reads `~/.codex*` and reaches the network):
    `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py [--run-directory <dir> --phase <id>] "<path>" <focus>`
-   A held document uses its sole reviewer pane under the unit or showrunner.
+   Test callers use a fresh job before checking for a held reviewer.
+   A live caller uses a fresh job when both hosts read the effective `new_open=false`.
+   The fresh job keeps the phase header when the caller supplies a run and phase.
+   The staff authority can refuse fresh admission. The review then checks for a held reviewer.
+   The held route uses the document's reviewer pane under the unit or showrunner when one exists.
    The held role uses `worker.py` with the explicit `astra-reviewer` role and keeps its native conversation.
    Report a busy or unavailable reviewer; do not start a replacement.
    A unit or legacy showrunner uses `assign.sh --role review --operation astra-review` for an unheld document.

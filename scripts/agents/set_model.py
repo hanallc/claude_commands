@@ -635,7 +635,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
 def _apply_default(role_name: str, role: Role, model: str, target: models_registry.LaunchSettings,
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
-    rows = [row for row in role_rows(record, role) if not _active_document_job(row)]
+    rows = [row for row in role_rows(record, role) if not row.is_document_worker]
     if models_registry.roles_configured(configuration) and role.kind == "worker" and target.kind == "claude":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
@@ -912,16 +912,13 @@ def _preview_key(key: str, role_first: bool, approved: bool = False) -> str:
     return key.removesuffix(".model") if role_key.setting == "model" else key
 
 
-def _active_document_job(row: staff.StaffRow) -> bool:
-    return is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding)
-
-
 def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str, role: Role) -> None:
     if member and role.kind == "worker":
         selected = record.resolve_member_reference(member)
-        if isinstance(selected, staff.StaffRow) and _active_document_job(selected):
+        if isinstance(selected, staff.StaffRow) and selected.is_document_worker:
             raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
-                             "The job receipt records the model, effort, and account for this launch.")
+                             "The job receipt records the model, effort, and account for this launch. " +
+                             staff.DOCUMENT_JOB_STAFF_HELP)
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,

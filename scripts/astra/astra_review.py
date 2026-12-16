@@ -80,6 +80,13 @@ important first. Each finding names where it is (the section heading, or a file 
 number), what is wrong or missing, why it matters, and the change you would make."""
 
 
+def review_assignment_prompt(folder: Path, document: Path, focus: str,
+                             work: astra_work.PhaseWork | astra_work.StandaloneWork) -> str:
+    assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(document),
+                                     datetime.now(timezone.utc).isoformat(), str(folder / "review.md"), work)
+    return astra_work.header_line(assignment) + "\n" + review_prompt(document, focus)
+
+
 def workers_label() -> str | subprocess.CompletedProcess[str]:
     """The workers account's label, or the failed lookup."""
     found = subprocess.run([*accounts_command(), "role", "workers"], capture_output=True, text=True, check=False)
@@ -207,19 +214,26 @@ def retry_review(run: Path) -> int:
 
     root = unit_runs.ASTRA_RUN_ROOT.resolve()
     if run.parent != root:
-        raise ValueError("The retry folder is outside the consultation root.")
-    job = astra_work.read_document_job(run)
+        raise ValueError("The retry folder is outside the consultation root. "
+                         + "Run `/astra_review --retry <run folder>` with the folder shown at submission.")
+    try:
+        job = astra_work.read_document_job(run)
+    except FileNotFoundError:
+        raise ValueError("The retry folder has no saved review job. "
+                         + "Run `/astra_review --retry <run folder>` with the folder shown at submission.") from None
     if (job.brief.role != "reviewer" or job.brief.request_id != str(run) or job.brief.profile_name
             or job.profile.family != "codex" or job.profile.effort != REASONING):
-        raise ValueError("This folder does not hold an explicit Astra review.")
+        raise ValueError("This folder does not hold an explicit Astra review. "
+                         + "Run `/astra_review --retry <run folder>` with the folder shown at submission.")
     caller = document_job.verified_document_job_caller(staff.snapshot(), staff.runtime_id())
     if caller.id != job.brief.caller:
-        raise ValueError("This review belongs to a different caller.")
+        raise ValueError("This review belongs to a different caller. Run `/astra_review --retry <run folder>` from its caller session.")
     if isinstance(job.outcome, astra_work.JobStillRunning) and not isinstance(job.launch, astra_work.JobLaunchProved):
         if isinstance(job.launch, astra_work.JobLaunchNotStarted):
             settings = document_job.explicit_astra_review_settings()
             if (job.profile.family, job.profile.model, job.profile.effort, job.profile.service_tier) != settings:
-                raise ValueError("The saved profile does not match the explicit Astra review profile.")
+                raise ValueError("The saved profile does not match the explicit Astra review profile. "
+                                 + "Run `/astra_review <document path>` to start a review with the current profile.")
         job = (document_job.start_document_job(run, caller) if (run / "brief.md").is_file()
                else document_job.open_document_job(run, job.brief, caller, explicit_astra=True))
     if isinstance(job.outcome, astra_work.DocumentJobOutcome):
@@ -374,7 +388,8 @@ def main(arguments: list[str]) -> int:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             folder = Path(mkdtemp(prefix="consultation-", dir=root))
             checkout = Path.cwd().resolve() if document.is_relative_to(Path.cwd().resolve()) else document.parent
-            result = fresh_review(folder, review_prompt(document, focus), checkout, caller, documents=(document,))
+            prompt = review_assignment_prompt(folder, document, focus, work)
+            result = fresh_review(folder, prompt, checkout, caller, documents=(document,))
             if result is not None:
                 return 0 if result is worker.DispatchSubmission.SUBMITTED else result
             folder.rmdir()
@@ -395,9 +410,7 @@ def main(arguments: list[str]) -> int:
         return 1
     folder = run_folder()
     review = folder / "review.md"
-    assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(document),
-                                     datetime.now(timezone.utc).isoformat(), str(review), work)
-    prompt = astra_work.header_line(assignment) + "\n" + review_prompt(document, focus)
+    prompt = review_assignment_prompt(folder, document, focus, work)
     write_text_atomic(folder / "prompt.md", prompt)
     log = folder / "codex.log"
     returncode = run_review(review, prompt, log, caller=caller, allow_fresh=False)

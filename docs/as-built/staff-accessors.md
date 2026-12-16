@@ -116,11 +116,11 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/message/send.py` | `release_producer_batch`, `release_legacy_review`, `FixedStaffLookup.for_member` | Use the staff snapshot from the batch operation to qualify test owners. |
 | `scripts/message/send.py` | `_send`, `_send_staff_owned`, `_send_reserved` | Use the owner generation and delivery ID to reserve and check a recorded delivery. |
 | `scripts/message/send.py` | `_submit_codex_pane`, `_submit_codex_batch_pane`, `_save_transport_proof`, `_release_codex_pane_claim` | Save transport proof and classify a released claim by its staff reservation. |
-| `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Launch notice recovery when a test document job is pending. |
+| `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Start notice recovery for a pending live or test document job. |
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
 | `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Use the recorded owner to recover a test unit. |
 | `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
-| `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a test document job. |
+| `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a live or test document job. |
 
 `publish_owner` writes the proved owner and generation.
 `reserve_delivery` and `start_delivery` write evidence before transmission.

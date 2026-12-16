@@ -54,9 +54,13 @@ def live_document_jobs_enabled() -> bool:
     """Read the live setting on this host."""
     from scripts.lib import conf
 
-    settings = conf.read("design_roles").settings
-    return (isinstance(settings, dict) and (setting := settings.get("new_open")) is not None
-            and setting.value == "false")
+    try:
+        config = conf.read("design_roles")
+        if not isinstance(config.settings, dict):
+            return False
+        return config.value("new_open", str, default="", recover_invalid=False) == "false"
+    except (OSError, conf.Unusable):
+        return False
 
 
 def is_test_role(name: str) -> bool:

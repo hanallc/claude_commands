@@ -721,6 +721,23 @@ unit.director=flex
         self.assertEqual(self.registry.read_bytes(), before)
         self.assertEqual(FakeHerdr.calls, [])
 
+    def test_live_document_job_keeps_its_profile_during_a_worker_model_change(self) -> None:
+        parent = staff.native_id(fixture_runtime_id("live-profile-parent"))
+        native = staff.native_id(fixture_runtime_id("live-profile-job"))
+        row = staff.StaffRow(native, "worker", "live-profile-job", staff.ReportsTo(parent), current_session=native,
+                             ownership=staff.RecordedOwnership(1, "codex", "natedev"), role=staff.KnownWorkerRole("impl"),
+                             job_binding=staff.DocumentJobBinding("a" * 64, "reviewer", 1, live_worker=True))
+        record = staff.StaffSnapshot((row,))
+        before = self.registry.read_bytes()
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            with self.assertRaisesRegex(ValueError, "active document job keeps its saved profile"):
+                _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
+                                           set_model.ProfileMoveTarget("sol", "high", "", False), "live-job-model-change")
+        self.assertEqual(self.registry.read_bytes(), before)
+        with patch.object(set_model, "_update_sessions", return_value={}) as update:
+            self.assert_panes(self.invoke("workers", "sol", "high", absent=(row,)), 0, "100 percent\n")
+        self.assertEqual(update.call_args.args[0], [])
+
     def test_role_defaults_reach_their_launch_readers(self) -> None:
         for role, model, section, key, kind, slug in (
             ("directors", "fable", "production", "director", "claude", "fable"),

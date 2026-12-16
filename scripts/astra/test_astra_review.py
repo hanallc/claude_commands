@@ -199,6 +199,80 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
 
+    def test_live_review_cutover_uses_the_host_override(self) -> None:
+        _ = write_config_fixture(conf.path("design_roles"), "new_open=true\nnew_open.natedev=false\n")
+        caller = fixture_member("producer", name="host-override-review-producer")
+        with patch.object(conf, "local_host_key_name", return_value="natedev"):
+            self.assertEqual(astra_review.fresh_review_route(caller), caller)
+            self.assertEqual(staff.reserve_document_job_host(caller, "a" * 64, "b" * 64, "natedev"), "natedev")
+        with patch.object(conf, "local_host_key_name", return_value="mac"):
+            self.assertIsNone(astra_review.fresh_review_route(caller))
+            with self.assertRaises(staff.DocumentJobsClosed):
+                _ = staff.reserve_document_job_host(caller, "c" * 64, "d" * 64, "mac")
+
+    def test_live_fresh_review_keeps_the_phase_header(self) -> None:
+        _ = write_config_fixture(conf.path("design_roles"), "new_open=false\n")
+        caller = fixture_member("producer", name="phase-review-producer")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        run = self.root / "phase-run"
+        run.mkdir()
+        history = run / "history.jsonl"
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({
+            "run_id": "fixture-run", "history_file": str(history),
+            "open_phases": [{"id": "2", "instance_id": "fixture-instance", "status": "active"}],
+        }))
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+
+        def read_reserved_job(folder: Path, _: staff.StaffRow) -> astra_work.DocumentJob:
+            return astra_work.read_document_job(folder)
+
+        with (patch.object(document_job, "document_job_profile", return_value=profile),
+              patch.object(document_job, "start_document_job", side_effect=read_reserved_job)):
+            result = self.run_script("--run-directory", str(run), "--phase", "2", str(self.document), "Check the evidence.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = Path(result.stdout.removeprefix("Review run ").strip())
+        header = astra_work.read_header(folder / "brief.md")
+        assert isinstance(header, astra_work.AstraWork)
+        self.assertEqual(header.work, astra_work.PhaseWork(str(run), "fixture-run", "2", "fixture-instance", str(history)))
+        self.assertEqual(header.document, str(self.document))
+        self.assertIn("Check the evidence.", (folder / "brief.md").read_text())
+
+    def test_review_retry_starts_a_live_job_after_rollback(self) -> None:
+        configuration = conf.path("design_roles")
+        _ = write_config_fixture(configuration, "new_open=false\n")
+        _ = write_config_fixture(conf.path("direct"), "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
+        caller = fixture_member("producer", name="document-review-retry-start")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        folder = unit_runs.ASTRA_RUN_ROOT / "retry-start-review"
+        brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(self.root), "Review.", (), ())
+        identity = astra_work.document_job_id(caller.id, str(folder))
+        _ = staff.reserve_document_job_host(caller, identity, brief.digest, "natedev")
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "xhigh", "")
+        profile = astra_work.JobProfile(*settings, "codex1")
+        _ = astra_work.reserve_document_job(folder, brief, profile)
+        _ = (folder / "brief.md").write_text("Review.")
+        _ = write_config_fixture(configuration, "new_open=true\n")
+        home = self.root / "codex1"
+        environment = {"CODEX_HOME": str(home)}
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": caller.current_session}
+        with (patch.object(document_job, "explicit_astra_review_settings", return_value=settings),
+              patch.object(document_job, "_document_job_launch", return_value=(profile, environment, [])),
+              patch.object(herdr, "prepare_agent_environment", return_value=herdr.PreparedAgentEnvironment(self.root, environment)),
+              patch.object(herdr, "shared_session", return_value="fixture-herdr"),
+              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(worker_panes, "start_hold", return_value=None),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p1", herdr.PromptNotSubmitted("Fixture acknowledgment lost."))) as start):
+            first = self.run_script("--retry", str(folder))
+            second = self.run_script("--retry", str(folder))
+        self.assertEqual((first.returncode, first.stdout, first.stderr), (0, f"Review pending in {folder}.\n", ""))
+        self.assertEqual((second.returncode, second.stdout, second.stderr), (0, first.stdout, ""))
+        start.assert_called_once()
+        launch = astra_work.read_document_job(folder).launch
+        assert isinstance(launch, astra_work.JobLaunchUnproved)
+        self.assertEqual(launch.account_home, str(home))
+
     def test_review_retry_reads_a_live_reply_after_rollback(self) -> None:
         configuration = conf.path("design_roles")
         _ = write_config_fixture(configuration, "new_open=false\n")

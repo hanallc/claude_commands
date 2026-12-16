@@ -31,7 +31,8 @@ def verified_document_job_caller(record: staff.StaffSnapshot, native: str) -> st
     owner = staff.resolve_native_owner(record, native)
     if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and document_job_caller_kind(owner.row.kind):
         return owner.row
-    raise worker_admission.AdmissionRefused("Document jobs require a verified producer, showrunner or unit.")
+    raise worker_admission.AdmissionRefused(
+        f"Document jobs require a verified producer, showrunner or unit. {staff.DOCUMENT_JOB_STAFF_HELP}")
 
 def outcome_exit_code(status: Literal["completed", "interrupted"]) -> int:
     return 0 if status == "completed" else 1
@@ -168,7 +169,8 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
         if explicit_astra:
             settings = explicit_astra_review_settings()
             if (profile.family, profile.model, profile.effort, profile.service_tier) != settings:
-                raise ValueError("The saved profile does not match the explicit Astra review profile.")
+                raise ValueError("The saved profile does not match the explicit Astra review profile. "
+                                 + "Run `/astra_review <document path>` to start a review with the current profile.")
     job = astra_work.reserve_document_job(folder, brief, profile)
     guide = design_roles.designer_instructions() if brief.role == "designer" else ""
     task = ("Produce a high-end design. Edit only the named plan paths." if brief.role == "designer" else
@@ -192,7 +194,12 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
             raise ValueError("The saved document job inputs changed.")
         task += " Use the named documents supplied with this prompt."
     finish = f"End your final reply with DONE {job.id}.\nPut the marker on a line by itself. Omit the period.\n"
-    prompt = f"{task}\n\n{context}\n\n{guide}\n\n{brief.prompt}\n\n{finish}"
+    header = ""
+    request = brief.prompt
+    if explicit_astra and request.startswith("<!-- astra_work "):
+        heading, _, request = request.partition("\n")
+        header = heading + "\n"
+    prompt = f"{header}{task}\n\n{context}\n\n{guide}\n\n{request}\n\n{finish}"
     if len(prompt.encode("utf-8")) > 32_768:
         full_brief = folder / "full-brief.md"
         _ = atomic_file.create_text_atomic(full_brief, prompt)
@@ -200,7 +207,7 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
             raise ValueError("The saved full document job brief changed.")
         instruction = ("Use the full job brief supplied with this prompt." if job.profile.family == "codex"
                        else f"Read the full job brief in {full_brief}.")
-        prompt = f"{instruction}\n{finish}"
+        prompt = f"{header}{instruction}\n{finish}"
     brief_path = folder / "brief.md"
     _ = atomic_file.create_text_atomic(brief_path, prompt)
     if brief_path.read_text(encoding="utf-8") != prompt:
@@ -266,11 +273,19 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             attempt = job.launch
             if not staff.same_worktree_host(attempt.host, remote.local_machine()):
                 return job
-            pending = _job_pending_path(job.id)
             home = Path(attempt.account_home)
+            if is_test_kind(caller.kind):
+                profile = job.profile
+                settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+                selected = accounts.configured_launch_account(_document_job_account(settings, test_account=True))
+                test_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
+                if home != test_home.resolve():
+                    raise ValueError(f"The saved document job home does not match the {profile.family} test account "
+                                     + f"{selected.label}. {staff.DOCUMENT_JOB_STAFF_HELP}")
+            pending = _job_pending_path(job.id)
             if (not home.is_absolute() or home.resolve() != home or not pending.is_file()
                     or pending.read_text(encoding="utf-8").strip() != str(folder)):
-                raise ValueError("The document job has no matching launch record.")
+                raise ValueError(f"The document job has no matching launch record. {staff.DOCUMENT_JOB_STAFF_HELP}")
             client = herdr.Herdr(attempt.herdr_session)
             matches = [row for row in client.panes() if row.get("label") == job.name]
             if len(matches) != 1:
@@ -325,60 +340,25 @@ def _document_transcript(job: astra_work.DocumentJob, client: astra_work.Documen
     return paths[0] if len(paths) == 1 else None
 
 
-def _archive_document_transcript(folder: Path, source: Path) -> Path:
-    archive = folder / "transcript"
-    archive.mkdir(mode=0o700, exist_ok=True)
-    saved = archive / transcripts.uncompressed_path(source).name
-    with transcripts.open_transcript(source) as stream:
-        content = stream.read()
-    atomic_file.write_bytes_atomic(saved, content, mode=0o600)
-    atomic_file.sync_folder(folder)
-    return saved
-
-
 def _saved_transcript(folder: Path, job: astra_work.DocumentJob,
                       launch: astra_work.DocumentJobClient | astra_work.JobLaunchUnproved, *,
                       preserve: bool = False) -> Path | None:
-    if preserve and isinstance(launch, astra_work.DocumentJobClient) and (source := _document_transcript(job, launch)) is not None:
+    if not isinstance(launch, astra_work.DocumentJobClient):
+        return None
+    archive = folder / "transcript"
+    if preserve and (source := _document_transcript(job, launch)) is not None:
+        archive.mkdir(mode=0o700, exist_ok=True)
+        saved = archive / transcripts.uncompressed_path(source).name
         try:
-            return _archive_document_transcript(folder, source)
+            with transcripts.open_transcript(source) as stream:
+                content = stream.read()
         except FileNotFoundError:
             pass
-    paths = list((folder / "transcript").glob("*.jsonl"))
+        else:
+            atomic_file.write_bytes_atomic(saved, content, mode=0o600)
+            return saved
+    paths = list(archive.glob("*.jsonl"))
     return paths[0] if len(paths) == 1 else None
-
-
-def _live_document_session_files(job: astra_work.DocumentJob, launch: astra_work.JobLaunchLocation,
-                                 active: staff.ActiveDocumentJob | staff.NoDocumentJob | staff.OwnerUnproved) -> list[Path]:
-    if not isinstance(active, staff.ActiveDocumentJob) or not active.binding.live_worker:
-        return []
-    native = staff.native_id(active.owner.native_session)
-    home = Path(launch.account_home)
-    session_store = launch.session_store if isinstance(launch, astra_work.DocumentJobClient) else ""
-    store = Path(session_store) if session_store else home
-    if (active.binding.job_id != job.id or active.owner.row.home != staff.SessionHome(home)
-            or not staff.same_worktree_host(launch.host, active.owner.host) or active.owner.family != job.profile.family
-            or not home.is_absolute() or home.resolve() != home or not store.is_relative_to(home) or store.resolve() != store):
-        raise ValueError("The native session files do not match the live document job.")
-    pattern = f"*{native}.jsonl" if job.profile.family == "codex" else f"{native}.jsonl"
-    if not session_store:
-        pattern = f"**/{pattern}"
-    paths = [*store.glob(pattern), *store.glob(pattern + ".zst")]
-    if len({transcripts.uncompressed_path(path) for path in paths}) > 1:
-        raise ValueError("Several native session files match the document job.")
-    for path in paths:
-        if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
-            raise ValueError("The native session file is not a private regular file.")
-    return paths
-
-
-def _remove_live_document_session(folder: Path, paths: list[Path]) -> None:
-    for path in paths:
-        archive = folder / "transcript" / transcripts.uncompressed_path(path).name
-        if not archive.is_file():
-            raise ValueError("The native session file has no verified copy in the job folder.")
-        path.unlink(missing_ok=True)
-        atomic_file.sync_folder(path.parent)
 
 
 def _client_still_running(launch: astra_work.DocumentJobClient) -> bool:
@@ -569,22 +549,11 @@ def recover_document_job(folder: Path, *,
                 bound = next((row for row in record.rows if row.name == job.name
                               and isinstance(row.job_binding, staff.DocumentJobBinding)
                               and row.job_binding.job_id == job.id and row.reports_to(caller)), None)
-                files: list[Path] = []
-                if bound is not None:
-                    active = staff.resolve_document_job(record, bound.current_session)
-                    files = _live_document_session_files(job, launch, active)
-                    if files:
-                        from scripts.message import session_records
-
-                        if not isinstance(session_records.session_liveness(bound.current_session), session_records.SessionNotLive):
-                            return job
-                        _ = _archive_document_transcript(folder, files[0])
                 source = bound.current_session if bound is not None else staff.DocumentJobStartupExit(launch.host, job.brief.digest)
                 if not staff.publish_document_job_reply(caller, source, job.id,
                                                        staff.DocumentJobReply(interruption.status, interruption.reply)):
                     return job
                 _capture_document_job_usage(folder, job, launch, interruption)
-                _remove_live_document_session(folder, files)
                 if bound is not None and not staff.retire_document_job(bound.current_session, job.id):
                     return job
                 interruption = replace(interruption, cleaned=True)
@@ -647,8 +616,6 @@ def recover_document_job(folder: Path, *,
                     return job
                 pane_launch.retire_launch(records, launch.pane, entry)
             native = staff.native_id(launch.native_id)
-            active = staff.resolve_document_job(staff.snapshot(), native)
-            _remove_live_document_session(folder, _live_document_session_files(job, launch, active))
             if not staff.retire_document_job(native, job.id):
                 return job
             outcome = replace(outcome, cleaned=True)

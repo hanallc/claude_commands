@@ -268,6 +268,10 @@ class DocumentJobsClosed(StaffRefused):
     """The live setting does not admit new document jobs."""
 
 
+DOCUMENT_JOB_STAFF_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live` to check the current staff rows."
+HELD_DESIGN_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py list` to find a held role."
+
+
 class UpkeepRowBusy(StaffSlotBusy):
     """Herdr upkeep did not release the row within the wait time."""
 
@@ -3839,7 +3843,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         if existing.awaits_legacy_removal:
             raise StaffRefused(f"{name}: old retirement record; use agents retire {name}")
         if existing.is_live_document_worker and runtime_id and runtime_id != existing.current_session:
-            raise StaffRefused(f"{name}: the document job already has a native owner")
+            raise StaffRefused(f"{name}: the document job already has a native owner. {DOCUMENT_JOB_STAFF_HELP}")
         if unit_type is not None and existing.unit_type != UnitDetails(unit_type):
             raise StaffRefused(f"{existing.id}: existing unit_type conflicts with admission")
         if not isinstance(worktree, WorktreeUnfilled) and not isinstance(existing.worktree, WorktreeUnfilled) and existing.worktree != worktree:
@@ -4163,7 +4167,7 @@ def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
 def _bind_job_row(row: StaffRow, job_id: str, role: DocumentJobRole, generation: int, *,
                   live_worker: bool = False) -> StaffRow:
     if row.kind != ("worker" if live_worker else "test_worker"):
-        raise StaffRefused(f"{row.id}: the worker kind does not match the document job")
+        raise StaffRefused(f"{row.id}: the worker kind does not match the document job. {DOCUMENT_JOB_STAFF_HELP}")
     binding = DocumentJobBinding.from_json(
         {"job_id": job_id, "role": role, "owner_generation": generation, "live_worker": live_worker})
     if isinstance(row.job_binding, DocumentJobBinding) and row.job_binding != binding:
@@ -4262,7 +4266,7 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
     current = authority_snapshot().by_id(caller.id)
     if (current is None or current.kind != caller.kind or not document_job_caller_kind(current.kind)
             or not isinstance(_resolve_owner(current, current.id), (StaffOwner, LegacyOwner))):
-        raise StaffRefused(f"{caller.id}: no verified document job caller")
+        raise StaffRefused(f"{caller.id}: no verified document job caller. {DOCUMENT_JOB_STAFF_HELP}")
     _check_owner_version(current, caller)
     path = _document_job_request_path(caller.id, job_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4270,7 +4274,7 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
     with file_lock.exclusive(path.parent.parent / "reserve.lock"):
         if not path.exists():
             if not document_job_admits(current.kind):
-                raise DocumentJobsClosed("The staff authority uses held design roles.")
+                raise DocumentJobsClosed(f"The staff authority uses held design roles. {HELD_DESIGN_HELP}")
             if plan_paths:
                 _require_unclaimed_document_paths(path, plan_paths)
             fields = {"digest": digest, "host": host, "request_digest": request_digest, "plan_paths": list(plan_paths)}
@@ -4383,7 +4387,7 @@ def publish_document_job(caller: StaffRow, native: StaffId, name: str, home: Ses
         _check_owner_version(parent, caller)
         if (not document_job_caller_kind(parent.kind)
                 or not isinstance(_resolve_owner(parent, parent.id), (StaffOwner, LegacyOwner))):
-            raise StaffRefused(f"{parent.id}: no verified document job caller")
+            raise StaffRefused(f"{parent.id}: no verified document job caller. {DOCUMENT_JOB_STAFF_HELP}")
         live_worker = not is_test_kind(parent.kind)
         kind = "worker" if live_worker else "test_worker"
         relationship = ReportsTo(parent.id)
@@ -4397,20 +4401,21 @@ def publish_document_job(caller: StaffRow, native: StaffId, name: str, home: Ses
             raise StaffRefused(f"{native}: the native worker already has a staff row")
         if any(member.is_document_worker and isinstance(member.job_binding, DocumentJobBinding)
                and member.job_binding.job_id == job_id for member in rows):
-            raise StaffRefused(f"{job_id}: the document job already has a worker")
+            raise StaffRefused(f"{job_id}: the document job already has a worker. {DOCUMENT_JOB_STAFF_HELP}")
         if live_worker or re.fullmatch(r"[0-9a-f]{64}", job_id):
             if isinstance(document_job_reply(caller.id, job_id), DocumentJobReply):
-                raise StaffRefused(f"{job_id}: the document job already has a reply")
+                raise StaffRefused(f"{job_id}: the document job already has a reply. Repeat the original job command to read the reply.")
             try:
                 reservation = _decode(_document_job_request_path(caller.id, job_id).read_text(encoding="utf-8"))
             except FileNotFoundError:
                 if live_worker:
-                    raise StaffRefused(f"{job_id}: no document job reservation") from None
+                    raise StaffRefused(f"{job_id}: no document job reservation. Repeat the original job command from the caller's session.") from None
             else:
                 fields = cast(dict[str, object], reservation) if isinstance(reservation, dict) else {}
                 host = fields.get("host")
                 if not isinstance(host, str) or not host or not same_worktree_host(host, proof.host):
-                    raise StaffRefused(f"{job_id}: the launch host does not match the document job reservation")
+                    raise StaffRefused(f"{job_id}: the launch host does not match the document job reservation. "
+                                       + f"Repeat the original job command on {host or 'the recorded host'}.")
         if _admission_member(rows, kind, name, relationship) is not None:
             raise StaffRefused(f"{name}: the document job slot is already in use")
         row = _ensure_row(rows, kind, name, relationship, runtime_id=native)
