@@ -127,6 +127,17 @@ def relay_wire(text: str) -> bytes:
                    "message": {"role": "user", "content": content}, "priority": "next"}).encode("utf-8")
 
 
+def relay_transcript(text: str) -> str:
+    content = (
+        'Another Claude session sent a message:\n'
+        '<cross-session-message from="uds:/fixture.sock" from-name="relay/writer" from-mode="prompting">\n'
+        f'{text}\n</cross-session-message>\n\n'
+        'This came from another Claude session — not typed by your user, but very likely working on their behalf.'
+    )
+    return stream({"type": "user", "isMeta": True, "timestamp": send.now().isoformat(),
+                   "origin": {"kind": "peer", "body": text}, "message": {"role": "user", "content": content}})
+
+
 SENT_HEADER = r"\nSent: \d{2}:\d{2} [^\n]+"
 
 
@@ -4124,6 +4135,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.kept_entries(member), [])
 
     def test_a_rejected_mailbox_replay_clears_its_claim_and_preserves_author_ids(self) -> None:
+        self.check_managed_replay(timeout=False)
+
+    def test_managed_staff_recovers_a_kept_worker_notice_after_a_relay_timeout(self) -> None:
+        self.check_managed_replay(timeout=True)
+
+    def check_managed_replay(self, *, timeout: bool) -> None:
+        transcript = self.root / "managed.jsonl"
         at = send.now()
         identity = staff.native_id(fixture_runtime_id("kept-director"))
         native = staff.native_id(fixture_runtime_id("kept-director-session"))
@@ -4142,7 +4160,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                "producer-batch:fixture", review_batch=True, once_per_key=True)
         received: list[bytes] = []
 
-        def reject(command: list[str], prompt: str, *_args: object) -> tuple[int, str, str]:
+        if timeout:
+            summary = "Notice"
+            message = send.Message(send.staff_queue_key(identity), "writer", summary, "Worker finished.",
+                                   "worker-completion:managed:done")
+
+        def launch_replay(command: list[str], prompt: str, *_args: object) -> tuple[int | None, str, str]:
             target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
             payload = guarded_payload(command, target, summary)
             with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
@@ -4155,6 +4178,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     received.append(request.read())
                 peer.sendall(b"k")
                 self.assertEqual(client.recv(1), b"k")
+            if timeout:
+                _ = transcript.write_text(relay_transcript(payload), encoding="utf-8")
+                return None, stream(INIT, call(STAND_IN, target=target, summary=summary)), ""
             events = stream(INIT, call(STAND_IN, target=target, summary=summary),
                             answer('{"success":false,"message":"The recipient rejected the group."}'))
             return 0, events, ""
@@ -4170,13 +4196,26 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture"),
               mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
-              mock.patch.object(send, "run", side_effect=reject)):
+              mock.patch.object(send, "run", side_effect=launch_replay)):
             listener.bind(str(path))
             listener.listen()
             listener.settimeout(3)
             write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [member.to_json()]}))
             _ = staff.publish_owner(member, native, "claude", send.machine(), started_at=at)
-            send.enqueue(message, "Director offline", at, mailbox=mailbox, director_group=True, kept_after_busy=True)
+            send.enqueue(message, "Director offline", at, mailbox=mailbox, director_group=not timeout, kept_after_busy=True)
+
+            if timeout:
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
+                self.assertIn(": pending:", errors.getvalue())
+                entry, = self.kept_entries(member)
+                self.assertEqual(entry["key"], message.key)
+                with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
+                    self.assertEqual(send.deliver_kept(identity), 0)
+                self.assertTrue(staff.delivery_recorded(identity, entry.get("kept_receipt", "")))
+                self.assertEqual(self.kept_entries(member), [])
+                self.assertEqual(len(received), 1)
+                return
 
             for _attempt in range(2):
                 with redirect_stderr(io.StringIO()) as errors:
@@ -11091,9 +11130,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         with store.open("a", encoding="utf-8") as output:
                             _ = output.write(json.dumps(record) + "\n")
                     if worker_notice:
-                        record = cast(dict[str, object], json.loads(wire))
-                        record["timestamp"] = send.now().isoformat()
-                        _ = transcript.write_text(stream(record), encoding="utf-8")
+                        _ = transcript.write_text(relay_transcript(text), encoding="utf-8")
                     peer.sendall(b"k")
                     self.assertEqual(client.recv(1), b"k")
                     request_call = call(STAND_IN, target=target, summary=summary)

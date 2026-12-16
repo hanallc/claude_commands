@@ -185,7 +185,9 @@ A submission whose owner process is still alive stays pending.
 An urgent message joins a saved group only when the group can go at once.
 Otherwise the urgent message goes alone at once, and the group stays for its next release.
 Send checks the key for earlier delivery before it waits for the conversation lock.
-An uncertain worker notice can settle when the recipient transcript contains the relay message.
+Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
+For a kept message, Send checks the original key to confirm an uncertain relay.
+The staff receipt identifies the kept copy separately from the initial queue acceptance.
 Send checks the transcript outside the message state lock and confirms only the same saved relay attempt.
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.

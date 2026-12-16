@@ -2688,6 +2688,14 @@ def resolve_postmaster_claim(states: KeyStates, key: str, recipient: str,
     return resolved
 
 
+def transcript_relay_envelope(content: str) -> re.Match[str] | None:
+    """Claude adds a peer notice around the wire envelope in the transcript."""
+    prefix = "Another Claude session sent a message:\n"
+    if content.startswith(prefix):
+        return CLAUDE_RELAY_ENVELOPE.match(content, len(prefix))
+    return CLAUDE_RELAY_ENVELOPE.fullmatch(content)
+
+
 def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     from scripts.production import worker_admission
 
@@ -2709,7 +2717,7 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
                         if receipt["text"] in entry.splitlines():
                             return True
                         continue
-                    envelope = CLAUDE_RELAY_ENVELOPE.fullmatch(entry.removeprefix("user:\n"))
+                    envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
                     if envelope is None or hashlib.sha256(envelope[1].encode()).hexdigest() != receipt["body_sha256"]:
                         continue
                     sent_at = receipt.get("sent_at")
@@ -8613,17 +8621,27 @@ def _send_staff_owned(options: Options, ownership: staff.StaffOwner, delivery_id
                     return RecipientNotReached("failed", "the recipient has no owner generation")
                 ownership = updated
             case "unproved":
-                origin = options.sender_origin
-                if delivery_id.startswith("worker-completion:") and isinstance(origin, ForwardedSender):
-                    address = staff_queue_key(ownership.staff_id)
-                    sender = options.sender or default_sender()
-                    shown = options.shown_sender.text if isinstance(options.shown_sender, ShownSender) else sender
-                    message = Message(address, sender, "", body_text(options).rstrip("\n"), options.key, shown,
-                                      stamp=origin.stamp, urgent=options.urgent)
-                    if recover_relay_body(message, StableRecipient(address), (address, ownership.native_address), options.timeout):
-                        if staff.mark_delivery_proof(pending, "accepted") and _confirm_reserved_delivery(pending):
-                            return _staff_accepted_skip(options, ownership, delivery_id)
+                if _recover_staff_relay(options, ownership, pending):
+                    return _staff_accepted_skip(options, ownership, delivery_id)
                 return Result("pending", _staff_delivery_uncertainty(delivery_id))
+
+
+def _recover_staff_relay(options: Options, ownership: staff.StaffOwner, pending: staff.DeliveryReservation) -> bool:
+    # The staff receipt identifies the replay. The original key identifies the relay attempt.
+    origin = options.sender_origin
+    key = options.key
+    if not isinstance(origin, ForwardedSender) or key is None:
+        return False
+    if options.kept_entry is None and not key.startswith("worker-completion:"):
+        return False
+    address = staff_queue_key(ownership.staff_id)
+    sender = options.sender or default_sender()
+    shown = options.shown_sender.text if isinstance(options.shown_sender, ShownSender) else sender
+    message = Message(address, sender, "", body_text(options).rstrip("\n"), key, shown,
+                      stamp=origin.stamp, urgent=options.urgent)
+    if not recover_relay_body(message, StableRecipient(address), (address, ownership.native_address), options.timeout):
+        return False
+    return staff.mark_delivery_proof(pending, "accepted") and _confirm_reserved_delivery(pending)
 
 
 def _staff_delivery_uncertainty(delivery_id: str) -> str:
