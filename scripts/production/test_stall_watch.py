@@ -3118,7 +3118,7 @@ raise SystemExit(stall_watch.main())
         self.assertEqual([item["to"] for item in self.sent()], [f"session:{unit_session('priority-producer')}", "user"])
 
     def test_producer_delegate_prompt_uses_the_shared_refusal_checks(self) -> None:
-        from scripts.production.delegate import DELEGATE_ASK_RULE
+        from scripts.production.delegate import DELEGATE_ASK_RULES
 
         self.states["unit-one"] = "run-finished"
         for name in ("delegate-producer", "other-producer"):
@@ -3128,7 +3128,7 @@ raise SystemExit(stall_watch.main())
         name = "delegate-producer"
         path = self.stage_priority_prompt(name, command=command, tool="toolu_delegate")
         self.panes[name]["pane"] = str(self.panes[name]["pane"]).replace(
-            " Do you want to proceed?", f" Rule {DELEGATE_ASK_RULE} from user settings says to ask.\n Do you want to proceed?"
+            " Do you want to proceed?", f" Rule {DELEGATE_ASK_RULES[0]} from user settings says to ask.\n Do you want to proceed?"
         )
         _ = self.stage_priority_prompt("other-producer", command=f'echo "{command}"')
         due = START + self.priority_delay()

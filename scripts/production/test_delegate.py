@@ -51,7 +51,7 @@ class DelegateTests(TestCase):
         self.config = self.home / ".claude"
         self.config.mkdir()
         self.settings = self.config / "settings.json"
-        _ = self.settings.write_text(json.dumps({"permissions": {"ask": [delegate.DELEGATE_ASK_RULE]}}))
+        _ = self.settings.write_text(json.dumps({"permissions": {"ask": delegate.DELEGATE_ASK_RULES}}))
         self.projects = self.config / "projects" / "fixture"
         self.projects.mkdir(parents=True)
         self.ledger = self.home / "ledger"
@@ -291,7 +291,9 @@ class DelegateTests(TestCase):
         self.assertTrue(str(self.use()["outcome"]).startswith("refused: "))
 
     def test_refuses_missing_or_invalid_ask_rule(self) -> None:
-        for settings in (None, "{", "{}", '{"permissions":{"ask":"Bash(*scripts/production/delegate.py*)"}}',
+        for settings in (None, "{", "{}",
+                         json.dumps({"permissions": {"ask": delegate.DELEGATE_ASK_RULES[:-1]}}),
+                         '{"permissions":{"ask":["Bash(*scripts/production/delegate.py*)"]}}', '{"permissions":{"ask":"Bash(*scripts/production/delegate.py*)"}}',
                          '{"permissions":{"ask":["Bash(*)"]}}'):
             with self.subTest(settings=settings):
                 if settings is None:

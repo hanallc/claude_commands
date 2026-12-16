@@ -1787,15 +1787,26 @@ The producer runs it only on Nate's own message in that session.
 The Bash prompt shows the target and words.
 Nate answers it in the producer pane.
 
-Nate adds `"Bash(*scripts/production/delegate.py*)"` to `permissions.ask` in `~/.claude/settings.json` by hand.
-The command checks the live settings for that exact rule before it types.
+Nate replaces the old leading-star rule with these six entries in `permissions.ask` in `~/.claude/settings.json` by hand.
+
+- `"Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py *)"`
+- `"Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/delegate.py *)"`
+- `"Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/delegate.py *)"`
+- `"Bash(/Users/natemccoy/.claude/scripts/lib/py /Users/natemccoy/.claude/scripts/production/delegate.py *)"`
+- `"Bash(scripts/lib/py scripts/production/delegate.py *)"`
+- `"Bash(./scripts/lib/py scripts/production/delegate.py *)"`
+
+Delegate checks for all six entries before it types.
+The rules match the start of a command after Claude separates shell commands and removes supported assignments and `env` options.
+The watcher uses the same prefix check as Top priority.
+It reads the target from `--to` before `--words`.
+A grep pattern, quoted example, message text or record body does not start a Delegate command.
 The newest human prompt in the caller's transcript must match the ledger entry with the newest prompt time across both sources.
 The command compares ledger entries of type `typed` and `queued`.
 This check includes queued prompts and refuses if the newest prompt has unreadable words.
 It requires the words to appear exactly in that prompt and fit on one line.
 It refuses a Codex caller and any caller whose staff row is outside the producer role.
-The ask rule cannot match a copy of the script or a `python -c` call.
-The ask rule does not match an agent that imports the Herdr module in Python.
+The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
 The command matches one live staff name and proves the recipient session and pane.
 Herdr checks that the pane is idle and its composer is empty.

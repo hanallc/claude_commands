@@ -29,8 +29,24 @@ from scripts.lib.transcripts import open_transcript, transcript_fields
 from scripts.message import roster, sessions
 from scripts.production import nate_turns, session_pane, staff, worker_admission
 
-DELEGATE_ASK_RULE = "Bash(*scripts/production/delegate.py*)"
-MISSING_RULE = "the delegate ask rule is not in the live settings; nate adds it by hand"
+
+def ask_prefixes(script: str, *arguments: str) -> tuple[tuple[str, ...], ...]:
+    """Use the same launcher paths for Delegate and Top priority."""
+    return (
+        *((f"{root}scripts/lib/py", f"{root}scripts/production/{script}", *arguments)
+          for root in ("~/.claude/", "/home/natepiano/.claude/", "/Users/natepiano/.claude/",
+                       "/Users/natemccoy/.claude/", "")),
+        ("./scripts/lib/py", f"scripts/production/{script}", *arguments),
+    )
+
+
+def ask_rules(prefixes: tuple[tuple[str, ...], ...]) -> tuple[str, ...]:
+    return tuple(f"Bash({' '.join(prefix)} *)" for prefix in prefixes)
+
+
+DELEGATE_PREFIXES = ask_prefixes("delegate.py")
+DELEGATE_ASK_RULES = ask_rules(DELEGATE_PREFIXES)
+MISSING_RULE = "the live settings lack one or more delegate ask rules. Nate adds them by hand"
 UNPROVED_WORDS = "the words must appear exactly in nate's newest typed prompt"
 USE_RECORD = Path(".local/state/delegate/uses.jsonl")
 
@@ -76,7 +92,7 @@ def require_ask_rule(settings: Path) -> None:
         permissions = cast(dict[str, object], fields).get("permissions")
         if isinstance(permissions, dict):
             asks = cast(dict[str, object], permissions).get("ask")
-            if isinstance(asks, list) and DELEGATE_ASK_RULE in cast(list[object], asks):
+            if isinstance(asks, list) and all(rule in cast(list[object], asks) for rule in DELEGATE_ASK_RULES):
                 return
     raise Refused(MISSING_RULE)
 
