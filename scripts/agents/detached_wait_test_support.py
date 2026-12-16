@@ -72,9 +72,39 @@ def run_command(command: list[str], environment: dict[str, str], log: Path) -> i
 
 
 def finish(path: Path, status: int, *, first: bool = False) -> int:
-    """Save a fixture command's exit status and run one finish attempt."""
+    """Save the exit and run one delivery attempt with the fixture mocks."""
     write_text_atomic(path.with_suffix(".exit"), f"{status}\n")
-    return detached_runs.command_finish(Namespace(record=str(path), first_attempt=first, signaled=False))
+    return finish_or_deliver(path, first=first)
+
+
+def finish_or_deliver(path: Path, *, first: bool = False) -> int:
+    if path.with_suffix(".exit").is_file():
+        with patch.object(detached_runs, "_queue_delivery"):
+            status = detached_runs.command_finish(Namespace(record=str(path), first_attempt=first,
+                                                            signaled=False, queued=True))
+        if status:
+            return status
+    owned = detached_runs._SUPERVISED_RECORD  # pyright: ignore[reportPrivateUsage]
+    token = owned.set(path)
+    try:
+        record = detached_runs._read_record_if_present(path)  # pyright: ignore[reportPrivateUsage]
+        if record is None:
+            return 0
+        status = detached_runs._attempt_finished_delivery(path, record)  # pyright: ignore[reportPrivateUsage]
+    except conf.Unusable:
+        raise
+    except (OSError, ValueError, SystemExit) as error:
+        print(f"detached_runs: {path.stem}: result delivery failed: {error}", file=sys.stderr)
+        return detached_runs.FINISH_RETRY
+    finally:
+        owned.reset(token)
+    if status not in (detached_runs.FINISH_RETRY, detached_runs.FINISH_RETRY_NOW, os.EX_CONFIG):
+        detached_runs._remove_waiter_pin(os.environ.get("VERIFY_SCRIPT_PIN", ""))  # pyright: ignore[reportPrivateUsage]
+    saved = detached_runs._read_record_if_present(path)  # pyright: ignore[reportPrivateUsage]
+    if status == 0 and saved is not None:
+        return int(bool(saved.get("scope_error") or detached_runs._result_push_failed(  # pyright: ignore[reportPrivateUsage]
+            saved.get("delivery", ""))))
+    return 1 if status == detached_runs.FINISH_FAILED else status
 
 
 def run_and_finish(path: Path, *, retry: bool = True) -> int:
@@ -110,7 +140,7 @@ def run_and_finish(path: Path, *, retry: bool = True) -> int:
             time.sleep(conf.read("detached_runs").number("result_push_retry_seconds"))
         elif status != detached_runs.FINISH_RETRY_NOW:
             return status
-        status = detached_runs.command_finish(Namespace(record=str(path), first_attempt=False, signaled=False))
+        status = finish_or_deliver(path)
     raise AssertionError(f"{path}: finish did not settle")
 
 

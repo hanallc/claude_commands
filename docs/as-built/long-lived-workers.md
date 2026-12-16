@@ -804,20 +804,24 @@ The finisher uses the saved process identity to send TERM to the command group.
 If the command group already ended, the finisher completes the saved exit and sends no signal.
 It checks the identity again before it sends KILL after `stop_grace_seconds`.
 The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
-The waiter exits. Its shell launcher waits for that exit, moves to `/`, enters a separate session, and tries the machine lock once.
-The launcher starts the finisher if the exit record still needs work. `start`, `stop`, and `reap` also wake the finisher for saved exits.
-A live finisher can hold the machine lock for hours. A launcher that meets the held lock becomes one standby: a small shell that waits with `flock`.
-The standby holds `.finish.standby.lock`. A second launcher that meets both held locks exits. The live finisher or the standby finishes its exit.
-With the machine lock, the standby runs `finish-pending` once for the whole queue. No Python launcher waits, and no launcher holds a work tree.
-The machine lock lets one `finish-pending` process handle signals and complete the queued exits.
-The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
+The waiter exits. Its launcher waits for that exit, moves to `/`, and enters a separate session.
+The launcher wakes the finisher for the run folder. Admission wakes it to handle waiter signals.
+`start`, `stop`, and `reap` also wake the finishers for saved exits and deliveries.
+Each run folder has a `.finish.lock`. Other folders finish exits in parallel.
+One launcher can wait on the folder lock to cover an exit during finisher shutdown.
+The launcher starts the finisher again if a signal kills it.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
-Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
+Other runs save the main checkout as their finish source.
 The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
-`finish` records the command exit before it starts delivery.
-A slice read error keeps the exit file and requests another attempt.
+`finish` records the exit status and cleans the run slice.
+A slice read error keeps the exit file for another cleanup attempt.
 Worker restore reports a saved exit status and its log path while completion is pending.
-After the first delivery attempt, `finish` marks the run finished and keeps the latest delivery outcome.
+`finish` saves a delivery job, marks the run finished, and removes the command-active marker and the exit file.
+Each finished run has its own delivery process. The finisher starts deliveries in finish order within its folder.
+The next exit can finish while a delivery is in progress.
+`finish-pending` finds run folders through the saved queue links and wakes them without the old machine lock.
+After the installed source updates, run `detached_runs.py finish-pending` once to recover the existing queue.
+The old launcher can still call that command with its lock descriptor. The command uses the folder locks.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
@@ -828,19 +832,20 @@ The reaper alerts the director if a finished run still has a failed push and its
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
 The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-The finisher owns retries and alerts for a saved exit.
+The delivery process owns retries and alerts for a saved exit.
+It claims the run's retry lock. The existing delivery and transport locks still protect each send.
 A deferred replay keeps a saved push failure.
-`finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
-The finisher uses `result_push_retry_seconds` between delayed attempts and retries outcome 81 at once.
-Outcomes 0, 78, and 80 end the attempt for that record. The finisher continues with other records.
-A delivered result can wait only on the next worker reply. If that worker is not in a turn, `finish` returns 0 and keeps `completion_pending`.
+The delivery process uses the retry count and `result_push_retry_seconds` from `detached_runs.conf`.
+Outcome 81 retries at once. A retry uses the finished record and keeps the same delivery job.
+A delivered result can wait on the next worker reply.
+If that worker is not in a turn, the delivery process ends and keeps `completion_pending`.
 Not in a turn means no open pane, or an open pane with the status idle or done.
 The next worker turn end or a reap then completes the pass. A worker that is not in a turn writes no reply, so a retry cannot change the result.
 The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
-`finish` sends again only when the previous attempt sent nothing.
-If a pane or relay does not confirm delivery, `finish` checks for a receipt.
-After the last retry, `finish` sends the delivery state to the director.
+The delivery process sends again only when the previous attempt sent nothing.
+If a pane or relay does not confirm delivery, the delivery process checks for a receipt.
+After the last retry, the delivery process sends the delivery state to the director.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.
@@ -910,7 +915,7 @@ On systems without pidfds, the stop checks the saved leader identity and sends T
 After a normal command exit, `finish` gives the slice members the stop grace to exit.
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
-The finisher delivers the result after the waiter ends.
+The delivery process sends the result after the finisher records the end.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.

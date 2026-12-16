@@ -2,7 +2,7 @@
 """Run a worker command detached and deliver its result through the native worker route.
 
 Start writes a run record and launches the shell waiter.
-The shell waits for the command. Finish delivers the result to the current worker.
+The shell waits for the command. Finish saves its exit. A separate process delivers the result.
 A unit director or showrunner names its run folder and receives its result through send.py.
 Reap finishes records whose supervisor disappeared and delivers their results.
 The command runs in its own session; the record names its process group.
@@ -389,23 +389,9 @@ def _queue_finish(path: Path) -> None:
     (queue / f"{path.stem}.json").symlink_to(path)
 
 
-# Take the machine lock before loading the completion code. Keep the lock across exec.
-# A live finisher can hold the lock for hours. One standby waits behind it in the small shell
-# form and finishes what it leaves, also after a killed finisher. Other launchers exit.
-FINISH_STANDBY = """exec 8>>"$1/.finish.standby.lock"
-"$4" -n 8 || exit 0
-exec 9>>"$1/.finish.lock"
-"$4" 9 || exit 1
-exec 8>&-
-while :; do
-    "$2" "$3" finish-pending 9
-    status=$?
-    [ "$status" -gt 128 ] || exit "$status"
-done
-"""
-
-FINISH_LAUNCH = """import fcntl, os, shutil, sys
-queue, python, script, record, watch, standby = sys.argv[1:]
+# Take the folder lock before loading the finisher. One standby covers an exit during shutdown.
+FINISH_LAUNCH = """import fcntl, os, sys
+python, script, record, watch = sys.argv[1:]
 os.chdir('/')
 if os.getsid(0) != os.getpid():
     if os.getpgrp() == os.getpid() and os.fork():
@@ -414,32 +400,50 @@ if os.getsid(0) != os.getpid():
 for name in ('VERIFY_PY_ENTRY', 'VERIFY_SCRIPT_PIN', 'VERIFY_SCRIPT_REPO',
              'VERIFY_SCRIPT_COMMIT', 'VERIFY_SCRIPT_PIN_IDENTITY'):
     os.environ.pop(name, None)
-with open(os.path.join(queue, '.finish.lock'), 'a') as lock:
-    flock = None if watch else shutil.which('flock')
+# A work tree can launch commands before the installed source has List 2965.
+if os.path.isfile(os.path.join(os.path.dirname(script), '../lib/package_root.py')):
+    with open(script, 'rb') as entry:
+        folder_finishing = b'def command_finish_folder(' in entry.read()
+    if not folder_finishing:
+        from pathlib import Path
+        source = Path(script).parents[2]
+        sys.path.insert(0, str(source))
+        from scripts.agents.detached_runs import _finish_launch_arguments
+        arguments = _finish_launch_arguments(source, Path(record) if record else None, watch=bool(watch))
+        os.execv(arguments[0], arguments)
+if not record:
+    os.execv(python, [python, script, 'finish-pending'])
+folder = os.path.dirname(record)
+try:
+    lock = open(os.path.join(folder, '.finish.lock'), 'a')
+except FileNotFoundError:
+    sys.exit(0)
+with lock:
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if watch or flock else 0))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         if watch:
             sys.exit(0)
-        os.execv('/bin/sh', ['sh', '-c', standby, 'finish-standby', queue, python, script, flock])
-    pending = os.path.isfile(record[:-5] + '.exit') if record else any(
-        os.path.isfile(os.path.splitext(os.path.realpath(entry.path))[0] + '.exit')
-        for entry in os.scandir(queue) if entry.name.endswith('.json') and entry.is_symlink())
-    if watch or pending:
-        os.set_inheritable(lock.fileno(), True)
-        command = [python, script, 'finish-pending', str(lock.fileno())]
-        while True:
-            child = os.posix_spawn(python, command, os.environ)
-            _, status = os.waitpid(child, 0)
-            if not os.WIFSIGNALED(status):
-                sys.exit(os.WEXITSTATUS(status))
+        with open(os.path.join(folder, '.finish.standby.lock'), 'a') as standby:
+            try:
+                fcntl.flock(standby, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit(0)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    os.set_inheritable(lock.fileno(), True)
+    command = [python, script, 'finish-folder', folder, str(lock.fileno())]
+    while True:
+        child = os.posix_spawn(python, command, os.environ)
+        _, status = os.waitpid(child, 0)
+        if not os.WIFSIGNALED(status):
+            sys.exit(os.WEXITSTATUS(status))
 """
 
 
 def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch: bool = False) -> list[str]:
-    return [sys.executable, "-IS", "-c", FINISH_LAUNCH, str(_finish_queue()), str(source / "scripts/lib/py"),
+    return [sys.executable, "-IS", "-c", FINISH_LAUNCH, str(source / "scripts/lib/py"),
             str(source / "scripts/agents/detached_runs.py"), str(record) if record is not None else "",
-            "watch" if watch else "", FINISH_STANDBY]
+            "watch" if watch else ""]
 
 
 def _main_checkout(tree: Path) -> Path:
@@ -456,9 +460,27 @@ def _main_checkout(tree: Path) -> Path:
     return main if common.name == ".git" and (main / "scripts/agents/detached_runs.py").is_file() else tree
 
 
+DELIVERY_JOB_SUFFIX = ".delivery-job"
+
+
+def _delivery_job(path: Path) -> Path:
+    return _finish_queue() / path.with_suffix(DELIVERY_JOB_SUFFIX).name
+
+
+def _queue_delivery(path: Path) -> None:
+    job = _delivery_job(path)
+    job.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        job.symlink_to(path)
+    except FileExistsError:
+        if job.readlink() != path:
+            raise
+
+
 def _finish_records() -> list[Path]:
-    pending: list[Path] = []
-    for entry in _finish_queue().glob("*.json"):
+    pending: set[Path] = set()
+    queue = _finish_queue()
+    for entry in (*queue.glob("*.json"), *queue.glob(f"*{DELIVERY_JOB_SUFFIX}")):
         try:
             path = entry.readlink()
         except OSError:
@@ -466,24 +488,26 @@ def _finish_records() -> list[Path]:
         if not path.is_absolute():
             continue
         if path.exists() or path.with_suffix(".exit").is_file():
-            pending.append(path)
+            pending.add(path)
         else:
             entry.unlink(missing_ok=True)
     return sorted(pending)
 
 
-def _wake_finisher(source: Path | None = None) -> None:
-    if source is None and not any(path.with_suffix(".exit").is_file() for path in _finish_records()):
+def _wake_finisher(source: Path | None = None, *, record: Path | None = None, watch: bool = False) -> None:
+    if record is None and not any(path.with_suffix(".exit").is_file() or _delivery_job(path).is_symlink()
+                                  for path in _finish_records()):
         return
     environment = dict(os.environ)
-    watch = source is not None
     if source is None:
-        source = Path(environment.pop("DETACHED_FINISH_SOURCE_ROOT", "") or Path(__file__).resolve().parents[2])
+        source = Path(environment.pop("DETACHED_FINISH_SOURCE_ROOT", "") or
+                      _main_checkout(Path(__file__).resolve().parents[2]))
     for key in (*verify_script_pin.PIN_ENV, "VERIFY_PY_ENTRY"):
         _ = environment.pop(key, None)
     try:
-        _ = subprocess.Popen(_finish_launch_arguments(source, watch=watch), env=environment, cwd=source, start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _ = subprocess.Popen(_finish_launch_arguments(source, record, watch=watch), env=environment, cwd=source,
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
     except OSError as error:
         print(f"detached_runs: could not start the finisher: {error}", file=sys.stderr)
 
@@ -1475,8 +1499,8 @@ def reap_orphan(path: Path) -> None:
     record = worker_lifecycle.read_json_object(path)
     if not _is_run_record(record):
         return
-    if record.get("machine_finisher") and path.with_suffix(".exit").is_file():
-        _wake_finisher()
+    if _delivery_job(path).is_symlink() or (record.get("machine_finisher") and path.with_suffix(".exit").is_file()):
+        _wake_finisher(record=path)
         return
     if record["status"] == "finished" and not (_needs_completion(record) or _result_retry_pending(record)):
         return
@@ -1524,6 +1548,9 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
     result = OrphanReapResult()
     for path, raw in records:
         if (only is not None and path != only) or (worker and raw.get("worker") != worker):
+            continue
+        # The folder finisher delivers its saved results in order (List 2965).
+        if _delivery_job(path).is_symlink():
             continue
         if raw.get("machine_finisher"):
             if path.with_suffix(".exit").is_file():
@@ -1900,7 +1927,7 @@ _RUN_FILES = ("{}.log", "{}.stop-staged", "{}.exit", "{}.command-active",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", ".{}.alert.lock", ".{}.retry.lock",
-              ".{}.blocked-notice.lock", "{}.scope-stop.lock")
+              ".{}.blocked-notice.lock", "{}.scope-stop.lock", "{}.finish-record.lock")
 
 
 def prune_finished(runs: Path) -> list[str]:
@@ -3447,7 +3474,7 @@ def _admit_waiter(record: Path, waiter: int, scope: process_stop.ScopeUnit,
             if pin:
                 pin.take_detached_ownership()
         source = Path(current.get("finish_source_root") or Path(__file__).resolve().parents[2])
-        _wake_finisher(source)
+        _wake_finisher(source, record=record, watch=True)
         _ = writer.write(b"go\n")
         return True
     return False
@@ -4681,7 +4708,7 @@ def _worker_delivery_replay(delivery: str, worker_input: WorkerResultInput,
 
 def _handle_late_delivery_failure(input_lock: HeldWorkerInputLock | AcquireWorkerInputLock, path: Path) -> None:
     """Keep the failed delivery with a retry owner."""
-    if path == _SUPERVISED_RECORD.get():
+    if path == _SUPERVISED_RECORD.get() or _delivery_job(path).is_symlink():
         return
     record = _read_record(path)
     if not _result_retry_pending(record) or _supervisor_alive(path, record):
@@ -4736,6 +4763,9 @@ def resume_pending_worker_results(run: Path, identity: staff.StaffId) -> None:
 def _resume_orphan_result(path: Path, *, replay_completion: bool = False) -> None:
     """Start a detached retry if the supervisor has ended."""
     if path == _SUPERVISED_RECORD.get():
+        return
+    if _delivery_job(path).is_symlink():
+        _wake_finisher(record=path)
         return
     record = _read_record_if_present(path)
     if (record is None or record["status"] != "finished" or not (replay_completion or _result_retry_pending(record))
@@ -5438,60 +5468,98 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
                 return FINISH_RETRY
         elif not _finish_stopped_group(record):
             return FINISH_RETRY
-        record = _save_finish_time(path)
-        if record.get("shell_waiter") and _finish_without_owner(path, record):
-            return 0
-        try:
-            delivery_exit = deliver_in_fresh_process(path)
-        except conf.Unusable:
-            raise
-        except (OSError, ValueError) as error:
-            print(f"detached_runs: {path.stem}: result delivery is unavailable: {error}", file=sys.stderr)
-            delivery_exit = 1
+        _ = _save_finish_time(path)
+    with record_lock(path):
+        record = _read_record(path)
+        if record["status"] == "running" and _has_saved_cgroup(record) and not _command_has_ended(record, record["pid"]):
+            return FINISH_RETRY
+        # Keep the delivery job before removing the saved exit. Either file can restart recovery.
+        _queue_delivery(path)
+        if record["status"] == "running":
+            record.update(status="finished", completion_pending=True)
+        _ = _write_record_locked(path, record)
+    return 0
+
+
+def _attempt_finished_delivery(path: Path, record: RunRecord) -> int:
+    """Attempt delivery or completion for a run with a saved end."""
+    delivery = record.get("delivery", "")
+    initial = not delivery
+    if (record.get("shell_waiter") and (initial or _waiter_result_retry_pending(record))
+            and _finish_without_owner(path, record)):
+        return 0
+    if delivery == WORKER_BLOCKED_RESULT and record.get("blocked_notice_accepted"):
+        return 0
+    if initial:
+        delivery_exit = deliver_in_fresh_process(path)
         if delivery_exit == os.EX_CONFIG:
             return delivery_exit
         current = _read_record_if_present(path)
         if current is None:
-            return int(bool(record.get("scope_error")))
-        record = current
-        if _cancels_pass(record):
-            if record["status"] == "running" and not _stopped_group_has_ended(record):
-                return 1 if _has_saved_cgroup(record) else FINISH_RETRY
-        elif not record.get("delivery"):
+            return 0
+        if not _cancels_pass(current) and not current.get("delivery"):
             detail = (f"delivery process exited {delivery_exit}" if delivery_exit
                       else "the delivery process saved no outcome")
-            _ = _save_delivery(path, _result_send_not_started(record, detail), if_current="")
+            _ = _save_delivery(path, _result_send_not_started(current, detail), if_current="")
+        record = _read_record(path)
+    elif _waiter_result_retry_pending(record):
+        result = _retry_result_delivery_once(path)
+        if result is SupervisedResultPruned.REMOVED:
+            return 0
+        if isinstance(result, RetryResultDelivery):
+            return FINISH_RETRY_NOW if result is RetryResultDelivery.NOW else FINISH_RETRY
+        record = result
+    if initial or (not _worker_result_pending(record.get("delivery", "")) and _needs_completion(record)):
         completion = _finish_record(path, record)
-        current = _read_record_if_present(path)
-        if current is None:
-            return int(bool(record.get("scope_error")))
         if completion == CompletionReplay.RETRY:
-            if record.get("shell_waiter"):
-                return _waiter_completion_retry(path)
-            if _needs_stopped_result_completion(current):
-                return 1
-        if _waiter_result_retry_pending(current):
-            limit = conf.read("detached_runs").whole("result_push_retries")
-            return FINISH_RETRY_NOW if _alert_due(current, limit) else FINISH_RETRY
-    else:
-        if record.get("shell_waiter") and _waiter_result_retry_pending(record) and _finish_without_owner(path, record):
-            return 0
-        if record.get("delivery") == WORKER_BLOCKED_RESULT and record.get("blocked_notice_accepted"):
-            return 0
-        saved = _retry_result_delivery_once(path)
-        if isinstance(saved, RetryResultDelivery):
             current = _read_record_if_present(path)
-            if current is not None and _waiter_result_retry_pending(current):
-                return FINISH_RETRY_NOW if saved is RetryResultDelivery.NOW else FINISH_RETRY
-            return 0
-        if saved is SupervisedResultPruned.REMOVED:
-            return 0
-        if not _worker_result_pending(saved.get("delivery", "")) and _needs_completion(saved):
-            completion = _finish_record(path, saved)
-            if completion == CompletionReplay.RETRY and saved.get("shell_waiter"):
+            if current is not None and _needs_stopped_result_completion(current):
+                return FINISH_RETRY if current.get("shell_waiter") else FINISH_FAILED
+            if record.get("shell_waiter") and not (
+                    current is not None and current.get("delivery") == WORKER_BLOCKED_RESULT
+                    and current.get("blocked_notice_accepted")):
                 return _waiter_completion_retry(path)
-    saved = _read_record_if_present(path)
-    return int(saved is not None and bool(saved.get("scope_error") or _result_push_failed(saved.get("delivery", ""))))
+    current = _read_record_if_present(path)
+    if initial and current is not None and _waiter_result_retry_pending(current):
+        limit = conf.read("detached_runs").whole("result_push_retries")
+        return FINISH_RETRY_NOW if _alert_due(current, limit) else FINISH_RETRY
+    return 0
+
+
+def command_deliver_finished(args: argparse.Namespace) -> int:
+    """Own one queued delivery and apply its retry delay."""
+    path = Path(cast(str, args.record)).resolve()
+    job = _delivery_job(path)
+    with run_file_lock(path, path.with_name(f".{path.stem}.retry.lock"), blocking=False) as claimed:
+        if not claimed:
+            return FINISH_RETRY
+        owned = _SUPERVISED_RECORD.set(path)
+        try:
+            while job.is_symlink():
+                try:
+                    record = _read_record_if_present(path)
+                    if record is None:
+                        break
+                    if record["status"] != "finished" or path.with_suffix(".exit").exists():
+                        return FINISH_RETRY
+                    status = _attempt_finished_delivery(path, record)
+                    if status not in (FINISH_RETRY, FINISH_RETRY_NOW, os.EX_CONFIG):
+                        _remove_waiter_pin(record.get("waiter_pin", {}).get("VERIFY_SCRIPT_PIN", ""))
+                except conf.Unusable:
+                    raise
+                except (Exception, SystemExit) as error:
+                    print(f"detached_runs: {path.stem}: result delivery failed: {error}", file=sys.stderr)
+                    status = FINISH_RETRY
+                if status == FINISH_RETRY:
+                    time.sleep(conf.read("detached_runs").number("result_push_retry_seconds"))
+                elif status != FINISH_RETRY_NOW:
+                    if status == os.EX_CONFIG:
+                        return status
+                    break
+            job.unlink(missing_ok=True)
+        finally:
+            _SUPERVISED_RECORD.reset(owned)
+    return 0
 
 
 def _waiter_completion_retry(path: Path) -> int:
@@ -5538,8 +5606,7 @@ def _interrupt_waiter_pin_cleanup(number: int, _frame: object) -> None:
     raise WaiterPinCleanupInterrupted(128 + number)
 
 
-def _remove_waiter_pin() -> None:
-    folder = os.environ.get("VERIFY_SCRIPT_PIN")
+def _remove_waiter_pin(folder: str) -> None:
     if not folder:
         return
     pin = verify_script_pin.from_code_root(Path(folder))
@@ -5559,29 +5626,26 @@ def _remove_waiter_pin() -> None:
 
 
 def command_finish(args: argparse.Namespace) -> int:
-    """Run one completion attempt with the current code."""
+    """Save one command end without waiting for delivery."""
     path = Path(cast(str, args.record)).resolve()
-    owned = _SUPERVISED_RECORD.set(path)
-    status = FINISH_RETRY
-    try:
-        status = _finish_command(path, first=cast(bool, args.first_attempt), signaled=cast(bool, args.signaled))
-    except conf.Unusable:
-        raise
-    except (OSError, ValueError, SystemExit) as error:
-        print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
-        status = FINISH_RETRY
-    finally:
-        _SUPERVISED_RECORD.reset(owned)
-    if status not in (FINISH_RETRY, FINISH_RETRY_NOW, FINISH_WITHOUT_SCOPE):
-        _remove_waiter_pin()
-        path.with_suffix(".exit").unlink(missing_ok=True)
+    with run_file_lock(path, path.with_suffix(".finish-record.lock"), blocking=False) as claimed:
+        if not claimed:
+            return FINISH_RETRY
+        try:
+            status = _finish_command(path, first=cast(bool, args.first_attempt), signaled=cast(bool, args.signaled))
+        except conf.Unusable:
+            raise
+        except (OSError, ValueError, SystemExit) as error:
+            print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
+            return FINISH_RETRY
+        if status == 0:
+            path.with_suffix(".exit").unlink(missing_ok=True)
+    if status == 0 and _delivery_job(path).is_symlink() and not getattr(args, "queued", False):
+        _wake_finisher(record=path)
     return status
 
 
-def _finish_queued(path: Path, lock: int) -> int:
-    record = _read_record_if_present(path)
-    if record is not None and _supervisor_alive(path, record):
-        return FINISH_RETRY
+def _finish_queued(path: Path, record: RunRecord | None) -> int:
     source = Path(record.get("finish_source_root") or Path(__file__).resolve().parents[2]) if record else Path(
         __file__).resolve().parents[2]
     environment = dict(os.environ)
@@ -5589,17 +5653,25 @@ def _finish_queued(path: Path, lock: int) -> int:
         environment.update(record.get("waiter_pin", {}))
     if not (source / "scripts/agents/detached_runs.py").is_file():
         source = Path(__file__).resolve().parents[2]
-    command = [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"), "finish", str(path)]
+    command = [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"),
+               "finish", str(path), "--queued"]
     signaled = _finish_queue() / f"{path.stem}.signaled"
     if signaled.is_file():
         command.append("--signaled")
     with path.with_suffix(".log").open("ab") as log:
-        status = subprocess.run(command, env=environment, cwd=source, pass_fds=(lock,), stdin=subprocess.DEVNULL,
+        status = subprocess.run(command, env=environment, cwd=source, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, check=False).returncode
     if not path.with_suffix(".exit").exists():
         signaled.unlink(missing_ok=True)
         (_finish_queue() / path.name).unlink(missing_ok=True)
     return status
+
+
+def _launch_finished_delivery(path: Path) -> subprocess.Popen[bytes]:
+    script = Path(__file__).resolve()
+    with path.with_suffix(".log").open("ab") as log:
+        return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "deliver-finished", str(path)],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None, now: float) -> float:
@@ -5623,27 +5695,51 @@ def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None
     return 0
 
 
-def command_finish_pending(args: argparse.Namespace) -> int:
-    """Complete ready records while the inherited machine lock is held."""
+def command_finish_pending(_args: argparse.Namespace) -> int:
+    """Wake one finisher for each folder in the saved queue."""
+    folders: set[Path] = set()
+    for path in _finish_records():
+        if path.parent not in folders:
+            folders.add(path.parent)
+            _wake_finisher(record=path)
+    return 0
+
+
+def command_finish_folder(args: argparse.Namespace) -> int:
+    """Finish one folder's exits and start its deliveries in order."""
+    runs = Path(cast(str, args.folder))
     lock = cast(int, args.lock)
-    if not os.path.samestat(os.fstat(lock), (_finish_queue() / ".finish.lock").stat()):
-        raise ValueError("the finisher did not inherit the machine lock")
+    if not os.path.samestat(os.fstat(lock), (runs / ".finish.lock").stat()):
+        raise ValueError("the finisher did not inherit the folder lock")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     delay = conf.read("detached_runs").number("result_push_retry_seconds")
     due: dict[Path, float] = {}
     stop_due: dict[Path, float] = {}
     blocked: set[Path] = set()
-    from scripts.lib.release_waiter import local_release_waiter
+    delivery: subprocess.Popen[bytes] | None = None
+    delivery_due = 0.0
+    delivery_blocked = False
+    from scripts.lib.release_waiter import LocalReleaseEvents, local_release_waiter
 
     queue = _finish_queue()
-    with local_release_waiter(queue, queue) as changes:
+    with local_release_waiter(runs, queue) as changes:
         while True:
             changes.arm()
             now = time.monotonic()
             next_attempt = now + delay
             active = False
-            for path in _finish_records():
+            ready: list[tuple[str, Path]] = []
+            paths = sorted(set(runs.glob("*.json")) | {exit_file.with_suffix(".json") for exit_file in runs.glob("*.exit")})
+            if isinstance(changes, LocalReleaseEvents):
+                changes.wake_files = tuple(file for path in paths for file in (
+                    _delivery_job(path), queue / f"{path.stem}.signaled"))
+            for path in paths:
                 if path in blocked:
+                    continue
+                exit_file = path.with_suffix(".exit")
+                job = _delivery_job(path)
+                queued = (queue / path.name).is_symlink()
+                if not (queued or job.is_symlink() or exit_file.is_file()):
                     continue
                 try:
                     record = _read_record_if_present(path)
@@ -5655,27 +5751,46 @@ def command_finish_pending(args: argparse.Namespace) -> int:
                             active = True
                             next_attempt = min(next_attempt, stopped)
                             continue
-                    if not path.with_suffix(".exit").is_file():
-                        active |= record is not None and _supervisor_alive(path, record)
-                        continue
-                    if (attempt := due.get(path, 0)) > now:
-                        active = True
-                        next_attempt = min(next_attempt, attempt)
-                        continue
-                    status = _finish_queued(path, lock)
+                    if exit_file.is_file() or (queued and record is not None and record["status"] == "running"):
+                        if record is not None and _supervisor_alive(path, record):
+                            active = True
+                            continue
+                        if exit_file.is_file():
+                            if (attempt := due.get(path, 0)) > now:
+                                active = True
+                                next_attempt = min(next_attempt, attempt)
+                                continue
+                            status = _finish_queued(path, record)
+                            if status in (os.EX_CONFIG, FINISH_FAILED):
+                                blocked.add(path)
+                                continue
+                            if status != 0:
+                                due[path] = time.monotonic() + delay
+                                active = True
+                                continue
+                            record = _read_record_if_present(path)
+                    if record is not None and record["status"] == "finished":
+                        if queued and not exit_file.is_file():
+                            (queue / path.name).unlink(missing_ok=True)
+                            signaled.unlink(missing_ok=True)
+                        if job.is_symlink():
+                            ready.append((record.get("finished_at", ""), path))
                 except (OSError, ValueError, SystemExit) as error:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
-                    status = FINISH_RETRY
-                if status in (0, os.EX_CONFIG, FINISH_FAILED):
-                    blocked.add(path)
-                    continue
-                active = True
-                due[path] = now if status == FINISH_RETRY_NOW else now + delay
-                next_attempt = min(next_attempt, due[path])
-            if not active:
-                break
+                    active = True
+            if delivery is not None and (status := delivery.poll()) is not None:
+                delivery = None
+                delivery_blocked = status == os.EX_CONFIG
+                delivery_due = time.monotonic() + delay if status else 0
+            if ready and delivery is None and not delivery_blocked and delivery_due <= now:
+                try:
+                    delivery = _launch_finished_delivery(min(ready)[1])
+                except OSError as error:
+                    print(f"detached_runs: could not start result delivery: {error}", file=sys.stderr)
+                    delivery_due = time.monotonic() + delay
+            if not (active or delivery is not None or (ready and not delivery_blocked)):
+                return 0
             changes.wait(max(0.0, next_attempt - time.monotonic()))
-    return 0
 
 
 def command_record_exit(args: argparse.Namespace) -> int:
@@ -5801,14 +5916,22 @@ def main(argv: list[str] | None = None) -> int:
     _ = escalate.add_argument("record")
     _ = escalate.add_argument("child", type=int)
     escalate.set_defaults(handler=command_escalate_stop)
-    finish = verbs.add_parser("finish", help="finish a command or attempt one result retry")
+    finish = verbs.add_parser("finish", help="save the end of one command")
     _ = finish.add_argument("record")
     _ = finish.add_argument("--first-attempt", action="store_true")
     _ = finish.add_argument("--signaled", action="store_true")
+    _ = finish.add_argument("--queued", action="store_true", help=argparse.SUPPRESS)
     finish.set_defaults(handler=command_finish)
-    finisher = verbs.add_parser("finish-pending", help="complete exit records with the machine lock held")
-    _ = finisher.add_argument("lock", type=int)
+    finisher = verbs.add_parser("finish-pending", help="wake the finishers for saved records")
+    _ = finisher.add_argument("lock", type=int, nargs="?", help=argparse.SUPPRESS)
     finisher.set_defaults(handler=command_finish_pending)
+    folder = verbs.add_parser("finish-folder", help="finish the exits of one run folder")
+    _ = folder.add_argument("folder")
+    _ = folder.add_argument("lock", type=int)
+    folder.set_defaults(handler=command_finish_folder)
+    finished_delivery = verbs.add_parser("deliver-finished", help="deliver and retry one finished result")
+    _ = finished_delivery.add_argument("record")
+    finished_delivery.set_defaults(handler=command_deliver_finished)
     record_exit = verbs.add_parser("record-exit", help="save a command status without completing its run")
     _ = record_exit.add_argument("--pid", type=int, default=0)
     _ = record_exit.add_argument("record")
