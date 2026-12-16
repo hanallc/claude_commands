@@ -56,6 +56,7 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+LIST_CACHE_SETTINGS = "detail_cache_bytes=16777216\nprojection_cache_rows=8192\n"
 
 
 def scheduled_send_seconds() -> float:
@@ -189,7 +190,8 @@ class TheListTests(unittest.TestCase):
         _ = self.list_config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
         settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
                     "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
-        _ = self.list_config.write_text("".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items()))
+        text_settings = "".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items())
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings)
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
@@ -2975,12 +2977,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         for setting in ("", "# whole: 1..\nmax_chars.latest_status=0\n"):
             with self.subTest(setting=setting):
-                _ = self.list_config.write_text(setting)
+                _ = self.list_config.write_text(LIST_CACHE_SETTINGS + setting)
                 self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status", "ok"),
                                  (1, "", f"the_list: --latest-status needs a valid max_chars.latest_status in "
                                          + f"{self.list_config}\n"))
                 self.assertEqual(the_list.load(MORTY.id, item.id), item)
-        _ = self.list_config.write_text("# whole: 1..\nmax_chars.latest_status=2\n")
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + "# whole: 1..\nmax_chars.latest_status=2\n")
         self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status", "ok"),
                          (0, "", ""))
         self.assertEqual(the_list.load(MORTY.id, item.id).latest_status, "ok")
