@@ -3840,7 +3840,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
                 and isinstance(page.previous, studio_cache.PreviousStudioRender)
                 and self.headers.get("If-None-Match") == page.previous.etag
-                and isinstance(delta := page.delta, studio_cache.StudioDelta)):
+                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page),
+                               studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         content = self.studio_picture_deletes(page.body)
@@ -6131,7 +6132,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
-            warm_inputs=self.studio_watch_inputs,
+            warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
         self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")

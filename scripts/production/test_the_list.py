@@ -224,6 +224,36 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
 
+    def test_the_detail_cache_evicts_records_by_bytes_and_forgets_deleted_records(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        folder = the_list.folder(MORTY.id)
+        path = folder / f"{first.id}.md"
+        kept = the_list.load(MORTY.id, first.id)
+        cache = the_list._decoded_items  # pyright: ignore[reportPrivateUsage]
+        limit = cache[path].size
+        with patch.object(the_list, "_detail_cache_limit", return_value=limit):
+            self.assertEqual(the_list.load(MORTY.id, second.id), second)
+            self.assertNotIn(path, cache)
+            self.assertEqual(again := the_list.load(MORTY.id, first.id), first)
+            self.assertIsNot(again, kept)
+        path.unlink()
+        _ = the_list.list_projections()
+        self.assertNotIn(path, cache)
+
+    def test_projection_cache_uses_its_limit_and_forgets_deleted_records(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        with patch.object(the_list, "_projection_cache_limit", return_value=1):
+            scan = the_list.list_projections()
+        self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
+        cache = the_list._decoded_projections  # pyright: ignore[reportPrivateUsage]
+        folder = the_list.folder(MORTY.id).resolve()
+        kept = [path for path in cache if path.parent == folder]
+        self.assertEqual(len(kept), 1)
+        kept[0].unlink()
+        scan = the_list.list_projections()
+        self.assertEqual(len(scan.rows), 1)
+        self.assertNotIn(kept[0], cache)
+
     def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
         """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
         item = self.add("Answer nate")

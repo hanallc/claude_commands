@@ -22,10 +22,11 @@ import sys
 import threading
 import zlib
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, fields as data_fields, replace
+from dataclasses import dataclass, fields as data_fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
@@ -35,7 +36,7 @@ from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import BinaryIO, IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, Protocol, TypedDict, cast
+from typing import BinaryIO, IO, TYPE_CHECKING, ClassVar, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast
 from unicodedata import category
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -3062,10 +3063,61 @@ class _DecodedItem:
     text: str
     zone: ZoneInfo
     item: ListItem
+    size: int
 
 
-# The process keeps each item it reads, so a page read decodes only the files that changed.
-_decoded_items: dict[Path, _DecodedItem] = {}
+_decoded_items: OrderedDict[Path, _DecodedItem] = OrderedDict()
+_decoded_items_bytes = 0
+_list_cache_lock = threading.Lock()
+
+
+def _detail_cache_limit() -> int:
+    return conf.read("the_list").value("detail_cache_bytes", conf.positive_whole, default=16 * 1024 * 1024)
+
+
+def _decoded_size(text: str, item: ListItem) -> int:
+    """Count the item data and the original text once per entry."""
+    seen: set[int] = set()
+
+    def size(value: object) -> int:
+        if isinstance(value, Enum) or id(value) in seen:
+            return 0
+        seen.add(id(value))
+        total = sys.getsizeof(value)
+        if isinstance(value, (tuple, list, frozenset, set)):
+            return total + sum(size(child) for child in cast(Iterable[object], value))
+        if isinstance(value, dict):
+            return total + sum(size(key) + size(child) for key, child in cast(dict[object, object], value).items())
+        if is_dataclass(value) and not isinstance(value, type):
+            attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
+            if attributes is not None:
+                return total + size(attributes)
+            return total + sum(size(cast(object, getattr(value, descriptor.name))) for descriptor in data_fields(value))
+        return total
+
+    return size(text) + size(item)
+
+
+def _forget_decoded_item(path: Path) -> None:
+    global _decoded_items_bytes
+    if (old := _decoded_items.pop(path, None)) is not None:
+        _decoded_items_bytes -= old.size
+
+
+def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
+    global _decoded_items_bytes
+    with _list_cache_lock:
+        _forget_decoded_item(path)
+        if item.size <= limit:
+            limit_for_others = limit - item.size
+        else:
+            limit_for_others = limit
+        while _decoded_items_bytes > limit_for_others:
+            _forget_decoded_item(next(iter(_decoded_items)))
+        if item.size <= limit:
+            _decoded_items[path] = item
+            _decoded_items_bytes += item.size
+
 
 
 class _AllowanceRead:
@@ -3097,24 +3149,30 @@ def load(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = N
 
 
 def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo | None, *,
-          sources: list[Path] | None = None) -> ListItem:
+          sources: list[Path] | None = None, retain: bool = True) -> ListItem:
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
-    text = store.text(identity, sources=sources, path=path)
-    return _decode_saved_item(store, identity, path, text, zone)
-
-
-def _decode_saved_item(store: record_store.NumberedRecords, identity: str, path: Path, text: str,
-                       zone: ZoneInfo | None) -> ListItem:
-    kept = _decoded_items.get(path)
-    if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
-        return kept.item
+    try:
+        text = store.text(identity, sources=sources, path=path)
+    except ListError:
+        if not path.is_file():
+            with _list_cache_lock:
+                _forget_decoded_item(path)
+        raise
+    with _list_cache_lock:
+        kept = _decoded_items.get(path)
+        if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
+            if retain:
+                _decoded_items.move_to_end(path)
+            return kept.item
+        _forget_decoded_item(path)
     fields, body = store.parse_text(identity, text)
     allowance = _AllowanceRead()
     item = _read_item(store, identity, fields, body, allowance=allowance)
-    # The settings can change the allowance with no change to the text, so that item is not kept.
-    if zone is not None and not allowance.read:
-        _decoded_items[path] = _DecodedItem(text, zone, item)
+    # Settings can change a legacy allowance with no change to the saved text.
+    if retain and zone is not None and not allowance.read:
+        size = _decoded_size(text, item) + sys.getsizeof(path)
+        _keep_decoded_item(path, _DecodedItem(text, zone, item, size), _detail_cache_limit())
     return item
 
 
@@ -3520,7 +3578,7 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
         if not store.valid_id(identity) or (only_items is not AllItems.INCLUDED and identity not in only_items):
             continue
         try:
-            item = _load(store, identity, zone)
+            item = _load(store, identity, zone, retain=False)
         except (OSError, ListError, RecursionError) as error:
             if not tolerate_read_errors:
                 if isinstance(error, RecursionError):
@@ -3707,6 +3765,7 @@ class StudioRowFacts(TypedDict):
     question_updates: tuple[tuple[str, str], ...]
     question_read_updates: list[str]
     replies: list[tuple[str, str, str, str]]
+    search_words: NotRequired[tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -3818,6 +3877,10 @@ class ValidatedListProjection:
 _decoded_projections: dict[Path, tuple[record_store.FileStamp, ValidatedListProjection]] = {}
 
 
+def _projection_cache_limit() -> int:
+    return conf.read("the_list").value("projection_cache_rows", conf.positive_whole, default=8192)
+
+
 def _load_list_projection(store: record_store.NumberedRecords, path: Path,
                           index_stamp: record_store.FileStamp, stream: BinaryIO) -> ValidatedListProjection:
     kept = _decoded_projections.get(path)
@@ -3852,9 +3915,12 @@ def _load_list_projection(store: record_store.NumberedRecords, path: Path,
     row = ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
                          StudioRow(projected, data["studio_facts"]))
     saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
-    if len(_decoded_projections) >= 8192:
-        _ = _decoded_projections.pop(next(iter(_decoded_projections)), None)
-    _decoded_projections[path] = index_stamp, saved
+    limit = _projection_cache_limit()
+    with _list_cache_lock:
+        _ = _decoded_projections.pop(path, None)
+        while len(_decoded_projections) >= limit:
+            del _decoded_projections[next(iter(_decoded_projections))]
+        _decoded_projections[path] = index_stamp, saved
     return saved
 
 
@@ -4017,7 +4083,8 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
 def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
                            sources: record_store.RecordReadFailures | None = None,
                            source_stamps: dict[Path, record_store.FileStamp] | None = None,
-                           stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
+                           stopping: Callable[[], bool] = lambda: False,
+                           seen: set[Path] | None = None) -> ListProjectionScan:
     if stopping():
         return ListProjectionScan((), True, False)
     store = _store(keeper)
@@ -4031,6 +4098,8 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
             return ListProjectionScan(tuple(rows), True, unreadable)
         if not store.valid_id(path.stem):
             continue
+        if seen is not None:
+            seen.add(path)
         try:
             row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
             if repair and pending:
@@ -4066,10 +4135,22 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                       source_stamps: dict[Path, record_store.FileStamp] | None = None,
                       stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
     failures = record_store.RecordReadFailures() if sources is None else sources
+    seen: set[Path] = set()
     folders = _display_list_folders(lambda keeper: [_projected_list_folder(
                                         keeper, repair=repair, sources=failures, source_stamps=source_stamps,
-                                        stopping=stopping)],
+                                        stopping=stopping, seen=seen)],
                                     sources=failures, aliases=aliases)
+    if not stopping():
+        with _list_cache_lock:
+            for path in _decoded_projections.keys() - seen:
+                if not path.is_file():
+                    del _decoded_projections[path]
+            for path in _decoded_items.keys() - seen:
+                if not path.is_file():
+                    _forget_decoded_item(path)
+        for path in _projection_rejections.keys() - seen:
+            if not path.is_file():
+                _ = _projection_rejections.pop(path, None)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
                               bool(failures.unavailable) or any(folder.unreadable for folder in folders))
@@ -4087,29 +4168,50 @@ def list_projections(*, require_root: bool = False, sources: record_store.Record
 def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[staff.StaffId]],
                              on_read_error: Callable[[Path, Exception], None]) -> list[ListReviewRow]:
     """Read Review links from the current List projections."""
+    rows = display_projected_list_records(
+        lambda row: ListReviewRow(row.summary.keeper, row.studio.display, row.studio.facts["question_review_key"]),
+        lambda keeper, item, _: ListReviewRow(keeper, item, original_question_link(item)),
+        sources=sources, aliases=aliases, on_read_error=on_read_error)
+    return sorted(rows, key=lambda row: (row.keeper, row.item.number))
+
+
+def display_projected_list_records[T](projected: Callable[[ListProjection], T | None],
+                                      full: Callable[[staff.StaffId, ListItem, ListProjection | None], T], *,
+                                      sources: list[Path] | None = None,
+                                      aliases: dict[Path, list[staff.StaffId]] | None = None,
+                                      on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
+    """Use current projections and decode only rows that need a full read."""
     zone = _kept_zone()
     allowance = _projection_allowance_stamp()
-    sources.append(conf.path("the_list"))
+    if sources is not None:
+        sources.append(conf.path("the_list"))
 
-    def read_folder(keeper: staff.StaffId) -> list[ListReviewRow]:
+    def read_folder(keeper: staff.StaffId) -> list[T]:
         store = _store(keeper)
         physical = record_store.folder_identity(store.folder())
 
-        def read(identity: str) -> ListReviewRow | None:
+        def read(identity: str) -> T | None:
             path = physical / f"{identity}.md"
+            current: ListProjection | None = None
             try:
                 if zone is not None:
                     row, pending = _read_list_projection(store, path, allowance, zone.key, None)
                     if isinstance(row, ListProjection) and not pending:
-                        return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
-                item = _load(store, identity, zone)
+                        if (value := projected(row)) is not None:
+                            return value
+                        current = row
+                item = _load(store, identity, zone, retain=False)
+                if current is not None:
+                    kept = _decoded_projections.get(path)
+                    if (kept is None or kept[1].row is not current
+                            or tuple(kept[1].stamp) != record_store.file_stamp(path)):
+                        current = None
             except (OSError, ListError, RecursionError) as error:
                 _report_display_read_error(store.folder() / path.name, error, sources, on_read_error)
                 return None
-            return ListReviewRow(keeper, item, original_question_link(item))
+            return full(keeper, item, current)
 
-        return sorted((row for row in store.records(read, sources=sources) if row is not None),
-                      key=lambda row: row.item.number)
+        return [row for row in store.records(read, sources=sources) if row is not None]
 
     return _display_list_folders(read_folder, sources=sources, aliases=aliases, on_read_error=on_read_error)
 
@@ -4146,7 +4248,7 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
         if (exchanges := _read_current_exchanges(path, revision, exchange_keys)) is not None:
             return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision)
     revision = record_store.file_stamp(saved)
-    item = _load(store, identity, zone, sources=sources)
+    item = _load(store, identity, zone, sources=sources, retain=False)
     if record_store.file_stamp(saved) != revision:
         raise record_store.ReviewSourceRevisionChanged(str(saved))
     report = item.report
@@ -8239,6 +8341,9 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     """Index the links of each item. A call reads again only the rows that changed."""
     store = _store(keeper)
     folder = store.folder()
+    physical = record_store.folder_identity(folder)
+    zone = _kept_zone()
+    allowance = _projection_allowance_stamp()
     with _after_index_lock:
         known = _after_indexes.get(folder, {})
         rows: dict[Path, _FolderRow] = {}
@@ -8247,11 +8352,17 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             row = known.get(path)
             if row is None or row.stamp != stamp:
                 try:
-                    item = load(keeper, path.stem)
+                    projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, None)
+                                          if zone is not None else (UnindexedListRevision.MISSING, True))
+                    if isinstance(projected, ListProjection) and not pending:
+                        row = _FolderRow(stamp, projected.number, projected.befores, projected.related,
+                                         projected.sources, projected.tags)
+                    else:
+                        item = _load(store, path.stem, zone, retain=False)
+                        row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
+                                         tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
                 except (OSError, ListError, UnicodeError):
                     continue
-                row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
-                                 tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
             rows[path] = row
         _after_indexes[folder] = rows
     return rows.values()

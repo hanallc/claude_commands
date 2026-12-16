@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cache, cached_property, lru_cache
 from pathlib import Path
@@ -547,9 +547,9 @@ class StudioPage:
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
         return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
 
-    @cached_property
+    @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
-        """Keep the prepared change from the preceding render."""
+        """Prepare the change from the preceding render."""
         if isinstance(self.previous, NoPreviousStudioRender):
             return self.previous
         previous, current = _list_markup(self.previous.body), _list_markup(self.body)
@@ -574,6 +574,15 @@ class _QuerySlot:
     read_sequence: int = 0
     page: StudioPage | None = None
     rendering: Future[StudioPage] | None = None
+    delta: StudioDelta | None = None
+
+    def render_bytes(self) -> int:
+        if self.page is None:
+            return 0
+        previous = self.page.previous
+        return (len(self.page.body) + len(self.page.gzip_body)
+                + (len(previous.body) if isinstance(previous, PreviousStudioRender) else 0)
+                + (len(self.delta.body) + len(self.delta.gzip_body) if self.delta is not None else 0))
 
 
 @dataclass
@@ -598,7 +607,12 @@ START_QUERY = ""
 # A slot lives studio_cache_warm_minutes (5) after its last read, and each change renders every slot again.
 # Real use on Dec 2 (03:22-11:30, test queries x= left out) peaked at 2 queries in a 5-minute window,
 # with the start query. 8 keeps that peak with room, and caps a change at 8 renders (about 3 s CPU).
-MAX_QUERY_SLOTS = 8
+def query_slots() -> int:
+    return _watch_settings().value("studio_cache_query_slots", conf.positive_whole, default=8)
+
+
+def render_byte_limit() -> int:
+    return _watch_settings().value("studio_cache_render_bytes", conf.positive_whole, default=96 * 1024 * 1024)
 
 
 @lru_cache(maxsize=1)
@@ -639,6 +653,7 @@ class StudioPageCache:
     input_paths: tuple[Path, ...] = field(default=(), kw_only=True)
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    normalize_query: Callable[[str], str] = field(default=str, kw_only=True)
     _renders: int = field(default=0, init=False)
     _read_sequence: int = field(default=0, init=False)
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
@@ -664,6 +679,7 @@ class StudioPageCache:
 
     def read(self, query: str) -> StudioPage:
         """Return a current page. A write to a file that the render read makes the next read render again."""
+        query = self.normalize_query(query)
         with self._lock:
             slot = self._read_slot(query)
         return self._page(query, slot, "read")
@@ -680,7 +696,7 @@ class StudioPageCache:
         """Get or add a slot while the caller holds the lock."""
         if (slot := self._slots.get(query)) is not None:
             return slot
-        self._trim_slots(MAX_QUERY_SLOTS - 1)
+        self._trim_slots(query_slots() - 1)
         slot = _QuerySlot(time.monotonic())
         self._slots[query] = slot
         return slot
@@ -694,6 +710,66 @@ class StudioPageCache:
             if oldest is None:
                 return
             del self._slots[oldest]
+
+    def _shared_stamps(self, stamps: ReadStamps) -> Mapping[Path, record_store.FileStamp]:
+        """Reuse source paths and stamps from the retained pages."""
+        biggest: Mapping[Path, record_store.FileStamp] = {}
+        for slot in self._slots.values():
+            if slot.page is None:
+                continue
+            other = slot.page.stamps
+            if other == stamps:
+                return other
+            if len(other) > len(biggest):
+                biggest = other
+        if not biggest:
+            return stamps
+        paths = {path: path for path in biggest}
+        return {paths.get(path, path): saved if (saved := biggest.get(path, stamp)) == stamp else stamp
+                for path, stamp in stamps.items()}
+
+    def _trim_renders(self, limit: int) -> None:
+        """Release prior renders before removing current pages."""
+        used = sum(slot.render_bytes() for slot in self._slots.values())
+        if used <= limit:
+            return
+        by_age = sorted(self._slots, key=lambda key: (key == START_QUERY, self._slots[key].read_sequence))
+        for key in by_age:
+            slot = self._slots[key]
+            page = slot.page
+            if slot.rendering is not None or page is None or isinstance(page.previous, NoPreviousStudioRender):
+                continue
+            before = slot.render_bytes()
+            slot.page = replace(page, previous=NoPreviousStudioRender.FIRST_RENDER)
+            slot.delta = None
+            used -= before - slot.render_bytes()
+            if used <= limit:
+                return
+        for key in by_age:
+            slot = self._slots[key]
+            if slot.rendering is None:
+                used -= slot.render_bytes()
+                slot.page = None
+                slot.delta = None
+                if used <= limit:
+                    return
+
+    def prepared_delta(self, page: StudioPage) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
+        """Keep a computed delta when the retained renders have room."""
+        with self._lock:
+            for slot in self._slots.values():
+                if slot.page is page and slot.delta is not None:
+                    return slot.delta
+        delta = page.delta
+        if isinstance(delta, StudioDelta):
+            with self._lock:
+                used = sum(slot.render_bytes() for slot in self._slots.values())
+                if used + len(delta.body) + len(delta.gzip_body) <= render_byte_limit():
+                    for slot in self._slots.values():
+                        if slot.page is page:
+                            slot.delta = delta
+                            break
+        return delta
 
     def current(self, page: StudioPage) -> bool:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
@@ -744,7 +820,9 @@ class StudioPageCache:
         _ = self._publish(slot, query, owned, "clock")
 
     def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage], cause: str) -> StudioPage:
+        slots: int | None = None
         try:
+            slots, limit = query_slots(), render_byte_limit()
             inputs = self.inputs()
             started, cpu = time.monotonic(), time.thread_time()
             with recorded_reads() as stamps:
@@ -769,13 +847,18 @@ class StudioPageCache:
         except BaseException as error:
             with self._lock:
                 slot.rendering = None
-                self._trim_slots(MAX_QUERY_SLOTS)
+                if slots is not None:
+                    self._trim_slots(slots)
             owned.set_exception(error)
             raise
         with self._lock:
             slot.rendering = None
+            page = replace(page, stamps=self._shared_stamps(stamps))
             slot.page = page
-            self._trim_slots(MAX_QUERY_SLOTS)
+            slot.delta = None
+            self._trim_slots(slots)
+            self._trim_renders(limit)
+            page = self._slots.get(query, slot).page or page
         if threading.current_thread() is not self._thread:
             self.wake_worker()
         owned.set_result(page)
@@ -789,17 +872,18 @@ class StudioPageCache:
         """Render the start query, then render each recently read query again after a write or at its clock age."""
         last_failure = ''
         first = self.warm_start
-        watched: tuple[StudioPage, ...] = ()
+        watched: tuple[str, ...] = ()
         while not self._stop.is_set():
             registered = False
             if isinstance(self.watch, SourceWatch):
                 with self._lock:
                     kept = tuple(slot.page for slot in self._slots.values() if slot.page is not None)
-                changed = len(kept) != len(watched) or any(page is not old for page, old in zip(kept, watched))
-                if changed or self.watch.needs_rearm():
+                etags = tuple(page.etag for page in kept)
+                if etags != watched or self.watch.needs_rearm():
                     registered = self.watch.follow(
                         {path: stamp for page in kept for path, stamp in page.stamps.items()}, self.input_paths)
-                    watched = kept
+                    watched = etags
+                del kept
                 if not first and not registered:
                     self.watch.pause(self.interval, max(0, self._next_warm - time.monotonic()))
             elif not first:

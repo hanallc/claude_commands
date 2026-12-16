@@ -4660,7 +4660,8 @@ window.fetch=()=>new Promise(resolve=>{
         target = self.add('Keep the New item window usable')
         source = self.add('Check the linked item')
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
-        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+        delivered = threading.Event()
+        with self.studio_linked_changes_fixture(target, delivery_finished=delivered) as (_, page, status, _deliveries):
             self.check_studio_linked_changes(r"""
  await openRow(row(2));
  await openLinked(2);
@@ -4676,6 +4677,7 @@ window.fetch=()=>new Promise(resolve=>{
  words.setSelectionRange(5,15);
  words.dispatchEvent(new Event('input',{bubbles:true}));
 """)
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), 'The validation request did not finish delivery.')
             validation = status.slots(page, 'C1').validation
             assert isinstance(validation, change_page.ValidationRequested)
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
@@ -8933,6 +8935,15 @@ document.body.append(result);
         self.assertNotIn('data-needs-me', detail(blocked))
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
         self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
+
+    def test_studio_cache_query_preserves_first_values_and_sorts_keys(self) -> None:
+        self.assertEqual(
+            list_page.studio_cache_query("show=parked&key=b&key=a&key=b&show=open&delivery=one"),
+            list_page.studio_cache_query("key=a&show=parked&key=b&delivery=two"),
+        )
+        self.assertNotEqual(list_page.studio_cache_query("show=open&show=parked"),
+                            list_page.studio_cache_query("show=parked&show=open"))
+        self.assertEqual(list_page.studio_cache_query("q=&q=old"), "q=&q=old")
 
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'

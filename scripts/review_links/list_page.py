@@ -510,8 +510,18 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
 def delivered_seen(root: Path) -> frozenset[str]:
     """Save the first delivery baseline after a complete List scan."""
     def current() -> frozenset[str]:
-        scanned = the_list.scan_list_records()
-        return _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+        failures = record_store.RecordReadFailures()
+        errors: dict[Path, Exception] = {}
+        keys = the_list.display_projected_list_records(
+            lambda row: delivered_key(row.summary.key, row.summary.state, row.studio.facts["state_entered"]),
+            lambda keeper, item, _: ListRecord(keeper, item).delivery_key,
+            sources=failures, on_read_error=errors.__setitem__)
+        if errors:
+            path, error = next(iter(errors.items()))
+            raise the_list.IncompleteListScan(f"{path}: {error}") from error
+        if failures.unavailable:
+            raise the_list.IncompleteListScan("The List folder is unavailable.")
+        return frozenset(filter(None, keys))
 
     return console.seen_items(root, DELIVERED_NEWS_SCOPE, current, recover_invalid=True)
 
@@ -4994,6 +5004,24 @@ def read_tag_query(value: str) -> tuple[str, ...]:
                                if isinstance(tag, str) and tag.lstrip("#") and not the_list.tag_character_error(tag)))
 
 
+def studio_cache_query(query: str) -> str:
+    """Keep only query values that affect the Studio document."""
+    if not query:
+        return ""
+    fields = parse_qs(query, keep_blank_values=True)
+    # The render also uses the presence of a query to show its empty message.
+    selected: list[tuple[str, str]] = []
+    for name in sorted(set(fields).intersection(LIST_QUERY_FIELDS)):
+        values = fields[name]
+        if name == "key":
+            selected.extend((name, key) for key in sorted(set(values)))
+        elif name == "q":
+            selected.extend((name, term) for term in values)
+        else:
+            selected.append((name, values[0]))
+    return urlencode(selected) or "_="
+
+
 @dataclass(frozen=True)
 class ListQuery:
     selected: dict[str, str]
@@ -5127,13 +5155,26 @@ def list_changes(root: Path, entries: Iterable[ListRecord], members: staff.Staff
 
 def read_search_words() -> dict[str, tuple[str, str]]:
     """Read request text and Closed sort text only for a search or sort."""
-    return row_search_words(records(include_closed=True))
+    def read_legacy(keeper: staff.StaffId, item: the_list.ListItem, row: the_list.ListProjection | None
+                    ) -> tuple[str, tuple[str, str]]:
+        words = search_words_for_item(item)
+        if row is not None:
+            row.studio.facts["search_words"] = words
+        return f"{keeper}/{item.id}", words
+
+    rows = the_list.display_projected_list_records(
+        lambda row: (row.summary.key, words) if (words := row.studio.facts.get("search_words")) is not None else None,
+        read_legacy)
+    return dict(rows)
 
 
 def row_search_words(entries: Iterable[ListRecord]) -> dict[str, tuple[str, str]]:
-    return {entry.key: (normalize_search_text(request_search_words(entry.item)),
-                        entry.item.next_step.casefold() if entry.item.state is the_list.ItemState.CLOSED else "")
-            for entry in entries}
+    return {entry.key: search_words_for_item(entry.item) for entry in entries}
+
+
+def search_words_for_item(item: the_list.ListItem) -> tuple[str, str]:
+    return (normalize_search_text(request_search_words(item)),
+            item.next_step.casefold() if item.state is the_list.ItemState.CLOSED else "")
 
 
 def closed_search_text(entry: ListRecord, owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]],
@@ -5217,6 +5258,7 @@ def project_studio_row(keeper: staff.StaffId, item: the_list.ListItem, revision:
         "question_updates": question_updates,
         "question_read_updates": question_read_updates,
         "replies": replies,
+        "search_words": search_words_for_item(item),
     }
     if item.state is not the_list.ItemState.CLOSED:
         return facts, None
