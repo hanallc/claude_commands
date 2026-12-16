@@ -225,6 +225,44 @@ def main():
         status, output, _ = self.request(process, "after", "")
         self.assertEqual((status, output["value"], output["pid"]), (0, "after", process.pid))
 
+    def test_a_helper_that_stops_during_a_call_names_it_and_does_not_run_it_again(self) -> None:
+        # A second run of a call that changed state fails, and its error hides the first error.
+        _ = self.program.write_text('''import os, signal, sys
+def main():
+    with open(__file__ + ".calls", "a") as calls:
+        calls.write(sys.argv[1] + "\\n")
+    if sys.argv[1] == "die":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if sys.argv[1] == "raise":
+        def first_failure():
+            raise RuntimeError("the first failure")
+        sys.modules["__main__"].keep_for_cleanup = first_failure
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main())
+''')
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+VERIFY_START_DIR=$1; PY=$2
+verify_helper --start
+verify_helper "$3" "$4" && exit 9
+status=$?
+verify_helper "$3" after || exit 8
+exit "$status"
+'''
+        calls = self.program.with_suffix(".py.calls")
+        for mode, first_error in (("die", ""), ("raise", "RuntimeError: the first failure")):
+            with self.subTest(mode=mode):
+                calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", "-c", script, "helper-test", str(DIRECT), sys.executable,
+                                         str(self.program), mode], env=verify_test_environment(),
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"verify.sh: the Python helper stopped during fixture.py {mode}; "
+                              + "the call was not run again\n", result.stderr)
+                self.assertIn(first_error, result.stderr)
+                # The helper is gone, so it never got the next call, and that call runs in its own process.
+                self.assertEqual(calls.read_text(), f"{mode}\nafter\n")
+
     def test_two_requests_in_one_write_each_get_a_reply(self) -> None:
         process = self.start_helper()
         assert process.stdin is not None
