@@ -50,7 +50,7 @@ The Accounts fault alert requires a current duty holder.
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
-| `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 75) |
+| `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
 | `gate-alerts` | Gate memory stops |

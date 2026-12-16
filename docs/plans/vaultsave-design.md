@@ -17,7 +17,7 @@ Pass `core.fsync=committed` per Git command during the first save and scheduled 
 
 A path with a staged change other than intent-to-add stays staged and out of the save; the run saves the other paths.
 A run that leaves changed text uncommitted exits 1 and names the reason and the staged paths.
-Two such runs in a row alert the `vault-save-alerts` duty holder (Alerts page row 75) once for each reason and set of staged paths.
+Two such runs in a row alert the `vault-save-alerts` duty holder (Alerts page row 78) once for each reason and set of staged paths.
 A run that leaves no changed text uncommitted removes the stop record `.git/vault-save-stop.json`.
 `git commit --only` hashes each path twice: once for the real index, once for the commit. A write between the two leaves the real index older than HEAD.
 After the commits, the save resets the real index entry of each saved path that differs from HEAD. The newer bytes stay in the file for the next run.

@@ -49,7 +49,7 @@ SCAN_REPORT_TEMPLATE = Path(__file__).with_name("vault_save_report.tmpl").resolv
 # so a Git call that names every selected path can pass that limit.
 PATH_BATCH = 100
 # The Vault save stopped row on the Alerts page (scripts/alerts/registry.py).
-VAULT_SAVE_ALERT = 75
+VAULT_SAVE_ALERT = 78
 STOP_STATE = "vault-save-stop.json"
 
 
