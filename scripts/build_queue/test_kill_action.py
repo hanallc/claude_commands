@@ -26,6 +26,7 @@ import unittest
 from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target import config as aws_config
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledger
@@ -1235,7 +1236,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                       patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
                       patch.object(claim_state, "state_paths", return_value=paths),
                       patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root)}),
-                      patch.object(gpu_size_trial, "trial_root", return_value=self.root / "trials"),
+                      patch.object(aws_config, "gpu_trial_root", return_value=self.root / "trials"),
                       patch.object(admission_client, "placement_status",
                                    return_value=admission_wire.PlacementStatusReply(active)) as read_status,
                       patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),

@@ -34,6 +34,8 @@ from typing import IO, Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
+from scripts.production import list_destination
+from scripts.review_links import console_paths
 from scripts.console_text import check as console_text
 
 from scripts.agents import remote
@@ -87,6 +89,7 @@ ASK_CLOSED_NOTICE = "\n\nThis question no longer accepts a reply."
 DELIVERY_ALERT_HANDOFF = "The user's answer is saved. Pass it on by hand."
 CLOSEOUT_PREFIX = refusal_answer_index.CLOSEOUT_PREFIX
 IMAGE_QUESTION_ROW_PREFIX = "Images "
+ASSIGNEE_ROW_SUFFIX = ":assignee"
 # A question or words with Approved on a picture bring the changed picture when they imply a change.
 PICTURE_CHANGE_LINE = ("If the user's words imply a change, change the mockup and send the new picture with your answer. "
                        "Send text alone only when nothing changes. "
@@ -372,7 +375,7 @@ class AssignedReviewPage(ReviewPage):
 
 
 type ChangeWorkFiling = Callable[[ReviewPage, dict[str, str], change_routing.ChangeAssignment, str, str],
-                                 investigation.ListDestination | investigation.NoListDestination]
+                                 list_destination.ListDestination | investigation.NoListDestination]
 
 
 _change_work_filing: ContextVar[ChangeWorkFiling] = ContextVar(
@@ -1611,6 +1614,11 @@ class DeliveryStatus:
             return True
         dispatch = fields.get("review_dispatch")
         if dispatch is not None and dispatch["attempt"] == intent.attempt:
+            if answered_submission_notice(page):
+                # An answered item never sends its new-item notice again (List 2985).
+                self.record_result_locked(delivery, NoFailedDelivery())
+                self.finish_intent_locked(delivery, slots, intent)
+                return False
             if dispatch["state"] == "started" and dispatch.get("keyed"):
                 return True
             if dispatch["state"] != "finished":
@@ -2930,13 +2938,13 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     filing = _change_work_filing.get()
     linked = _linked_change.get()
 
-    def file_work(current: dict[str, str]) -> investigation.ListDestination | investigation.NoListDestination:
+    def file_work(current: dict[str, str]) -> list_destination.ListDestination | investigation.NoListDestination:
         if outcome != "validate" and (linked is not None or outcome not in ("feedback", "not works")):
             return investigation.NoListDestination.ABSENT
         return filing(page, current, assignment, outcome, feedback)
 
-    def mark_moved(destination: investigation.ListDestination | investigation.NoListDestination) -> None:
-        if isinstance(destination, investigation.ListDestination):
+    def mark_moved(destination: list_destination.ListDestination | investigation.NoListDestination) -> None:
+        if isinstance(destination, list_destination.ListDestination):
             change_review.record_review_log(page.review_list, row_id, f"moved to List item {destination.number}",
                                             message_page.production)
 
@@ -3582,12 +3590,12 @@ class ReportAwaitingList(OSError):
 
 
 def require_report_list_item(record: investigation.Investigation
-                             ) -> investigation.ListDestination | investigation.NoListDestination:
+                             ) -> list_destination.ListDestination | investigation.NoListDestination:
     """Require the List row for a native report."""
     destination = record.list_destination
     if not record.belongs_on_list:
         return destination
-    if not isinstance(destination, investigation.ListDestination):
+    if not isinstance(destination, list_destination.ListDestination):
         raise ReportAwaitingList("The report still needs a List item.")
     try:
         matches = investigation.list_destination_has_submission(destination, record.submission_scope)
@@ -3601,7 +3609,7 @@ def require_report_list_item(record: investigation.Investigation
 def list_report_delivery_prefix(record: investigation.Investigation, prefix: str) -> str:
     """Open the report evidence on the List."""
     destination = require_report_list_item(record)
-    if not isinstance(destination, investigation.ListDestination):
+    if not isinstance(destination, list_destination.ListDestination):
         return prefix
     text, studio, evidence = prefix.rpartition("\n\nEvidence in Studio\n")
     if not studio:
@@ -3627,9 +3635,31 @@ def list_report_delivery_prefix(record: investigation.Investigation, prefix: str
             or re.fullmatch(r"investigation/[^/]+/" + re.escape(record.id), item_key[0]) is None):
         return prefix
     place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
-    target = urlsplit(new_item_dialog.console_place_url("studio", place) if studio else place)
+    target = urlsplit(console_paths.console_place_url("studio", place) if studio else place)
     url = route._replace(path=target.path, query=target.query, fragment=target.fragment)
     return text + "\n\nEvidence on the List\n" + url.geturl()
+
+def answered_submission_notice(page: ReviewPage) -> bool:
+    """The new-item notice names an item that no longer waits for a reply."""
+    from scripts.review_links import review_submissions
+
+    if not isinstance(page, ReviewMessagePage):
+        return False
+    request = page.saved.get("submission_request", "").removesuffix(ASSIGNEE_ROW_SUFFIX)
+    for kind in new_item_dialog.SubmissionKind:
+        try:
+            recipient = new_item_dialog.request_recipient(kind, request)
+        except record_store.SubmissionError:
+            continue
+        try:
+            with review_submissions.submission_for_delivery(
+                    review_submissions.SubmissionAddress(kind, recipient, request)) as located:
+                return isinstance(located, review_submissions.LocatedSubmission) and not located.saved().awaiting_reply
+        except (OSError, ValueError) as error:
+            print(f"review-links delivery {page.rows[0]}: item state unknown: {error}", file=sys.stderr)
+            return False
+    return False
+
 
 def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
     """Derive the scoped reply token from its current native note."""

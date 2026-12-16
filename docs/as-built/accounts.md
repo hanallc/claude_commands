@@ -879,6 +879,32 @@ Source release preserves each stop reason and gives the next action.
 The [family handoff](long-lived-workers.md#family-handoff-and-retry) defines its named results and native source evidence.
 A session move's opening message selects only its [own worker children](shutdown-and-restart.md#worker-resume-results).
 
+### Move test world
+
+`MoveWorld` in `scripts/accounts/move_test_support.py` runs whole account moves on made-up accounts and sessions.
+`world_home` makes its temporary home, configuration and login. `RefusalWatchTests.setUp` uses the same builder.
+
+These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, the move batch record and the Moves list.
+
+These parts are fake:
+
+- A made-up pid table stands in for processes, registry liveness and messaging sockets.
+- `stop_resume._run_moves` and `_run_scheduled_moves` stop and start each member. A member with `stops=False` gives `StopFailed`. Every other member gets a new pid on the target and a new registry record without `updatedAt`.
+- `WorldTime` is the one clock for the watch, the move and the readings.
+- `subprocess.run`, `subprocess.Popen`, `os.kill`, ssh and the network fail the test.
+
+The fake stop and start sits above the per-member flow, so the later stay check is not part of the world.
+
+To write a move test:
+
+1. Open `with MoveWorld() as world:`.
+2. Make the accounts with `world.account`, the groups with `world.groups` and the sessions with `world.session`.
+3. Act with `world.limit`, `world.advance`, `world.move_group`, `world.settle` and `world.watch`.
+4. Read the result from `world.move_record()`: the batch progress and its end mark.
+5. Use `world.moves_list()` only for page facts, such as the Stop move button.
+
+`scripts/accounts/test_move_world.py` holds the Dec 16 cases.
+
 ## Recovery and alert ownership
 
 The unit watchdog reads current names, parents, sessions, and folders from staff.

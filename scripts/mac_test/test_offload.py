@@ -28,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, TYPE_CHECKING, cast, final, override
 from unittest import mock
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.direct import verify_mac_offload_test_support
@@ -1110,7 +1111,7 @@ class OffloadSettingsTests(unittest.TestCase):
         request = offload.OffloadRequest(self.root, "hana", "probe-start", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture-session")
         mirror = offload.request_mirror(eligibility.read_config(self.settings), request, eligibility.KnownRepository("hana"))
-        self.assertTrue(copies.remote_lease_path(mirror).is_relative_to(self.root))
+        self.assertTrue(remote_copy_records.remote_lease_path(mirror).is_relative_to(self.root))
 
     def test_probe_that_cannot_start_reports_its_limit_through_run(self) -> None:
         from scripts.build_queue import admission_protocol as wire, placement
@@ -4934,6 +4935,21 @@ class BackoffReadTests(unittest.TestCase):
                     started = offload.probe_start_ns()
                     offload.record_reachable("mac", probe_started_ns=started)
                     self.assertFalse(path.exists(), f"attempt {attempt} kept the older backoff")
+
+
+class OldCopyTargetTest(unittest.TestCase):
+    def test_an_old_copy_call_with_target_and_no_assignment_runs_on_the_mac_and_says_target_is_ignored(self) -> None:
+        # A verify copy made before L2602 part a sends --target; the target does not pick the machine.
+        repo = str(Path(__file__).resolve().parents[2])
+        words = ["run", "--repo-root", repo, "--call-id", "call", "--settings", "", "--target", "natedev"]
+        arguments = offload.parser().parse_args(words, namespace=offload.CliArguments())
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            request = offload.request_from_arguments(arguments)
+        self.assertEqual(request.target, "mac")
+        self.assertEqual(errors.getvalue(),
+                         "offload.py: --target natedev is ignored; the queue's assignment names the machine\n")
+
 
 if __name__ == "__main__":
     _ = unittest.main()

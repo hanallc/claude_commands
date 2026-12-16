@@ -28,6 +28,7 @@ from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_runs
 from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
 from scripts.copies.workspace_test_support import registered_workspace
@@ -1006,7 +1007,7 @@ class RunCopyTests(unittest.TestCase):
             (".local/state/build-target/mirror/cargo-liner-key/linux-s1",
              "'.local'/'state'/'build-target'/'mirror'/'cargo-liner-key'/'linux-s1'"),
         ):
-            mirror = copies.RemoteMirror("owner", copies.SelectedRepository("cargo-liner"), "fixture", path, "session")
+            mirror = remote_copy_records.RemoteMirror("owner", copies.SelectedRepository("cargo-liner"), "fixture", path, "session")
             for action in ("mirror-use", "mirror-receive", "mirror-remove"):
                 with self.subTest(action=action, path=path):
                     command = copies.remote_copies_command(action, mirror)
@@ -1643,10 +1644,10 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
     def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
         registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
-        with mock.patch.object(copies, "remote_registry", return_value=registry):
+        mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
+        with mock.patch.object(remote_copy_records, "remote_registry", return_value=registry):
             copies.register_remote(mirror)
-            record = copies.remote_record_path(mirror)
+            record = remote_copy_records.remote_record_path(mirror)
             previous = record.read_bytes()
         program = dedent("""
             import os
@@ -1654,11 +1655,11 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
             import subprocess
             import sys
             from unittest import mock
-            from scripts.copies import copies
+            from scripts.copies import copies, remote_copy_records
 
             registry, program, session = sys.argv[1:]
-            mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
-            with mock.patch.object(copies, "remote_registry", return_value=Path(registry)):
+            mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
+            with mock.patch.object(remote_copy_records, "remote_registry", return_value=Path(registry)):
                 if session == "live":
                     with copies.remote_lease(mirror):
                         subprocess.run([sys.executable, "-c", program, registry, program, "contender"],
@@ -3242,7 +3243,7 @@ source_check_seconds=1
                                 "0" if os.uname().sysname == "Linux" else "Wed Nov  4 22:00:00 2020"))
                         _ = build_folders.lease_path(tree).write_text(json.dumps(fields))
                     elif holder in ("another host", "invalid repository"):
-                        path = copies.remote_record_path(copies.RemoteMirror(owner, copies.SelectedRepository("origin"),
+                        path = remote_copy_records.remote_record_path(remote_copy_records.RemoteMirror(owner, copies.SelectedRepository("origin"),
                                                                            "localhost", str(tree), saved_session))
                         fields = cast(dict[str, object], json.loads(path.read_text()))
                         if holder == "another host":
@@ -4503,12 +4504,12 @@ with patch.object(subprocess, 'run', pause_clone):
                     self.assertEqual(self.lease(tree)['unit'], tree.parent.name)
 
     def test_copies_settings_select_the_fixture_or_the_code_checkout(self) -> None:
-        path, values = copies.config_settings()
+        path, values = remote_copy_records.config_settings()
         self.assertEqual(path, self.configuration)
         self.assertEqual(values["remote_registry"], str(self.base / "remote-mirrors"))
         with mock.patch.dict(os.environ):
             del os.environ["CONF_DIR"]
-            path, _ = copies.config_settings()
+            path, _ = remote_copy_records.config_settings()
         self.assertEqual(path, Path(copies.__file__).resolve().parents[2] / "config/copies.conf")
 
     def test_missing_or_invalid_required_configuration_refuses_before_clone(self) -> None:
@@ -4545,7 +4546,7 @@ with patch.object(subprocess, 'run', pause_clone):
         environment = {key: value for key, value in os.environ.items()
                        if key not in (copy_record.ROOT_ENV, copy_record.COPIES_ENV)}
         with mock.patch.dict(os.environ, environment, clear=True):
-            self.assertEqual(copies.load_config().remote_registry, self.base / "remote-mirrors")
+            self.assertEqual(remote_copy_records.load_config().remote_registry, self.base / "remote-mirrors")
             self.assertEqual(copy_record.root(), scratch_root)
             self.assertEqual(copy_record.copies_root(), workspace_root)
 
@@ -5558,7 +5559,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
 
     def test_list_reports_tree_owner_repo_commit_busy_pid_and_target_size(self) -> None:
-        mirror = copies.RemoteMirror(self.owner_id, copies.SelectedRepository(self.source.name),
+        mirror = remote_copy_records.RemoteMirror(self.owner_id, copies.SelectedRepository(self.source.name),
                                      'remote-host', 'mirror/mixed-records', 'former-holder')
         for layout in ('local-only', 'mixed'):
             with self.subTest(layout=layout):
@@ -5631,7 +5632,7 @@ with patch.object(subprocess, 'run', pause_clone):
             pass
         with registered_workspace(self.owner_id, self.source, self.head, name="worker", branch="worker") as workspace:
             pass
-        mirror = copies.RemoteMirror(self.owner_id, copies.SelectedRepository(self.source.name),
+        mirror = remote_copy_records.RemoteMirror(self.owner_id, copies.SelectedRepository(self.source.name),
                                      "remote-host", "mirror/worker", "fixture")
         copies.register_remote(mirror)
 
@@ -5648,10 +5649,10 @@ with patch.object(subprocess, 'run', pause_clone):
             f"removed {workspace}",
         ])
         request.assert_called_once_with(mirror, mode=copies.MirrorRemovalMode.REMOVE,
-                                        retirement=copies.ORDINARY_COPY_REMOVAL)
+                                        retirement=remote_copy_records.ORDINARY_COPY_REMOVAL)
         self.assertFalse(numbered.exists())
         self.assertFalse(workspace.exists())
-        self.assertFalse(copies.remote_record_path(mirror).exists())
+        self.assertFalse(remote_copy_records.remote_record_path(mirror).exists())
 
     def test_remove_reports_an_empty_selection(self) -> None:
         with copies.standing("other-unit", self.source, copies.CommittedSource(self.head)) as other:
