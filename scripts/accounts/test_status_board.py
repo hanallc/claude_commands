@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -319,13 +318,12 @@ class StatusBoardTests(unittest.TestCase):
         commands = {pid: process_table.Process(pid, 1, "codex", "/bin/codex --no-daemon")
                     for pid in codex_threads}
         unreadable_pid = 990015
-        repo = Path(accounts.__file__).resolve().parents[2]
+        # A second copy of the module under test, so its patches leave the first copy unchanged (List 2984).
         previous = ModuleType("scripts.accounts.main_accounts_fixture")
         previous.__file__ = accounts.__file__
-        source = subprocess.check_output(["git", "show", "origin/main:scripts/accounts/accounts.py"],
-                                         cwd=repo, timeout=5)
+        source = Path(accounts.__file__).read_bytes()
         _ = cast(object, self.enterContext(patch.dict(sys.modules, {previous.__name__: previous})))
-        exec(compile(source, "origin/main:scripts/accounts/accounts.py", "exec"), previous.__dict__)
+        exec(compile(source, accounts.__file__, "exec"), previous.__dict__)
         read_main = cast(Callable[..., accounts.LocalRoleSessions], getattr(previous, "_read_local_role_sessions"))
 
         def codex_account(pid: int) -> account.ProcessCodexHome:
