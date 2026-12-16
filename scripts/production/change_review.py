@@ -4848,8 +4848,11 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
-        _require_row_image(image or current_image, row)
-        resolved_image = _row_image(image or current_image, row)
+        # List 2607: a record entry is text only, so its check steps can go on it with no image.
+        entry = not image and not current_image and record_entry(_plain(cells.get(CHECK, "")), hidden=False)
+        if not entry:
+            _require_row_image(image or current_image, row)
+        resolved_image = "" if entry else _row_image(image or current_image, row)
         _add_column(path, lines, SECTION, IMAGE)
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))

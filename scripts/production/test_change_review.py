@@ -32,7 +32,7 @@ from unittest import mock
 from uuid import UUID
 
 
-from scripts.production import change_review, exclusions_check, investigation, record_store, the_list
+from scripts.production import change_review, delivery_store, exclusions_check, investigation, record_store, the_list
 from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_folder
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
@@ -321,6 +321,20 @@ class ProducerImageRequirementTests(ProducerFixture):
         self.assertEqual(run(*arguments, "--image", image)[0], 0)
         self.assertEqual(run(*arguments)[0], 0)
         self.assertEqual(change_review.pending(self.listing)[0][change_review.IMAGE], image)
+
+    def test_edit_fills_the_check_steps_of_a_record_entry_with_no_image(self) -> None:
+        entry = LIST.replace("| not yet | Launch Hana |", f"| not yet | {delivery_store.ENTRY_CHECK}. You see: The change |", 1)
+        _ = self.listing.write_text(entry)
+        arguments = ("edit", "--production", "top", "--list", str(self.listing), "--row", "C76",
+                     "--change", "Edited", "--check", "Read", "--see", "Proof. No image: the picture is gone")
+        code, _, error = run(*arguments)
+        self.assertEqual((code, error), (0, ""))
+        row = change_review.pending(self.listing)[0]
+        self.assertEqual((row["Change"], row[change_review.IMAGE]), ("Edited", ""))
+        self.assertIn("No image: the picture is gone", row[change_review.CHECK])
+        code, _, error = run(*arguments)
+        self.assertEqual(code, 1)
+        self.assertIn("C76", error)
 
     def test_batch_names_every_imageless_row_and_writes_nothing(self) -> None:
         _ = self.listing.write_text(LIST)
