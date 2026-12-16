@@ -596,15 +596,12 @@ def spending(now: float) -> Metric:
     try:
         account = conf.read("aws_target")
         limit = float(account.value("daily_limit_usd", aws_config.money, recover_invalid=False))
-        today = datetime.fromtimestamp(now, UTC).date().isoformat()
         directory = target_config.ssh_target_state_directory("aws")
-        shown = spend.read_spend(account.source, directory, int(now), today)
-        if isinstance(shown, spend.Spend):
+        day = spend.read_today_spend(account.source, directory, int(now))
+        if not isinstance(day, aws_config.MeasurementUnavailable):
             unreadable = False
-            day = next((item for item in shown.days if item.day == today), None)
-            if day is not None:
-                used = float(day.usd)
-                qualifier = "bill" if day.source == "AWS bill" else "estimate"
+            used = float(day.usd)
+            qualifier = "bill" if day.source == "AWS bill" else "estimate"
     except (OSError, ValueError, KeyError, ArithmeticError):
         pass
     return Metric("money", used, limit, "USD", qualifier, unreadable=unreadable)
