@@ -212,6 +212,9 @@ if record['to'] in fail:
 if checkpoint:
     print(os.environ.get('STALL_TEST_CHECKPOINT_SEND_REPLY', 'SENT: fixture accepted'))
     raise SystemExit(int(os.environ.get('STALL_TEST_CHECKPOINT_SEND_STATUS', '0')))
+if reply := os.environ.get('STALL_TEST_NOTICE_SEND_REPLY'):
+    print(reply)
+    raise SystemExit(int(os.environ['STALL_TEST_NOTICE_SEND_STATUS']))
 """
 SENDER_CODE = compile(SENDER, "fixture/send.py", "exec")
 
@@ -4693,6 +4696,27 @@ raise SystemExit(stall_watch.main())
                     self.assertFalse(stretch["bump_sent"])
                     self.assertFalse(stretch["tell_sent"])
                     self.assertEqual(stretch["reported_status"], "")
+
+    def test_a_queued_or_repeat_held_idle_notice_is_sent_once(self) -> None:
+        replies = (("QUEUED: unit-one: deadline passed while waiting for the conversation lock, so it is kept for it", 1),
+                   ("HELD: repeat guard: copy 2 held; owner notice queued", 4))
+        for reply, status in replies:
+            with self.subTest(reply=reply):
+                self.state.mkdir(exist_ok=True)
+                for path in self.state.glob("*.json"):
+                    path.unlink()
+                self.send_log.unlink(missing_ok=True)
+                self.environment["STALL_TEST_NOTICE_SEND_REPLY"] = reply
+                self.environment["STALL_TEST_NOTICE_SEND_STATUS"] = str(status)
+                self.panes["unit-one"]["pane"] = "  — holding: waiting on the Codex writer for ticket 49\n"
+                for at in (START, START + 300, START + 600, START + 900):
+                    self.assertEqual(self.tick(at).returncode, 0)
+                sent = self.sent()
+                self.assertEqual(sorted(item["key"].rsplit(":", 1)[-1] for item in sent), ["bump", "tell"])
+                path, = self.state.glob("*.json")
+                stretch = stall_watch.saved_stretch(path)
+                self.assertTrue(stretch["bump_sent"])
+                self.assertTrue(stretch["tell_sent"])
 
     def test_one_line_own_holding_reply_resets_reported_stretch_and_bumps_without_bullet(self) -> None:
         old = "— holding: waiting on the Codex writer for ticket 49"

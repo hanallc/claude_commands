@@ -48,7 +48,7 @@ from scripts.copies import shell_syntax
 from scripts.lib import conf as tunables
 from scripts.lib import operation_deadline
 from scripts.message import session_send
-from scripts.message.send_result import ConfirmedSendOutcome, handoff_wait, send_outcome
+from scripts.message.send_result import ConfirmedSendOutcome, handoff_wait, repeat_guard_held, send_outcome
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
@@ -2181,6 +2181,13 @@ def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSna
     return configured["socket"]
 
 
+def notice_handed_off(result: subprocess.CompletedProcess[str]) -> bool:
+    """A queued, kept or repeat-held notice reaches the session later, so the stretch sends it once."""
+    reply = send_outcome(result.returncode, result.stdout)
+    return isinstance(reply, ConfirmedSendOutcome) and (handoff_wait(reply.header) is not None
+                                                       or repeat_guard_held(reply.header))
+
+
 def send_all(pending: list[Delivery], now: float, *, deadline: float = math.inf,
              limits: SenderLimits | None = None) -> None:
     """Start every relay and alert retire in its own group, with bounded batch and cleanup waits.
@@ -2219,7 +2226,7 @@ def send_all(pending: list[Delivery], now: float, *, deadline: float = math.inf,
                 except (OSError, ValueError) as error:
                     print(f"stall-watch: {item.kind}: save delivery: {error}", file=sys.stderr)
                 continue
-        if result.returncode != 0:
+        if result.returncode != 0 and not (item.kind in ("bump", "tell") and notice_handed_off(result)):
             print(f"stall-watch: {item.kind}: {failure_detail(result)}", file=sys.stderr)
             continue
         if item.kind == "permission-refused":
