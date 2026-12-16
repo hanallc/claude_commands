@@ -1713,6 +1713,11 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The **GitHub access** card shows one line per machine that needs attention.
+Each refresh uses the saved check time for each machine.
+The reader marks a check late when its age exceeds three intervals from `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
+A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
