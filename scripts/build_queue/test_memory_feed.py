@@ -2364,7 +2364,7 @@ document.getElementById("result").textContent =
         self.assertIn('class="machine machine-icon run" data-machine="claude-aws"', table)
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("Runs on  claude-aws", text)
-        self.assertIn("Targets  claude-aws only", text)
+        self.assertIn("Targets  claude-aws\n", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
         self.assertIn("Memory  no memory reading", text)
         self.assertIn('<div class="amounts">no memory reading</div>', table)
