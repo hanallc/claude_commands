@@ -922,6 +922,8 @@ class RefusalOwner(TypedDict):
     session_id: str
     name: str
     config_dir: str
+    pid: int
+    proc_start: str
 
 
 @herdr.process_action()
@@ -956,7 +958,8 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
     for _, directory, observation in sorted(attributed, key=lambda item: item[0]):
         session = observation.record
         session_id = session["sessionId"]
-        if session_id in retired or not session.get("procStart"):
+        proc_start = session.get("procStart")
+        if session_id in retired or not proc_start:
             continue
         row = membership.by_current_session(session_id)
         if row is not None and is_test_kind(row.kind):
@@ -965,7 +968,7 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
                   else observation.details.get("kind") == "bg")
         if not worker:
             owners[session_id] = RefusalOwner(session_id=session_id, name=row.name if row is not None else "",
-                                              config_dir=str(directory))
+                                              config_dir=str(directory), pid=session["pid"], proc_start=proc_start)
     return list(owners.values())
 
 
@@ -1186,8 +1189,15 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     refusing_logins: set[str] = set()
     step_times: dict[moves.MoveStep, float] = {}
     owner_started = monotonic()
-    owners = live_owners(only=refused_ids) if refused_ids else []
+    owners: list[RefusalOwner] = []
     if refused_ids:
+        for owner in live_owners(only=refused_ids):
+            refusal = detected[owner["session_id"]]
+            if isinstance(refusal, TranscriptRefusal):
+                started = accounts._session_started_at(owner["pid"], owner["proc_start"])  # pyright: ignore[reportPrivateUsage]
+                if not isinstance(started, accounts.NoRunningSessionStart) and refusal.refused_at.at < started:
+                    continue
+            owners.append(owner)
         step_times[moves.MoveStep.OWNER_LOOKUP] = monotonic() - owner_started
     discovery_started = monotonic()
     all_members: dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]] = (
