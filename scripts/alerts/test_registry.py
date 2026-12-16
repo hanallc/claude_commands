@@ -127,6 +127,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
         self.assertIs(alert.switch, registry.Switch.ON)
 
+    def test_mac_return_has_its_own_alert_number_and_text(self) -> None:
+        machines = next(section for section in registry.SECTIONS if section.title == "Machines and power")
+        alert, = (alert for alert in machines.alerts if alert.number == 76)
+        self.assertEqual(alert.name, "Mac available with build queue turned off")
+        self.assertEqual(alert.starts, "The Mac answers again while its switch is off")
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]

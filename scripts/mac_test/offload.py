@@ -3187,7 +3187,7 @@ print("[/]" + re.sub(r"([.\[\]{}()*+?|^$\\])", r"\\\1", checkout[1:]))
 
 
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   claims: Sequence[MacClaimProbe],
+                   claims: Sequence[MacClaimProbe], *, record_result: bool = True,
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
     """Read disk space and scan both checkout paths in one SSH command."""
     script = [_MAC_DISK_PROBE]
@@ -3228,13 +3228,14 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 f""") && [ -z "$scan_errors" ] && printf 'mirror_empty={index}\\n'""",
                 ') 3>&1 || :'))
         script.append("fi")
-    started_ns = probe_start_ns(target)
+    started_ns = probe_start_ns(target) if record_result else 0
     result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
                                            lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
     if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
         disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
-            record_reachable(target, probe_started_ns=started_ns)
+            if record_result:
+                record_reachable(target, probe_started_ns=started_ns)
             machine_id = read_probe_machine_id(result.output)
             scans: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle] = {}
             for line in result.stdout.splitlines():
@@ -3257,7 +3258,9 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
             return MacHostProbeSnapshot(disk, scans)
-    return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
+    if record_result:
+        return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
+    return UNAVAILABLE_PROBE
 
 
 def probe_mac(
