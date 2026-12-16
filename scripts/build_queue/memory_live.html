@@ -342,6 +342,9 @@ __PAGE_FRAME_STYLE__
 .machine-icon > .machine-badge { width: 14px; height: 14px; }
 .machine-icon[data-badge]::after { content: attr(data-badge); font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
 .machine-icon.dim { opacity: 0.5; }
+/* A machine icon inside a line of words takes the height of the words (nate, L2918). */
+.wait-note .machine-icon, .tip dd.long .machine-icon { width: 1.2em; height: 1em; vertical-align: -0.15em; }
+.wait-note .machine-icon svg, .tip dd.long .machine-icon svg { width: 1em; height: 1em; }
 /* nate, 12-01 (List 1080): a waiting row's dim icons have the same box as the running icon. */
 .machine-icon:is(.run, .dim) { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
 .machine-icon.run { box-shadow: 0 0 0 1px var(--ink-3); }
@@ -1185,19 +1188,37 @@ function machineIcon(name, state = "", tip = "", kind) {
     `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
-// "natedev or mac" and "natedev only" give each machine name its color.
+// "natedev or mac" and "natedev" give each machine name its color.
 function machineParts(text) {
-  return text.split(/( or | only$)/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
+  return text.split(/( or )/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
     .filter(part => part.text);
 }
+// nate, 12-16 (L2918): the machines of a run show as our machine icons, never as names in words.
+function machineIconParts(text) {
+  return machineParts(text).filter(part => part.text !== ' or ')
+    .map(part => part.kind === 'machine' ? {...part, kind: 'machine-icon'} : {...part, text: part.text.trim()});
+}
 function machineField(label, text) {
-  return {...field(label, text), valueParts: machineParts(text)};
+  return {...field(label, text, 'target-icons'), valueParts: machineIconParts(text)};
 }
 // The user, 11-30 (List 875): Targets show the Machine column icons. The text form keeps "a or b".
 function targetsField(text) {
-  const parts = machineParts(text).filter(part => part.text !== ' or ')
-    .map(part => part.kind === 'machine' ? {...part, kind: 'machine-icon'} : {...part, text: part.text.trim()});
-  return {...field('Targets', text, 'target-icons'), valueParts: parts};
+  return machineField('Targets', text);
+}
+// A reason such as "mac: busy · natedev: its turn" shows each machine name as its icon.
+const MACHINE_REASON = /^(natedev|mac-linux|mac|claude-aws|aws|hana-gpu): /i;
+function machineReasonParts(text) {
+  const segments = text.split(/( · )/);
+  if (!segments.some(segment => MACHINE_REASON.test(segment))) return null;
+  return segments.flatMap(segment => {
+    const named = segment.match(MACHINE_REASON);
+    return named ? [{kind: 'machine-icon', text: named[1].toLowerCase()}, {kind: 'text', text: ' ' + segment.slice(named[0].length)}]
+      : [{kind: 'text', text: segment}];
+  });
+}
+function reasonHtml(text) {
+  const parts = machineReasonParts(text);
+  return parts ? nameParts(parts) : esc(text);
 }
 function partsText(parts) { return parts.map(part => part.text).join(''); }
 function groupRows(rows) {
@@ -2400,7 +2421,7 @@ function valueRows(label, value, valueParts) {
 }
 function detailRows(label, value, parts) {
   const phrase = value?.trim().replace(/[.!?]+$/, '');
-  return phrase ? valueRows(label, phrase, phrase === value ? parts : undefined) : [];
+  return phrase ? valueRows(label, phrase, (phrase === value ? parts : undefined) ?? machineReasonParts(phrase) ?? undefined) : [];
 }
 function routeReasonFields(row) {
   const aws = row.because?.match(/(^| · )aws: (.+?)(?= · |$)/);
@@ -2416,9 +2437,13 @@ function routeReasonFields(row) {
 function hasGateReasons(row) {
   return /^(natedev|mac-linux|aws): /.test(row.because || '');
 }
+function bothLocalMachines(runsOn) {
+  const names = (runsOn || '').toLowerCase().split(' or ');
+  return names.length === 2 && names.includes('natedev') && names.includes('mac');
+}
 function routeFields(row) {
-  return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.wait_lines?.length || (row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
+  return [machineField('Can run on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
+    ...(row.wait_lines?.length || (bothLocalMachines(row.runs_on) && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2796,9 +2821,9 @@ function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = "
                   note = "", waitReason = "", candidateReasons = "") {
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
-    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
-    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${esc(line)}</span>`).join("") +
-    (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
+    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${reasonHtml(waitReason)}</span>` : "") +
+    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${reasonHtml(line)}</span>`).join("") +
+    (note ? `<span class="wait-note">${reasonHtml(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
   return `<div class="row-memory" data-tip="${tip}"><div class="track" data-tip="${tip}"></div>` +
@@ -3034,7 +3059,7 @@ function machineWaitsTable(waits, placesPending, machineKinds) {
     const placeText = unnumbered ? "—" : pending ? "Pending" : `${place}${ordinalSuffix[ordinalRules.select(place)]}`;
     return `<tr><td>${machineIcon(machine, "", "", machineKinds?.[machine])}</td><td${pending ? ' class="queue-highlight"' : ""}>${placeText}</td><td>${esc(reason)}</td></tr>`;
   }).join("");
-  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Runs on</th>
+  return `<dd class="machine-waits"><table><thead><tr><th scope="col">Can run on</th>
     <th scope="col">Place</th><th scope="col">Waiting for</th></tr></thead><tbody>${rows}</tbody></table></dd>`;
 }
 function waitingMachineTooltip(key, data) {
@@ -5143,7 +5168,7 @@ function restartRunningCostTimer() {
 function runningMachineHtml(machine) {
   if (!machine) return "—";
   return `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.name)}</span>` +
-    (machine.destination ? ` <span>→ ${machineName(machine.destination)}</span>` : "") +
+    (machine.destination ? ` <span>→ ${machineIcon(machine.destination)}</span>` : "") +
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
 function runningCostText(display) {
