@@ -1843,6 +1843,52 @@ class NewItemServerTests(unittest.TestCase):
             review_actions.recover_submission_deliveries(status, review_page.PAGE_PATH)
             send.assert_called_once()
 
+    def test_an_answered_item_never_sends_its_new_item_notice_again(self) -> None:
+        # List 2985: a QUEUED notice stays pending, and each Review restart sent it again.
+        case = test_review_submissions.ReviewSubmissionTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
+        with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
+            saved = review_submissions.submit(request)
+        status = change_page.DeliveryStatus(case.root / "review")
+        row = saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX
+        assignee = staff.StaffId("assignee-fixture")
+        message = f"New bug {saved.id}. You are the assignee."
+        record: change_page.StoredReviewMessage = {
+            "source": str(saved.path), "row": row, "saved": True, "owner": assignee,
+            "message": message, "submission_request": row,
+        }
+        page = change_page.ReviewMessagePage(saved.path, saved.path.parent, (row,), "", record)
+        intent = change_page.DeliveryIntent(uuid4().hex, "verdict", recipients=(assignee,))
+        with status.locked():
+            status.write_slots(page, row, status.slots(page, row).updated("verdict", intent))
+        delivery = change_page.MessageDelivery(page, row, intent.recipients, message, intent.attempt, (assignee,))
+
+        def notices(send: mock.MagicMock) -> int:
+            return sum(call.args[2] == message for call in send.call_args_list)
+
+        with (mock.patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as send,
+              redirect_stderr(io.StringIO())):
+            change_page.deliver(delivery, status)
+            self.assertEqual(notices(send), 1)
+            # An open item still gets its unconfirmed notice again after a restart.
+            change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            self.assertEqual(notices(send), 2)
+            self.assertTrue(investigation.answer_submission(
+                saved.path, new_item_dialog.read_submission_key(saved.key), "The answer.", saved.details.reply_token,
+                owner=saved.owner))
+            for _ in range(2):
+                change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            self.assertEqual(notices(send), 2)
+        restarted = change_page.DeliveryStatus(status.root)
+        stored = restarted.metadata_page(page)
+        assert isinstance(stored, change_page.ReviewMessagePage)
+        self.assertTrue(stored.delivery_confirmed())
+        self.assertIsInstance(restarted.failed_delivery(page, row), change_page.NoFailedDelivery)
+        self.assertEqual(restarted.slots(page, row).intents(), ())
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_review_recovers_two_report_drafts_after_reload(self) -> None:
         probe = test_new_item_dialog.TWO_LIST_DRAFTS_PROBE.replace(

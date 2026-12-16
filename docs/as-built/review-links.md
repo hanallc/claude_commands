@@ -4594,6 +4594,9 @@ For a Scheduled draft, the List saves the copy with the item before the server s
 Send and Retry attempt the saved copy even when an assignment notice needs a retry.
 The copy omits the main recipient's reply command.
 Retry sends only copies whose delivery is unconfirmed.
+An answered item never sends its new-item notice or assignee copy again (List 2985).
+A retry or startup recovery of an already sent notice first reads the item.
+When the item no longer waits for a reply, the server marks the notice delivered and sends nothing.
 For a List Send, the server saves the List route before it writes the native record.
 The route stores the unit ID. The List write reads the current unit name from the staff record.
 Pending routes with only a unit name retain the name saved with the route.

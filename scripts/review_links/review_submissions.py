@@ -398,7 +398,10 @@ def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[b
          "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
          "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],
-        capture_output=True, timeout=4, check=False)
+        # The resource limits bound the work, and the time limit only ends a stuck check.
+        # Under load ImageMagick can take seconds to start, so the check gets the page request time.
+        capture_output=True, timeout=conf.read_or_repository("review_links").whole("page_request_timeout_seconds"),
+        check=False)
 
 
 def _validate_image(upload: _ImageUpload) -> None:

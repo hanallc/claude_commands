@@ -1629,6 +1629,7 @@ class CliArguments(argparse.Namespace):
         self.result: str | None = None
         self.settings: str = ""
         self.target: str = ""
+        self.old_copy_target: str = ""
         self.last_decline: str = ""
         self.copy: bool = False
         self.nextest_words: list[str] = []
@@ -5775,6 +5776,8 @@ def parser() -> argparse.ArgumentParser:
     _ = run.add_argument("--call-id", required=True)
     _ = run.add_argument("--run-id", default="")
     _ = run.add_argument("--settings", default="")
+    # A verify copy made before L2602 part a still sends --target; the assignment names the machine, so it is not read.
+    _ = run.add_argument("--target", dest="old_copy_target", default="", help=argparse.SUPPRESS)
     _ = run.add_argument("--assignment-file", default="")
     _ = run.add_argument("--last-decline", choices=("busy", "blocked"), default="")
     _ = run.add_argument("--filter-run", action="store_true")
@@ -5811,6 +5814,10 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
     elif arguments.last_decline == "blocked":
         last_decline = PriorMacDecline("blocked")
     assigned: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
+    if arguments.old_copy_target:
+        # Remove --target when no verify copy made before 21:16 +07 Dec 16 runs (L2602 part a).
+        print(f"offload.py: --target {arguments.old_copy_target} is ignored; the queue's assignment names the machine",
+              file=sys.stderr, flush=True)
     if arguments.assignment_file:
         from scripts.build_queue import admission_client, admission_protocol as wire
 
