@@ -42,6 +42,7 @@
     "lanes.natedev.claude_commands": 130,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 129,
+    "lanes.natedev.nateroids": 138,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
     "needs.hana-gpu.hana.gpu_tests": 75
