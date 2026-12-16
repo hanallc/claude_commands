@@ -4400,7 +4400,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 + shlex.join([str(scripts / "lib/py"), str(scripts / "build_queue/admission_client.py")]) + "\n")
             _ = write_config_fixture(conf.path("build_targets"),
                 "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                "enabled.mac=on\nlanes.mac.cargo-liner=1\n")
+                + "enabled.mac=on\nlanes.mac.cargo-liner=1\n")
             _ = write_config_fixture(conf.path("build_admission"),
                 "item.standing.nightly=L1\nitem.standing.main_repair=L2\nitem.standing.maintenance=L3\n")
             bin_dir = admission.root / "bin"

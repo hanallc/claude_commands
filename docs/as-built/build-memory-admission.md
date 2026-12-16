@@ -765,7 +765,7 @@ The feed reads it through `mac_idle.view_alert_line()`, which also checks the li
 An empty value hides the alert on the page.
 `enabled.<machine>` in `build_targets.conf` is the switch for a machine (List 2531).
 An off switch stops new work and notices.
-List 2949 permits alert 75 when an off Mac answers after a failed probe.
+List 2949 permits alert 76 when an off Mac answers after a failed probe.
 The senders that read it through `mac_test.machine_switched_off` are the machine watch, the Mac idle watch, the `hana_shot` Mac lock push, and the Mac disk floor push of the lint sweep.
 On: a machine that does not answer is an error, and the machine watch reports it. The Alerts page row Machine down turns that report off for every machine.
 The default is `on`.
@@ -845,8 +845,8 @@ A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in p
 `limits_view.read_mac()` carries the kind as `MacClaimUse`. A kept claim still counts in the limit. A repository cell counts it in `used` and in `kept`, and its hover names it under `Places`.
 
 The feed uses `head_facts.priority_text()` for the page's `priority_text` line.
-A waiting step's hover puts each field on its own line: the wait time, the reason, and `can run on`.
-`can run on` is one line that names the targets that can take the step now.
+A waiting step's hover puts each field on its own line: the wait time, the reason, and `Runs on`.
+`Runs on` is one line that names the targets that can take the step now.
 A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 A waiting row with several candidates shows each candidate's reason in its note and hover.

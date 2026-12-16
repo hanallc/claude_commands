@@ -405,8 +405,8 @@ A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone 
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
-With `enabled.mac=off`, only alert 75 can send a message about the Mac.
-Alert 75 sends a session message to the `machine-outage-alerts` duty holder.
+With `enabled.mac=off`, only alert 76 can send a message about the Mac.
+Alert 76 sends a session message to the `machine-outage-alerts` duty holder.
 The holder asks nate if the Mac switch goes on.
 The alert sends no phone push.
 `mac_test.machine_switched_off` holds this one rule for every machine message and takes any target name.
@@ -1000,7 +1000,7 @@ While the Mac switch is off, admission on natedev runs the shared host probe eve
 Each completed probe sets the next probe time.
 The alert probe uses no claim and writes no queue backoff or failed-probe record.
 The admission state keeps the last off-switch result for the physical Mac.
-A change from no answer to answer sends alert 75 once.
+A change from no answer to answer sends alert 76 once.
 The guest has no separate return alert.
 An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.

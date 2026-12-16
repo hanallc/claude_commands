@@ -107,8 +107,8 @@ class GitHubUnlockTests(unittest.TestCase):
         self.assertIs(self.publish(peer=peer_reply()),
                       github_unlock.PublishResult.COMPLETE)
         self.assertEqual(github_unlock.read_all(AT), (
-            github_unlock.MachineUnlock("natedev", github_unlock.Warm(LOCAL_END)),
-            github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END)),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(LOCAL_END), AT),
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT),
         ))
         document = cast(object, json.loads((self.state / "natedev.json").read_text()))
         self.assertEqual(document, {
@@ -134,13 +134,13 @@ class GitHubUnlockTests(unittest.TestCase):
 
     def test_cold_ssh_cache_locks_an_unlock_before_its_end(self) -> None:
         _ = self.publish(cached=False, peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline"))
-        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked()), MAC_UNKNOWN))
+        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked(), AT), MAC_UNKNOWN))
 
     def test_no_gpg_agent_means_the_cache_is_cold(self) -> None:
         absent = subprocess.CompletedProcess(
             GPG_COMMAND, 0, "", "gpg-connect-agent: no gpg-agent running in this session\n")
         _ = self.publish(cache_reply=absent, peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline"))
-        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked()), MAC_UNKNOWN))
+        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked(), AT), MAC_UNKNOWN))
 
     def test_other_gpg_agent_failures_leave_the_cache_unknown(self) -> None:
         failed_probes = (
@@ -155,30 +155,30 @@ class GitHubUnlockTests(unittest.TestCase):
                 _ = self.publish(at=at, cache_reply=failure,
                                  peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline") if index == 0 else None)
                 self.assertEqual(github_unlock.read_all(at), (
-                    github_unlock.MachineUnlock("natedev", github_unlock.Unknown()), MAC_UNKNOWN))
+                    github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), at), MAC_UNKNOWN))
 
     def test_unlock_locks_at_its_end_even_when_the_cache_is_warm(self) -> None:
         self.write_unlock_time(AT - timedelta(days=UNLOCK_DAYS))
         _ = self.publish(peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline"))
-        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked()), MAC_UNKNOWN))
+        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Locked(), AT), MAC_UNKNOWN))
 
     def test_missing_unlock_time_is_distinct_from_unreadable_time(self) -> None:
         self.unlocked_at.unlink()
         _ = self.publish(peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline"))
         path = self.state / "natedev.json"
         self.assertIn('"unlocked_at": "missing"', path.read_text())
-        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Unknown()), MAC_UNKNOWN))
+        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), AT), MAC_UNKNOWN))
 
         _ = self.unlocked_at.write_text("bad time")
         _ = self.publish()
         self.assertIn('"unlocked_at": "unreadable"', path.read_text())
-        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Unknown()), MAC_UNKNOWN))
+        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), AT), MAC_UNKNOWN))
 
         self.unlocked_at.unlink()
         self.unlocked_at.mkdir()
         _ = self.publish(cached=False)
         self.assertIn('"unlocked_at": "unreadable"', path.read_text())
-        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Unknown()), MAC_UNKNOWN))
+        self.assertEqual(github_unlock.read_all(AT), (github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), AT), MAC_UNKNOWN))
 
     def test_local_observation_updates_each_run_and_peer_lock_arrives_over_ssh(self) -> None:
         _ = self.publish(peer=peer_reply())
@@ -192,7 +192,7 @@ class GitHubUnlockTests(unittest.TestCase):
         due = AT + PEER_INTERVAL
         locked = replace(PEER_OBSERVATION, ssh_key_cached=github_unlock.SshCache.COLD, checked_at=due)
         _ = self.publish(at=due, peer=peer_reply(locked))
-        self.assertEqual(github_unlock.read_all(due)[1], github_unlock.MachineUnlock("mac", github_unlock.Locked()))
+        self.assertEqual(github_unlock.read_all(due)[1], github_unlock.MachineUnlock("mac", github_unlock.Locked(), due))
         self.assertEqual(list(self.notes.iterdir()), [])
 
     def test_failed_peer_reads_keep_the_old_result_and_respect_the_interval(self) -> None:
@@ -210,21 +210,28 @@ class GitHubUnlockTests(unittest.TestCase):
                 self.assertIs(self.publish(at=at + timedelta(seconds=30)), github_unlock.PublishResult.COMPLETE)
                 self.assertEqual(peer_path.read_bytes(), old)
         stale = AT + 3 * PEER_INTERVAL + timedelta(seconds=30)
-        self.assertEqual(github_unlock.read_all(stale)[1], MAC_UNKNOWN)
+        self.assertEqual(github_unlock.read_all(stale)[1], replace(MAC_UNKNOWN, checked_at=AT, late=True))
 
     def test_reading_is_stale_after_three_configured_peer_intervals(self) -> None:
         _ = self.publish(peer=peer_reply())
         cutoff = AT + 3 * PEER_INTERVAL
         self.assertEqual(github_unlock.read_all(cutoff)[1],
-                         github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END)))
-        self.assertEqual(github_unlock.read_all(cutoff + timedelta(microseconds=1))[1], MAC_UNKNOWN)
+                         github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT))
+        self.assertEqual(github_unlock.read_all(cutoff, include_stale=True)[1],
+                         github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT))
+        stale = cutoff + timedelta(microseconds=1)
+        self.assertEqual(github_unlock.read_all(stale)[1], replace(MAC_UNKNOWN, checked_at=AT, late=True))
+        self.assertEqual(github_unlock.read_all(stale, include_stale=True)[1],
+                         github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT, late=True))
 
     def test_check_time_has_sixty_seconds_of_clock_tolerance(self) -> None:
         _ = self.publish(peer=peer_reply())
         limit = AT - timedelta(seconds=60)
         self.assertEqual(github_unlock.read_all(limit)[1],
-                         github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END)))
-        self.assertEqual(github_unlock.read_all(limit - timedelta(microseconds=1))[1], MAC_UNKNOWN)
+                         github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT))
+        ahead = limit - timedelta(microseconds=1)
+        self.assertEqual(github_unlock.read_all(ahead)[1], replace(MAC_UNKNOWN, checked_at=AT))
+        self.assertEqual(github_unlock.read_all(ahead, include_stale=True)[1], replace(MAC_UNKNOWN, checked_at=AT))
 
     def test_unreadable_and_malformed_state_reports_unknown(self) -> None:
         self.state.mkdir(parents=True)
@@ -248,7 +255,7 @@ class GitHubUnlockTests(unittest.TestCase):
         with (patch.object(remote, "local_machine", return_value="old-mac-host"),
               patch.object(remote, "other_machine", return_value="natedev")):
             self.assertEqual(github_unlock.read_all(AT), (
-                github_unlock.MachineUnlock("mac", github_unlock.Warm(LOCAL_END)),
+                github_unlock.MachineUnlock("mac", github_unlock.Warm(LOCAL_END), AT),
                 github_unlock.MachineUnlock("natedev", github_unlock.Unknown()),
             ))
         self.assertTrue((self.state / "mac.json").is_file())
@@ -263,7 +270,7 @@ class GitHubUnlockTests(unittest.TestCase):
         old_peer = subprocess.CompletedProcess(SSH_COMMAND, 1, "", "No module named scripts.whoami.github_unlock")
         self.assertEqual(self.publish(peer=old_peer), github_unlock.PeerReadFailed("mac"))
         self.assertEqual(github_unlock.read_all(AT), (
-            github_unlock.MachineUnlock("natedev", github_unlock.Warm(LOCAL_END)), MAC_UNKNOWN,
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(LOCAL_END), AT), MAC_UNKNOWN,
         ))
 
     def test_publish_skips_a_run_when_another_publisher_holds_the_lock(self) -> None:
@@ -300,8 +307,8 @@ class GitHubUnlockTests(unittest.TestCase):
         reply = subprocess.CompletedProcess(SSH_COMMAND, 0, old, "")
         _ = self.publish(peer=reply)
         self.assertEqual(github_unlock.read_all(AT), (
-            github_unlock.MachineUnlock("natedev", github_unlock.Warm(LOCAL_END)),
-            github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END)),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(LOCAL_END), AT),
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT),
         ))
 
     def test_new_setting_changes_the_end_without_a_new_observation(self) -> None:
@@ -309,7 +316,7 @@ class GitHubUnlockTests(unittest.TestCase):
         _ = write_config_fixture(self.config, f"github_unlock_remote_read_minutes={PEER_INTERVAL_MINUTES}\n"
                                  + "github_unlock_days=1\n")
         self.assertEqual(github_unlock.read_all(AT)[0], github_unlock.MachineUnlock(
-            "natedev", github_unlock.Warm(AT - timedelta(seconds=20) + timedelta(days=1))))
+            "natedev", github_unlock.Warm(AT - timedelta(seconds=20) + timedelta(days=1)), AT))
 
     def test_end_reports_a_cold_cache(self) -> None:
         cold = replace(PEER_OBSERVATION, ssh_key_cached=github_unlock.SshCache.COLD)

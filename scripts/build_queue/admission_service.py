@@ -566,7 +566,7 @@ PLACEMENT_ALERT = 58
 SOURCE_ALERT = 59
 # The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
 NO_CLIENT_ALERT = 67
-MAC_RETURN_ALERT = 75
+MAC_RETURN_ALERT = 76
 MAC_RETURN_TITLE = "The Mac answers again while its switch is off"
 # A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
 # has stopped (List 1188). The factor is a rule of this code, not a value to tune.
@@ -3809,7 +3809,7 @@ class AdmissionServer:
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
         self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
-        self.mac_berth_return = self._read_mac_berth_return()
+        self.mac_berth_return: MacBerthReturn | None = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
         self.mac_berth_outage_at: float | None = None
         self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
