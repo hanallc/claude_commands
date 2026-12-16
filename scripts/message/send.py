@@ -8801,7 +8801,14 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
     identity = staff.StaffId(key.value)
     if timer_unit:
         report_overdue_messages(key)
-    with review_hold.pause_lock(identity):
+    with ExitStack() as locks:
+        if timer_unit:
+            try:
+                _ = locks.enter_context(review_hold.pause_lock(identity, timeout=0))
+            except TimeoutError as error:
+                return Result("failed", str(error))
+        else:
+            _ = locks.enter_context(review_hold.pause_lock(identity))
         membership = staff.authority_snapshot()
         row = membership.by_id(identity)
         if row is not None:
@@ -9938,11 +9945,18 @@ def director_message_is_urgent(message: Message, options: Options) -> bool:
     return options.urgent or message.text.upper().startswith(("URGENT:", "FAULT:", "OUTAGE:", "BLOCKED:"))
 
 
-def batch_message(message: Message, recipient: StableRecipient, started: datetime, *, urgent: bool) -> review_hold.ReviewMessage:
-    return review_hold.ReviewMessage(message.shown_sender, started.timestamp(),
-        delivery_preview(message.text, urgent=urgent), sender_native_id(message.stamp),
-        key=message.key or "", key_recipient=recipient.value if message.key is not None else "",
-        once_per_key=message.once_per_key)
+def batch_message(message: Message, recipient: StableRecipient, started: datetime, membership: staff.StaffSnapshot,
+                  *, urgent: bool) -> review_hold.ReviewMessage:
+    stamp = message.stamp
+    fields = (message.shown_sender, started.timestamp(), delivery_preview(message.text, urgent=urgent),
+              sender_native_id(stamp), message.key or "", recipient.value if message.key is not None else "",
+              message.once_per_key)
+    if isinstance(stamp, (ClaudeSender, CodexSender)):
+        identity = stamp.session_id if isinstance(stamp, ClaudeSender) else stamp.thread_id
+        source = membership.by_current_session(identity)
+        if source is not None:
+            return review_hold.DirectorReviewMessage(*fields, sender_staff_id=source.id)
+    return review_hold.ReviewMessage(*fields)
 
 
 def director_batch_message(message: Message, options: Options, membership: staff.StaffSnapshot,
@@ -10001,7 +10015,7 @@ def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
-                       saved: review_hold.ReviewMessage | None = None
+                       saved: review_hold.ReviewMessage
                        ) -> Result | repeat_guard.Decision | DirectorBatchFallback | None:
     is_director = wait is review_hold.BatchWait.DIRECTOR
     batch_key = (review_hold.BatchRecipientKey.director(str(row.current_session)) if is_director
@@ -10018,7 +10032,6 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
             return Result("pending", prior.reason)
-        saved = saved or batch_message(message, stable, started, urgent=urgent)
         if is_director and not review_hold.director_batch_fits(batch_key, saved):
             _ = release_director_batch(str(row.current_session), force=True, wait_for_message_state=False)
             if not review_hold.director_batch_fits(batch_key, saved):
@@ -10492,7 +10505,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
-                                        urgent=urgent, wait=wait)
+                                        urgent=urgent, wait=wait,
+                                        saved=batch_message(message, producer_recipient, started, membership, urgent=urgent))
             assert isinstance(result, Result)
             address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
                           else SESSION_PREFIX}{director.current_session}"

@@ -2990,6 +2990,37 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         section = released.partition("\nReleased at ")[0]
         return message.text + section
 
+    def test_producer_timer_checks_each_retry_while_the_lock_stays_busy(self) -> None:
+        at = self.producer_batch()
+        self.session("fixture", "fixture")
+        with mock.patch.object(staff, "runtime_id", return_value="fixture"):
+            self.assertEqual(self.send_producer("Late report.").outcome, "kept")
+        timer, = FakeProducerTimers(self.root).active_callbacks()
+        with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as held:
+            self.assertTrue(held)
+            self.run_producer_callback(at + timedelta(seconds=119), timer, expected=send.EXIT["failed"])
+            self.assertEqual(self.relayed, [])
+            self.run_producer_callback(at + timedelta(minutes=2), timer, expected=send.EXIT["failed"])
+            notice, = self.relayed
+            self.assertIn("Late report.", notice.text)
+            self.assertIn("recipient", notice.text)
+        self.run_producer_callback(at + timedelta(minutes=3), timer, expected=send.EXIT["sent"])
+        self.assertIn("Late report.", self.batch_text(self.relayed[1]))
+
+    def test_producer_notice_follows_the_sender_to_a_new_session(self) -> None:
+        at = self.producer_batch()
+        self.session("fixture", "fixture")
+        with mock.patch.object(staff, "runtime_id", return_value="fixture"):
+            self.assertEqual(self.send_producer("Late report.").outcome, "kept")
+        self.session("new-session", "new-session")
+        del self.staff_rows["new-session"]
+        self.staff_rows["fixture"] = replace(self.staff_rows["fixture"], current_session=staff.StaffId("new-session"))
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            send.report_overdue_messages(review_hold.BatchRecipientKey("recipient"))
+        notice, = self.relayed
+        self.assertEqual(notice.to, f"uds:{self.root / 'new-session.sock'}")
+        self.assertIn("Late report.", notice.text)
+
     def test_producer_batch_recovers_a_queue_receipt_after_a_postmaster_timeout(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
