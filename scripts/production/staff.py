@@ -88,6 +88,7 @@ class Duty(StrEnum):
     GO_COPIES = "go-copies"
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
+    ACCOUNT_FAULTS = "account-faults"
 
 
 @dataclass(frozen=True)
