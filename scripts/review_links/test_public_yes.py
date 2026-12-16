@@ -104,6 +104,18 @@ class PublicYesTests(TestCase):
                 self.assertIn(repr(words), text)
         self.assertEqual(list((self.root / "review").glob("**/*.json")), [])
 
+    def test_one_clear_yes_line_is_a_yes_and_a_part_word_in_any_line_refuses(self) -> None:
+        self.show(f"Item 3 adds {NAME}.", SHOWN)
+        yes = ("the cable items are approved\nshould we be doing this as a slide as you're showing or should we give it "
+               + "a named type? i do like that we batch them.")
+        self.assertEqual(public_yes.words_problem(yes), "")
+        for words in ("yes\nbut rename it", "approved - should it be named CableSettled"):
+            with self.subTest(words=words):
+                self.assertNotEqual(public_yes.words_problem(words), "")
+        self.typed(yes, SHOWN + timedelta(minutes=1))
+        code, text = self.run_record(NAME)
+        self.assertEqual(code, 0, text)
+
     def test_the_screen_reaches_back_over_a_question_to_the_names(self) -> None:
         self.show(f"Item 3 adds {NAME} and {METHOD}.", SHOWN)
         self.typed("what does this mean: settle", SHOWN + timedelta(minutes=1))

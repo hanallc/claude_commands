@@ -44,7 +44,7 @@ PART_WORDS = frozenset(("no", "not", "nope", "never", "don't", "dont", "except",
                         "elaborate", "more"))
 # nate often asks with no question mark.
 QUESTION_WORDS = frozenset(("what", "what's", "whats", "why", "how", "which", "who", "where", "when", "does",
-                            "mean", "explain", "concern", "question"))
+                            "mean", "explain", "concern", "question", "should", "could", "shall"))
 ASK_AGAIN = "No record. Ask nate again in this sitting."
 
 
@@ -72,18 +72,31 @@ class SessionPrompts:
                          if moment < prompt.time and (start is None or moment > start))
 
 
-def words_problem(text: str) -> str:
-    """Return the empty string for a clear yes, or the reason the words are not one."""
-    if "?" in text:
+def _words(text: str) -> set[str]:
+    return set(cast(list[str], WORD.findall(text.lower().replace("\u2019", "'"))))
+
+
+def _line_problem(line: str) -> str:
+    if "?" in line:
         return "The words ask a question."
-    words = set(cast(list[str], WORD.findall(text.lower().replace("\u2019", "'"))))
+    words = _words(line)
     if asks := sorted(words & QUESTION_WORDS):
         return f"The words hold {', '.join(repr(word) for word in asks)}, so they can ask a question."
-    if part := sorted(words & PART_WORDS):
-        return f"The words hold {', '.join(repr(word) for word in part)}, so they can be a part yes."
     if not words & YES_WORDS:
         return "The words hold no clear yes."
     return ""
+
+
+def words_problem(text: str) -> str:
+    """Return the empty string for a clear yes, or the reason the words are not one.
+
+    A part word in any line refuses the words. Otherwise one line that is a clear yes is enough,
+    so a question in another line does not refuse them.
+    """
+    if part := sorted(_words(text) & PART_WORDS):
+        return f"The words hold {', '.join(repr(word) for word in part)}, so they can be a part yes."
+    problems = [_line_problem(line) for line in text.splitlines() if line.strip()] or [_line_problem(text)]
+    return "" if "" in problems else problems[0]
 
 
 def missing_names(screen: str, names: Collection[str]) -> list[str]:
