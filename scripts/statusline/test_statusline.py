@@ -1226,6 +1226,26 @@ class RoleTests(ConfiguredShellTests):
         self.assertIn("STATUSLINE_FIELDS", environment)
         self.assertEqual(second, first)
 
+    def test_codex_footer_reuses_its_last_footer_until_an_input_or_the_minute_changes(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
+        minute = 29_000_000
+        with patch.object(time, "time", return_value=minute * codex_footer.FOOTER_SECONDS):
+            _ = self.codex_tree(snapshot)
+            first = self.codex_tree(snapshot)
+            with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
+                self.assertEqual(self.codex_tree(snapshot), first)
+                shell.assert_not_called()
+                changed: dict[str, object] = {"thread": {**cast(dict[str, object], snapshot["thread"]),
+                                                         "model": {"display_name": "Other"}}}
+                self.assertNotEqual(self.codex_tree(changed), first)
+                self.assertEqual(shell.call_count, 1)
+        with (patch.object(time, "time", return_value=(minute + 1) * codex_footer.FOOTER_SECONDS),
+              patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell):
+            self.assertEqual(self.codex_tree(snapshot), first)
+            self.assertEqual(shell.call_count, 1)
+
     def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
         watched = self.home / "watched"
         _ = watched.write_text("one", encoding="utf-8")

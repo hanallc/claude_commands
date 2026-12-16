@@ -64,6 +64,11 @@ Clone removal deletes the complete project entry for its exact recorded folder k
 
 Open Hana console, Accounts to see the accounts board.
 The page refreshes every 15 seconds.
+The **GitHub access** card shows machines that need attention.
+If a current check shows that a machine is locked, run `github-warmup` in a terminal on that machine.
+If a check is late, the card shows its age and marks access as unknown.
+A check is late when its age exceeds three GitHub read intervals. The default limit is 15 minutes.
+If access ends soon, the card shows the end time and days left.
 The board's `next` column shows the first queued account for each group.
 The terminal table shows upcoming moves under the table and before the problems.
 It uses the exact group text from `accounts.py next list`.

@@ -48,6 +48,8 @@ class Unknown:
 class MachineUnlock:
     machine: str
     state: Warm | Locked | Unknown
+    checked_at: datetime | None = None
+    late: bool = False
 
 
 class UnavailableUnlockTime(Enum):
@@ -259,17 +261,19 @@ def publish() -> PublishResult | PeerReadFailed:
         return PublishResult.COMPLETE
 
 
-def _read(path: Path, now: datetime, max_age: timedelta, days: int | None, *,
-          checked_after: datetime | None = None) -> Warm | Locked | Unknown:
+def _read(folder: Path, machine: str, now: datetime, max_age: timedelta, days: int | None, *,
+          include_stale: bool = False, checked_after: datetime | None = None) -> MachineUnlock:
     try:
-        observation = _decode(path.read_text(encoding="utf-8"))
+        observation = _decode((folder / f"{machine}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, OverflowError, RecursionError):
-        return Unknown()
-    if not -CLOCK_SKEW <= now - observation.checked_at <= max_age:
-        return Unknown()
-    if checked_after is not None and observation.checked_at <= checked_after:
-        return Unknown()
-    return _state(observation, now, days)
+        return MachineUnlock(machine, Unknown())
+    checked_at = observation.checked_at
+    age = now - checked_at
+    if age < -CLOCK_SKEW or (checked_after is not None and checked_at <= checked_after):
+        return MachineUnlock(machine, Unknown(), checked_at)
+    late = age > max_age
+    state = Unknown() if late and not include_stale else _state(observation, now, days)
+    return MachineUnlock(machine, state, checked_at, late=late)
 
 
 def _state(observation: UnlockObservation, now: datetime, days: int | None) -> Warm | Locked | Unknown:
@@ -292,8 +296,8 @@ def _observation_max_age() -> timedelta:
     return 3 * _remote_read_interval()
 
 
-def read_all(now: datetime) -> tuple[MachineUnlock, ...]:
-    """Read saved observations with a maximum age of three peer intervals."""
+def read_all(now: datetime, *, include_stale: bool = False) -> tuple[MachineUnlock, ...]:
+    """Read the saved checks and their times. Mark checks late after three peer intervals."""
     try:
         machines = _machine_names()
     except (OSError, ValueError):
@@ -304,7 +308,7 @@ def read_all(now: datetime) -> tuple[MachineUnlock, ...]:
     except (OSError, ValueError):
         return tuple(MachineUnlock(machine, Unknown()) for machine in machines)
     days = _unlock_days()
-    return tuple(MachineUnlock(machine, _read(folder / f"{machine}.json", now, max_age, days)) for machine in machines)
+    return tuple(_read(folder, machine, now, max_age, days, include_stale=include_stale) for machine in machines)
 
 
 def has_warm_observation_after(machine: str, checked_after: datetime, *, now: datetime) -> bool:
@@ -317,8 +321,8 @@ def has_warm_observation_after(machine: str, checked_after: datetime, *, now: da
         return False
     for name in names:
         if name.casefold() == machine.casefold():
-            state = _read(folder / f"{name}.json", now, max_age, _unlock_days(), checked_after=checked_after)
-            return isinstance(state, Warm)
+            reading = _read(folder, name, now, max_age, _unlock_days(), checked_after=checked_after)
+            return isinstance(reading.state, Warm)
     return False
 
 
