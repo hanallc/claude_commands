@@ -3494,13 +3494,14 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         attempts: list[str] = []
         current = source
         stopped = initially_stopped
+        process_generation = "fixture"
 
         def read_source(member: stop_resume.ResolvedMoveMember, observed: str, record: staff.StaffSnapshot, *,
                         check_presence: bool) -> stop_resume.LiveMoveSource | stop_resume.StoppedMoveSource:
             del member, record, check_presence
             self.assertEqual(observed, identity)
             return (stop_resume.StoppedMoveSource() if stopped else
-                    stop_resume.LiveMoveSource(stop_results.ClaudeUp(identity, "w1:p1", current), 812, "fixture"))
+                    stop_resume.LiveMoveSource(stop_results.ClaudeUp(identity, "w1:p1", current), 812, process_generation))
 
         def send_signal(pid: int, sent: signal.Signals) -> None:
             nonlocal stopped
@@ -3511,13 +3512,14 @@ class NativeGroupAdmissionTests(unittest.TestCase):
 
         def resume(native: str, target: str, *args: object) -> stop_results.ClaudeUp | stop_results.ResumeFailed:
             del args
-            nonlocal current, stopped
+            nonlocal current, stopped, process_generation
             self.assertEqual(native, identity)
             self.assertTrue(stopped)
             attempts.append(target)
             if target == unavailable:
                 return stop_results.ResumeFailed(native, "Fixture account cannot start.")
             current, stopped = target, False
+            process_generation = f"fixture-{len(attempts)}"
             return stop_results.ClaudeUp(native, "w1:p1", target)
 
         def start(target: str) -> None:
@@ -3529,10 +3531,18 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             self.assertEqual((native, kind), (identity, family))
             return sessions.SessionNotLive() if stopped else stop_results.ClaudeUp(identity, pane, current, pid=812)
 
+        def process_account(pid: int) -> account.ConfiguredClaudeFolder:
+            self.assertEqual(pid, 812)
+            return account.ConfiguredClaudeFolder(home / ("." + current))
+
+        def process_start(pid: int) -> str:
+            self.assertEqual(pid, 812)
+            return process_generation
+
         def liveness(native: str, **options: object) -> sessions.SessionNotLive | sessions.LiveSessionProcess:
             del options
             self.assertEqual(native, identity)
-            return sessions.SessionNotLive() if stopped else sessions.LiveSessionProcess(812, started="fixture")
+            return sessions.SessionNotLive() if stopped else sessions.LiveSessionProcess(812, started=process_generation)
 
         def listing() -> list[inventory.ListedSession]:
             return [inventory.ListedSession(identity, 812, "fixture", owner.name, owner.kind,
@@ -3543,14 +3553,17 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             return herdr.StoppedConversation() if stopped else herdr.LiveConversation(family, (812,))
 
         def still_running(pid: int, started: str) -> bool:
-            self.assertEqual((pid, started), (812, "fixture"))
-            return not stopped
+            self.assertEqual(pid, 812)
+            return not stopped and started == process_generation
 
         def checked_target(target: str, now: datetime, **options: object) -> accounts.MoveTargetReady:
             del now, options
             return accounts.MoveTargetReady(accounts.NamedAccount(target, home / ("." + target)))
 
-        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+        def native_process(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+            self.assertEqual(pid, 812)
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), process_generation, {})
+
         with ExitStack() as scope:
             _ = scope.enter_context(patch.object(inventory, "listing", side_effect=listing))
             _ = scope.enter_context(patch.object(accounts, "check_move_target", side_effect=checked_target))
@@ -3558,7 +3571,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             _ = scope.enter_context(patch.object(stop_resume, "_read_move_source", side_effect=read_source))
             _ = scope.enter_context(patch.object(stop_resume, "_same_process", side_effect=still_running))
             _ = scope.enter_context(patch.object(herdr, "read_conversation", side_effect=conversation))
-            _ = scope.enter_context(patch.object(herdr, "native_process", return_value=process))
+            _ = scope.enter_context(patch.object(herdr, "native_process", side_effect=native_process))
             _ = scope.enter_context(patch.object(herdr, "check_native_target", return_value=True))
             _ = scope.enter_context(patch.object(stop_resume, "_signal_process", side_effect=send_signal))
             if continuations is None:
@@ -3567,6 +3580,8 @@ class NativeGroupAdmissionTests(unittest.TestCase):
                 self.bind_native_launch(scope, home, owner, family, source, start, continuations)
                 _ = scope.enter_context(patch.object(stop_resume, "running_on_account", side_effect=observed_account))
                 _ = scope.enter_context(patch.object(stop_resume, "_resume_liveness", side_effect=liveness))
+                _ = scope.enter_context(patch.object(account, "process_config_dir", side_effect=process_account))
+                _ = scope.enter_context(patch.object(sessions, "process_start", side_effect=process_start))
             _ = scope.enter_context(patch.object(stop_resume, "_early_exit"))
             yield attempts
 
@@ -3639,6 +3654,8 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         entry["name"] = owner.name
         pane_record.save(client.session, {pane: entry})
         _ = scope.enter_context(patch.object(herdr, "Herdr", return_value=client))
+        _ = scope.enter_context(patch.object(stop_resume, "_move_launch_client", return_value=client))
+        _ = scope.enter_context(patch.object(stop_resume, "_watch_resume"))
         _ = scope.enter_context(patch.object(stop_resume, "_tab_of", return_value=herdr.TabSession(pane, owner.name, "w1", identity)))
         _ = scope.enter_context(patch.object(stop_resume, "_resume_source_pane", return_value=pane_launch.ResumeSourcePane(pane)))
         _ = scope.enter_context(patch.object(stop_resume, "_finish_saved_resume"))

@@ -425,6 +425,15 @@ Each batch file has one writer. The parent can record a launch failure only afte
 The child adopts the same file and keeps the roster and earlier results.
 The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
 Trigger to admission starts when the command starts or when the watcher checks the trigger.
+Each member checks its own process and saves the recovery receipt before SIGTERM.
+A shared signal fence permits concurrent member signals.
+Stop Move closes the fence while it saves the stop request.
+A member that has received SIGTERM resumes on the admitted destination.
+Each unit counts as moved when its destination process is confirmed.
+The row records the opening message status separately from the move count.
+Member step times include the wait for the signal and claim locks.
+They also time source exit, prompt retirement, shell proof, command submission, and native start when each step is observed.
+The count time starts when the batch begins its member work.
 It ends when the group selection succeeds or the session move accepts its members.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.

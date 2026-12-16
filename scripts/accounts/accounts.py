@@ -2680,7 +2680,8 @@ def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange | r
                     raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
                 if re.fullmatch(r"[a-f0-9]{32}", change.move_id):
                     moves.save_selection_progress(group, change.move_id, groups, _previous_group_account(groups, group))
-                role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
+                with moves.group_signal_fence(group, exclusive=True):
+                    role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
         else:
             role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
     except role_map.RoleMapWriteRefused as error:
@@ -2849,15 +2850,18 @@ def check_remote_group_admission(intent: moves.SelectedGroupMove, batch_id: str)
 
 
 @contextmanager
-def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Generator[None]:
+def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str, *,
+                           on_lock: Callable[[], None] = lambda: None) -> Generator[None]:
     """Check admission with the member's row locked."""
     selection = intent.selection_id
     if role_map.is_role_map_host():
-        with moves.group_admission_lock(intent.group):
+        with moves.group_signal_fence(intent.group):
+            on_lock()
             _check_group_admission(intent.group, batch_id, selection)
             yield
         return
-    with moves.remote_member_check_lock(intent.group):
+    with moves.group_signal_fence(intent.group):
+        on_lock()
         check_remote_group_admission(intent, batch_id)
         yield
 
@@ -3059,8 +3063,9 @@ def stop_group_move(group: ClaudeGroup) -> str:
                     or progress.selection_id == moves.completion_selection_id(groups, group) for progress in running)
         local = {progress.batch_id for progress in running if not progress.machine}
         remote_batch_ids = {progress.batch_id for progress in running if progress.machine}
-        moves.request_group_stop(group, local | remote_batch_ids, selections, restore=restore, now=now,
-                                 paused_revision=revision if paused else "")
+        with moves.group_signal_fence(group, exclusive=True):
+            moves.request_group_stop(group, local | remote_batch_ids, selections, restore=restore, now=now,
+                                     paused_revision=revision if paused else "")
         _mark_stopped_group_history(group, selections if restore is None else selections - {restore.selection})
         _ = _recover_group_stop(group)
     deadline = time.monotonic() + conf.read("accounts").whole("group_stop_drain_seconds")
@@ -5657,6 +5662,8 @@ def _publish_role_swap(plan: RoleSwap, now: datetime, *, resume: bool = False,
             else:
                 moves.register_remote_group_batch(leg.group, batch_id, leg.selection, registrations[index])
         if not current:
+            for leg in ordered:
+                _ = admission.enter_context(moves.group_signal_fence(leg.group, exclusive=True))
             role_map.write_role_swap((first.change(now), second.change(now)), resolve_legacy_group_source=_legacy_group_source)
     return True
 

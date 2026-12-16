@@ -829,7 +829,6 @@ class StopMoveTests(unittest.TestCase):
 
         def resume(identity: str, account: str, *arguments: object) -> stop_resume.ClaudeUp:
             del arguments
-            self.assertTrue(finish.is_set(), "The test resumed a member before the stop request.")
             self.assertEqual((identity, account), (started, TARGET))
             return stop_resume.ClaudeUp(identity, "w1:p1", account)
 

@@ -281,7 +281,7 @@ Resume makes one attempt.
 A detached check watches its pid and start generation for ten seconds.
 The watchdog owns later recovery.
 A missing tab or unreadable liveness returns a named error.
-All batch stops finish before any resume.
+A full restart finishes every stop before any resume.
 Pane input waits up to ten seconds for the target shell to finish its startup work.
 Launch seeding reads process information only for selected panes.
 
@@ -296,7 +296,19 @@ It normalizes the account label and preserves the result and output.
 Each attempt has its own move ID and cause.
 Delegated callers and sessions proved live on the target write nothing.
 
-`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. A normal move resumes the member in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+Each move member stops and resumes independently.
+After its source exits, the member publishes a prompt retirement request and starts its resume.
+Stall-watch compares the retirement time with the prompt observation start.
+It can retire a prompt observed before the stop and preserves a prompt first observed after the stop.
+Stall-watch retries a failed retirement.
+A move reuses the prepared launch and pane when they identify the same live unit.
+Before launch, Herdr checks that the selected pane contains its empty shell.
+A selected caller hands off the batch before any signal.
+Linux uses a user systemd service.
+macOS uses a detached process.
+An optional warning lasts for the requested duration.
+The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
+The shutdown state folder's `logs` directory stores one final line per member.
 
 A move checks for a pending Code Mode takeover for each director, regardless of pause state.
 If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
@@ -339,7 +351,11 @@ The move checks the operation deadline before it parses the send options and aga
 
 The batch reads its setting before it saves the message. A failed read proves nondelivery. The relay counts recipient bytes for the move's unkeyed send. A zero-byte failure permits one queue copy. A partial write prevents that copy. An ordinary relay uses `sendall` and keeps its claim once the final write starts. If the sender lookup refuses the sender ID, the move saves the message with an unavailable sender.
 
-Confirmation starts a fresh registry window within the caller's deadline. An incomplete read triggers a final read at the deadline if earlier retries do not resolve it. The process check has until that deadline plus `registry_delay_seconds`. If the move already proved the target process live, an unknown confirmation logs an anomaly and preserves the moved result. For Claude and Codex, an unknown stay check or an expired stay deadline also preserves the moved result. If the process start time is unavailable, the stay check can use the PID to prove absence before the deadline. Proof of an early exit still records a failure.
+A unit counts as moved when the watcher proves its new process generation and destination account.
+A detached stay check watches that generation after the move counts.
+The opening prompt has a separate status in the member record.
+A pending or unconfirmed message can accompany a moved result.
+The stay observer records a proved early exit for watchdog recovery.
 
 A resume in the same pane skips the source close check.
 A resume in a different pane checks that the source contains no other work before it closes the source.
@@ -358,7 +374,6 @@ A later group account selection applies to the next stop attempt.
 The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
-The batch includes the existing stay observation before it records a confirmed or failed move outcome.
 A failed unit stay observation names the unit by its full staff name.
 The batch marks progress ended in its final write.
 The Accounts page can save a recovered Claude result after that mark or proof that the writer process is gone.
@@ -413,7 +428,7 @@ A local scheduled group move hands off the batch before it takes member locks or
 The child takes the batch record before it confirms readiness.
 It locks and claims one member, then checks its source and sends SIGTERM before it takes the next member.
 A member that cannot stop does not delay other members.
-The batch confirms all stops before it starts sessions on the target.
+Each admitted member starts its resume after its own source exits.
 On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
 If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
 The child starts the watch when it records a held row and keeps the parent's deadline.
