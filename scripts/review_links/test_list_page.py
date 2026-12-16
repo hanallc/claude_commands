@@ -11706,7 +11706,7 @@ window.fetch=async(_path,options={})=>{
                     _ = the_list.add(MORTY.id, f"Move the series for item {number}", owner=OWNER.id, source="nate",
                                      changes={"state": the_list.ItemState.SCHEDULED, "schedule": series})
                 evaluate(r"""
-(async () => {
+window.scheduleChecks=(async function*(){
  window.refreshSchedules=()=>new Promise(resolve=>{
   const list=document.querySelector('[data-list]');
   const observer=new MutationObserver(()=>{
@@ -11835,6 +11835,7 @@ window.fetch=async(_path,options={})=>{
    }
   }
   await waitForSave(form,form.querySelector('[value=park]'));
+  yield;
  }
  for(const [number,action,scope,options] of [
   [1,'park','this',{date:'2026-12-01T14:00:00.000Z'}],
@@ -11934,9 +11935,15 @@ window.fetch=async(_path,options={})=>{
    check(words(current).value==='','Unpark clears the saved instruction from the next editor.');
    current.querySelector('[data-later-toggle]').click();
   }
+  yield;
  }
 })();
 """)
+                # Give each schedule case its own browser command deadline.
+                advance_schedule = "scheduleChecks.next().then(step=>step.done)"
+                while (finished := self.studio_evaluate(advance_schedule)) is False:
+                    pass
+                self.assertIs(finished, True)
                 evaluate(r"""
 (async () => {
  for(const [number,edited] of [[14,false],[15,true]]){
