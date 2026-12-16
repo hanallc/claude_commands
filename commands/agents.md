@@ -121,7 +121,10 @@ agents set-model units sol high --account codex2 --request-id R --dry-run
 ## Rename or retire a producer
 
 Use `agents rename OLD NEW` to rename a producer.
-The command keeps the staff id and document folder.
+The command keeps the staff id and the conversation.
+It stops the session, moves the document folder to the new name, and starts the same conversation there.
+It sends the renamed session a list of the tracked files that still hold the old name.
+Each live session gets one "OLD is now NEW" message.
 It reports the path of the document folder.
 
 Use `agents retire NAME [--to PRODUCER]` to retire a producer.

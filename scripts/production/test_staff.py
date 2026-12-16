@@ -3807,6 +3807,19 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(unit.id), changed_again)
         self.assertEqual(staff.rename(unit.id, "catalog"), changed_again)
 
+    def test_producer_and_showrunner_renames_record_former_names(self) -> None:
+        showrunner, _, worker = self.tree()
+        producer = fixture_member("producer", name="natedev-producer")
+        for row in (producer, showrunner):
+            with self.subTest(kind=row.kind):
+                changed = staff.rename(row.id, f"{row.name}-new")
+                self.assertEqual(changed.former_names, (row.name,))
+        self.assertEqual(staff.rename(worker.id, "impl9").former_names, ())
+        _ = self.assert_rerun("add-former-name", producer.id, "--name=bobby")
+        self.assertEqual(cast(staff.StaffRow, staff.by_id(producer.id)).former_names, ("bobby", producer.name))
+        refused = self.cli("add-former-name", worker.id, "--name=older", code=2)
+        self.assertIn("unit, producer or showrunner", refused.stderr)
+
     def test_new_unit_and_rename_refuse_reserved_unit_names(self) -> None:
         _, unit, _ = self.tree()
         _ = staff.rename(unit.id, "registry")

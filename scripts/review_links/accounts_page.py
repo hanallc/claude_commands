@@ -2250,10 +2250,10 @@ def _fault_bug(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo,
 
 
 def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta,
-                  listed: Callable[[int], account_faults.ListedBug | None]) -> str:
+                  listed: Callable[[int], account_faults.ListedBug | None], producer: str) -> str:
     """Show each active fault and the List bug filed from it, in the dialog of the Active faults page action."""
     minutes = round(hold.total_seconds() / 60)
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for brain. '
+    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for {html.escape(producer)}. '
             'A repeat updates the count on that bug.</p>')
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
@@ -2273,8 +2273,9 @@ def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, z
 def active_faults(reading: accounts.StatusReading) -> str:
     """Render the faults that the last fault watch pass saw, with their List bugs."""
     hold = account_faults.hold_time()
-    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold,
-                         account_faults.BrainList().listed)
+    bugs = account_faults.BrainList()
+    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold, bugs.listed,
+                         bugs.producer_name())
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,

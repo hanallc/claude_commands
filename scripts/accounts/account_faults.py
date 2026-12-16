@@ -22,7 +22,7 @@ from scripts.accounts.status_note import StatusNote
 from scripts.lib import atomic_file, conf, file_lock
 
 if TYPE_CHECKING:
-    from scripts.production.staff import StaffId
+    from scripts.production.staff import StaffId, StaffRow, StaffSnapshot
 
 SOURCE = "accounts fault watch"
 
@@ -281,15 +281,30 @@ def active(hold: timedelta, path: Path | None = None) -> list[ActiveFault]:
             if entry.last == saved.checked]
 
 
+def _producer(members: StaffSnapshot, name: str) -> StaffRow:
+    from scripts.production import staff, the_list
+
+    matches = [row for row in staff.active(members, "producer") if name in row.current_and_former_names]
+    if len(matches) != 1:
+        raise the_list.ListError(f"{name}: no single producer has this current or former name")
+    return matches[0]
+
+
 @dataclass(frozen=True)
 class BrainList:
     """File on the live List: morty keeps it, brain is the owner and producer."""
 
     def _ids(self) -> tuple[StaffId, StaffId]:
-        from scripts.production import staff, the_list
+        from scripts.production import staff
 
         members = staff.snapshot()
-        return the_list.producer_id(members, "morty"), the_list.producer_id(members, "brain")
+        return _producer(members, "morty").id, _producer(members, "brain").id
+
+    def producer_name(self) -> str:
+        """Name the producer of the fault bugs; a rename keeps the old name as a former name."""
+        from scripts.production import staff
+
+        return _producer(staff.snapshot(), "brain").name
 
     def find(self, number: int) -> OpenBug | ClosedBug | NoBug:
         from scripts.production import the_list

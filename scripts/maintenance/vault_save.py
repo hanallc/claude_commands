@@ -21,6 +21,7 @@ from scripts.lib import land_main
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.main_push_lock import main_push_lock
 from scripts.maintenance.vault_commit import VAULT_FSYNC, git_bytes
+from scripts.production import staff
 
 
 TEXT_SUFFIXES = frozenset(".base .css .html .js .json .jsonl .md .patch .py .rs .sh .toml .tsv .txt .yaml".split())
@@ -31,7 +32,6 @@ MEDIA_SUFFIXES = (
     "avif bmp gif heic heif ico jpeg jpg png svg tif tiff webp "
     "aac aiff flac m4a m4v mkv mov mp3 mp4 ogg opus wav webm"
 ).split()
-EXISTING_PRODUCERS = ("bob", "brain", "dwight", "morty")
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer",
               "BISECT_START")
 ORIGIN_MAIN = "refs/remotes/origin/main"
@@ -386,7 +386,15 @@ def scan(vault: Path, *args: str) -> None:
         raise SaveError(scan_refusal(findings))
 
 
-def scan_first_save(vault: Path, manifest: Path) -> None:
+def producer_folders(vault: Path, record: staff.StaffSnapshot) -> tuple[Path, ...]:
+    """Name each producer document folder that staff places at the top of the vault."""
+    root = vault.resolve()
+    return tuple(sorted(row.doc.path for row in record.find(kind="producer")
+                        if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
+                        and row.doc.path.parent.resolve() == root))
+
+
+def scan_first_save(vault: Path, manifest: Path, producers: tuple[Path, ...]) -> None:
     with first_save_folder(vault) as folder:
         if staged_paths(vault, ignore_intent=False):
             raise SaveError("The index has staged changes. Clear them before scanning the first save.")
@@ -396,8 +404,7 @@ def scan_first_save(vault: Path, manifest: Path) -> None:
         head = checked(vault, "rev-parse", "HEAD").strip()
         if not ancestor(vault, base, head):
             raise SaveError("Reconcile local main with origin/main before scanning the first save.")
-        for name in EXISTING_PRODUCERS:
-            producer = vault / name
+        for producer in producers:
             if producer.is_dir() and not producer.is_symlink():
                 install_producer_media_rules(producer)
         changed, new = selected_paths(vault)
@@ -569,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SaveError("Use the first save on main with no Git operation in progress.")
             manifest = git_path(vault, "vault-save-manifest.json")
             if args.action == "scan":
-                scan_first_save(vault, manifest)
+                scan_first_save(vault, manifest, producer_folders(vault, staff.snapshot()))
             else:
                 commit_first_save(vault, manifest, args.manifest_hash)
         return 0

@@ -5376,7 +5376,7 @@ def _rename_command(options: CommandLine) -> int:
                 return rename_named_member(old, new, to_doc=options.to_doc or "", to_branch=options.to_branch or "")
             journal_reference = pending
     if options.to_doc or options.to_branch:
-        raise ValueError("producer rename keeps the document folder and has no branch option")
+        raise ValueError("producer rename moves the document folder to the new name; it takes no --to-doc or --to-branch")
 
     def repair_producer_displays(row: staff.StaffRow, previous: str) -> bool:
         if previous != row.name and is_test_kind(row.kind):
