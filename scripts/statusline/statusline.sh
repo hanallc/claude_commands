@@ -113,7 +113,7 @@ if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
           and ($folder | type) == "string"
           and ((.workspace // {}) | type) == "object" then "s-" + $id else "" end),
       ([$id, $folder, $pwd, $staff, $runtime, $ENV.HOME, $ENV.FOR_YOU_ACTIONS_DIR, $ENV.REBUILD_NEEDS_DIR,
-        $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE]
+        $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE, $ENV.STATUSLINE_CODEX_HOME]
         | tojson),
       ($raw + ".")
   ') || exit 1

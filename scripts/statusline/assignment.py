@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from scripts.production import staff
 
 NO_READ_DEADLINE = 2**63 - 1
+# The Codex footer names its account home here; statusline.sh keys the saved rows on it.
+CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
 
 
 class RenderSources:
@@ -307,6 +309,25 @@ class SessionFooter:
     rebuild_refresh_due: bool
 
 
+def read_codex_account(home: Path) -> RenderRead[str]:
+    """The account label of a Codex home, with the files that decide it."""
+    from scripts.lib import conf
+    from scripts.whoami import note_file
+    from scripts.whoami.agent_accounts import codex_home_role_label
+
+    sources = RenderSources()
+    sources.watch(home / "auth.json")
+    sources.watch(conf.path("accounts"))
+    try:
+        notes = note_file.notes_dir()
+        sources.watch(notes)
+        for path in notes.glob("*.md"):
+            sources.watch(path)
+    except (OSError, ValueError, conf.Unusable):
+        sources.mark_incomplete()
+    return RenderRead(codex_home_role_label(home), sources)
+
+
 def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: FooterMode) -> SessionFooter:
     session_id = str(payload.get("session_id", ""))
     members = read_staff(file)
@@ -319,6 +340,10 @@ def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: Foote
     sources = members.sources
     for read_sources in (branch.sources, adhoc.sources, actions.sources):
         sources.merge(read_sources)
+    if codex_home := os.environ.get(CODEX_HOME_VARIABLE, ""):
+        account = read_codex_account(Path(codex_home))
+        fields["codex_account"] = account.value
+        sources.merge(account.sources)
     return SessionFooter(fields, sources, actions.value.refresh_due)
 
 
