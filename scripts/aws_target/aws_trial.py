@@ -380,7 +380,7 @@ def cpu_trial_result(folder: Path, request: dict[str, object], book: ledger.Cost
     started, finished = result.get('gate_started_at'), result.get('gate_finished_at')
     if isinstance(launched, (int, float)) and isinstance(started, (int, float)) and isinstance(finished, (int, float)):
         row.update(setup_seconds=max(0, started - launched), wall_seconds=max(0, finished - launched))
-    reservation = next((item for item in book.read_snapshot().gate_reservations if item.attempt == folder.name), None)
+    reservation = book.read_gate_booking(folder.name)
     if reservation is not None and isinstance(reservation.state, ledger.GateTerminated):
         minimum = read_settings(settings_path).box_minimum_seconds
         started = int(launched) if isinstance(launched, (int, float)) else reservation.at
@@ -403,7 +403,7 @@ def sweep_trial_resources(folder: Path, worker: cloud_gate.GateWorker) -> None:
     previous_trials = [path for path in sorted(folder.parent.iterdir()) if path != folder and path.is_dir()]
     for previous in previous_trials:
         cloud_gate_run.recover_attempt_controllers(previous)
-    unresolved = {row.attempt for row in worker.book.read_snapshot().gate_reservations if worker.cleanup_due(row)}
+    unresolved = {row.attempt for row in worker.book.read_open_gate_evidence().gate_reservations if worker.cleanup_due(row)}
     for previous in previous_trials:
         requests = [(path, cloud_gate.read(path)) for path in sorted(previous.glob('*/request.json'))]
         if requests and all(ledger.instant(row, 'expires') <= worker.clock() for _, row in requests):
@@ -720,7 +720,7 @@ def discard_unowned_trial_archive(folder: Path, directory: Path) -> None:
             return
         attempts = {path.parent.name for path in folder.glob('*/request.json')}
         book = ledger.CostLedger(directory)
-        rows = book.read_snapshot().gate_reservations if book.path.exists() else ()
+        rows = book.read_open_gate_evidence().gate_reservations if book.path.exists() else ()
         if not any(row.attempt in attempts and ledger.gate_is_open(row) for row in rows):
             cloud_gate.discard_source_archive(folder)
             for attempt in attempts:

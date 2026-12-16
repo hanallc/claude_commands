@@ -723,14 +723,14 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
     def test_missing_image_alert_waits_for_configured_check_and_repeat_intervals(self) -> None:
         self.tick()
         message = ('RED ALERT: CPU gate images are unavailable.\n'
-                   'eu-west-1: no available image for the live package list.\n'
-                   'Gate boxes download their tools at each start. Run the CPU gate image step.')
+                   'No current image: eu-west-1\n'
+                   'Run the CPU gate image step.')
         notice = ('AWS CPU gate image check', message, 120, True)
         self.assertCountEqual(self.reads, self.images)
         self.assertEqual(self.notices, [notice])
         number = aws_target.CPU_GATE_IMAGE_ALERT
         self.assertEqual(active.active()[number], active.ActiveAlert(
-            happened='eu-west-1: no available image for the live package list', since=self.now,
+            happened='No current image: eu-west-1', since=self.now,
             action='Run the CPU gate image step.', notice=message, sent_to='aws-gate-faults duty',
             clears='All gate regions have current images.'))
         self.tick(9)
@@ -776,17 +776,39 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
 
     def test_all_regions_timeout_alerts_on_the_first_check(self) -> None:
         self.images = dict.fromkeys(self.images, 'timeout')
+        self.configure('cpu_gate_image_alert_repeat_s=5')
         self.tick()
-        rows = ('us-east-2: read failed (timeout after 30 s)', 'eu-west-1: read failed (timeout after 30 s)')
-        action = ('The image step does not run for a read failure. '
-                  'The check reads AWS again at the next check.')
+        row = 'All 2 gate regions: AWS gave no answer (timeout after 30 s)'
+        action = 'Wait for the next AWS check.'
         message = '\n'.join(('RED ALERT: The CPU gate image check cannot read AWS.',
-                             *(f'{row}.' for row in rows), action))
+                             row, 'Do not build the images again. The check reads AWS again at the next check.'))
         self.assertCountEqual(self.reads, self.images)
         self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)])
         self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT], active.ActiveAlert(
-            happened='\n'.join(rows), since=self.now, action=action, notice=message, sent_to='aws-gate-faults duty',
+            happened=row, since=self.now, action=action, notice=message, sent_to='aws-gate-faults duty',
             clears='All gate regions have current images.'))
+        self.tick(5)
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)] * 2)
+
+    def test_all_regions_missing_uses_one_line(self) -> None:
+        self.images = dict.fromkeys(self.images, 'pending')
+        self.tick()
+        row = 'All 2 gate regions: no current image'
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].happened, row)
+        self.assertEqual(self.notices[0][1].splitlines(), [
+            'RED ALERT: CPU gate images are unavailable.', row, 'Run the CPU gate image step.'])
+
+    def test_read_failures_group_regions_by_reason(self) -> None:
+        self.configure_gate('regions=us-east-2 eu-west-1 us-west-2 us-east-1\npackages=git jq')
+        self.images = {'us-east-2': 'timeout', 'eu-west-1': 'timeout', 'us-west-2': 'command error',
+                       'us-east-1': 'available'}
+        self.tick()
+        rows = ['AWS gave no answer (timeout after 30 s): us-east-2, eu-west-1',
+                'command exited with status 2: us-west-2']
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].happened.splitlines(), rows)
+        self.assertEqual(self.notices[0][1].splitlines()[1:-1], rows)
 
     def test_read_failure_alert_keeps_the_redacted_aws_error_line(self) -> None:
         self.images['eu-west-1'] = 'failed'
@@ -795,30 +817,29 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         _, message, _, urgent = self.notices[0]
         self.assertTrue(urgent)
         self.assertEqual(message.splitlines()[1],
-            'eu-west-1: read failed (An error occurred (UnauthorizedOperation) when calling the DescribeImages '
-            + 'operation: Account [redacted] cannot describe [redacted]).')
+            'An error occurred (UnauthorizedOperation) when calling the DescribeImages '
+            + 'operation: Account [redacted] cannot describe [redacted]: eu-west-1')
         self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
 
     def test_command_error_alert_omits_the_command(self) -> None:
         self.images['eu-west-1'] = 'command error'
         self.tick()
         self.assertEqual(self.notices[0][1].splitlines()[1],
-                         'eu-west-1: read failed (command exited with status 2).')
+                         'command exited with status 2: eu-west-1')
 
     def test_mixed_alert_shows_both_groups_and_actions(self) -> None:
         self.images['us-east-2'] = 'timeout'
         self.tick()
-        missing = 'eu-west-1: no available image for the live package list'
-        read_failed = 'us-east-2: read failed (timeout after 30 s)'
-        read_action = ('The image step does not run for a read failure. '
-                       'The check reads AWS again at the next check.')
-        message = '\n'.join(('RED ALERT: CPU gate images are unavailable.', f'{missing}.',
-                             'Gate boxes download their tools at each start. Run the CPU gate image step.',
-                             'RED ALERT: The CPU gate image check cannot read AWS.', f'{read_failed}.', read_action))
+        missing = 'No current image: eu-west-1'
+        read_failed = 'AWS gave no answer (timeout after 30 s): us-east-2'
+        message = '\n'.join(('RED ALERT: CPU gate images are unavailable.', missing, 'Run the CPU gate image step.',
+                             'RED ALERT: The CPU gate image check cannot read AWS.', read_failed,
+                             'Do not build the images again. The check reads AWS again at the next check.'))
         self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)])
         alert = active.active()[aws_target.CPU_GATE_IMAGE_ALERT]
         self.assertEqual(alert.happened, f'{missing}\n{read_failed}')
-        self.assertEqual(alert.action, 'Run the CPU gate image step. ' + read_action)
+        self.assertEqual(alert.action,
+            'Run the CPU gate image step for missing images and wait for the next AWS check for read failures.')
         self.assertEqual(alert.notice, message)
 
     def test_legacy_alert_state_reads_both_failures(self) -> None:
@@ -833,6 +854,11 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
                 'us-east-2': {'state': 'read failed', 'reason': 'an earlier read failed'},
             },
         })
+        self.configure('cpu_gate_image_alert_repeat_s=5')
+        self.tick(5)
+        self.assertEqual(self.reads, [])
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].happened,
+                         'No current image: eu-west-1\nan earlier read failed: us-east-2')
 
     def test_key_refusal_stops_queued_reads_and_preserves_the_last_result(self) -> None:
         self.tick()

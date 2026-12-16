@@ -243,12 +243,15 @@ A refused key stops queued reads and keeps the last complete result.
 Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
 A missing image or a failed AWS read sends an urgent alert to the `aws-gate-faults` duty holder on the first failed check.
 When a regional read succeeds but finds no current image, the alert says `CPU gate images are unavailable`.
-The alert lists the regions with missing images and asks the holder to run the CPU gate image step.
-A read failure lists the regions that the check could not read and gives the reason for each failure.
-If only reads fail, the alert says `The CPU gate image check cannot read AWS`.
-The image step does not run for a read failure. The worker reads AWS again at the next check.
-If the check finds both types of failure, the alert shows both groups and their actions.
-The Alerts page shows the same regions, reasons, and actions as the notice.
+The missing image group starts with `No current image` and lists the regions.
+The notice asks the holder to run the CPU gate image step.
+For failed reads, the notice says `The CPU gate image check cannot read AWS`.
+Each reason has one line with the affected regions.
+A timeout reason reads `AWS gave no answer (timeout after 30 s)` for a 30-second timeout.
+If one group covers every region, its line starts with `All N gate regions`.
+The read failure notice says `Do not build the images again. The check reads AWS again at the next check.`
+If the check finds both types of failure, the notice includes both groups and their actions.
+The Alerts page shows only the group text in What happened.
 
 `cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
 `cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
@@ -256,7 +259,7 @@ The worker repeats the latest known failures on the first tick at or after the r
 When every region passes again, the worker resets the repeat deadline.
 If the switch is on, it sends one recovery message to the `aws-gate-faults` duty holder.
 `cpu-gate-image-alert.json` records the check and alert times and the first failure time.
-It records the type and reason for each failed region.
+It records the region count and the type and reason for each failed region.
 The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
 The row shows the configured intervals and turns red while a region fails.
 Open the row to see the failed regions, their reasons, and the date and time of the first failure.

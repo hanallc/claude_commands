@@ -2011,8 +2011,7 @@ def _idle_gpu_worker(lock_path: Path) -> Generator[None]:
 
 
 def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
-    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                 if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
+    return ledger.CostLedger(directory).read_trial_bookings(trial)
 
 
 def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
@@ -3769,7 +3768,7 @@ class GpuTrialWorker:
 
     def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory
-        return tuple(row for row in self.gates.book.read_snapshot().gate_reservations
+        return tuple(row for row in self.gates.book.read_open_gate_evidence().gate_reservations
                      if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != trial_id
                      and ledger.gate_is_open(row)
                      and (not legacy_only or _assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
@@ -3819,7 +3818,7 @@ class GpuTrialWorker:
             for held in claims:
                 record = held.record
                 if record['claim_id'] == trial and 'remote_host' in record and 'gpu_region' in record:
-                    blocked = full_gpu_regions(claims, trial, self.gates.book.read_snapshot().gate_reservations)
+                    blocked = full_gpu_regions(claims, trial, self.gates.book.read_open_gate_evidence().gate_reservations)
                     if isinstance(request.region, Pinned) and request.region.value in blocked:
                         raise ValueError(f'The Hana GPU region {request.region.value} is busy')
 
@@ -4805,7 +4804,7 @@ class GpuTrialWorker:
                     self.upload(bucket, key + '.upload.json', path, GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS)
 
     def open_trial_bookings(self, trial_id: str) -> list[ledger.GateReservation]:
-        return [reservation for reservation in self.gates.book.read_snapshot().gate_reservations
+        return [reservation for reservation in self.gates.book.read_open_gate_evidence().gate_reservations
                 if isinstance(reservation.trial, ledger.GateTrialBudget)
                 and reservation.trial.trial_id == trial_id and ledger.gate_is_open(reservation)]
 
@@ -5137,7 +5136,7 @@ class GpuTrialWorker:
             return False
         size, = string_list(online['types'])
         attempt = online_gpu_attempt_id(online, size)
-        return any(row.attempt == attempt for row in self.gates.book.read_snapshot().gate_reservations)
+        return self.gates.book.read_gate_booking(attempt) is not None
 
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
@@ -5223,8 +5222,7 @@ class GpuTrialWorker:
                     online['offerings'] = {size: [row['zone'] for row in ledger.rows(offerings, size)] for size in offerings}
                 cloud_gate.save(path, online)
         else:
-            if any(isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == manifest['trial']
-                   for row in self.gates.book.read_snapshot().gate_reservations):
+            if self.gates.book.read_trial_bookings(str(manifest['trial'])):
                 raise ValueError('The trial already has bookings; resume its original trial folder')
             root_gib = cloud_gate.settings().whole('gpu_size_trial_root_gib')
             selection: dict[str, object] = {}
@@ -5275,10 +5273,7 @@ class GpuTrialWorker:
         refused_regions = list(string_list(online.get('quota_refused_regions', [])))
         first_wait_stop = int(self.gates.clock()) + ledger.instant(online, 'lifetime_minutes') * 60
         if not starting_trial:
-            bookings = [
-                row for row in self.gates.book.read_snapshot().gate_reservations
-                if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
-            ]
+            bookings = self.gates.book.read_trial_bookings(trial_id)
             if bookings:
                 online['stop_at'] = bookings[0].expires - HANA_EXPIRY_MARGIN_SECONDS
             elif 'capacity_round' not in online:
@@ -5436,8 +5431,7 @@ class GpuTrialWorker:
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
             result_path = box / 'result.json'
-            reservations = self.gates.book.read_snapshot().gate_reservations
-            previous = next((row for row in reservations if row.attempt == attempt), None)
+            previous = self.gates.book.read_gate_booking(attempt)
             if isinstance(mode, GpuSizeComparison) and previous is not None:
                 if not self.recover_comparison_box(folder, box, trial_id, previous):
                     return
@@ -5469,8 +5463,8 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 if (isinstance(previous.state, (ledger.GateLaunchPending, ledger.GateAbsent))
                         and not (box / 'launch.json').exists() and not (box / 'finished.json').exists()
-                        and any(row.attempt == attempt and isinstance(row.state, ledger.GateAbsent)
-                                for row in self.gates.book.read_snapshot().gate_reservations)):
+                        and (saved := self.gates.book.read_gate_booking(attempt)) is not None
+                        and isinstance(saved.state, ledger.GateAbsent)):
                     reason = 'The saved booking did not send a launch request'
                     cloud_gate.save(result_path, {'capacity_refusal': HANA_OFFER_CHANGED, 'reason': reason})
                     raise HanaOfferChanged(reason)
@@ -5600,7 +5594,8 @@ class GpuTrialWorker:
                         metadata = self.gates.regional_api(bucket.region).call(
                             'head-object', '--bucket', bucket.name, '--key', key, service='s3api')
                         size_bytes += ledger.nonnegative_integer(metadata, 'ContentLength')
-            elif regional_copy and not any(row.attempt == regional_copy.get('attempt') for row in reservations):
+            elif regional_copy and not (isinstance(copied := regional_copy.get('attempt'), str)
+                                        and self.gates.book.read_gate_booking(copied) is not None):
                 size_bytes = ledger.nonnegative_integer(regional_copy, 'size_bytes')
                 if 'usd' in regional_copy:
                     transfer = ledger.GpuBundleTransfer(size_bytes, money(ledger.text(regional_copy, 'usd')))

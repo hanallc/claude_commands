@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import syslog
 import time
@@ -1120,20 +1121,48 @@ def _refresh_expected_systems(settings: RebuildSettings, answer: RebuildAnswer, 
     return EvaluationFailure(commit, source, clock(), tuple(current))
 
 
+def start_refresh(config: str | Path) -> bool:
+    """Start one refresh unless one runs. True when a refresh runs after this call.
+
+    The reader takes the refresh lock and passes it to the refresh, so no second reader starts one (List 2924).
+    """
+    try:
+        source = conf.path(config)
+        lock = cache_path(config).with_suffix(".lock").open("a")
+    except (OSError, ValueError, KeyError):
+        return False
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        try:
+            _ = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).resolve()), "refresh", "--config", str(source),
+                 "--locked-fd", str(lock.fileno())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=(lock.fileno(),), start_new_session=True,
+            )
+        except OSError:
+            return False
+    return True
+
+
 def write(config: str | Path, run: CommandRunner = command_output, *, clock: Callable[[], float] = time.time,
-          report_failure: Callable[[str], None] = _report_comparison_failure) -> None:
-    """Refresh the configured cache without concurrent evaluations."""
+          report_failure: Callable[[str], None] = _report_comparison_failure, locked: bool = False) -> None:
+    """Refresh the configured cache without concurrent evaluations. locked: the caller holds the refresh lock."""
     try:
         source = conf.path(config)
         cache = cache_path(config)
     except (OSError, ValueError, KeyError):
         return
     cache.parent.mkdir(parents=True, exist_ok=True)
-    with cache.with_suffix(".lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    with nullcontext() if locked else cache.with_suffix(".lock").open("a") as lock:
+        if lock is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
         answer = _read_cache_file(source, cache, clock, None)
         if not answer.refresh_due:
             return
@@ -1195,6 +1224,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("mode", choices=("read", "refresh"))
     _ = parser.add_argument("--config", type=Path)
+    _ = parser.add_argument("--locked-fd", type=int, help="the open refresh lock that start_refresh passes")
     args = parser.parse_args(argv)
     config = cast("Path | None", getattr(args, "config")) or DEFAULT_CONFIG
     mode = cast(str, getattr(args, "mode"))
@@ -1206,8 +1236,11 @@ def main(argv: list[str]) -> int:
             syslog.syslog(syslog.LOG_WARNING, message)
 
         syslog.openlog("rebuild-refresh")
-        write(config, command_output, report_failure=report_failure)
-        write_changes(config)
+        locked_fd = cast("int | None", getattr(args, "locked_fd"))
+        # The refresh holds the lock until it ends: its readers keep the old rows until then.
+        with nullcontext() if locked_fd is None else os.fdopen(locked_fd, "a"):
+            write(config, command_output, report_failure=report_failure, locked=locked_fd is not None)
+            write_changes(config)
     return 0
 
 

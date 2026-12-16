@@ -989,6 +989,22 @@ class FirstStepTests(unittest.TestCase):
                 assignment(execution_identity.SourceKeyUnavailable("git failed")), Path("/fixture")),
                 "placement key unavailable (git failed), checkout key placed")
 
+    def test_a_gate_with_an_unread_source_key_refuses_with_the_reason_before_placement(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            unread = treekey.KeyUnread("git status exited 128: fatal: index file corrupt")
+            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "", client.RESERVED_STEP_ENV: ""}),
+                  mock.patch.object(treekey, "read_tree_key", return_value=unread),
+                  mock.patch.object(records, "process_start_time", return_value="123"),
+                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(client, "acquire_placement") as acquire,
+                  forbid_admission_calls(),
+                  self.assertRaisesRegex(first_step.FirstStepRefused,
+                      "^The source tree key cannot be read: git status exited 128: fatal: index file corrupt$")):
+                with first_step.admitted_run(GATE_COMMAND, source, targets=("natedev",)):
+                    self.fail("a gate with no source key was placed")
+            acquire.assert_not_called()
+
     def test_named_gate_places_one_request_and_exports_the_assignment(self) -> None:
         self.check_gate_placement((*GATE_COMMAND[:2], "--affected"),
                                   ("test-affected", "test-affected", "test affected"), use_default=False)

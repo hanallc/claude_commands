@@ -85,8 +85,8 @@ SERVICE_RESTART_ACTION = 'Check the service journal.'
 CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
 CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
 CPU_GATE_IMAGE_MISSING_REASON = 'no available image for the live package list'
-CPU_GATE_IMAGE_READ_ACTION = ('The image step does not run for a read failure. '
-                              'The check reads AWS again at the next check.')
+CPU_GATE_IMAGE_READ_ACTION = 'Wait for the next AWS check.'
+CPU_GATE_IMAGE_READ_NOTICE = 'Do not build the images again. The check reads AWS again at the next check.'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 QUOTA_HISTORY_ACTION = 'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota'
 PLACEMENT_SCORE_ACTION = 'ec2:GetSpotPlacementScores'
@@ -538,26 +538,38 @@ def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | No
                               if failure is not None}
 
 
-def cpu_gate_image_alert_text(failures: dict[str, CpuGateImageFailure]) -> tuple[str, str, str]:
-    missing = [f'{region}: {failure["reason"]}' for region, failure in failures.items()
-               if failure['state'] == 'missing']
-    read_failed = [f'{region}: read failed ({failure["reason"]})' for region, failure in failures.items()
-                   if failure['state'] == 'read failed']
-    actions: list[str] = []
+def cpu_gate_image_alert_text(count: int, failures: dict[str, CpuGateImageFailure]) -> tuple[str, str, str]:
+    groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for region, failure in failures.items():
+        groups[failure['state'], failure['reason']].append(region)
+    missing: list[str] = []
+    read_failed: list[str] = []
+    for (status, reason), regions in groups.items():
+        all_regions = len(regions) == count
+        names = ', '.join(regions)
+        if status == 'missing':
+            missing.append(f'All {count} gate regions: no current image' if all_regions else f'No current image: {names}')
+        else:
+            if re.fullmatch(r'timeout after [0-9]+(?:\.[0-9]+)? s', reason):
+                reason = f'AWS gave no answer ({reason})'
+            read_failed.append(f'All {count} gate regions: {reason}' if all_regions else f'{reason}: {names}')
     notices: list[str] = []
     if missing:
-        actions.append(CPU_GATE_IMAGE_ACTION)
-        notices.extend(('RED ALERT: CPU gate images are unavailable.', *(f'{line}.' for line in missing),
-                        f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
+        notices.extend(('RED ALERT: CPU gate images are unavailable.', *missing, CPU_GATE_IMAGE_ACTION))
     if read_failed:
-        actions.append(CPU_GATE_IMAGE_READ_ACTION)
-        notices.extend(('RED ALERT: The CPU gate image check cannot read AWS.',
-                        *(f'{line}.' for line in read_failed), CPU_GATE_IMAGE_READ_ACTION))
-    return '\n'.join((*missing, *read_failed)), ' '.join(actions), '\n'.join(notices)
+        notices.extend(('RED ALERT: The CPU gate image check cannot read AWS.', *read_failed, CPU_GATE_IMAGE_READ_NOTICE))
+    if missing and read_failed:
+        action = 'Run the CPU gate image step for missing images and wait for the next AWS check for read failures.'
+    elif missing:
+        action = CPU_GATE_IMAGE_ACTION
+    else:
+        action = CPU_GATE_IMAGE_READ_ACTION if read_failed else ''
+    return '\n'.join((*missing, *read_failed)), action, '\n'.join(notices)
 
 
 class CpuGateImageAlertState(TypedDict, total=False):
     last_check: int
+    region_count: int
     last_send: int
     fault_since: int
     failures: dict[str, CpuGateImageFailure]
@@ -570,7 +582,7 @@ def read_cpu_gate_image_alert_state(path: Path) -> CpuGateImageAlertState:
     except (FileNotFoundError, ValueError):
         return {}
     state: CpuGateImageAlertState = {}
-    for key in ('last_check', 'last_send', 'fault_since'):
+    for key in ('last_check', 'last_send', 'fault_since', 'region_count'):
         value = values.get(key)
         if type(value) is int:
             state[key] = value
@@ -622,7 +634,7 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
         now = int(clock())
         saved_state = json.dumps(state) + '\n'
         failures = state.get('failures', {})
-        count = 0
+        count = state.get('region_count', 0)
         if cpu_gate_image_check_due(configuration, state, now):
             state['last_check'] = now
             claimed_state = json.dumps(state) + '\n'
@@ -634,12 +646,13 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
                 return
             saved_state = claimed_state
             state['failures'] = failures
+            state['region_count'] = count
         elif not cpu_gate_image_notice_due(configuration, state, now):
             return
         if failures:
             since = state.setdefault('fault_since', now)
             _ = state.pop('recovery_pending', None)
-            happened, action, message = cpu_gate_image_alert_text(failures)
+            happened, action, message = cpu_gate_image_alert_text(count, failures)
             if (cpu_gate_image_notice_due(configuration, state, int(clock())) and switch.allowed(CPU_GATE_IMAGE_ALERT)
                     and send_cpu_gate_image_notice(configuration, message, urgent=True)):
                 state['last_send'] = int(clock())
@@ -1481,7 +1494,7 @@ def main() -> int:
     if args.command == 'cpu-gate-image-preview':
         count, failures = cpu_gate_image_check(conf.read(args.settings))
         if failures:
-            _, _, message = cpu_gate_image_alert_text(failures)
+            _, _, message = cpu_gate_image_alert_text(count, failures)
         else:
             message = f'CPU gate images are in all {count} gate regions.'
         print(message)

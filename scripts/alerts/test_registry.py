@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -112,6 +113,20 @@ class RegistryTests(unittest.TestCase):
         memory_stop, = (alert for alert in registry.alerts() if alert.number == 60)
         self.assertEqual(memory_stop.repeats, (registry.Fixed("Each stop"),))
 
+    def test_accounts_fault_uses_the_hold_and_repeat_settings(self) -> None:
+        accounts = next(section for section in registry.SECTIONS if section.title == "Accounts and keys")
+        alert, = (alert for alert in accounts.alerts if alert.number == 75)
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "accounts.conf", "fault_bug.after_minutes=12\nfault_bug.repeat_minutes=45\n")
+        configs = registry.Configs()
+        self.assertEqual(alert.name, "Accounts fault")
+        self.assertEqual(alert.goes_to, "account-faults duty")
+        self.assertEqual(registry.parts_text(alert.threshold, configs), "12 min")
+        self.assertEqual(registry.parts_source(alert.repeats), "accounts.conf fault_bug.repeat_minutes")
+        self.assertEqual(registry.parts_text(alert.repeats, configs), "Every 45 min while the fault stays")
+        self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
+        self.assertIs(alert.switch, registry.Switch.ON)
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]
@@ -125,6 +140,19 @@ class RegistryTests(unittest.TestCase):
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):
                         self.assertTrue((REPOSITORY / program).is_file(), program)
+
+    def test_each_alert_constant_has_its_own_number_and_a_row(self) -> None:
+        # A module names its alert with a constant such as VAULT_SAVE_ALERT = 78; two modules must not take one number.
+        pattern = re.compile(r"^([A-Z_]+_ALERT) = (\d+)$", re.MULTILINE)
+        owners: dict[int, list[str]] = {}
+        for path in sorted((REPOSITORY / "scripts").rglob("*.py")):
+            for match in pattern.finditer(path.read_text(encoding="utf-8")):
+                owners.setdefault(int(match[2]), []).append(f"{path.relative_to(REPOSITORY)} {match[1]}")
+        rows = {alert.number for alert in registry.alerts()}
+        for number, names in sorted(owners.items()):
+            with self.subTest(alert=number):
+                self.assertEqual(len(names), 1, names)
+                self.assertIn(number, rows, names)
 
 
 if __name__ == "__main__":

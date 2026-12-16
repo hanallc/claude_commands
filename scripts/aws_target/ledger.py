@@ -1177,24 +1177,6 @@ class CostEvidenceUnavailable:
 
 
 @dataclass(frozen=True)
-class AccruedDay:
-    day: date
-    cost: Decimal
-    state: Literal['estimate', 'billed_not_final', 'billed_final']
-    aws_amount_so_far: Decimal | None
-    query_fees: Decimal
-    rounding_adjustment: Decimal = Decimal(0)
-
-
-@dataclass(frozen=True)
-class AccruedCost:
-    cost: Decimal
-    limit_count: Decimal | CostEvidenceUnavailable
-    reserves: Decimal
-    days: tuple[AccruedDay, ...]
-
-
-@dataclass(frozen=True)
 class SpendingPolicyUnavailable:
     reason: str
 
@@ -2379,15 +2361,11 @@ def _decode_charge(record: object) -> ChargeRead:
     return reading
 
 
-class _DuplicateChargeField(LedgerUnavailable):
-    pass
-
-
 def unique_charge_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields: dict[str, object] = {}
     for key, value in pairs:
         if key in fields:
-            raise _DuplicateChargeField('duplicate charge field')
+            raise LedgerUnavailable('duplicate charge field')
         fields[key] = value
     return fields
 
@@ -4073,6 +4051,15 @@ class _GateBookingHistory:
                     for number, attempt, body in cast(Iterator[tuple[int, str, str]], cursor)
                     if number not in open_numbers}
 
+    def trial_bookings(self, record: _GateStartRecord, trial_id: str) -> tuple[_GateStartBooking, ...]:
+        """Read the ended bookings of one trial in booking order."""
+        open_numbers = frozenset(row.number for row in record.bookings)
+        with self._reader() as db:
+            allowances = self._archive_allowances(db, record)
+            selected = self._spending_bookings(db, record, open_numbers,
+                "json_extract(reservation, '$.trial.trial_id') = ?", (trial_id,))
+        return tuple(self._archive_allowance(selected[number], allowances.get(number)) for number in sorted(selected))
+
     def ended_attempt(self, record: _GateStartRecord, attempt: str) -> GateReservation | None:
         """Find one ended attempt in the epoch and range of the start record."""
         booking = self.ended_booking(record, attempt)
@@ -4277,41 +4264,6 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
                 daily_fixed += charge.usd
     return (for_window(costs.daily.usd - outside_usage, daily_fixed - outside_future, day_bounds),
             for_window(costs.monthly.usd, monthly_fixed, _month_bounds(day, zone)))
-
-
-def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate,
-                  aws_amounts_so_far: Mapping[date, Decimal], final_days: set[date]) -> tuple[AccruedDay, ...]:
-    utc = ZoneInfo('UTC')
-    start, end = accrual.bounds
-    amounts = {datetime.fromtimestamp(left, utc).date(): Decimal(0)
-               for left, _ in _days(start, min(end, estimates.at + 1), utc)}
-    fees: dict[date, Decimal] = {}
-    for row in estimates.intervals:
-        if not start <= row.start < end:
-            continue
-        spans = ((row.start, row.end),) if row.start == row.end else _days(row.start, row.end, utc)
-        for left, right in spans:
-            day = datetime.fromtimestamp(left, utc).date()
-            usd = row.usd if (left, right) == (row.start, row.end) else _overlap(row, left, right)
-            amounts[day] = amounts.get(day, Decimal(0)) + usd
-            if row.kind == 'explorer':
-                fees[day] = fees.get(day, Decimal(0)) + usd
-
-    billed_days = {datetime.fromtimestamp(at, utc).date(): usd for at, usd in accrual.day_adjustments}
-    for day, adjustment in billed_days.items():
-        amounts[day] = amounts.get(day, Decimal(0)) + adjustment
-    days: list[AccruedDay] = []
-    for day, usd in sorted(amounts.items()):
-        state: Literal['estimate', 'billed_not_final', 'billed_final'] = 'estimate'
-        if day in billed_days:
-            state = 'billed_final' if day in final_days else 'billed_not_final'
-        days.append(AccruedDay(day, usd, state, aws_amounts_so_far.get(day), fees.get(day, Decimal(0))))
-    if days:
-        # Assign the Decimal rounding difference from grouping to the last day.
-        last = days[-1]
-        last_cost = cost - sum((day.cost for day in days[:-1]), Decimal(0))
-        days[-1] = replace(last, cost=last_cost, rounding_adjustment=last_cost - last.cost)
-    return tuple(days)
 
 
 # Spending limit rows on the Alerts page.
@@ -4751,6 +4703,22 @@ class CostLedger:
                 open_row = next((row.reservation for row in record.bookings if row.reservation.attempt == attempt), None)
                 return open_row if open_row is not None else _GateBookingHistory(self.directory).ended_attempt(record, attempt)
             return next((row for row in _decode(document).gate_reservations if row.attempt == attempt), None)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
+
+    def read_trial_bookings(self, trial_id: str) -> tuple[GateReservation, ...]:
+        """Read the bookings of one trial, open or ended, in booking order, without the other ended bookings."""
+        def of_trial(row: GateReservation) -> bool:
+            return isinstance(row.trial, GateTrialBudget) and row.trial.trial_id == trial_id
+
+        try:
+            document = mapping(cast(object, json.loads(self.path.read_text())))
+            if document.get('version') != _GATE_START_VERSION:
+                return tuple(row for row in _decode(document).gate_reservations if of_trial(row))
+            record = _GateStartRecord.decode(document)
+            ended = _GateBookingHistory(self.directory).trial_bookings(record, trial_id)
+            rows = sorted((*record.bookings, *ended), key=lambda row: row.number)
+            return tuple(row.reservation for row in rows if of_trial(row.reservation))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f'ledger evidence is unavailable: {error}') from error
 
@@ -5570,6 +5538,34 @@ class CostLedger:
         with path.open('rb') as stream:
             return tuple(_journal_row(line) for line in stream)
 
+    def report_launch_rows(self, since: float) -> tuple[dict[str, object], ...]:
+        """Read the journal rows that a cost report uses, one line at a time, with only the fields it reads.
+
+        The result has the first timed launch and the last timed finish of each attempt, and each row with a
+        reason that is newer than since. A row that cannot be read fails the read, as in launches().
+        """
+        path = self.launch_history_path
+        if not path.exists():
+            return ()
+        launched: dict[str, dict[str, object]] = {}
+        finished: dict[str, dict[str, object]] = {}
+        reasons: list[dict[str, object]] = []
+        with path.open('rb') as stream:
+            for line in stream:
+                row = _journal_row(line)
+                at = _report_row_time(row)
+                if at is None:
+                    continue
+                attempt, result = row.get('attempt'), row.get('result')
+                if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
+                    if result == 'launched' and attempt not in launched:
+                        launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
+                    elif result == 'finished':
+                        finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
+                if 'reason' in row and at > since:
+                    reasons.append({'time': row['time'], 'reason': row['reason']})
+        return (*launched.values(), *finished.values(), *reasons)
+
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
                     publish_index: bool = False, keep_closed_spot: bool = False,
@@ -5713,66 +5709,6 @@ class CostLedger:
         runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
                     if row.attempt not in launches and isinstance(row.state, (GateRunning, GateTerminated)))
         return tuple(replace(day, runs=runs[day.day]) for day in days)
-
-    def accrued_cost(self, settings_path: Path, now: int, *,
-                     window: Literal['day', 'month']) -> AccruedCost:
-        """Return the admission guard's limit_count, equal to cost plus reserves."""
-        state = self._reconciled_snapshot(now)
-        settings = read_settings(settings_path)
-        pricing_reads: list[ChargeRead] = []
-        strict_reads: list[tuple[str, _ChargeReadHistory]] = []
-        final_bill_names: set[str] = set()
-        unavailable: CostEvidenceUnavailable | None = None
-        for path in self.bill_paths():
-            try:
-                document = path.read_text()
-                try:
-                    record = _strict_charge_record(document)
-                    read = _decode_charge(record)
-                except _DuplicateChargeField:
-                    read = _decode_charge(cast(object, json.loads(document)))
-                else:
-                    try:
-                        history = _decode_charge_history(record, read)
-                    except (ValueError, ArithmeticError):
-                        pass
-                    else:
-                        strict_reads.append((path.name, history))
-                        if record.get('provisional') is False:
-                            final_bill_names.add(path.name)
-                pricing_reads.append(read)
-            except (OSError, ValueError, ArithmeticError) as error:
-                unavailable = unavailable or CostEvidenceUnavailable(str(error))
-
-        complete_days: list[CompleteDayAmount] = []
-        aws_amounts_so_far: dict[date, Decimal] = {}
-        final_days: set[date] = set()
-        for history in _bill_day_reads(strict_reads, now):
-            read = history.latest
-            day = date.fromisoformat(read.day)
-            if _bill_is_complete(history, settings, now):
-                complete_days.append(_complete_day_amount(read))
-                if read.day + '.json' in final_bill_names:
-                    final_days.add(day)
-            else:
-                aws_amounts_so_far[day] = read.actual_usd
-
-        try:
-            estimates = self._guard_estimate(state, settings, now, pricing_reads)
-        except (OSError, ValueError, ArithmeticError) as error:
-            unavailable = unavailable or CostEvidenceUnavailable(str(error))
-            estimates = costs_from_evidence(state, settings, now)
-        try:
-            _require_instance_observation(state)
-        except LedgerUnavailable as error:
-            unavailable = unavailable or CostEvidenceUnavailable(str(error))
-        daily, monthly = _guard_limit_amounts(state, settings, estimates, pricing_reads, complete_days)
-        accrual = daily if window == 'day' else monthly
-        amount = accrual.amount
-        cost = amount.adjusted_usage
-        limit_count = amount.limit_count if unavailable is None else unavailable
-        days = _accrued_days(cost, accrual, estimates, aws_amounts_so_far, final_days)
-        return AccruedCost(cost, limit_count, amount.reserves, days)
 
     def reserve_gate(self, settings_path: Path, request: GateReservation,
                      notify: Callable[[LimitEvent], bool] | None = None
@@ -6452,7 +6388,7 @@ class CostLedger:
     def pending_compute_requests(self) -> tuple[ComputeRequest, ...]:
         if not self.path.exists():
             return ()
-        return tuple(r for r in self.read_snapshot().compute_requests if isinstance(r.resolution, ComputeUnconfirmed))
+        return tuple(r for r in self.read_account_evidence().compute_requests if isinstance(r.resolution, ComputeUnconfirmed))
 
     def record_compute_request(self, request: ComputeRequest) -> None:
         with self._locked() as state:
@@ -7115,7 +7051,7 @@ class CostLedger:
         def pending_ids() -> list[str]:
             if not self.path.exists():
                 return []
-            return [event.event_id for event in self.read_snapshot().events
+            return [event.event_id for event in self.read_account_evidence().events
                     if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
 
         try:
@@ -7547,6 +7483,19 @@ def _journal_lines(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int
         pending = data[first:]
     if pending:
         yield offset, pending
+
+
+# The fields of a launch row that the cost report reads (aws_costs.runs_by_day).
+_REPORT_RUN_FIELDS = ('attempt', 'result', 'time', 'instance_type', 'availability_zone', 'region', 'mode', 'gate_job',
+                      'unit')
+
+
+def _report_row_time(row: Mapping[str, object]) -> float | None:
+    """The row time as the cost report reads it, or None when the row has no readable time."""
+    try:
+        return float(str(row['time']))
+    except (KeyError, ValueError):
+        return None
 
 
 def _journal_row(line: bytes) -> dict[str, object]:
