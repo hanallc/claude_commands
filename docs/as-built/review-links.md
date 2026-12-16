@@ -3040,7 +3040,10 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
-A question send that stays unconfirmed retries later.
+A question with a pending send retries later.
+When the relay reports that it used all tries without a receipt, the review server records a failure.
+It alerts once and removes the delivery from recovery.
+A restart cannot start another round for that delivery.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
