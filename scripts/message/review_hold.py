@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Collection, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -25,7 +25,7 @@ from enum import Enum
 from itertools import chain
 from pathlib import Path
 from threading import get_ident
-from time import time
+from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
 from uuid import uuid4
@@ -104,6 +104,7 @@ class ReviewMessage:
     key_recipient: str = ""
     once_per_key: bool = False
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
+    release_by: float = field(default=0, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -522,17 +523,6 @@ def _locked(path: Path) -> AbstractContextManager[None]:
     return _file_lock(path.with_suffix(".lock"), fcntl.LOCK_EX)
 
 
-@contextmanager
-def _try_file_lock(path: Path) -> Generator[bool]:
-    with ExitStack() as locks:
-        try:
-            _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
-
-
 def _read_batch_record(path: Path) -> dict[str, object]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -614,8 +604,9 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
                   item.get("once_per_key", key.startswith("agents-resume:")) is True,
                   str(item.get("message_id", "")))
         sender = item.get("sender_staff_id")
-        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender))
-                        if isinstance(sender, str) and sender else ReviewMessage(*fields))
+        release_by = float(item.get("release_by", 0))
+        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender), release_by=release_by)
+                        if isinstance(sender, str) and sender else ReviewMessage(*fields, release_by=release_by))
     return tuple(messages)
 
 
@@ -648,9 +639,16 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
+def _legacy_message_fields(message: ReviewMessage) -> dict[str, object]:
+    """Keep the original fields for saved receipt hashes."""
+    fields: dict[str, object] = asdict(message)
+    del fields["release_by"]
+    return fields
+
+
 def _identify_review_messages(path: Path, messages: tuple[ReviewMessage, ...]) -> tuple[ReviewMessage, ...]:
     return tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
-        f"{path.parent.name}/{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
+        f"{path.parent.name}/{path.name}:{index}:{json.dumps(_legacy_message_fields(item), sort_keys=True)}".encode()).hexdigest())
         for index, item in enumerate(messages))
 
 
@@ -755,6 +753,28 @@ _pause_locks: ContextVar[frozenset[tuple[int, int, Path]]] = ContextVar("pause_l
 
 
 @contextmanager
+def _standalone_lock(path: Path, timeout: float) -> Generator[int | None]:
+    """Keep the descriptor available for a synchronous release in send.py."""
+    with path.open("a") as lock:
+        descriptor = lock.fileno()
+        if timeout == math.inf:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        else:
+            deadline = monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        yield None
+                        return
+                    sleep(min(remaining, file_lock.LOCK_RETRY_SECONDS))
+        yield descriptor
+
+
+@contextmanager
 def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[None]:
     """Serialize deliveries and let a nested send reuse its thread's lock."""
     path = _pause_lock_path(identity)
@@ -767,7 +787,12 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
     held = False
     try:
         with ExitStack() as locks:
-            if timeout == math.inf:
+            descriptor = None
+            if release_marked_group is None and _director_message_lock_wait.get() is None:
+                descriptor = locks.enter_context(_standalone_lock(path, timeout))
+                if descriptor is None:
+                    raise TimeoutError("deadline passed while waiting for the conversation lock")
+            elif timeout == math.inf:
                 _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
             elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
                 error = "deadline passed while waiting for the conversation lock"
@@ -777,6 +802,8 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
             held = True
             token = _pause_locks.set(active | {owner})
             try:
+                if _director_message_lock_wait.get() is None:
+                    _release_before_sender(identity, descriptor)
                 yield
             finally:
                 _pause_locks.reset(token)
@@ -789,7 +816,16 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
 def try_pause_lock(identity: StaffId) -> Generator[bool]:
     held = False
     try:
-        with _try_file_lock(_pause_lock_path(identity)) as held:
+        path = _pause_lock_path(identity)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with _standalone_lock(path, 0) as descriptor:
+            held = descriptor is not None
+            if held:
+                token = _pause_locks.set(_pause_locks.get() | {(os.getpid(), get_ident(), path)})
+                try:
+                    _release_before_sender(identity, descriptor)
+                finally:
+                    _pause_locks.reset(token)
             yield held
     finally:
         if held:
@@ -823,30 +859,56 @@ def _director_release_marks(identity: StaffId) -> Path:
 
 @contextmanager
 def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_unlock: bool) -> Generator[None]:
-    """Register a busy release and try again in case the holder already unlocked."""
+    """Publish the request before a waiting sender can take the next turn."""
     mark = _director_release_marks(identity) / key.value
-    with ExitStack() as locks:
-        try:
-            _ = locks.enter_context(pause_lock(identity, timeout=0))
-        except DirectorReleaseLockBusy:
-            if not wake_on_unlock:
-                raise
-            mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            mark.touch()
-            _ = locks.enter_context(pause_lock(identity, timeout=0))
+    if wake_on_unlock:
+        mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        mark.touch()
+    with pause_lock(identity, timeout=0):
         with suppress(OSError):
             mark.unlink(missing_ok=True)
         yield
 
 
+# send.py supplies the release function for processes that deliver messages.
+release_marked_group: Callable[[str], object] | None = None
+
+
+def _release_before_sender(identity: StaffId, descriptor: int | None) -> None:
+    """Give marked groups the first turn under the new holder's lock."""
+    for mark in sorted(_director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*")):
+        session = mark.name.removeprefix(DIRECTOR_BATCH_PREFIX)
+        if release_marked_group is not None:
+            _ = release_marked_group(session)
+        else:
+            assert descriptor is not None
+            send = Path(__file__).resolve().with_name("send.py")
+            _ = subprocess.run([sys.executable, str(send), "release-under-lock", identity, session],
+                               stdin=descriptor, stdout=subprocess.DEVNULL, check=True)
+
+
+def release_under_lock(identity: StaffId, session: str, descriptor: int) -> None:
+    """Verify the parent's lock and let the normal release reuse it."""
+    path = _pause_lock_path(identity)
+    if not os.path.samestat(os.fstat(descriptor), path.stat()):
+        raise ValueError("the inherited lock belongs to another conversation")
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    token = _pause_locks.set(_pause_locks.get() | {(os.getpid(), get_ident(), path)})
+    try:
+        assert release_marked_group is not None
+        _ = release_marked_group(session)
+    finally:
+        _pause_locks.reset(token)
+
+
 def _after_pause_lock_release(identity: StaffId) -> None:
     """Start work that waited for this lock."""
-    if kept_marker(identity).exists():
-        start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
             _start_release(_release_command(key))
+    if kept_marker(identity).exists():
+        start_kept_delivery(identity)
 
 
 class NoDirectorPause:
@@ -1007,7 +1069,7 @@ def pause_review_entries(held: tuple[ReviewMessage, ...]) -> tuple[PauseHeldMess
         if message.once_per_key or message.message_id:
             messages.append(PauseHeldMessage.incoming(message))
             continue
-        fields = asdict(message)
+        fields = _legacy_message_fields(message)
         del fields["message_id"]
         digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         occurrences[digest] = occurrences.get(digest, 0) + 1
@@ -1627,6 +1689,26 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
         return any(item.message_id == message.message_id for item in _read_state(key.state_path).saved)
 
 
+def overdue_messages(key: BatchRecipientKey, at: float
+                     ) -> tuple[StaffId | NoDirectorBatchOwner, tuple[ReviewMessage, ...]]:
+    """Read the atomic snapshot without waiting for the conversation lock."""
+    state = _read_state(key.state_path)
+    if not state.messages and not state.reservations:
+        return state.director_owner, ()
+    minutes = (conf.read("send").number("session_batch_minutes") if state.wait is BatchWait.DIRECTOR
+               else producer_batch_minutes())
+    overdue: list[ReviewMessage] = []
+    for group in (state.messages, *(batch.messages for batch in state.reservations)):
+        if not group:
+            continue
+        # Older groups lack a saved promise. Ignore the timer that moves with each retry.
+        release = _release_time(replace(state, messages=group))
+        assert isinstance(release, ProducerReleaseTime)
+        fallback = math.ceil(release.epoch / 60) * 60
+        overdue.extend(item for item in group if at >= (item.release_by or fallback) + minutes * 60)
+    return state.director_owner, tuple(overdue)
+
+
 def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:
     with _locked(key.state_path):
         return _scheduled_release_time(_read_state(key.state_path))
@@ -1685,9 +1767,10 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                 retry = release
             scheduled = _schedule(key, state, retry)
         updated = replace(updated, timer=scheduled.timer, open_timer=scheduled.open_timer)
-        _write_state(path, updated)
         reported = _scheduled_release_time(updated)
         assert isinstance(reported, ProducerReleaseTime)
+        promised = replace(message, release_by=math.ceil(reported.epoch / 60) * 60)
+        _write_state(path, replace(updated, messages=(*pending, promised)))
         return reported
 
 

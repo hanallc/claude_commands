@@ -169,10 +169,53 @@ class ProducerBatchTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(review_hold, "time", side_effect=lambda: self.clock))
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
 
+    def test_standalone_holder_releases_the_group_before_it_changes_state(self) -> None:
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sender = self.root / "send.py"
+        _ = sender.write_text(
+            f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+            + """\
+from pathlib import Path
+from scripts.message import review_hold
+
+_, command, identity, session = sys.argv
+assert command == "release-under-lock"
+
+def release(conversation):
+    key = review_hold.BatchRecipientKey.director(conversation)
+    with review_hold.try_director_release_locks(), review_hold.director_release_lock(identity, key, wake_on_unlock=False):
+        (Path.home() / "released").write_text(conversation)
+
+review_hold.release_marked_group = release
+review_hold.release_under_lock(identity, session, sys.stdin.fileno())
+""")
+        with (mock.patch.object(review_hold, "__file__", str(sender)),
+              mock.patch.object(review_hold, "release_marked_group", None),
+              mock.patch.object(review_hold, "_start_release") as wake):
+            with review_hold.try_pause_lock(STAFF_ID) as held:
+                self.assertTrue(held)
+                with (self.assertRaises(review_hold.DirectorReleaseLockBusy),
+                      review_hold.try_director_release_locks(),
+                      review_hold.director_release_lock(STAFF_ID, key, wake_on_unlock=True)):
+                    self.fail("The holder still owns the lock.")
+            wake.reset_mock()
+            with review_hold.pause_lock(STAFF_ID):
+                self.assertEqual((self.root / "released").read_text(), "recipient")
+                with review_hold.try_pause_lock(STAFF_ID) as acquired:
+                    self.assertFalse(acquired)
+            wake.assert_not_called()
+
     def reserve(self, at: float) -> review_hold.ProducerBatch | review_hold.NoProducerBatch:
         self.clock = at
         with review_hold.pause_lock(STAFF_ID):
             return review_hold.reserve_producer_batch(BATCH_KEY, at)
+
+    def test_producer_notice_uses_the_rounded_promise_after_reservation(self) -> None:
+        message = review_hold.ReviewMessage("impl", FIRST_AT + 1, "Saved report.")
+        _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)
+        _ = self.reserve(FIRST_AT + 61)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 179)[1], ())
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 180)[1], (message,))
 
     def test_early_timer_reschedules_after_a_typed_input_moves_the_time(self) -> None:
         message = review_hold.ReviewMessage("impl", FIRST_AT, "Saved report.")
