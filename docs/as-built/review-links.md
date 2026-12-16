@@ -1720,15 +1720,17 @@ A late check shows its age in muted text. The warm-up instruction appears only f
 A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
-Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
+The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
 The **Moves** card precedes the Accounts table while a move, by hand or automatic, is in progress (List 1061).
 It keeps each move for `accounts_moves_shown_after_end_minutes` after its last result, 10 at the start; 0 shows only running moves.
 An ended move shows **ended** and the end time in place of the time left. The key is in `config/review_links.conf`.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
-Its dialog lists each fault of the last fault watch pass, oldest first: fault, machine, first, last, count and bug.
-A filed fault links to its List bug with the bug title and unit. A held fault shows the time of its bug if it stays.
+Its dialog lists the faults from the last read, oldest first.
+Each row shows the fault, machine, first read, last read, count, and alert status.
+The alert status shows the last send time, the end of the hold, or a pending alert.
+The note shows the current duty holder's staff name. It reports when the duty has no holder.
 With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
 A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.

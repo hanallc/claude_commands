@@ -1662,27 +1662,26 @@ The relay has used this design since 2026-10-01.
 `StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
 The Accounts page shows only the hand steps.
 The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
-Only natedev runs the fault watch, because the List lives there.
+Only natedev runs the fault watch.
 `account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
-It also holds each fault key with its first time, last time, read count, filed flag and bug number.
-A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
-A fault that stays makes one List bug: owner and producer brain, kept by morty, with no tag.
-Its title is plain words: `Accounts page: <subject> <what is wrong> on <machine>`, without the cause and step clauses.
-The state file keeps the bug number. The watch finds the bug by that number, never by a tag.
-Its evidence line is `<count> reads, first <time>, last <time>: <note>`.
-Each later read rewrites that line through `the_list.refresh_evidence()`, with no log entry and no unread mark.
-When a filed fault is gone from a pass, its bug gets one logged evidence line: `Ended <time>. <evidence>`.
-A filed fault whose note is now a hand step (the same cause, a new step clause) is marked as a hand step and is not ended.
-After that hand step is also gone for `fault_bug.clean_reads_to_close` passes (`config/accounts.conf`, 3), the watch closes the bug with the end time.
-Every other ended bug stays open until its producer closes it with the root cause.
-A fault that comes back while its bug is open takes up its count again and rewrites the evidence line.
-A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
-A bug that cannot be read starts a new hold, and the new bug has no relation.
+It also holds each fault key with its first read, last read, read count, last alert time, and clean read count.
+Alert 75, **Accounts fault**, appears under **Accounts and keys** on the Alerts page.
+A fault must stay for `fault_bug.after_minutes` (10 minutes) before the watch alerts the `account-faults` duty holder.
+The alert gives the fault, machine, and start time in the configured time zone.
+It tells the holder to check for an open List item titled `Accounts page: <words> on <machine>`.
+The holder adds the read to an open item or makes and assigns one item if none exists.
+The watch repeats the alert every `fault_bug.repeat_minutes` (1440 minutes) while the fault stays.
+A repeat tells the holder to use the same List item.
+A hand step for the same cause interrupts the count of clean reads.
+After `fault_bug.clean_reads_to_close` clean reads (3), the watch sends one alert with the time the fault went away.
+The alert stays active on the Alerts page until all the faults that sent alerts clear.
+The watch sends alerts only. The duty holder owns List changes.
+If a cleared fault returns, the hold starts again.
 Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
 The status reader sets `StatusNote.login_state_unknown` (`scripts/accounts/status_note.py`, a module with no imports) when a generic probe failure leaves the login state unknown.
 The fault watch skips these notes. It also recognizes the old wording in notes without this field.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
-The page reads only this file and the List titles. It does not read the Mac setting.
+The dialog reads the fault file and shows the last alert time or the time when the hold ends.

@@ -31,8 +31,9 @@ Retirement of a row with unknown duties requires a copy that recognizes those du
 An exit keeps the duties on their current row. An exited row cannot receive duties.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
-If a duty has no holder, the alert goes to the staff row in `console.conf` under `owner.default`.
-The first line names the missing duty and gives the `agents duty move` command.
+Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
+The fallback message names the missing duty and gives the `agents duty move` command.
+The Accounts fault alert requires a current duty holder.
 
 | Duty | Setting or use |
 | --- | --- |
@@ -44,6 +45,7 @@ The first line names the missing duty and gives the `agents duty move` command.
 | `prompt-ledger-alerts` | `prompt_ledger.conf` `alert_to` |
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
 | `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
+| `account-faults` | Accounts fault alert 75 |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
@@ -289,7 +291,7 @@ The shared pane launch builder uses `set_home`.
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
 | `docs/as-built/unit-rename.md` | write | staff.py add-former-name (documented shell command) |
 | `docs/production_format.md` | read | staff.py get (shell) |
-| `scripts/accounts/account_faults.py` | read | snapshot (List bug keeper and owner), StaffId |
+| `scripts/accounts/account_faults.py` | read | `duty_alert.recipient` with `Duty.ACCOUNT_FAULTS` |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
 | `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |

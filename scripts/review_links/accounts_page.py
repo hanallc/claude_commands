@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
@@ -2241,33 +2241,33 @@ def _fault_time(at: datetime, now: datetime, zone: tzinfo) -> str:
     return f"{local:%H:%M}" if local.date() == now.astimezone(zone).date() else f"{local:%a %H:%M}"
 
 
-def _fault_bug(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo,
-               listed: Callable[[int], account_faults.ListedBug | None]) -> str:
-    if not fault.bug:
-        return (f'<span class="next-muted">No bug yet: a bug at {_fault_time(fault.bug_at, now, zone)}'
-                ' if it stays</span>')
-    found = listed(fault.bug)
-    if found is None:
-        return f"#{fault.bug}"
-    link = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(found.keeper, fault.bug)
-    unit = f" · {html.escape(found.unit)}" if found.unit else ""
-    return (f'<a href="{html.escape(link, quote=True)}" target="_top">#{fault.bug} '
-            f'{html.escape(found.title.removeprefix("Bug: "))}</a>{unit}')
+def _fault_alert(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo) -> str:
+    if fault.last_alert is not None:
+        return f"alert sent {_fault_time(fault.last_alert, now, zone)}"
+    if now >= fault.alert_at:
+        return '<span class="next-muted">Alert pending</span>'
+    return f'<span class="next-muted">Alert at {_fault_time(fault.alert_at, now, zone)} if it stays</span>'
 
 
-def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta,
-                  listed: Callable[[int], account_faults.ListedBug | None]) -> str:
-    """Show each active fault and the List bug filed from it, in the dialog of the Active faults page action."""
+def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta) -> str:
+    """Show each active fault and when its alert was sent."""
     minutes = round(hold.total_seconds() / 60)
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for brain. '
-            'A repeat updates the count on that bug.</p>')
+    hold_note = f"A fault that stays {minutes} minutes is due for an alert."
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.ACCOUNT_FAULTS)
+    except (OSError, ValueError, staff.StaffRefused):
+        alert_note = hold_note + " The account-faults duty holder is unavailable."
+    else:
+        alert_note = (f"A fault that stays {minutes} minutes sends an alert to {html.escape(holder.name)}."
+                      if isinstance(holder, staff.StaffRow) else hold_note + " No one holds the account-faults duty.")
+    note = f'<p class="fault-note next-muted">{alert_note}</p>'
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
-            ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "bug")))
+            ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "alert")))
         rows = "".join(
             "<tr>" + _cell(html.escape(fault.note)) + _cell(fault.machine) + _cell(_fault_time(fault.first, now, zone))
             + _cell(_fault_time(fault.last, now, zone)) + _cell(str(fault.count), "right")
-            + _cell(_fault_bug(fault, now, zone, listed)) + "</tr>" for fault in faults)
+            + _cell(_fault_alert(fault, now, zone)) + "</tr>" for fault in faults)
         body = ('<div class="scroll"><table aria-label="Active faults"><thead><tr>' + head + "</tr></thead><tbody>"
                 + rows + "</tbody></table></div>")
     else:
@@ -2277,10 +2277,9 @@ def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, z
 
 
 def active_faults(reading: accounts.StatusReading) -> str:
-    """Render the faults that the last fault watch pass saw, with their List bugs."""
+    """Show the faults and alert times from the last read."""
     hold = account_faults.hold_time()
-    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold,
-                         account_faults.BrainList().listed)
+    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold)
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
