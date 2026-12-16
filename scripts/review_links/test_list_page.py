@@ -4663,7 +4663,8 @@ window.fetch=()=>new Promise(resolve=>{
         target = self.add('Keep the New item window usable')
         source = self.add('Check the linked item')
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
-        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+        delivered = threading.Event()
+        with self.studio_linked_changes_fixture(target, delivery_finished=delivered) as (_, page, status, _deliveries):
             self.check_studio_linked_changes(r"""
  await openRow(row(2));
  await openLinked(2);
@@ -4679,6 +4680,7 @@ window.fetch=()=>new Promise(resolve=>{
  words.setSelectionRange(5,15);
  words.dispatchEvent(new Event('input',{bubbles:true}));
 """)
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             validation = status.slots(page, 'C1').validation
             assert isinstance(validation, change_page.ValidationRequested)
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
@@ -5805,7 +5807,16 @@ window.fetch=()=>new Promise(resolve=>{
  check(change(5).querySelector('[data-change-exchange]').textContent.includes('The Images page keeps New item'),
        'The first unread answer stays visible.');
  check(document.getElementById('filter-show-answered').dataset.filterCount==='1' && !row(1).hidden,'The item stays under Answers.');
- itemRead().click();
+ const fetchPage=window.fetch;
+ let readRequest;
+ window.fetch=(path,options)=>{
+  const response=fetchPage(path,options);
+  if(options?.method==='POST' && options.body instanceof URLSearchParams && options.body.get('action')==='read')
+   readRequest=response;
+  return response;
+ };
+ try{itemRead().click();}finally{window.fetch=fetchPage;}
+ if(!(await readRequest)?.ok) throw new Error('Mark read did not save.');
  await ready(()=>row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
  await openRow(row(1));
@@ -11710,7 +11721,7 @@ window.fetch=async(_path,options={})=>{
                     _ = the_list.add(MORTY.id, f"Move the series for item {number}", owner=OWNER.id, source="nate",
                                      changes={"state": list_records.ItemState.SCHEDULED, "schedule": series})
                 evaluate(r"""
-(async () => {
+window.scheduleChecks=(async function*(){
  window.refreshSchedules=()=>new Promise(resolve=>{
   const list=document.querySelector('[data-list]');
   const observer=new MutationObserver(()=>{
@@ -11839,6 +11850,7 @@ window.fetch=async(_path,options={})=>{
    }
   }
   await waitForSave(form,form.querySelector('[value=park]'));
+  yield;
  }
  for(const [number,action,scope,options] of [
   [1,'park','this',{date:'2026-12-01T14:00:00.000Z'}],
@@ -11938,9 +11950,15 @@ window.fetch=async(_path,options={})=>{
    check(words(current).value==='','Unpark clears the saved instruction from the next editor.');
    current.querySelector('[data-later-toggle]').click();
   }
+  yield;
  }
 })();
 """)
+                # Give each schedule case its own browser command deadline.
+                advance_schedule = "scheduleChecks.next().then(step=>step.done)"
+                while (finished := self.studio_evaluate(advance_schedule)) is False:
+                    pass
+                self.assertIs(finished, True)
                 evaluate(r"""
 (async () => {
  for(const [number,edited] of [[14,false],[15,true]]){
