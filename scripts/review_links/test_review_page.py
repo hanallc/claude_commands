@@ -1514,12 +1514,12 @@ window.fetch=(url,options)=>{
   await until(()=>content.dataset.version===empty.version,'The refreshed index did not arrive.');
   await until(()=>report,'Review did not check the delivery failure.');
   report(Response.json({outcome:'saved',words_saved:true,send_failure:message,hold:'a'.repeat(24),
-   retry_delivery:true,bug:{label:'Bug 42',href:'/console/list.html#item=morty%2FL42'}}));
+   retry_delivery:true,save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
   await until(()=>!reviewSaveReports.active,'The outcome check did not finish.');
   const entry=document.querySelector('[data-draft-list-key]');
-  if(!entry?.textContent.includes('Bug 42')) failures.push('Not saved shows the Bug for the failed delivery.');
+  if(!entry?.textContent.includes('Save failed at 7:30')) failures.push('Show the alert for the failed delivery.');
   if(lost){
-   if(entry?.querySelector('textarea').value!==words || entry?.querySelector('p').textContent!=='Not saved. Bug 42 is filed.' ||
+   if(entry?.querySelector('textarea').value!==words || entry?.querySelector('p').textContent!=='Save failed at 7:30 AM; sent to save-holder' ||
     entry?.querySelector('button').textContent!=='Got it')
     failures.push('The receipt keeps the words, the delivery failure, and Got it in Not saved.');
   }
@@ -1539,14 +1539,14 @@ window.fetch=(url,options)=>{
     retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
     failures.push('Got it retries the signed delivery without submitting the feedback again.');
    await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.textContent.includes('Bug 42') || entry.querySelector('p').textContent!=='Not saved.')
-    failures.push('Not saved clears the old Bug after the retry fails.');
+   if(entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!=='Not saved.')
+    failures.push('Clear the old alert when the retry fails.');
    report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
-    retry_delivery:true,bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}}));
+    retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
    await until(()=>!reviewSaveReports.active,'The retry report did not finish.');
-   if(!entry.textContent.includes('Bug 43') || entry.textContent.includes('Bug 42') ||
-    entry.querySelector('p').textContent!=='Not saved. Bug 43 is filed.')
-    failures.push('Not saved shows the reason and Bug from the latest failed retry.');
+   if(!entry.textContent.includes('Save failed at 7:31') || entry.textContent.includes('Save failed at 7:30') ||
+    entry.querySelector('p').textContent!=='Save failed at 7:31 AM; sent to save-holder')
+    failures.push('Show the alert from the latest failed retry.');
    button.click();
    await until(()=>!document.querySelector('[data-draft-list-key]'),'A successful retry did not clear Not saved.');
   }
@@ -1824,14 +1824,8 @@ window.fetch=(url,options)=>{
             self.assertEqual(window_probe_results(pages, review_page.PAGE_PATH, 'firefox'), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_not_saved_list_shows_the_bug_number_on_the_card_line(self) -> None:
-        morty = fixture_member('producer', name='morty')
-        item = the_list.add(morty.id, 'Review save failed', owner=morty.id, source='nate', changes={}, number=42)
-        _ = the_list.add(morty.id, 'Another List item', owner=morty.id, source='nate', changes={})
-        listing = list_page.render(self.root, include_counts=False, status=self.status)
-        href = list_page.PAGE_PATH + list_page.item_link(morty.id, item.number, only_item=True)
-        bug = {'label': 'Bug 42', 'href': href}
-        steps = r"""
+    def test_not_saved_list_shows_the_alert_on_the_card_line(self) -> None:
+        self.check_not_saved_list(r"""
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   const failedAttempt='b'.repeat(32);
@@ -1839,47 +1833,26 @@ window.fetch=(url,options)=>{
   await until(()=>filings.length===1 && entry(key),'The refusal did not reach the list.');
   draftButton.click();
   const message=entry(key).querySelector('p'),title=entry(key).querySelector('strong');
-  check(message.textContent==='Not saved.' && !message.querySelector('a'),'A pending filing shows only Not saved.');
-  check(filings[0].body.get('failure_attempt')===failedAttempt,'The report uses the attempt from the refusal.');
-  filings[0].respond(Response.json({outcome:'refused',bug:BUG_LINK}));
+  check(message.textContent==='Not saved.','Show Not saved before the report.');
+  check(filings[0].body.get('failure_attempt')===failedAttempt,'Use the attempt from the refusal.');
+  const text='Save failed at 7:30 AM; sent to save-holder';
+  filings[0].respond(Response.json({outcome:'refused',save_fault:text}));
   await until(()=>!reviewSaveReports.active,'The report did not finish.');
-  if(message.textContent!=='Not saved. Bug 42 is filed.')
-   throw new Error('The card line shows '+JSON.stringify({line:message.textContent,bug:reviewDrafts.get(key).filedBug}));
-  const link=message.querySelector('a');
-  check(link.textContent==='Bug 42' && link.getAttribute('href')===BUG_LINK.href,'The line links to the List item.');
-  check(title.nextElementSibling===message && entry(key).textContent.split('Bug 42').length===2,
-   'The title has no separate Bug label.');
-  check(entry(key).querySelector('textarea').value===words,'The entry keeps the submitted words.');
-  const place=location.href;
-  link.focus();
-  link.click();
-  const dialog=document.getElementById('review-bug-dialog'),frame=dialog.querySelector('iframe');
-  const opened=()=>frame.contentDocument?.readyState==='complete' &&
-   frame.contentDocument.querySelector('[data-number="42"] .list-toggle[aria-expanded="true"]');
-  await until(()=>dialog.open && opened(),'The List item did not open in the overlay.');
-  const listing=frame.contentDocument;
-  check(listing.body.innerText.includes('Review save failed') && !listing.body.innerText.includes('Another List item') &&
-   location.href===place,'The overlay shows only the linked List item and keeps the Review address.');
-  opened().dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  await until(()=>!dialog.open && document.activeElement===link,'Escape returns focus to the Bug link.');
-  link.click();
-  await until(()=>dialog.open && opened(),'The List item did not reopen.');
-  dialog.querySelector('[data-close]').click();
-  await until(()=>!dialog.open && document.activeElement===link,'Close returns focus to the Bug link.');
-  check(!list.hidden && entry(key).querySelector('textarea').value===words,'The overlay keeps the list and its draft.');
- """
-        self.check_not_saved_list(steps.replace('BUG_LINK', json.dumps(bug)), listing=listing)
+  check(message.textContent===text && !message.querySelector('a'),'Show the alert text.');
+  check(title.nextElementSibling===message,'Show the alert next to the title.');
+  check(entry(key).querySelector('textarea').value===words,'Keep the submitted words.');
+ """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_not_saved_list_shows_only_not_saved_when_bug_filing_fails(self) -> None:
+    def test_not_saved_list_shows_only_not_saved_when_the_alert_fails(self) -> None:
         self.check_not_saved_list(r"""
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   refuse(0,400,'The first save was refused.','b'.repeat(32));
   await until(()=>filings.length===1,'The first report is missing.');
-  filings[0].respond(Response.json({outcome:'refused',bug:{label:'Bug 42',href:'/console/list.html#item=morty%2FL42'}}));
-  await until(()=>entry(key)?.textContent.includes('Bug 42') && !entry(key).querySelector('button').disabled,
-   'The first Bug number is missing.');
+  filings[0].respond(Response.json({outcome:'refused',save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
+  await until(()=>entry(key)?.textContent.includes('Save failed at 7:30') && !entry(key).querySelector('button').disabled,
+   'The first alert is missing.');
   draftButton.click();
   entry(key).querySelector('button').click();
   await until(()=>requests.length===2,'The retry did not submit.');
@@ -1890,21 +1863,21 @@ window.fetch=(url,options)=>{
   await until(()=>!reviewSaveReports.active,'The report did not finish.');
   check(entry(key).querySelector('p').textContent==='Not saved.' && !entry(key).querySelector('a') &&
    entry(key).querySelector('textarea').value===words && draftButton.textContent==='Not saved: 1',
-   'A filing failure leaves only Not saved and keeps the words.');
+   'Keep the words when the alert fails.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_not_saved_list_retries_bug_filing_for_a_missing_save(self) -> None:
+    def test_not_saved_list_retries_the_alert_for_a_missing_save(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,attempts=[],reports=[];
-  let fileBug;
+  let finishAlert;
   window.fetch=async(url,options)=>{
    if(String(url)===reviewSaveFailurePath){
     reports.push(new URLSearchParams(options.body));
     if(reports.length===1)
-     return Response.json({outcome:'missing',reason:'The connection dropped.',bug_pending:true});
-    return new Promise(resolve=>{fileBug=()=>resolve(Response.json({outcome:'missing',
-     bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}}));});
+     return Response.json({outcome:'missing',reason:'The connection dropped.',alert_pending:true});
+    return new Promise(resolve=>{finishAlert=()=>resolve(Response.json({outcome:'missing',
+     save_fault:'Save failed at 7:31 AM; sent to save-holder'}));});
    }
    if(options?.method==='POST'){
     attempts.push(new Headers(options.headers).get(reviewSaveAttemptHeader));
@@ -1913,46 +1886,46 @@ window.fetch=(url,options)=>{
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>fileBug && entry(key),'The report did not retry Bug filing.');
+  await until(()=>finishAlert && entry(key),'The report did not retry the alert.');
   const message=entry(key).querySelector('p');
-  check(message.textContent==='Not saved.' && !message.querySelector('a'),'Show Not saved until a Bug exists.');
-  fileBug();
-  await until(()=>message.textContent.includes('Bug 43'),'The next report did not supply a Bug.');
+  check(message.textContent==='Not saved.' && !message.querySelector('a'),'Show Not saved until the alert arrives.');
+  finishAlert();
+  await until(()=>message.textContent.includes('Save failed at 7:31'),'The next report did not supply an alert.');
   check(reports.length===2 && reports.every(report=>report.get('failure_attempt')===attempts[0]),
    'Retry the report for the same save.');
-  check(message.textContent==='Not saved. Bug 43 is filed.' &&
-   entry(key).querySelector('textarea').value===words,'Show the Bug link and keep the words.');
+  check(message.textContent==='Save failed at 7:31 AM; sent to save-holder' &&
+   entry(key).querySelector('textarea').value===words,'Show the alert and keep the words.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_review_bug_filing_retries_after_503_and_a_network_error(self) -> None:
+    def test_review_alert_retries_after_503_and_a_network_error(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,realTimeout=window.setTimeout,reports=[];
   window.setTimeout=(callback,delay,...args)=>realTimeout(callback,delay>=1000 ? delay/10 : delay,...args);
   window.fetch=async(url,options)=>{
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
    reports.push(new URLSearchParams(options.body));
-   if(reports.length===1) return Response.json({outcome:'refused',reason:'Save refused.',bug_pending:true});
+   if(reports.length===1) return Response.json({outcome:'refused',reason:'Save refused.',alert_pending:true});
    if(reports.length===2) return Response.json({reason:'Service unavailable.'},{status:503});
    if(reports.length===3) throw new TypeError('Connection lost.');
    return Response.json({outcome:'refused',reason:'Save refused.',
-    bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}});
+    save_fault:'Save failed at 7:31 AM; sent to save-holder'});
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   const attempt='b'.repeat(32);
   refuse(0,400,'Save refused.',attempt);
-  await until(()=>entry(key)?.querySelector('a')?.textContent==='Bug 43','Bug filing did not recover.');
+  await until(()=>entry(key)?.querySelector('p')?.textContent.startsWith('Save failed at 7:31'),'The alert did not recover.');
   check(reports.length===4 && reports.every(report=>report.get('failure_attempt')===attempt),
    'Each report uses the same save attempt.');
-  check(entry(key).querySelector('p').textContent==='Not saved. Bug 43 is filed.' &&
-   entry(key).querySelector('textarea').value===words,'Show the Bug link and keep the words.');
+  check(entry(key).querySelector('p').textContent==='Save failed at 7:31 AM; sent to save-holder' &&
+   entry(key).querySelector('textarea').value===words,'Show the alert and keep the words.');
   await reviewSaveReports.flush();
-  check(reports.length===4,'Stop the reports when the Bug link exists.');
+  check(reports.length===4,'Stop the reports when the alert arrives.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_review_bug_reports_retry_independently(self) -> None:
+    def test_review_alert_reports_retry_independently(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,blocked='a'.repeat(32),ready='b'.repeat(32);
   let finishBlocked,blockedReports=0,readyReports=0;
@@ -1964,8 +1937,8 @@ window.fetch=(url,options)=>{
     return new Promise(resolve=>{finishBlocked=()=>resolve(Response.json({outcome:'undone'}));});
    }
    readyReports++;
-   return Response.json(readyReports===1 ? {outcome:'missing',bug_pending:true} :
-    {outcome:'missing',bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}});
+   return Response.json(readyReports===1 ? {outcome:'missing',alert_pending:true} :
+    {outcome:'missing',save_fault:'Save failed at 7:31 AM; sent to save-holder'});
   };
   const report=attempt=>({body:new URLSearchParams({row:key,failure_attempt:attempt})});
   reviewSaveReports.add(blocked,report(blocked));
@@ -1975,11 +1948,11 @@ window.fetch=(url,options)=>{
   finishBlocked();
   await until(()=>!reviewSaveReports.active,'The reports did not finish.');
   await reviewSaveReports.flush();
-  check(blockedReports===1 && readyReports===2,'Undo and the Bug link stop their reports.');
+  check(blockedReports===1 && readyReports===2,'Undo and the alert stop their reports.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_review_bug_reports_retry_unfinished_replies_but_stop_on_400_and_403(self) -> None:
+    def test_review_alert_reports_retry_unfinished_replies_but_stop_on_400_and_403(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,counts=new Map();
   const wrong='a'.repeat(32),denied='b'.repeat(32),unfinished='c'.repeat(32);
@@ -1993,8 +1966,8 @@ window.fetch=(url,options)=>{
    ()=>Response.json({outcome:'unsupported'}),
    ()=>Response.json({outcome:'pending'},{status:202}),
    ()=>Response.json({outcome:'unknown'}),
-   ()=>Response.json({outcome:'missing',bug_pending:true}),
-   ()=>Response.json({outcome:'missing',bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}),
+   ()=>Response.json({outcome:'missing',alert_pending:true}),
+   ()=>Response.json({outcome:'missing',save_fault:'Save failed at 7:30 AM; sent to save-holder'}),
   ];
   window.fetch=async(url,options)=>{
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
@@ -2007,11 +1980,11 @@ window.fetch=(url,options)=>{
   await until(()=>!reviewSaveReports.active,'The first reports did not finish.');
   for(let index=1;index<replies.length;index++) await reviewSaveReports.flush();
   check(counts.get(wrong)===1 && counts.get(denied)===1,'A 400 or 403 ends its report.');
-  check(stage===replies.length,'Retry malformed, unavailable, and unfinished replies until the Bug link arrives.');
+  check(stage===replies.length,'Retry malformed, unavailable, and unfinished replies until the alert arrives.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_review_terminal_bug_reply_keeps_a_replacement_and_stops_timer_and_online_retries(self) -> None:
+    def test_review_terminal_alert_reply_keeps_a_replacement_and_stops_timer_and_online_retries(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,realTimeout=window.setTimeout,realClear=window.clearTimeout,checks=[];
   const timers=new Map(),attempt='b'.repeat(32),other='c'.repeat(32);
@@ -2064,7 +2037,7 @@ window.fetch=(url,options)=>{
    if(String(url)===reviewSaveFailurePath){
     reports.push(new URLSearchParams(options.body));
     if(!reachable) throw new TypeError('Connection lost.');
-    return Response.json({outcome:'missing',reason:'Connection lost.',bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}});
+    return Response.json({outcome:'missing',reason:'Connection lost.',save_fault:'Save failed at 7:31 AM; sent to save-holder'});
    }
    if(options?.method==='POST'){
     attempts.push(new Headers(options.headers).get(reviewSaveAttemptHeader));
@@ -2079,7 +2052,7 @@ window.fetch=(url,options)=>{
   const pending=reports.length;
   reachable=true;
   await reviewFetch(location.pathname+'?version=1');
-  await until(()=>entry(key).textContent.includes('Bug 43'),'The report did not return a Bug number.');
+  await until(()=>entry(key).textContent.includes('Save failed at 7:31'),'The report did not return the alert text.');
   const report=reports.at(-1);
   check(reports.length===pending+1 && report.get('failure_attempt')===attempts[0] && report.get('row')===key &&
    report.get('feedback')===words && report.get('reason')==='Connection lost.',
@@ -2087,14 +2060,14 @@ window.fetch=(url,options)=>{
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_not_saved_list_waits_for_the_refusal_and_shows_its_bug(self) -> None:
+    def test_not_saved_list_waits_for_the_refusal_and_shows_its_alert(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,reason='The card changed while the save was in progress.';
   let checks=0,refused=false;
   window.fetch=(url,options)=>{
    if(url===reviewSaveFailurePath){
     checks++;
-    return Promise.resolve(refused ? Response.json({outcome:'refused',reason,bug:{label:'Bug 42',href:'/console/list.html#item=morty%2FL42'}}) :
+    return Promise.resolve(refused ? Response.json({outcome:'refused',reason,save_fault:'Save failed at 7:30 AM; sent to save-holder'}) :
      Response.json({outcome:'pending'},{status:202}));
    }
    if(options?.method!=='POST') return fixtureFetch(url,options);
@@ -2103,11 +2076,11 @@ window.fetch=(url,options)=>{
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>checks>0 && entry(key) && !reviewSaveReports.active,'The outcome check did not finish.');
   check(reviewDrafts.get(key).message.includes('The save outcome is not known yet.') &&
-   entry(key).querySelector('p').textContent==='Not saved.','The pending attempt keeps the draft without a Bug number.');
+   entry(key).querySelector('p').textContent==='Not saved.','The pending attempt keeps the draft.');
   refused=true;
   await reviewFetch(location.pathname+'?version=1');
-  await until(()=>entry(key).textContent.includes('Bug 42'),'Review did not show the existing Bug number.');
-  check(entry(key).querySelector('p').textContent==='Not saved. Bug 42 is filed.' &&
+  await until(()=>entry(key).textContent.includes('Save failed at 7:30'),'Review did not show the alert.');
+  check(entry(key).querySelector('p').textContent==='Save failed at 7:30 AM; sent to save-holder' &&
    reviewDrafts.get(key).message==='Not saved: '+reason &&
    entry(key).querySelector('textarea').value===words,'The refusal replaces the unknown message and keeps the words.');
  """)
@@ -2183,7 +2156,7 @@ window.fetch=(url,options)=>{
   check(entry(key)?.querySelector('textarea').value===words && form.elements.feedback.value===words,
    'Mark read leaves the draft in the list and the form.');
   check(entry(key)?.querySelector('p').textContent==='Not saved.' &&
-   reviewDrafts.get(key).message==='Saved. Your words are still unsent.','The confirmed acknowledgement shows the draft without a Bug.');
+   reviewDrafts.get(key).message==='Saved. Your words are still unsent.','The confirmed acknowledgement keeps the draft.');
  """, card_key=self.change_with_unread_answer())
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -2202,7 +2175,7 @@ function installCardTransport(view){
   if(url==='/console/review-save-failure'){
    reports.push(new URLSearchParams(options.body));
    if(!reachable) throw new TypeError('Connection lost.');
-   return Response.json({outcome:'missing',reason:'Connection lost.',bug:{label:'Bug 43',href:'/console/list.html#item=morty%2FL43'}});
+   return Response.json({outcome:'missing',reason:'Connection lost.',save_fault:'Save failed at 7:31 AM; sent to save-holder'});
   }
   attempts.push(new Headers(options.headers).get('X-Review-Save-Attempt'));
   throw new TypeError('Connection lost.');
@@ -2237,7 +2210,7 @@ function installCardTransport(view){
   const reopened=await openCard();
   if(reopened.contentDocument.querySelector('[name="feedback"]').value!==words)
    failures.push('The reopened card lost the draft.');
-  await until(()=>drafts.get('page-owner/C1')?.filedBug?.label==='Bug 43','The reopened card did not finish the report.');
+  await until(()=>drafts.get('page-owner/C1')?.saveFault==='Save failed at 7:31 AM; sent to save-holder','The reopened card did not finish the report.');
   const report=reports.at(-1);
   if(reports.length!==count+1 || report.get('feedback')!==words || report.get('failure_attempt')!==attempts[0])
    failures.push('The reopened card did not report the original attempt and words.');
@@ -2265,8 +2238,8 @@ function installCardTransport(view){
   const report=filings[0];
   check(report.body.get('feedback')===words && report.body.get('reason')===reason &&
    report.body.get('failure_attempt')===attempt,'The report includes the refusal, original words, and attempt.');
-  report.respond(Response.json({outcome:'refused',reason,bug:{label:'Bug 45',href:'/console/list.html#item=morty%2FL45'}}));
-  await until(()=>entry(key).textContent.includes('Bug 45'),'The refusal has no Bug number.');
+  report.respond(Response.json({outcome:'refused',reason,save_fault:'Save failed at 07:45; sent to save-holder'}));
+  await until(()=>entry(key).textContent.includes('Save failed at 07:45; sent to save-holder'),'The refusal has no alert.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -2296,7 +2269,7 @@ function installCardTransport(view){
   window.fetch=async(url,options)=>{
    if(url===reviewSaveFailurePath){
     reports.push(new URLSearchParams(options.body));
-    return Response.json({outcome:'missing',reason,bug:{label:'Bug 44',href:'/console/list.html#item=morty%2FL44'}});
+    return Response.json({outcome:'missing',reason,save_fault:'Save failed at 07:44; sent to save-holder'});
    }
    if(options?.method==='POST'){
     attempt=new Headers(options.headers).get(reviewSaveAttemptHeader);
@@ -2308,7 +2281,7 @@ function installCardTransport(view){
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>reviewDrafts.get(key)?.message.includes(reason),'The expired result is missing.');
   draftButton.click();
-  await until(()=>entry(key).innerText.includes('Bug 44'),'The expired result has no Bug number.');
+  await until(()=>entry(key).innerText.includes('Save failed at 07:44; sent to save-holder'),'The expired result has no alert.');
   check(reports.length===1 && reports[0].get('failure_attempt')===attempt && reports[0].get('reason')===reason &&
    entry(key).querySelector('textarea').value===words,'The report uses the same attempt and keeps the words.');
  """)
@@ -4807,6 +4780,7 @@ function installCardTransport(view){
         good_index = index.read_bytes()
         stamps = index.with_suffix('.stamps')
         good_stamps = stamps.read_bytes()
+        good_row = path.read_bytes()
         iterdir = Path.iterdir
 
         def read_folder(folder: Path) -> Iterator[Path]:
@@ -4839,6 +4813,16 @@ function installCardTransport(view){
         line, = log.output
         self.assertIn('Review List handoff update (', line)
         self.assertIn('A List handoff source could not be read.', line)
+        if not unreadable_folder:
+            atomic_file.write_bytes_atomic(path, good_row)
+        with patch.object(review_save_bug, '_send', return_value=True) as send:
+            review_save_bug.file_source_failure(str(failed), 'The List source was unreadable.')
+            restored = review_page.build_snapshot(self.root)
+        self.assertNotIn(f'Could not load {failed}.', restored.notices)
+        self.assertEqual(review_save_bug.failed_sources(), set())
+        first, clear = (cast(str, call.args[0]) for call in send.call_args_list)
+        self.assertIn(review_save_bug.LOAD_TITLE, first)
+        self.assertIn(f'Review loads {failed} again', clear)
 
     def test_snapshot_worker_reports_an_unreadable_list_folder_after_index_rebuild(self) -> None:
         self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=True)
@@ -10069,30 +10053,27 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         _ = path.write_bytes(contents)
         moved = the_list.move_review_bugs(members)
         self.assertIn(destination, moved)
-        # The unreadable row filed one Review source Bug, which the same move puts on the List (L592).
-        extra, = (found for found in moved if found != destination)
-        rows = the_list.records(keeper.id)
-        self.assertEqual([found.title for found in rows if found.number == extra.number], [review_submissions.REVIEW_LOAD_BUG_TITLE])
-        self.assertEqual([found for found in rows if found.number != extra.number], [row])
+        self.assertEqual(list(moved), [destination])
+        self.assertEqual(the_list.records(keeper.id), [row])
         closed = investigation.load(native.owner, native.id)
         self.assertIs(closed.list_move, investigation.NoListMove.ABSENT)
         self.assertIs(closed.state, investigation.InvestigationState.READ)
         self.assertEqual([event.words for event in closed.log if review_items.list_move_event(event)], ["moved to List item 1"])
 
-    def test_one_git_history_fault_files_one_review_source_bug(self) -> None:
-        keeper = fixture_member("producer", name="morty")
+    def test_one_git_history_fault_sends_one_review_source_alert(self) -> None:
         repository = self.root / "repository"
         sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
         detail = "fatal: bad object refs/heads/gone"
-        with self.assertLogs(review_items.__name__, level="WARNING"):
+        with (patch.object(review_save_bug, '_send', return_value=True) as send,
+              self.assertLogs(review_items.__name__, level="WARNING")):
             for name in ("one", "two", "three"):
                 doc = repository / f"{name}.md"
                 sources.skipped(doc, f"docs/{name}", record_store.GitHistoryUnreadable(doc, repository, detail))
-        # List 1133: each document keeps its notice, and the repository fault files one Bug with its own title.
         self.assertEqual(len(sources.notices), 3)
-        bug, = investigation.records(keeper.id)
-        self.assertEqual(bug.title, review_submissions.REVIEW_LOAD_BUG_TITLE)
-        self.assertIn(f"Could not read the Git history in {repository}: {detail}", bug.question)
+        send.assert_called_once()
+        alert = cast(str, send.call_args.args[0])
+        self.assertTrue(alert.startswith(review_save_bug.LOAD_TITLE))
+        self.assertIn(f"Could not read the Git history in {repository}: {detail}", alert)
 
     def test_pending_bug_move_keeps_the_card_and_hides_receipted_reply_copies(self) -> None:
         from scripts.review_links import answer_sources

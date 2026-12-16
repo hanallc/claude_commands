@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from importlib import import_module
 from itertools import chain
 import json
@@ -39,7 +39,7 @@ from scripts.production.production_doc import production_field, Refusal
 from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
-from scripts.review_links import reply_proofs
+from scripts.review_links import reply_proofs, review_save_bug
 from scripts.review_links.efficiency_reviews import EFFICIENCY_LINE, split_efficiency_line as split_efficiency_line
 from scripts.review_links.review_keys import split_row_key
 from scripts.review_links.for_you_rows import ForYouRow
@@ -57,23 +57,56 @@ def source_stamp(path: Path) -> record_store.FileStamp:
         return record_store.MISSING_STAMP
 
 
-SourceFailureFiler = Callable[[str, str], None]
-"""File one Bug for a source label and its failure reason."""
+SourceFailureReporter = Callable[[str, str], None]
+"""Report a source label and its failure reason."""
 
 
 class SourceFailureReport(Enum):
     NOTICE_ONLY = 'show and log a notice'
-    FILE_BUG = 'show and log a notice and file a Bug'
+    SEND_ALERT = 'show and log a notice and send a save fault alert'
+
+
+def source_label(path: Path, entry: str) -> str:
+    record = entry.rsplit('/', 1)[-1]
+    return f'{path} ({record})' if record else str(path)
+
+
+def source_loaded(sources: list[Path] | None, path: Path, entry: str = '') -> None:
+    if isinstance(sources, ReviewSourceStamps):
+        sources.loaded(path, entry)
 
 
 class ReviewSourceStamps(record_store.DerivedSources):
     """Record each source and its parent before a snapshot reads them."""
-    def __init__(self, failure_filer: SourceFailureFiler | None = None) -> None:
+    def __init__(self, failure_reporter: SourceFailureReporter | None = None, *, recover_failures: bool = False) -> None:
         super().__init__()
-        self.failure_filer: SourceFailureFiler | None = failure_filer
+        self.failure_reporter: SourceFailureReporter | None = failure_reporter
+        self.recover_failures: bool = recover_failures
         self.before_read: dict[Path, record_store.FileStamp] = {}
         self.notices: dict[tuple[Path, str], str] = {}
         self.folder_entries: dict[Path, tuple[Path, ...]] = {}
+
+    @cached_property
+    def pending_loads(self) -> set[str]:
+        if not self.recover_failures:
+            return set()
+        try:
+            return review_save_bug.failed_sources()
+        except (OSError, ValueError):
+            log_source_failure(state_root(), 'Could not read the save fault state.')
+            return set()
+
+    def loaded(self, path: Path, entry: str = '') -> None:
+        if not self.pending_loads:
+            return
+        label = source_label(path, entry)
+        if label not in self.pending_loads:
+            return
+        self.pending_loads.remove(label)
+        try:
+            review_save_bug.source_loaded(label)
+        except (OSError, ValueError, RuntimeError):
+            log_source_failure(state_root(), 'Could not clear the load fault alert.')
 
     def record_files(self, folder: Path, *, recursive: bool = False,
                      names: set[str] | None = None) -> Iterator[Path]:
@@ -85,6 +118,8 @@ class ReviewSourceStamps(record_store.DerivedSources):
                     self.folder_entries[folder] = tuple(folder.iterdir())
                 except FileNotFoundError:
                     pass
+                else:
+                    self.loaded(folder)
         for path in self.folder_entries[folder]:
             if not recursive and (path.suffix != '.md' or names is not None and path.name not in names):
                 continue
@@ -95,26 +130,24 @@ class ReviewSourceStamps(record_store.DerivedSources):
                     yield path
 
     def skipped(self, path: Path, entry: str, error: Exception, *,
-                report: SourceFailureReport = SourceFailureReport.FILE_BUG) -> None:
+                report: SourceFailureReport = SourceFailureReport.SEND_ALERT) -> None:
         if path not in self.before_read:
             self.append(path)
-        # The path names the file, so the last key part names the record in every reader.
-        record = entry.rsplit('/', 1)[-1]
-        label = f'{path} ({record})' if record else str(path)
+        label = source_label(path, entry)
         self.notices[path, entry] = utf8_display(f'Could not load {label}.')
         detail = ' '.join(str(error).splitlines()) or type(error).__name__
         reason = utf8_display(f'Could not load {label}: {detail}')
         log_source_failure(state_root(), reason)
         if isinstance(error, record_store.GitHistoryUnreadable):
-            # One Git fault reaches each document in the repository, so the report names the repository once.
-            label = str(error.repository)
-            reason = utf8_display(f'Could not read the Git history in {label}: {error.detail}')
-        if self.failure_filer is None or report is SourceFailureReport.NOTICE_ONLY:
+            reason = utf8_display(f'Could not read the Git history in {error.repository}: {error.detail}')
+        if self.failure_reporter is None or report is SourceFailureReport.NOTICE_ONLY:
             return
         try:
-            self.failure_filer(label, reason)
+            self.failure_reporter(label, reason)
+            if self.recover_failures:
+                self.pending_loads.add(label)
         except (OSError, ValueError, RuntimeError) as failure:
-            log_source_failure(state_root(), utf8_display(f'Could not file the Review source Bug: {failure}'))
+            log_source_failure(state_root(), utf8_display(f'Could not report the Review source fault: {failure}'))
 
     def skipped_record(self, path: Path, entry: str, error: Exception) -> None:
         self.skipped(path, entry, error)
@@ -149,8 +182,8 @@ class ReviewSourceStamps(record_store.DerivedSources):
 class QuestionQueueSources(ReviewSourceStamps):
     """Track Question store discovery and file searches by owner."""
 
-    def __init__(self, failure_filer: SourceFailureFiler | None) -> None:
-        super().__init__(failure_filer)
+    def __init__(self, parent: ReviewSourceStamps) -> None:
+        super().__init__(parent.failure_reporter, recover_failures=parent.recover_failures)
         self.stores: dict[staff.StaffId, set[Path]] = {}
         self.searches: dict[staff.StaffId, set[Path]] = {}
         self.settings: tuple[Path, ...] = (conf.path('production'), conf.path('machines'), conf.path('names'))
@@ -200,8 +233,8 @@ def log_source_failure(_store: Path, reason: str) -> None:
 
 class LinkedReviewSourceStamps(ReviewSourceStamps):
     """Track the projection that Studio reads for its linked reviews."""
-    def __init__(self, failure_filer: SourceFailureFiler | None = None) -> None:
-        super().__init__(failure_filer)
+    def __init__(self, failure_reporter: SourceFailureReporter | None = None, *, recover_failures: bool = False) -> None:
+        super().__init__(failure_reporter, recover_failures=recover_failures)
         self.failed_records: set[tuple[Path, str]] = set()
         self.change_lists: dict[tuple[Path, bool], change_review.ReviewListSnapshot] = {}
         self.requested_changes: set[str] = set()
@@ -217,7 +250,7 @@ class LinkedReviewSourceStamps(ReviewSourceStamps):
 @contextmanager
 def guard_source(path: Path, sources: list[Path] | None, *,
                  skip: tuple[type[Exception], ...] = (), entry: str = '',
-                 change_list: bool = False) -> Generator[None]:
+                 change_list: bool = False, reports_load: bool = False) -> Generator[None]:
     """Track the source and isolate read failures during Review scans."""
     if isinstance(sources, ReviewSourceStamps):
         sources.append(path)
@@ -240,6 +273,9 @@ def guard_source(path: Path, sources: list[Path] | None, *,
             logging.getLogger(__name__).warning('Review source %s: %s', label, error)
         else:
             raise
+    else:
+        if reports_load:
+            source_loaded(sources, path, entry)
 
 
 @contextmanager
@@ -871,19 +907,28 @@ def read_change_list(path: Path, sources: list[Path] | None, *, include_reviewed
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped_record(path, row, error)
 
+    def read() -> change_review.ReviewListSnapshot:
+        if selected_rows:
+            snapshot = change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
+                                                     skipped_row=skipped, selected_rows=selected_rows)
+        else:
+            snapshot = change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
+                                                     skipped_row=skipped)
+        if isinstance(sources, ReviewSourceStamps) and sources.pending_loads:
+            for row in chain(snapshot.pending, snapshot.reviewed):
+                sources.loaded(path, row['#'])
+        return snapshot
+
     if selected_rows:
-        return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
-                                             skipped_row=skipped, selected_rows=selected_rows)
+        return read()
     if not selected_row and not isinstance(sources, ReviewSourceStamps):
         return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners)
     if isinstance(sources, LinkedReviewSourceStamps) and not (selected_row or collect_owners):
         key = (path.absolute(), include_reviewed)
         if key not in sources.change_lists:
-            sources.change_lists[key] = change_review.review_snapshot(
-                path, include_reviewed=include_reviewed, skipped_row=skipped)
+            sources.change_lists[key] = read()
         return sources.change_lists[key]
-    return change_review.review_snapshot(path, include_reviewed=include_reviewed, collect_owners=collect_owners,
-                                        skipped_row=skipped)
+    return read()
 
 
 def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, document: Path | None = None,
@@ -914,7 +959,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
         paths = sorted(source_paths(folder, change_review.PREFIX+'*.md', sources=sources))
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
     for path in paths:
-        with guard_source(path, sources, change_list=document is not None):
+        with guard_source(path, sources, change_list=document is not None, reports_load=True):
             if sources is not None:
                 sources.append(path)
             selected_row = selection.key.rsplit('/', 1)[-1] if isinstance(selection, ExactReviewRecord) else ''
@@ -961,6 +1006,8 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                     fields = (_read_change_delivery_fields(delivery_path, sources)
                               if delivery_names is None or delivery_path.name in delivery_names else None)
                     slots = decode_change_delivery(fields)
+                    if fields is not None:
+                        source_loaded(sources, delivery_path, row['#'])
                     state = change_state(row, slots)
                     if state not in states:
                         continue
@@ -1180,7 +1227,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 folder = update_registration.question_folder(document, members, lines=lines)
                 if isinstance(folder, update_registration.QuestionFolder):
                     current = (folder.path,)
-        with guard_source(location, sources, skip=(FileNotFoundError,)):
+        with guard_source(location, sources, skip=(FileNotFoundError,), reports_load=True):
             for folder in record_store.known_folders(record_store.RecordKind.QUESTION, identity, current,
                                                      document=document, strict=sources is not None, sources=sources,
                                                      history_scope=history_scope):
@@ -1282,6 +1329,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     allowed_owners=(*allowed, staff.StaffId('')) if shared else allowed,
                     shown_id=lookup.identity if isinstance(lookup, ReviewShownId) else '',
                     index_only=isinstance(sources, ReviewSourceStamps)):
+                source_loaded(sources, path)
                 if not record.owner and history_scope is record_store.HistoryScope.CHECKOUT:
                     continue
                 if shared and not record.owner:
@@ -1341,7 +1389,7 @@ class QuestionQueueCache:
         if isinstance(saved, QuestionQueueProjection) and saved.current(members, zone):
             sources.include_read(saved.sources)
             return [self.refresh_legacy_route(item, members) for item in saved.records]
-        inputs = QuestionQueueSources(sources.failure_filer)
+        inputs = QuestionQueueSources(sources)
         records = question_items(members, documents, zone=zone, sources=inputs)
         sources.include_read(inputs)
         self._projection = QuestionQueueProjection(members, zone, tuple(records), inputs)
@@ -1473,6 +1521,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                             if fields.get('state') == [investigation.InvestigationState.READ]:
                                 continue
                         record = investigation.read_review_record(path)
+                    source_loaded(sources, path)
                     if (record.owner != identity or investigation_type(record) not in kinds
                             or record.review_presence is investigation.InvestigationReviewPresence.REMOVED
                             and not (isinstance(selection, ExactReviewRecord)
@@ -1733,6 +1782,7 @@ def read_proposal_prerequisite(path: Path, dependency: str, owner: staff.StaffId
             if not readable or not candidate.is_file():
                 return False
             other = Issue(candidate, record_store.read_header(candidate, sources=sources, strict=True))
+            source_loaded(sources, candidate)
             sent = isinstance(sent_proposal_origin(other, sources), new_item_dialog.ReviewSubmission)
             matches = (sent or is_open_proposal(other)) and proposal_belongs_to(other, owner, proposers, members, sent=sent)
         return matches
@@ -1817,7 +1867,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     if producer_doc.is_file():
                         if (configured := record_store.issues_folder(producer_doc)) is not None:
                             current = (configured,)
-            with guard_source(doc if doc is not None else state_root(), sources):
+            with guard_source(doc if doc is not None else state_root(), sources, reports_load=True):
                 for folder in record_store.known_folders(record_store.RecordKind.PROPOSAL, owner, current, document=doc,
                                                          strict=sources is not None, sources=sources,
                                                          history_scope=history_scope):
@@ -1882,6 +1932,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     matching = references[scope].get(dependency, set())
                     return proposal_prerequisite(path, dependency, matching.__contains__, matching)
                 item = issue_item(issue, owner, members, zone=zone, sources=sources, prerequisite=prerequisite)
+                source_loaded(sources, issue.path)
                 if item.state in states:
                     found[item.key] = item
         if not isinstance(scope, Path) or exact and (owner != selection.owner or selection.key == 'proposal/'+str(selection.path)):
@@ -1892,12 +1943,13 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         for path in ledgers:
             if not selection.includes(path):
                 continue
-            with guard_source(path, sources):
+            with guard_source(path, sources, reports_load=True):
                 for row in backlog_review_rows(path, sources, exact=exact):
                     with guard_record(path, sources, entry=row.proposal) as readable:
                         if not readable:
                             continue
                         item = improvement_item(path, row, owner, members, zone, sources)
+                        source_loaded(sources, path, row.proposal)
                         if ReviewState.OPEN in states and selection.includes(path, item.key) and item.key not in found:
                             found[item.key] = item
     if owner_options is not None:
@@ -1996,7 +2048,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
             continue
         if sources is not None:
             sources.append(path)
-        with guard_source(path, sources, skip=(FileNotFoundError,)):
+        with guard_source(path, sources, skip=(FileNotFoundError,), reports_load=True):
             invalid: set[str] = set()
             def skip_review(source: Path, identity: str, error: Exception) -> None:
                 invalid.add(identity)
@@ -2008,10 +2060,13 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                     raise error
                 else:
                     logging.getLogger(__name__).warning('Review source %s (%s): %s', source, identity, error)
-            with path.open('rb', buffering=0) as ledger, guard_source(efficiency_reviews.path(path), sources):
+            review_path = efficiency_reviews.path(path)
+            with path.open('rb', buffering=0) as ledger, guard_source(review_path, sources, reports_load=True):
                 revision = record_store.stat_stamp(os.fstat(ledger.fileno()))
                 rows = prepared_efficiency_rows(path, revision)
                 reviews = efficiency_reviews.read(path, sources, skipped=skip_review)
+                for identity in reviews:
+                    source_loaded(sources, review_path, identity)
                 for row in rows:
                     index = row.line_number
                     identity = f'E{index+1}'
@@ -2027,6 +2082,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                         _ = ledger.seek(row.offset)
                         line = ledger.read(row.size).decode('utf-8').splitlines()[0]
                         item = efficiency_item(path, index, line, review, owner, members, zone)
+                        source_loaded(sources, path, identity)
                         if owner_options is not None:
                             owner_options[owner] = owner_name(owner, members)
                         found.append(item)
@@ -2200,7 +2256,7 @@ def ordered(items: list[ReviewItem], sources: list[Path] | None, zone: ZoneInfo)
     strict_queues = sources is not None and not isinstance(sources, LinkedReviewSourceStamps)
     for queue in dict.fromkeys(name for item in items for name in (item.queue, 'next-'+item.owner)):
         states[queue] = urgency.QueueState()
-        with guard_source(urgency.queue_state_path(queue), sources):
+        with guard_source(urgency.queue_state_path(queue), sources, reports_load=True):
             states[queue] = urgency.read_queue_state(queue, strict=strict_queues)
     entries: list[urgency.Entry[ReviewItem]] = []
     queues: dict[str, list[urgency.Entry[ReviewItem]]] = {}
@@ -2212,6 +2268,7 @@ def ordered(items: list[ReviewItem], sources: list[Path] | None, zone: ZoneInfo)
             ranked_entry = entry(normalized)
             # Check rank and time conversions for this record before comparing it with others.
             _ = urgency.order((ranked_entry,))
+            source_loaded(sources, source_path(item), item.key)
             entries.append(ranked_entry)
             queues.setdefault(item.queue, []).append(ranked_entry)
     ended: dict[str, datetime] = {}
@@ -2391,8 +2448,10 @@ def with_later(items: list[ReviewItem], sources: list[Path] | None = None, *,
             raise error
 
     times: dict[str, datetime] = {}
-    with guard_source(review_later.path(), sources):
+    with guard_source(review_later.path(), sources, reports_load=True):
         times = review_later.times(sources, zone=zone, skipped=skip_time if sources is not None else None)
+        for key in times:
+            source_loaded(sources, review_later.path(), key)
     return [replace(item, times=replace(item.times, later=times.get(item.key, item.times.later)))
             if item.state != ReviewState.VALIDATING else item
             for item in items if item.key not in invalid or item.state == ReviewState.VALIDATING]

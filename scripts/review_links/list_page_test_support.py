@@ -1895,7 +1895,7 @@ window.fixtureRefreshList=async()=>{
  const unknown=reply=>reply(Response.json({state:'read'}));
  const saved=reply=>reply(Response.json({words_saved:true}));
  const missing=reply=>reply(Response.json({outcome:'missing',reason:'The save was missing.',
-  bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}));
+  save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
  const checkReports=async count=>{
   await paint();
   if(reports.length!==count) throw new Error('Expected '+count+' reports. Received '+reports.length+'.');
