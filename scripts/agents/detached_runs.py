@@ -5715,12 +5715,10 @@ def command_deliver_finished(args: argparse.Namespace) -> int:
                         break
                     if record["status"] != "finished" or path.with_suffix(".exit").exists():
                         return FINISH_RETRY
-                    if _held_worker_result(record.get("delivery", "")) and not _needs_completion(record):
-                        _remove_waiter_pin(record.get("waiter_pin", {}).get("VERIFY_SCRIPT_PIN", ""))
-                        break
-                    status = _attempt_finished_delivery(path, record)
+                    held = _held_worker_result(record.get("delivery", "")) and not _needs_completion(record)
+                    status = 0 if held else _attempt_finished_delivery(path, record)
                     if status not in (FINISH_RETRY, FINISH_RETRY_NOW, os.EX_CONFIG):
-                        _remove_waiter_pin(record.get("waiter_pin", {}).get("VERIFY_SCRIPT_PIN", ""))
+                        _remove_waiter_pin(record.get("waiter_pin", {}))
                 except conf.Unusable:
                     raise
                 except (Exception, SystemExit) as error:
@@ -5783,10 +5781,11 @@ def _interrupt_waiter_pin_cleanup(number: int, _frame: object) -> None:
     raise WaiterPinCleanupInterrupted(128 + number)
 
 
-def _remove_waiter_pin(folder: str) -> None:
+def _remove_waiter_pin(environment: Mapping[str, str]) -> None:
+    folder = environment.get("VERIFY_SCRIPT_PIN", "")
     if not folder:
         return
-    pin = verify_script_pin.from_code_root(Path(folder))
+    pin = verify_script_pin.from_code_root(Path(folder), environment)
     if not isinstance(pin, verify_script_pin.VerifyScriptPin) or not (pin.folder / ".detached").is_file():
         return
     with contextlib.ExitStack() as signals:
@@ -5819,6 +5818,8 @@ def command_finish(args: argparse.Namespace) -> int:
             path.with_suffix(".exit").unlink(missing_ok=True)
     if status == 0 and _delivery_job(path).is_symlink() and not getattr(args, "save_only", False):
         _ = _wake_finisher(record=path)
+    elif status == 0 and not path.exists():
+        _remove_waiter_pin(os.environ)
     return status
 
 

@@ -107,7 +107,7 @@ def finish_or_deliver(path: Path, *, first: bool = False) -> int:
     finally:
         owned.reset(token)
     if status not in (detached_runs.FINISH_RETRY, detached_runs.FINISH_RETRY_NOW, os.EX_CONFIG):
-        detached_runs._remove_waiter_pin(os.environ.get("VERIFY_SCRIPT_PIN", ""))  # pyright: ignore[reportPrivateUsage]
+        detached_runs._remove_waiter_pin(os.environ)  # pyright: ignore[reportPrivateUsage]
     saved = detached_runs._read_record_if_present(path)  # pyright: ignore[reportPrivateUsage]
     if status == 0 and saved is not None:
         return int(bool(saved.get("scope_error") or detached_runs._result_push_failed(  # pyright: ignore[reportPrivateUsage]

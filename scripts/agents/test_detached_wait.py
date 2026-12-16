@@ -322,7 +322,8 @@ wait
                         self.assertEqual(process.wait(timeout=30), 0)
                     finally:
                         _ = control_pipe.write(b"done\n")
-                self.wait_for_finishes([path], lambda: not pin.exists() and not path.with_suffix(".exit").exists())
+                wait_until(lambda: not pin.exists(), pin.parent, timeout=30)
+                self.assertFalse(path.with_suffix(".exit").exists(), path.with_suffix(".log").read_text())
                 status = 137 if command in ("resistant leader", "unreadable identity") else 143
                 saved = detached_run_record.read_detached_record(path)
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", status))
@@ -538,10 +539,10 @@ if path.stem == 'first':
                         self.assertFalse(saved.get("delivery"))
                     self.assertFalse(detached_run_record.read_detached_record(first).get("delivery"))
                     connection.sendall(b"x")
-                self.wait_for_folder_cleanup([first, second], queue)
-                notices = (root / "delivered").read_text().splitlines()
-                self.assertEqual(notices, ["second", "first"] if other_folder else ["first", "second"])
-                self.assertCountEqual((root / "finished").read_text().splitlines(), ["first", "second"])
+            self.wait_for_folder_cleanup([first, second], queue)
+            notices = (root / "delivered").read_text().splitlines()
+            self.assertEqual(notices, ["second", "first"] if other_folder else ["first", "second"])
+            self.assertCountEqual((root / "finished").read_text().splitlines(), ["first", "second"])
 
     @unittest.skipUnless(Path("/proc/self/status").is_file(), "RSS measurement requires Linux.")
     def test_peak_rss_for_seventy_saved_exits(self) -> None:

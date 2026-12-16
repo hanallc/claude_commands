@@ -143,7 +143,7 @@ def observe_fixture_finishers(queue: Path) -> Generator[None]:
         if not watch and record is None:
             return arguments
         receipt = queue / ("watch.exited" if watch else "wake.exited")
-        script = 'receipt=$1; shift; "$@"; status=$?; : > "$receipt"; exit "$status"'
+        script = 'receipt=$1; shift; "$@" > "$receipt.log" 2>&1; status=$?; echo "$status" > "$receipt"; exit "$status"'
         return ["/bin/sh", "-c", script, "fixture-finisher", str(receipt), *arguments]
 
     with patch.object(detached_runs, "_finish_launch_arguments", new=with_receipt):
@@ -569,13 +569,9 @@ class DetachedRunsTests(unittest.TestCase):
             + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
         launcher.chmod(0o700)
         source_launcher = original / "scripts/lib/py"
-        source_launcher.parent.mkdir(parents=True)
-        (original / "scripts/agents").mkdir(exist_ok=True)
-        (original / "scripts/agents/detached_runs.py").touch()
-        _ = source_launcher.write_text(launcher.read_text().replace(repr(str(pin)), repr(str(source))).replace(
-            "from scripts.agents import detached_runs",
-            "from scripts.agents import detached_runs\n"
-            + f"detached_runs.__file__ = {str(original / 'scripts/agents/detached_runs.py')!r}"))
+        _ = shutil.copytree(source / "scripts", original / "scripts", symlinks=True,
+                            dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        _ = source_launcher.write_text(launcher.read_text().replace(repr(str(pin)), repr(str(original))))
         source_launcher.chmod(0o700)
         _ = launcher.write_text(launcher.read_text().replace("from scripts.agents import detached_runs",
             'assert sys.argv[2] != "finish", "the pin ran finish"\nfrom scripts.agents import detached_runs'))
@@ -596,7 +592,8 @@ class DetachedRunsTests(unittest.TestCase):
                 raise OSError("fixture PID write failure")
             write_text_atomic(path, contents)
 
-        with (observe_fixture_finishers(self.finisher_queue()),
+        queue = self.finisher_queue()
+        with (observe_fixture_finishers(queue),
               patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
                                       "VERIFY_SCRIPT_COMMIT": "a" * 40}),
               patch.object(detached_runs, "__file__", str(pinned_supervisor)),
@@ -621,10 +618,11 @@ class DetachedRunsTests(unittest.TestCase):
             self.assertEqual(supervisor.wait(timeout=20), 0, log.read_text())
         except subprocess.TimeoutExpired:
             self.fail(log.read_text())
-        wait_until(lambda: not pin.exists(), record.parent)
+        wait_until(lambda: all((queue / name).is_file() for name in ("watch.exited", "wake.exited")), queue, timeout=30)
+        diagnostics = log.read_text() + "".join(output.read_text() for output in queue.glob("*.exited.log"))
+        self.assertFalse(pin.exists(), diagnostics)
         self.assertEqual(runs.read_text().splitlines(), ["detached"])
         self.assertEqual(worker_lifecycle.read_json_object(record)["finish_source_root"], str(original))
-        self.assertFalse(pin.exists())
 
     def test_a_work_tree_run_finishes_with_the_main_checkout_code(self) -> None:
         main = self.root / "main"
