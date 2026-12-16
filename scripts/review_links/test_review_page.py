@@ -5083,6 +5083,10 @@ function installCardTransport(view){
         self.assertIn('page-owner/C2', snapshot.records)
         self.assertEqual(snapshot.page.count(str(path).encode()), 1)
 
+    def test_each_body_read_has_its_own_source_collector(self) -> None:
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIsNot(snapshot.body_sources, snapshot.body_sources)
+
     def test_snapshot_serves_the_shell_index_and_one_body_without_store_reads(self) -> None:
         key = self.question('A question with a private body?')
         _ = review_page.submit(self.root, self.body('page-owner/C1', 'works'), self.status)

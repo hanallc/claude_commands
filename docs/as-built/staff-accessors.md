@@ -33,7 +33,9 @@ An exit keeps the duties on their current row. An exited row cannot receive duti
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
 The fallback message names the missing duty and gives the `agents duty move` command.
-The Accounts fault and Save failed alerts require a current duty holder.
+The Accounts fault alert requires a current duty holder.
+If no one holds the save-faults duty, Review sends the Save failed alert to the console owner.
+Review retries if neither recipient can receive the alert.
 
 | Duty | Setting or use |
 | --- | --- |

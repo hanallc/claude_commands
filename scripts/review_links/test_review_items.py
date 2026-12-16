@@ -52,6 +52,19 @@ class ReviewSourceReadTests(unittest.TestCase):
                                                      mock.call("change routing: /fixture/change.md")])
 
 
+    def test_a_parsed_row_does_not_clear_an_owner_lookup_failure(self) -> None:
+        path = Path("/fixture/change.md")
+        sources = review_items.ReviewSourceStamps(recover_failures=True)
+        label = "owner lookup: /fixture/change.md (C7)"
+        with (mock.patch.object(review_save_bug, "failed_sources", return_value={label}),
+              mock.patch.object(review_save_bug, "source_loaded") as loaded):
+            sources.loaded(path, "C7")
+            loaded.assert_not_called()
+            with review_items.guard_record(path, sources, entry="C7", stage="owner lookup"):
+                pass
+            loaded.assert_called_once_with(label)
+
+
 class ReviewProposalOwnersTests(unittest.TestCase):
     def test_legacy_name_and_staff_id_share_one_proposer_and_owner(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

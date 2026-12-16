@@ -900,7 +900,7 @@ class ReviewSnapshot:
         entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
 
-    @cached_property
+    @property
     def body_sources(self) -> ReviewSourceStamps:
         return ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
 

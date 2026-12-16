@@ -6191,6 +6191,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
         self.alert_recovery: threading.Thread | None = None
+        self.next_fault_retry: float = 0.0
         self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
@@ -6843,6 +6844,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self._list_projection_thread = threading.Thread(target=rebuild, name="List projection repair", daemon=True)
             self._list_projection_thread.start()
 
+    def recover_alerts(self, retry_faults: bool) -> None:
+        self.delivery_status.recover_deferred_alerts(stopping=self._stopping.is_set)
+        if retry_faults and not self._stopping.is_set():
+            try:
+                review_save_bug.recover_pending_alerts()
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"Review alert recovery failed ({type(error).__name__}).", file=sys.stderr)
+
     @override
     def service_actions(self) -> None:
         now = time.monotonic()
@@ -6921,11 +6930,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.question_recovery = threading.Thread(
                     target=recover_questions, name="Question recovery", daemon=True)
                 self.question_recovery.start()
-            if (self.delivery_status.has_deferred_alerts()
+            retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
+            if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):
+                if retry_faults:
+                    self.next_fault_retry = now + settings.number("unrouted_alert_retry_seconds")
                 self.alert_recovery = threading.Thread(
-                    target=self.delivery_status.recover_deferred_alerts, kwargs={"stopping": self._stopping.is_set},
-                    name="Alert recovery", daemon=True)
+                    target=self.recover_alerts, args=(retry_faults,), name="Alert recovery", daemon=True)
                 self.alert_recovery.start()
             with self._item_delivery_lock:
                 studio_notices_pending = bool(self._studio_notice_retries)

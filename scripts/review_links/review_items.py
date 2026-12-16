@@ -58,7 +58,7 @@ def source_stamp(path: Path) -> record_store.FileStamp:
         return record_store.MISSING_STAMP
 
 
-SourceFailureReporter = Callable[[str, str], None]
+SourceFailureReporter = Callable[[str, str, Exception, Path], None]
 """Report a source label and its failure reason."""
 
 
@@ -108,7 +108,7 @@ class ReviewSourceStamps(record_store.DerivedSources):
         label = stage_label(path, entry, stage)
         if label not in self.pending_loads:
             return
-        self.pending_loads.remove(label)
+        self.pending_loads.discard(label)
         try:
             review_save_bug.source_loaded(label)
         except (OSError, ValueError, RuntimeError):
@@ -151,7 +151,7 @@ class ReviewSourceStamps(record_store.DerivedSources):
             return
         try:
             label = stage_label(guard_path or path, entry, stage)
-            self.failure_reporter(label, reason)
+            self.failure_reporter(label, reason, error, guard_path or path)
             if self.recover_failures:
                 self.pending_loads.add(label)
         except (OSError, ValueError, RuntimeError) as failure:
@@ -990,7 +990,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                 if fields in known:
                     continue
                 known.add(fields)
-                with guard_record(path, sources, entry=row['#']) as readable:
+                with guard_record(path, sources, entry=row['#'], stage='owner lookup') as readable:
                     if not readable:
                         continue
                     tab = routing.owner_and_production(path, row).owner.tab
@@ -1004,7 +1004,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                 if not selection.includes(path, key):
                     continue
                 delivery_path = change_routing.delivery_path(root, path, row['#'])
-                with guard_record(delivery_path, sources, entry=row['#']) as readable:
+                with guard_record(delivery_path, sources, entry=row['#'], stage='change delivery') as readable:
                     if not readable:
                         continue
                     if row.get('Verdict') and ReviewState.DONE not in states:
@@ -1014,32 +1014,33 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                     fields = (_read_change_delivery_fields(delivery_path, sources)
                               if delivery_names is None or delivery_path.name in delivery_names else None)
                     slots = decode_change_delivery(fields)
-                    if fields is not None:
-                        source_loaded(sources, delivery_path, row['#'])
                     state = change_state(row, slots)
                     if state not in states:
                         continue
-                    assignment = routing.owner_and_production(path, row)
-                    if scope_queue is None:
-                        tab = assignment.owner.tab
-                        doc = routing.production(tab)
-                        queue_source = (tab, path if doc is None else doc)
-                        if queue_source not in queues:
-                            current = change_review.scope_list(doc, record=members, sources=sources) if doc is not None else path
-                            queue = change_queue_name(doc, members, current) if doc is not None else change_review.queue(path)
-                            queues[queue_source] = queue, current
-                        queue, current = queues[queue_source]
-                    else:
-                        queue, current = scope_queue
-                    recipients = validation_recipients(fields) if state == ReviewState.VALIDATING else ()
-                    handed_at = delivery_time(fields, 'handed_at')
-                    answered_at = delivery_time(fields, 'answered_at') or question_path.NO_ANSWER_TIME
-                    answer_owner = cast(dict[str, object], fields).get("answered_by") if isinstance(fields, dict) else None
-                    answered_by = staff.StaffId(answer_owner) if isinstance(answer_owner, str) else NO_SAVED_CHANGE_ANSWERER
-                    list_items.append(change_item(path, row, assignment, members, queue, current, slots,
-                                                  zone=zone, handed_at=handed_at, validators=recipients,
-                                                  answered_at=answered_at, answered_by=answered_by,
-                                                  sources=sources if document is not None else None))
+                    with guard_record(path, sources, entry=row['#'], stage='change assignment') as assigned:
+                        if not assigned:
+                            continue
+                        assignment = routing.owner_and_production(path, row)
+                        if scope_queue is None:
+                            tab = assignment.owner.tab
+                            doc = routing.production(tab)
+                            queue_source = (tab, path if doc is None else doc)
+                            if queue_source not in queues:
+                                current = change_review.scope_list(doc, record=members, sources=sources) if doc is not None else path
+                                queue = change_queue_name(doc, members, current) if doc is not None else change_review.queue(path)
+                                queues[queue_source] = queue, current
+                            queue, current = queues[queue_source]
+                        else:
+                            queue, current = scope_queue
+                        recipients = validation_recipients(fields) if state == ReviewState.VALIDATING else ()
+                        handed_at = delivery_time(fields, 'handed_at')
+                        answered_at = delivery_time(fields, 'answered_at') or question_path.NO_ANSWER_TIME
+                        answer_owner = cast(dict[str, object], fields).get("answered_by") if isinstance(fields, dict) else None
+                        answered_by = staff.StaffId(answer_owner) if isinstance(answer_owner, str) else NO_SAVED_CHANGE_ANSWERER
+                        list_items.append(change_item(path, row, assignment, members, queue, current, slots,
+                                                      zone=zone, handed_at=handed_at, validators=recipients,
+                                                      answered_at=answered_at, answered_by=answered_by,
+                                                      sources=sources if document is not None else None))
             found.extend(list_items)
     return found
 
@@ -1319,7 +1320,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 paths = {path: ids for path, ids in index_paths(duplicates).items() if any(
                     owner in duplicates or path.name in selected_questions[owner] for owner in ids)}
     for path, identities_in_path in paths.items():
-        with guard_record(path, sources, skip=(FileNotFoundError,)) as readable:
+        with guard_record(path, sources, skip=(FileNotFoundError,), stage='question record') as readable:
             if not readable:
                 continue
             allowed = tuple(dict.fromkeys(identities_in_path))
@@ -1337,7 +1338,6 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     allowed_owners=(*allowed, staff.StaffId('')) if shared else allowed,
                     shown_id=lookup.identity if isinstance(lookup, ReviewShownId) else '',
                     index_only=isinstance(sources, ReviewSourceStamps)):
-                source_loaded(sources, path)
                 if not record.owner and history_scope is record_store.HistoryScope.CHECKOUT:
                     continue
                 if shared and not record.owner:
@@ -1483,7 +1483,8 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
             for path in paths:
                 if sources is not None and not isinstance(sources, ReviewSourceStamps):
                     sources.append(path)
-                with guard_record(path, sources, skip=(FileNotFoundError, list_destination.InvestigationError)) as readable:
+                with guard_record(path, sources, skip=(FileNotFoundError, list_destination.InvestigationError),
+                                  stage='investigation record') as readable:
                     if not readable or not path.is_file():
                         continue
                     if (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
@@ -1529,7 +1530,6 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                             if fields.get('state') == [investigation.InvestigationState.READ]:
                                 continue
                         record = investigation.read_review_record(path)
-                    source_loaded(sources, path)
                     if (record.owner != identity or investigation_type(record) not in kinds
                             or record.review_presence is investigation.InvestigationReviewPresence.REMOVED
                             and not (isinstance(selection, ExactReviewRecord)

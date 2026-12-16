@@ -527,6 +527,13 @@ class ReviewLinksServerTests(unittest.TestCase):
                     super().review_post()
 
             @override
+            def review_refusal(self, status: int, reason: str, error: Exception, fields: dict[str, list[str]],
+                               attempt: str, hold_id: str | serve.ReviewHoldAbsent = serve.ReviewHoldAbsent.DIRECT_SAVE, *,
+                               hold_admission: bool = False) -> None:
+                with review_posts.running():
+                    super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
+
+            @override
             def review_delivery_retry_post(self, query: str) -> None:
                 with review_posts.running():
                     super().review_delivery_retry_post(query)
@@ -10809,17 +10816,20 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(investigation.records(holder.id), [])
         self.assertEqual(the_list.records(holder.id), [])
 
-    def test_missing_save_keeps_the_send_failure_until_the_repeat_interval(self) -> None:
+    def test_missing_save_retries_after_restart_without_another_report(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the draft words.')
         attempt, reason = secrets.token_hex(16), 'The connection dropped.'
         with patch.object(review_save_bug, '_send', return_value=review_save_bug.UNSENT):
             status, result = self.review_save_report(form, attempt, reason)
         self.assertEqual((status, result['outcome'], result['reason']), (200, 'missing', reason))
-        self.assertEqual(result, {"outcome": "missing", "reason": reason, "alert_pending": False,
-                                  "save_fault": "Save failed at 7:30 AM. The alert did not reach the duty holder."})
-        self.assertEqual(self.review_save_report(form, attempt, reason), (status, result))
+        self.assertIs(result["alert_pending"], True)
         self.assertEqual(self.save_alerts, [])
+        with patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.root)):
+            self.server.recover_alerts(True)
+            self.server.recover_alerts(True)
+        self.assertEqual(len(self.save_alerts), 1)
+        self.assert_save_fault(self.review_save_report(form, attempt, reason)[1])
 
     def test_review_refusal_arrives_while_the_fault_store_is_locked(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
@@ -11265,6 +11275,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             'reason': 'The server could not record the hold.', 'failure_attempt': attempt}))
         hold.assert_not_called()
         self.assertEqual(self.hold_states(), [])
+        self.assertTrue(self.review_posts.wait_until_none_run())
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
         self.assertEqual(report['outcome'], 'refused')
         self.assert_save_fault(report)
@@ -11587,6 +11598,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual((status, marker, reply), (503, 'refused', {
             'reason': 'The server could not record the hold.', 'failure_attempt': attempt}))
         self.assertEqual(self.hold_states(), [])
+        self.assertTrue(self.review_posts.wait_until_none_run())
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
         self.assert_save_fault(report)
         next_attempt, next_hold = secrets.token_hex(16), send_hold.new_hold_id()

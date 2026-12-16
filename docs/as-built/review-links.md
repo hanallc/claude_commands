@@ -1115,10 +1115,12 @@ An answer to a valid Change row skips a malformed row in the same list and keeps
 Review skips unreadable records and offers **Retry**.
 Review logs each source failure and shows a notice for its file and row.
 A known source failure uses alert 79 and the title “Review could not load a file.”
-The alert identifies the operation. It omits raw errors, Git output and source paths.
+The alert names the source, the read stage and the error class.
+It omits raw errors and Git output.
 Review tracks each failed read by source and stage. A summary read cannot clear a card body failure.
-Review sends one clear when all failed reads recover. Repeated reads of one failed source count once per interval.
-Review drops stale source records after the snapshot retention period when it processes another fault.
+Review removes a failed source only after a successful read at that stage or when the source no longer exists.
+A source stays on the record regardless of its age.
+When no failed sources remain, Review uses the same recovery rule as a successful save.
 A List scan can clear an empty folder after it reads the folder.
 The history read skips a ref to a missing object and reads the other refs.
 Mockups and Branches show readable records and name the unavailable source beside **Retry**.
@@ -4843,7 +4845,8 @@ The **Not saved** button opens the list of unsent words. Each entry offers the o
 A change to the card state, action, or recipient stops the retry.
 The entry shows **Open the card** and asks the user to choose again.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
-The first alert is immediate. It includes the page, time, a safe card ID when available, and a fixed reason.
+The server tries the first alert immediately.
+It includes the page, time, a safe card ID when available, and a fixed reason.
 The alert asks the holder to look for an open List item before making one.
 The server creates and closes no List item. The alert omits the draft words.
 A secret scan alert gives the file, line, and rule ID. It omits the secret.
@@ -4852,11 +4855,21 @@ The report names the holder who received the alert. A duty change does not chang
 With no holder, the server logs the duty command and asks the console owner to assign the duty.
 The page reports the missing holder.
 Review saves, Studio saves, and source loads each have one key. File names, times, and IDs do not change the key.
-The repeat interval comes from `accounts.conf` under `fault_bug.repeat_minutes`.
-A repeat counts further failures since the last alert and asks the holder to keep one List item.
-The next successful save on the same page sends one clear after the reply and successful delivery.
-A clear preserves the repeat limit. A failed send must also wait for the repeat interval.
-The server records the attempt under the state lock. It releases the lock before the time-limited send.
+The server saves each pending alert before it sends the message outside the state lock.
+The Alert recovery thread retries pending alerts after a restart and without another failure report.
+It uses `unrouted_alert_retry_seconds` from `review_links.conf`.
+The first delivered alert starts the interval in `accounts.conf` under `fault_bug.repeat_minutes` (normally 24 hours).
+A failed attempt does not start the interval.
+Each key allows at most three messages in that interval.
+
+1. The first message reports the failure.
+2. The next successful save and delivery on that page, or recovery of all sources, sends one “works again” message.
+3. If the fault returns, the server sends “fails again” and “Do not make a second List item.”
+
+The server then sends no more messages for that key until the interval ends.
+The page keeps the name of the recipient who received the alert.
+After the interval, another failure starts a new interval on delivery.
+For a continuing fault, the alert counts further failures since the previous alert.
 If delivery fails after a save, Review reports the delivery failure after the reply.
 The draft stays visible. The browser retries pending reports while the server records the alert.
 Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.

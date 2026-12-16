@@ -21,7 +21,6 @@ from scripts.production import duty_alert, record_store, staff, unrouted_alert
 SAVE_FAULT_ALERT = 79
 MISSING = "No one holds the save-faults duty."
 MISSING_SENT = "No one holds the save-faults duty. The console owner received the alert."
-UNAVAILABLE = "The save-faults duty holder is unavailable."
 DISABLED = "The alert is off."
 UNSENT = "The alert did not reach the duty holder."
 PENDING = "The alert is pending."
@@ -42,7 +41,11 @@ class Fault(TypedDict):
     tried: float
     status: str
     closed: bool
-    clear_tried: float | None
+    cleared: float | None
+    messages: int
+    pending: bool
+    context: str
+    paths: dict[str, str]
 
 
 class Attempt(TypedDict):
@@ -91,7 +94,14 @@ def _read(path: Path) -> SavedFaults:
         generation, more = fields.get("generation"), fields.get("more")
         sent, sources = fields.get("sent"), fields.get("sources")
         tried = fields.get("tried", sent)
-        clear = fields.get("clear_tried")
+        clear = fields.get("cleared", fields.get("clear_tried"))
+        messages = fields.get("messages", 1 if sent is not None else 0)
+        pending = fields.get("pending", sent is None and fields.get("status") in (UNSENT, MISSING, PENDING))
+        context = fields.get("context", LOAD_TITLE if key == "load" else f"{key} save failed")
+        paths = _fields(fields.get("paths"))
+        if (key not in ("Review", "Studio", "load") or not isinstance(messages, int) or not 0 <= messages <= 3
+                or not isinstance(pending, bool) or not isinstance(context, str)):
+            continue
         status = fields.get("status", UNSENT)
         closed = fields.get("closed", False)
         if not (isinstance(generation, str) and generation and isinstance(more, int) and more >= 0
@@ -105,7 +115,8 @@ def _read(path: Path) -> SavedFaults:
             continue
         state["faults"][key] = Fault(generation=generation, more=more, sent=cast(float | None, sent),
             sources=cast(dict[str, float], sources), tried=at, status=status, closed=closed,
-            clear_tried=cast(float | None, clear))
+            cleared=cast(float | None, clear), messages=messages, pending=pending, context=context,
+            paths={label: name for label, name in paths.items() if isinstance(name, str)})
     for identity, entry in cast(dict[str, object], attempts).items():
         fields = _fields(entry)
         generation, recorded = fields.get("generation"), fields.get("time")
@@ -141,6 +152,8 @@ def _safe_reason(reason: str) -> str:
         return "Delivery failed."
     if reason.startswith("Could not read the Git history in "):
         return "Git history is unavailable."
+    if reason.startswith("[Errno "):
+        return "The source could not be read."
     start = min((i for c in "[{" if (i := reason.find(c)) >= 0), default=len(reason))
     if start < len(reason):
         try:
@@ -159,8 +172,7 @@ def _send(message: str) -> str:
         members = staff.snapshot()
         recipient = duty_alert.recipient(staff.Duty.SAVE_FAULTS, members)
         holder = members.by_id(recipient.staff_id)
-        if holder is None:
-            return UNAVAILABLE
+        assert holder is not None
         if recipient.missing_duty is not None:
             LOG.warning("No staff row holds save-faults. Run agents duty move save-faults --to STAFF.")
         timeout = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("page_request_timeout_seconds")
@@ -182,11 +194,89 @@ def _retention() -> float:
     return conf.read_or_repository("review_links", missing_keys_from_repository=True).number("snapshot_retention_seconds")
 
 
+def _message(key: str, fault: Fault) -> str:
+    if not fault["pending"]:
+        if fault["closed"] and fault["messages"] == 1 and fault["cleared"] is not None:
+            subject = "Review loads" if key == "load" else f"{key} saves"
+            return f"{subject} work again since {_time(fault['cleared'])}."
+        return ""
+    context = fault["context"]
+    sent = fault["sent"]
+    if fault["messages"] == 2:
+        subject = "The load" if key == "load" else "The save"
+        detail = f"{subject} fails again. Do not make a second List item."
+    elif sent is None:
+        title = context.partition("\n")[0]
+        detail = (f'First look for an open List item for this failure (title "{title}"). '
+                  + "If one is open, add this failure to it. If none is open, make one List item to fix the bug, and assign it.")
+    else:
+        subject = "The load" if key == "load" else "The page"
+        detail = f"{subject} is still failing, {fault['more']} more since {_time(sent)}. Do not make a second List item."
+    return f"{context}\n\n{detail}"
+
+
+def _deliver(key: str, now: datetime | None) -> None:
+    """Only one process sends for a key. A restart releases the send lock."""
+    path = _state_path()
+    with file_lock.exclusive(path.with_name(key + ".send.lock"), wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return
+        # A save can succeed or fail again while the sender runs.
+        for _ in range(3):
+            with file_lock.exclusive(path.with_suffix(".lock")):
+                fault = _read(path)["faults"].get(key)
+                if fault is None or not (message := _message(key, fault)):
+                    return
+            status = _send(message)
+            delivered = status.startswith("sent to ") or status == MISSING_SENT
+            at = (now or datetime.now(UTC)).timestamp()
+            with file_lock.exclusive(path.with_suffix(".lock")):
+                state = _read(path)
+                current = state["faults"].get(key)
+                if current is None:
+                    return
+                if fault["pending"]:
+                    current["status"] = status
+                    if delivered:
+                        if fault["messages"] == 2:
+                            current["messages"] = 3
+                        else:
+                            current.update(messages=1, sent=at)
+                        current["more"] = max(0, current["more"] - fault["more"])
+                        current["pending"] = False
+                elif delivered:
+                    current["messages"] = 2
+                    if not current["closed"]:
+                        current.update(pending=True, status=PENDING)
+                _write(path, state)
+            if not delivered or not _message(key, current):
+                return
+
+
+def has_saved_faults() -> bool:
+    return _state_path().is_file()
+
+
+def recover_pending_alerts(*, now: datetime | None = None) -> None:
+    """Retry saved alerts and check for deleted sources on the Alert recovery thread."""
+    path = _state_path()
+    for key, fault in _read(path)["faults"].items():
+        if _message(key, fault):
+            _deliver(key, now)
+        for label, name in fault["paths"].items():
+            try:
+                _ = Path(name).stat()
+            except FileNotFoundError:
+                _clear(key, label, now=now, observed=fault["sources"].get(label))
+            except OSError:
+                continue
+
+
 def _record(key: str, title: str, location: str, reason: str, attempt: str = "", source: str = "",
-            *, now: datetime) -> tuple[float, str] | None:
+            *, now: datetime | None, source_path: Path | None = None) -> tuple[float, str] | None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    at = now.timestamp()
+    at = (now or datetime.now(UTC)).timestamp()
     repeat = _repeat()
     with file_lock.exclusive(path.with_suffix(".lock")):
         state = _read(path)
@@ -197,116 +287,79 @@ def _record(key: str, title: str, location: str, reason: str, attempt: str = "",
             if fault is None or fault["closed"] or prior["generation"] != fault["generation"]:
                 return None
             return prior["time"], fault["status"]
-        cutoff = at - _retention()
-        if fault is not None and source and at - fault["tried"] >= repeat:
-            if source not in fault["sources"] and all(seen < cutoff for seen in fault["sources"].values()):
-                fault = None
-        if fault is None or (fault["closed"] and at - fault["tried"] >= repeat):
-            fault = Fault(generation=uuid4().hex, sent=None, more=0, sources={}, tried=at,
-                          status=PENDING, closed=False, clear_tried=None)
+        if fault is None:
+            fault = Fault(generation=uuid4().hex, sent=None, more=0, sources={}, tried=at, paths={},
+                          status=PENDING, closed=False, cleared=None, messages=0, pending=False, context="")
             faults[key] = fault
-            due = True
-        else:
-            due = at - fault["tried"] >= repeat
-            if fault["closed"]:
-                fault.update(closed=False, generation=uuid4().hex, sent=None, status=UNSENT, more=0)
-            fault["clear_tried"] = None
-            if not source or source not in fault["sources"] or due:
-                fault["more"] += 1
+        sent = fault["sent"]
+        expired = sent is not None and at - sent >= repeat
+        if fault["closed"]:
+            fault.update(closed=False, generation=uuid4().hex, more=0, cleared=None)
+            if expired and not fault["pending"]:
+                fault.update(messages=0, sent=None)
+        elif sent is not None:
+            fault["more"] += 1
         if attempt:
+            cutoff = at - _retention()
             state["attempts"] = {identity: entry for identity, entry in attempts.items() if entry["time"] >= cutoff}
             state["attempts"][attempt] = {"generation": fault["generation"], "time": at}
         if source:
-            fault["sources"] = {label: seen for label, seen in fault["sources"].items() if seen >= cutoff}
             fault["sources"][source] = at
-        if not due:
-            _write(path, state)
-            return at, fault["status"]
-        sent = fault["sent"]
-        count = fault["more"]
+            if source_path is not None:
+                fault["paths"][source] = str(source_path.absolute())
+        due = not fault["pending"] and (fault["messages"] in (0, 2) or expired)
+        if not fault["pending"]:
+            fault["context"] = f"{title}\n{location}\nTime: {_time(at)}\n{_safe_reason(reason)}"
+        if due:
+            fault.update(pending=True, status=PENDING, tried=at)
         generation = fault["generation"]
-        fault["tried"] = at
-        if sent is None:
-            fault["status"] = PENDING
         _write(path, state)
-    if sent is None:
-        detail = (f'First look for an open List item for this failure (title "{title}"). '
-                  + "If one is open, add this failure to it. If none is open, make one List item to fix the bug, and assign it.")
-    else:
-        subject = "The load" if source else "The page"
-        detail = f"{subject} is still failing, {count} more since {_time(sent)}. Do not make a second List item."
-    status = _send(f"{title}\n{location}\nTime: {_time(at)}\n{_safe_reason(reason)}\n\n{detail}")
-    with file_lock.exclusive(path.with_suffix(".lock")):
-        state = _read(path)
-        current = state["faults"].get(key)
-        if current is None or current["generation"] != generation or current["tried"] != at:
-            return None
-        current["status"] = status
-        if status.startswith("sent to ") or status == MISSING_SENT:
-            current["sent"] = at
-            current["more"] -= count
-        closed = current["closed"]
-        _write(path, state)
-    if closed:
-        _clear(key, now=now)
+        if not due:
+            return at, fault["status"]
+    _deliver(key, now)
+    current = _read(path)["faults"].get(key)
+    if current is None or current["closed"] or current["generation"] != generation:
         return None
-    return at, status
+    return at, current["status"]
 
 
-def _clear(key: str, source: str = "", *, now: datetime) -> None:
+def _clear(key: str, source: str = "", *, now: datetime | None, observed: float | None = None) -> None:
     path = _state_path()
     if not path.is_file():
         return
-    at = now.timestamp()
     with file_lock.exclusive(path.with_suffix(".lock")):
         state = _read(path)
         fault = state["faults"].get(key)
-        if fault is None:
+        if fault is None or fault["closed"]:
             return
-        if not fault["closed"]:
-            if source:
-                if source not in fault["sources"]:
-                    return
-                del fault["sources"][source]
-                cutoff = at - _retention()
-                fault["sources"] = {name: seen for name, seen in fault["sources"].items() if seen >= cutoff}
-                if fault["sources"]:
-                    _write(path, state)
-                    return
-            fault["closed"] = True
-            _write(path, state)
-        last = fault["clear_tried"]
-        if fault["sent"] is None or (last is not None and at - last < _repeat()):
-            return
-        fault["clear_tried"] = at
-        generation = fault["generation"]
+        if source:
+            if source not in fault["sources"] or (observed is not None and fault["sources"][source] != observed):
+                return
+            del fault["sources"][source]
+            _ = fault["paths"].pop(source, None)
+            if fault["sources"]:
+                _write(path, state)
+                return
+        fault.update(closed=True, cleared=(now or datetime.now(UTC)).timestamp())
         _write(path, state)
-    detail = "Review loads work again" if key == "load" else f"{key} saves work again"
-    status = _send(f"{detail} since {_time(at)}.")
-    if status == UNSENT:
-        return
-    with file_lock.exclusive(path.with_suffix(".lock")):
-        state = _read(path)
-        current = state["faults"].get(key)
-        if current is not None and current["generation"] == generation and current["closed"]:
-            current["sent"] = None
-            _write(path, state)
+    if not fault["pending"] and fault["messages"] == 1:
+        _deliver(key, now)
 
 
 def save_failed(page: SavePage, card: str, reason: str, attempt: str, *,
                 now: datetime | None = None) -> SaveNotice | None:
-    identity = card if re.fullmatch(r"[\w.-]+/(?:C|Q|I)?[0-9]+", card) else "unavailable"
+    identity = card if re.fullmatch(r"[\w.-]+/[CQIL]?[0-9]+", card) else "unavailable"
     notice = _record(page.value, f"{page} save failed", f"Page: {page}. Card: {identity}.", reason, attempt,
-                     now=now or datetime.now(UTC))
+                     now=now)
     if notice is None:
         return None
     at, status = notice
     separator = "; " if status.startswith("sent to ") else ". "
-    return {"save_fault": f"Save failed at {_time(at)}{separator}{status}", "alert_pending": status == PENDING}
+    return {"save_fault": f"Save failed at {_time(at)}{separator}{status}", "alert_pending": status in (PENDING, UNSENT, MISSING)}
 
 
 def save_succeeded(page: SavePage, *, now: datetime | None = None) -> None:
-    _clear(page.value, now=now or datetime.now(UTC))
+    _clear(page.value, now=now)
 
 
 @lru_cache(maxsize=8)
@@ -324,12 +377,25 @@ def _load_state() -> Fault | None:
     return _load_fault(path, (info.st_ino, info.st_mtime_ns))
 
 
-def file_source_failure(label: str, reason: str, *, now: datetime | None = None) -> None:
+def file_source_failure(label: str, reason: str, error: Exception | None = None, path: Path | None = None,
+                        *, now: datetime | None = None) -> None:
     current = now or datetime.now(UTC)
     fault = _load_state()
-    if fault and label in fault["sources"] and current.timestamp() - fault["tried"] < _repeat():
+    if fault and label in fault["sources"] and (fault["pending"] or (
+            fault["sent"] is not None and current.timestamp() - fault["sent"] < _repeat())):
         return
-    _ = _record("load", LOAD_TITLE, "Page: Review.", reason, source=label, now=current)
+    stage, separator, name = label.partition(": ")
+    if not separator:
+        stage, name = "read", label
+    if path is None and name.startswith("/"):
+        path = Path(name)
+    if not re.fullmatch(r"[a-zA-Z -]+", stage):
+        stage = "read"
+    if not re.fullmatch(r"[\w./ ()-]+", name):
+        name = "Review source"
+    cause = type(error).__name__ if error is not None else "Read error"
+    location = f"Page: Review. Source: {name}. Stage: {stage}. Error: {cause}."
+    _ = _record("load", LOAD_TITLE, location, reason, source=label, source_path=path, now=now)
 
 
 def failed_sources() -> set[str]:
@@ -340,4 +406,4 @@ def failed_sources() -> set[str]:
 
 
 def source_loaded(label: str, *, now: datetime | None = None) -> None:
-    _clear("load", label, now=now or datetime.now(UTC))
+    _clear("load", label, now=now)
