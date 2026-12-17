@@ -3177,6 +3177,11 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return RelayTriesExhausted(RELAY_FAILED)
     reservation = pending["postmaster"]
     accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
+    # A refused frame cannot reach the transcript. Check the refusal before the time limit.
+    if (director_receipt_found is not True and reservation["stage"] in ("direct-relay-ready", "relay-unconfirmed")
+            and recover_relay_refusal(states, key, recipient, reservation)):
+        release_postmaster_claim(state, recipient, pending)
+        return ClaimGranted()
     if director_receipt_found is not None and not accepted:
         if director_receipt_found:
             reservation = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
@@ -3187,10 +3192,6 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             if director_batch or reservation["stage"] != "resolved" or reservation["outcome"] != "expired":
                 _ = resolve_postmaster_claim(states, key, recipient, reservation, "expired")
             return DirectorRelayLimitReached(DIRECTOR_RELAY_EXPIRED, timeout)
-    if reservation["stage"] in ("direct-relay-ready", "relay-unconfirmed") and recover_relay_refusal(
-            states, key, recipient, reservation):
-        release_postmaster_claim(state, recipient, pending)
-        return ClaimGranted()
     if (reservation["stage"] == "reserved" or reservation["stage"] == "direct-relay"
             or reservation["stage"] == "direct-relay-ready"):
         if _owner_released(reservation):
@@ -10743,38 +10744,19 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             wait.defer = True
 
 
-def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
-                      delivery_access: ExitStack, notices: ExitStack,
-                      owner: staff.StaffOwner | UnqualifiedStaffLookup, urgent_wait: UrgentWait) -> Result:
+def _message_summary(text: str) -> str:
+    first = next(iter(text.strip().splitlines()), "")
+    if len(first) <= 60:
+        return first
+    boundary = re.match(r".{1,59}(?=\s)", first)
+    return (boundary[0].rstrip() if boundary else first[:59]) + "…"
+
+
+def _message_roster(options: Options, target: str, membership: staff.StaffSnapshot, registry: sessions.RegistryRead,
+                    records: list[sessions.SessionRecord], stamp: SenderStamp, *, native: bool, fixed: bool,
+                    needs_recipient_roster: bool, needs_sender_roster: bool) -> tuple[roster.Roster, bool]:
     from scripts.message import roster
 
-    first = next(iter(text.strip().splitlines()), options.summary or "")
-    if not options.summary and len(first) > 60:
-        boundary = re.match(r".{1,59}(?=\s)", first)
-        first = (boundary[0].rstrip() if boundary else first[:59]) + "…"
-    summary = options.summary or first
-    # A forwarded display is authoritative; only recipient lookup may read the receiver's roster.
-    forwarded_conversation = isinstance(options.selection, ForwardedConversation)
-    target = (staff_queue_key(options.selection.staff_id)
-              if isinstance(options.selection, WorkerHolderRecipient) else options.to)
-    needs_recipient_roster = (target != USER and not forwarded_conversation
-                              and not target.startswith("uds:") and not isinstance(options.scope, NamedMachine))
-    if isinstance(owner, staff.StaffOwner) and owner.family == "codex" and staff.worktree_host(owner.host) == staff.worktree_host(machine()):
-        needs_recipient_roster = True
-    needs_sender_roster = options.to != USER and isinstance(options.shown_sender, SenderNotResolved)
-    reads_registry = (needs_recipient_roster or needs_sender_roster
-                      or (options.to != USER))
-    registry = sessions.read_registry() if reads_registry else sessions.RegistryRead((), ())
-    running = sessions.running_records(registry)
-    if reads_registry:
-        membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in running))
-    records = [record for record in running if sessions.messaging_socket_exists(record)]
-    origin = options.sender_origin
-    source_stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
-    batch_sender = isinstance(origin, BatchSender)
-    stamp = UnavailableSender() if batch_sender else source_stamp
-    fixed = isinstance(options.selection, FixedStaffLookup)
-    native = isinstance(owner, UnqualifiedStaffLookup) and not fixed and target.startswith("session:")
     local_recipient = ""
     if needs_recipient_roster:
         if native:
@@ -10810,6 +10792,38 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     observed = (roster.roster(os.environ, roster.ThisMachine(), membership=roster_membership, registry=registry,
                              participants=participants) if needs_recipient_roster or needs_sender_roster
                 else roster.Roster([], []))
+    return observed, roster_worker
+
+
+def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
+                      delivery_access: ExitStack, notices: ExitStack,
+                      owner: staff.StaffOwner | UnqualifiedStaffLookup, urgent_wait: UrgentWait) -> Result:
+    summary = options.summary or _message_summary(text)
+    # A forwarded display is authoritative; only recipient lookup may read the receiver's roster.
+    forwarded_conversation = isinstance(options.selection, ForwardedConversation)
+    target = (staff_queue_key(options.selection.staff_id)
+              if isinstance(options.selection, WorkerHolderRecipient) else options.to)
+    needs_recipient_roster = (target != USER and not forwarded_conversation
+                              and not target.startswith("uds:") and not isinstance(options.scope, NamedMachine))
+    if isinstance(owner, staff.StaffOwner) and owner.family == "codex" and staff.worktree_host(owner.host) == staff.worktree_host(machine()):
+        needs_recipient_roster = True
+    needs_sender_roster = options.to != USER and isinstance(options.shown_sender, SenderNotResolved)
+    reads_registry = (needs_recipient_roster or needs_sender_roster
+                      or (options.to != USER))
+    registry = sessions.read_registry() if reads_registry else sessions.RegistryRead((), ())
+    running = sessions.running_records(registry)
+    if reads_registry:
+        membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in running))
+    records = [record for record in running if sessions.messaging_socket_exists(record)]
+    origin = options.sender_origin
+    source_stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
+    batch_sender = isinstance(origin, BatchSender)
+    stamp = UnavailableSender() if batch_sender else source_stamp
+    fixed = isinstance(options.selection, FixedStaffLookup)
+    native = isinstance(owner, UnqualifiedStaffLookup) and not fixed and target.startswith("session:")
+    observed, roster_worker = _message_roster(options, target, membership, registry, records, stamp,
+                                              native=native, fixed=fixed, needs_recipient_roster=needs_recipient_roster,
+                                              needs_sender_roster=needs_sender_roster)
     raw_socket = not fixed and target.startswith("uds:")
     if isinstance(owner, staff.StaffOwner):
         member = owner.row
