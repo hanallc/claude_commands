@@ -1118,11 +1118,13 @@ A known source failure uses alert 79 and the title “Review could not load a fi
 The alert names the source, the read stage and the error class.
 It omits raw errors and Git output.
 Review tracks each failed read by source and stage. A summary read cannot clear a card body failure.
-Review clears a failed source when that stage succeeds or the file disappears.
-A full Review snapshot clears its own failures for sources and rows that Review no longer uses.
-It keeps failures from Studio, the change browser and partial Review reads.
-Review keeps a failure in the card details while the card remains in the snapshot.
-If a path stays absent, Review ignores further failures for that path until the repeat interval ends.
+A successful read clears the failure for that stage.
+A full snapshot clears a failure it once reported when it no longer reads that source, even if another reader also reported it.
+An unreadable folder keeps the failures of its files open.
+If Review still reads a missing file, the failure stays open and the alert repeats at the usual interval.
+The recovery thread clears missing files only for failures outside the full snapshot.
+Review keeps active card details until the card leaves the snapshot or the details load.
+Completed cards and Studio have separate details stages. A full snapshot cannot clear those failures.
 A source stays on the record regardless of its age.
 When no failed sources remain, Review uses the same recovery rule as a successful save.
 A List scan can clear an empty folder after it reads the folder.
@@ -4874,21 +4876,20 @@ The page reports the missing holder.
 Review saves, Studio saves, and source loads each have one key. File names, times, and IDs do not change the key.
 The server saves each pending alert before it sends the message outside the state lock.
 The Alert recovery thread retries pending alerts after a restart and without another failure report.
-The first retry waits for `unrouted_alert_retry_seconds` from `review_links.conf`.
-Each further failure doubles the delay up to the repeat interval.
-The server keeps the delay across restarts.
+After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
+The server keeps the time of the last unsuccessful send across restarts.
 When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
 The first delivered alert starts the interval in `accounts.conf` under `fault_bug.repeat_minutes` (normally 24 hours).
 A failed attempt does not start the interval.
-Each key allows at most three messages in that interval.
+Each key normally allows three messages in that interval.
 
 1. The first message reports the failure.
 2. The next successful save and delivery on that page, or recovery of all sources, sends one “works again” message.
 3. If the fault returns, the server sends “fails again” and “Do not make a second List item.”
 
 If the save succeeds before the server sends “fails again”, the server cancels that message.
-It sends no second “works again” message.
-After three messages, the server sends no more messages for that key until the interval ends.
+If the save succeeds during delivery of “fails again”, the server confirms recovery with one more “works again” message.
+The server then sends no further messages for that key until the interval ends.
 The page keeps the name of the recipient who received the alert.
 After the interval, another failure starts a new interval on delivery.
 For a continuing fault, the alert counts further failures since the previous alert.

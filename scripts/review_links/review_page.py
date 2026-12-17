@@ -902,7 +902,7 @@ class ReviewSnapshot:
 
     @property
     def body_sources(self) -> ReviewSourceStamps:
-        return ReviewSourceStamps(partial(review_save_bug.file_source_failure, snapshot=True), recover_failures=True)
+        return ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
 
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
@@ -910,6 +910,12 @@ class ReviewSnapshot:
                     list_action: str = '', list_item: str = '',
                     question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                         change_browser.QuestionRouteReading.RESOLVE) -> bytes:
+        if view in (ReviewBodyView.STUDIO_INLINE, ReviewBodyView.STUDIO_QUESTION) or not shows_on_review(item):
+            stage = "Studio details"
+        elif view is ReviewBodyView.LIST_HISTORY or item.state is ReviewState.DONE or item.key not in self.records:
+            stage = "history details"
+        else:
+            stage = "details"
         body = CARD_ERROR
         if view is ReviewBodyView.LIST_HISTORY or item.key not in self.unavailable_cards:
             try:
@@ -918,10 +924,12 @@ class ReviewSnapshot:
                     question_route=question_route, list_copy=list_copy,
                     list_action=list_action, list_item=list_item).encode()
             except Exception as error:
-                self.body_sources.skipped(
-                    review_items.source_path(item), item.id, error, stage='details')
+                sources = self.body_sources
+                if stage == "details":
+                    sources.failure_reporter = partial(review_save_bug.file_source_failure, snapshot=True)
+                sources.skipped(review_items.source_path(item), item.id, error, stage=stage)
             else:
-                self.body_sources.loaded(review_items.source_path(item), item.id, stage='details')
+                self.body_sources.loaded(review_items.source_path(item), item.id, stage=stage)
         return body
 
 
