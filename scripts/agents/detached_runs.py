@@ -6223,6 +6223,16 @@ def command_finish_folder(args: argparse.Namespace) -> int:
     records: dict[Path, tuple[tuple[tuple[int, int], ...], RunRecord]] = {}
     from scripts.lib.release_waiter import LocalReleaseEvents, local_release_waiter
 
+    def cached_record(path: Path, files: tuple[Path, ...]) -> RunRecord | None:
+        stamp = tuple(_queue_stamp(file) for file in files)
+        cached = records.get(path)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        record = _read_record_if_present(path)
+        if record is not None:
+            records[path] = (stamp, record)
+        return record
+
     queue = _finish_queue()
     with local_release_waiter(runs, queue) as changes:
         while True:
@@ -6235,6 +6245,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
             if isinstance(changes, LocalReleaseEvents):
                 changes.wake_files = tuple(file for path in paths for file in (
                     _delivery_job(path), queue / f"{path.stem}.signaled"))
+            running = {item[0] for item in deliveries.values()}
             for path in paths:
                 if delivery_blocked:
                     break
@@ -6244,19 +6255,13 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 job = _delivery_job(path)
                 queued = (queue / path.name).is_symlink()
                 waiting = _waiting_job(path)
-                if not (queued or job.is_symlink() or waiting.exists()):
+                if not (queued or job.is_symlink() or waiting.exists() or path in running):
                     _ = records.pop(path, None)
                     continue
                 try:
                     signaled = queue / f"{path.stem}.signaled"
-                    stamp = tuple(_queue_stamp(file) for file in (path, job, waiting, exit_file, queue / path.name, signaled))
-                    cached = records.get(path)
-                    if cached and cached[0] == stamp:
-                        record = cached[1]
-                    else:
-                        record = _read_record_if_present(path)
-                        if record is not None:
-                            records[path] = (stamp, record)
+                    files = (path, job, waiting, exit_file, queue / path.name, signaled)
+                    record = cached_record(path, files)
                     if record and signaled.is_file() and stop_due.get(path) != 0:
                         stopped = _signal_waiter_command(path, record, stop_due.get(path), now)
                         stop_due[path] = stopped
@@ -6276,16 +6281,18 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             if status:
                                 blocked.add(path)
                                 continue
-                            record = _read_record_if_present(path)
+                            record = cached_record(path, files)
                     if record is not None and record["status"] == "finished":
                         if queued and not exit_file.is_file():
                             (queue / path.name).unlink(missing_ok=True)
                             signaled.unlink(missing_ok=True)
+                        slot: str | Path = record["staff_id"] or record["worker"]
+                        if (_result_delivery_accepted(record.get("delivery", ""))
+                                and not _waiter_result_retry_pending(record)):
+                            if slot in deliveries and deliveries[slot][0] == path:
+                                deliveries[path] = deliveries.pop(slot)
+                            slot = path
                         if job.is_symlink() or waiting.exists():
-                            slot: str | Path = record["staff_id"] or record["worker"]
-                            if (_result_delivery_accepted(record.get("delivery", ""))
-                                    and not _waiter_result_retry_pending(record)):
-                                slot = path
                             candidate = (_finish_order(record), path)
                             if slot not in ready or candidate < ready[slot]:
                                 ready[slot] = candidate
@@ -6310,7 +6317,6 @@ def command_finish_folder(args: argparse.Namespace) -> int:
             # The oldest result keeps its place while it waits for a worker event.
             ready = {slot: item for slot, item in ready.items() if _delivery_job(item[1]).is_symlink()}
             if not delivery_blocked:
-                running = {item[0] for item in deliveries.values()}
                 for slot, (_, path) in ready.items():
                     if slot in deliveries or path in running:
                         continue

@@ -1841,6 +1841,68 @@ class DetachedRunsTests(unittest.TestCase):
         first = self.finished_run("older")
         self.assert_folder_retry_order(first, ["older", "later", "older"], accept_on_first_attempt=True)
 
+    def test_acceptance_releases_the_worker_while_the_child_still_runs(self) -> None:
+        first = self.finished_run("older")
+        second = self.finished_run("later", finished_at="2099-01-01T00:00:00+00:00")
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        for path in (first, second):
+            (queue / path.with_suffix(".delivery-job").name).symlink_to(path)
+        starts: list[Path] = []
+        passes = 0
+
+        def first_status() -> int | None:
+            nonlocal passes
+            passes += 1
+            if second not in starts:
+                self.assertLess(passes, 3, "The first child still holds the worker slot")
+                return None
+            (queue / first.with_suffix(".delivery-job").name).unlink()
+            return 0
+
+        def launch(path: Path) -> SimpleNamespace:
+            starts.append(path)
+            if path == first:
+                self.update_record(first, delivery=f"sent: worker {WORKER} at w1:p1", completion_pending=True)
+                return SimpleNamespace(poll=first_status)
+            (queue / second.with_suffix(".delivery-job").name).unlink()
+            return SimpleNamespace(poll=lambda: 0)
+
+        with ((first.parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(detached_runs, "_wait_for_results", return_value=None),
+              patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch)):
+            self.assertEqual(detached_runs.main(["finish-folder", str(first.parent), str(lock.fileno())]), 0)
+        self.assertEqual(starts, [first, second])
+
+    def test_the_finisher_reads_the_finished_version_only_once(self) -> None:
+        path = self.record(["fixture"])
+        self.update_record(path, pid=0)
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        (queue / path.name).symlink_to(path)
+        path.with_suffix(".exit").touch()
+        job = queue / path.with_suffix(".delivery-job").name
+
+        def finish(target: Path) -> int:
+            self.update_record(target, status="finished", finished_at=OLD_END, exit_code=0)
+            target.with_suffix(".exit").unlink()
+            (queue / target.name).unlink()
+            job.symlink_to(target)
+            return 0
+
+        def status() -> int:
+            job.unlink()
+            return 0
+
+        with ((path.parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(detached_runs, "_finish_queued", side_effect=finish),
+              patch.object(detached_runs, "_wait_for_results", return_value=None),
+              patch.object(detached_runs, "_launch_finished_delivery", return_value=SimpleNamespace(poll=status)),
+              patch.object(detached_runs, "read_detached_record_if_present",
+                           wraps=detached_run_record.read_detached_record_if_present) as read):
+            self.assertEqual(detached_runs.main(["finish-folder", str(path.parent), str(lock.fileno())]), 0)
+        self.assertEqual(read.call_args_list, [call(path), call(path)])
+
     def assert_folder_retry_order(self, first: Path, expected: list[str], *, accept_on_first_attempt: bool = False) -> None:
         second = self.finished_run("later", finished_at="2099-01-01T00:00:00+00:00")
         queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
