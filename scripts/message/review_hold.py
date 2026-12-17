@@ -106,6 +106,7 @@ class ReviewMessage:
     once_per_key: bool = False
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
     release_by: float = field(default=0, kw_only=True, compare=False)
+    notice_at: float = field(default=0, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -118,10 +119,12 @@ def message_state_directory() -> Path:
 
 
 @contextmanager
-def lock_message_state(directory: Path) -> Generator[None]:
+def lock_message_state(directory: Path, *, timeout: float | None = None) -> Generator[None]:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ".lock"
     wait = _director_message_lock_wait.get()
+    if timeout is not None:
+        wait = timeout if wait is None else min(timeout, wait)
     if (wait is not None or _producer_release.get()) and _pause_locks.get():
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
@@ -630,8 +633,12 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
                   str(item.get("message_id", "")))
         sender = item.get("sender_staff_id")
         release_by = float(item.get("release_by", 0))
-        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender), release_by=release_by)
-                        if isinstance(sender, str) and sender else ReviewMessage(*fields, release_by=release_by))
+        notice_at = float(item.get("notice_at", 0))
+        if isinstance(sender, str) and sender:
+            messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender),
+                                                  release_by=release_by, notice_at=notice_at))
+        else:
+            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at))
     return tuple(messages)
 
 
@@ -667,7 +674,7 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
 def _legacy_message_fields(message: ReviewMessage) -> dict[str, object]:
     """Keep the original fields for saved receipt hashes."""
     fields: dict[str, object] = asdict(message)
-    del fields["release_by"]
+    del fields["release_by"], fields["notice_at"]
     return fields
 
 
@@ -1829,20 +1836,8 @@ def overdue_messages(key: BatchRecipientKey, at: float
                      ) -> tuple[StaffId | NoDirectorBatchOwner, tuple[ReviewMessage, ...]]:
     """Read the atomic snapshot without waiting for the conversation lock."""
     state = _read_state(key.state_path)
-    if not state.messages and not state.reservations:
-        return state.director_owner, ()
-    minutes = (conf.read("send").number("session_batch_minutes") if state.wait is BatchWait.DIRECTOR
-               else producer_batch_minutes())
-    overdue: list[ReviewMessage] = []
-    for group in (state.messages, *(batch.messages for batch in state.reservations)):
-        if not group:
-            continue
-        # Older groups lack a saved promise. Ignore the timer that moves with each retry.
-        release = _release_time(replace(state, messages=group))
-        assert isinstance(release, ProducerReleaseTime)
-        fallback = math.ceil(release.epoch / 60) * 60
-        overdue.extend(item for item in group if at >= (item.release_by or fallback) + minutes * 60)
-    return state.director_owner, tuple(overdue)
+    groups = (state.messages, *(batch.messages for batch in state.reservations))
+    return state.director_owner, tuple(item for group in groups for item in group if 0 < item.notice_at <= at)
 
 
 def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:
@@ -1905,7 +1900,10 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         updated = replace(updated, timer=scheduled.timer, open_timer=scheduled.open_timer)
         reported = _scheduled_release_time(updated)
         assert isinstance(reported, ProducerReleaseTime)
-        promised = replace(message, release_by=math.ceil(reported.epoch / 60) * 60)
+        release_by = math.ceil(reported.epoch / 60) * 60
+        minutes = (conf.read("send").number("session_batch_minutes") if wait is BatchWait.DIRECTOR
+                   else producer_batch_minutes())
+        promised = replace(message, release_by=release_by, notice_at=release_by + minutes * 60)
         _write_state(path, replace(updated, messages=(*pending, promised)))
         return reported
 

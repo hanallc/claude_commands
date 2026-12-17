@@ -3021,6 +3021,69 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         message, = self.relayed
         self.assertIn("Retry this report.", self.batch_text(message))
 
+    def test_urgent_producer_waits_outside_the_conversation_lock(self) -> None:
+        _ = self.producer_batch()
+        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        path = send.STATE / ".lock"
+        acquire = file_lock.exclusive_within
+        with ExitStack() as holder:
+            self.assertIs(holder.enter_context(file_lock.exclusive(path)), file_lock.LockResult.ACQUIRED)
+
+            def wait_for_holder(target: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+                if target == path:
+                    self.assertGreater(seconds, 0)
+                    self.assertLessEqual(seconds, send.delivery_timeout())
+                    with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as available:
+                        self.assertTrue(available)
+                    holder.close()
+                return acquire(target, seconds)
+
+            with mock.patch.object(file_lock, "exclusive_within", side_effect=wait_for_holder):
+                result = self.send_producer("Urgent report.", "--urgent")
+            self.assertEqual(result.outcome, "sent", result.detail)
+        delivered, = self.relayed
+        self.assertIn("Saved report.", self.batch_text(delivered))
+        self.assertIn("Urgent report.", delivered.text)
+
+    def test_urgent_producer_keeps_the_group_when_the_shared_lock_wait_expires(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        with file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits():
+            result = self.send_producer("Urgent report.", "--urgent")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertEqual(self.relayed, [])
+        self.release_producer_batch(at + timedelta(minutes=2))
+        delivered, = self.relayed
+        self.assertIn("Urgent report.", delivered.text)
+
+    def test_only_new_producer_messages_send_late_notices(self) -> None:
+        at = self.producer_batch()
+        self.session("fixture", "fixture")
+        key = review_hold.BatchRecipientKey("recipient")
+        with mock.patch.object(staff, "runtime_id", return_value="fixture"):
+            self.assertEqual(self.send_producer("Old report.").outcome, "kept")
+            state = cast(dict[str, list[dict[str, object]]], json.loads(key.state_path.read_text()))
+            del state["messages"][0]["notice_at"]
+            write_text_atomic(key.state_path, json.dumps(state))
+            self.assertEqual(self.send_producer("New report.").outcome, "kept")
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=15")
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=119)) as clock:
+            send.report_overdue_messages(key)
+            self.assertEqual(self.relayed, [])
+            clock.return_value = at + timedelta(minutes=2)
+            send.report_overdue_messages(key)
+            send.report_overdue_messages(key)
+            notice, = self.relayed
+            self.assertIn("New report.", notice.text)
+            self.assertNotIn("Old report.", notice.text)
+            clock.return_value = at + timedelta(minutes=31)
+            send.report_overdue_messages(key)
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        self.assertEqual(len(self.relayed), 2)
+        delivery = self.relayed[1]
+        self.assertIn("Old report.", self.batch_text(delivery))
+        self.assertIn("New report.", self.batch_text(delivery))
+
     def test_producer_timer_checks_each_retry_while_the_lock_stays_busy(self) -> None:
         at = self.producer_batch()
         self.session("fixture", "fixture")
@@ -3830,6 +3893,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertIn("First report.", group.text)
             self.assertEqual(send.pending(None), "")
             self.assertEqual(len(self.relayed), 1)
+
+    def test_director_delivers_an_old_group_without_a_late_notice(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Old report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        state = cast(dict[str, list[dict[str, object]]], json.loads(key.state_path.read_text()))
+        del state["messages"][0]["notice_at"]
+        write_text_atomic(key.state_path, json.dumps(state))
+        with mock.patch.object(send, "now", return_value=at + timedelta(hours=1)):
+            send.report_overdue_messages(key)
+            self.assertEqual(self.relayed, [])
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        delivery, = self.relayed
+        self.assertIn("Old report.", delivery.text)
 
     def test_late_group_notifies_once_per_message_and_still_delivers(self) -> None:
         at = self.director_batch()
@@ -13849,16 +13926,33 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         # The once key left with the message.
         self.assertFalse([key for key in send.read_key_states() if key.startswith("kept:")])
 
+    def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        owner = send.staff_queue_key(member.id)
+        path = send.queue_path(owner)
+        path.parent.mkdir(exist_ok=True)
+        row = {"to": owner, "stable_recipient": owner, "from": "fixture", "summary": "",
+               "time": (send.now() - timedelta(days=1)).isoformat(), "text": "Old report.",
+               "kept_after_busy": True, "key": None, "reason": "busy"}
+        write_text_atomic(path, (json.dumps(row) + "\n") * 2)
+        with mock.patch.object(send, "deliver_kept", wraps=send.deliver_kept) as deliver:
+            self.assertEqual(send.release_waiting_batches(), {})
+            deliver.assert_called_once_with(member.id)
+        delivery, = self.relayed
+        self.assertEqual(delivery.text.count("Old report."), 2)
+        self.assertFalse(path.exists())
+
     def test_release_start_recovers_a_group_with_a_stopped_timer(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
         timers = FakeProducerTimers(self.root)
         timer, = timers.active_callbacks()
         with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
-            send.release_waiting_batches()
+            _ = send.release_waiting_batches()
             self.assertEqual(self.relayed, [])
             timers.stop(timer)
-            send.release_waiting_batches()
+            _ = send.release_waiting_batches()
         message, = self.relayed
         self.assertIn("Saved report.", self.batch_text(message))
 
@@ -13879,7 +13973,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             launch.assert_not_called()
             request, = inbox.glob("*.json")
             self.assertEqual(json.loads(request.read_text()), ["release-producer-batch", key.value, old])
-        send.release_waiting_batches()
+        _ = send.release_waiting_batches()
         self.assertFalse((self.root / f"{old}.timer").exists())
         new, = timers.active_callbacks()
         self.assertIn("-worker-", new.unit)
@@ -13896,7 +13990,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)),
               self.expire_lock_waits(), mock.patch.object(send, "release_producer_batch") as release):
             self.assertTrue(held)
-            send.release_waiting_batches()
+            _ = send.release_waiting_batches()
             release.assert_not_called()
         retry, = timers.active_callbacks()
         self.run_producer_callback(at + timedelta(seconds=100), retry)
