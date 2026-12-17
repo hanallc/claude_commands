@@ -868,11 +868,13 @@ class MoveRegistryTests(unittest.TestCase):
         owner = moves.own_claim_owner()
         moves.finish_move_progress(moves.TrackedMove(parent, owner, at))
         retry = replace(parent, batch_id="b" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
-                        members=(replace(row, state=moves.MemberMoving(at, "claude3"), waited_for="herdr_upkeep.py"),))
+                        members=(replace(row, state=moves.MemberMoving(at, "claude3"), waited_for="the check of the session tabs"),))
         moves.write_move_progress(moves.TrackedMove(retry, owner, at))
         self.assertEqual(moves.read_tracked_move(retry.batch_id).progress, retry)
         with patch.object(moves, "group_batch_live", return_value=True):
             self.assertEqual(moves.clear_moves(None), 0)
+            with self.assertRaisesRegex(moves.ActiveMoveNotCleared, "A retry is running"):
+                _ = moves.clear_moves(parent.batch_id)
         done = replace(retry, members=(replace(row, state=moves.MemberMoved(at, timedelta(), target="claude3")),))
         moves.finish_move_progress(moves.TrackedMove(done, owner, at))
         self.assertEqual(moves.clear_moves(parent.batch_id), 1)

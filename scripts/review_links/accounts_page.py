@@ -1873,8 +1873,6 @@ def _move_cause(move: moves.MoveProgress) -> str:
         reason = move.reason.replace(" refused: ", " reached its ", 1)
         if reason.endswith(" reached its unknown limit"):
             reason = reason.removesuffix(" its unknown limit") + " a limit"
-        if reason.endswith(" limit") and " reached " in reason:
-            reason += "."
         return "automatic" + (f" · {html.escape(reason)}" if reason else "")
     source = f"{origin.name} session" if isinstance(origin, moves.HandMoveSession) else origin.value
     return f"by hand · {html.escape(source)}"
@@ -2014,8 +2012,9 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
         lines.append(f'<p class="mv-line">{recovery} {verb} recovery.</p>')
     if moved:
         batch = html.escape(move.batch_id, quote=True)
+        subject = "it" if moved == 1 else f"the {moved}"
         back = (f' <button type="button" class="mv-action" data-move-back="{batch}">'
-                + f'Move the {moved} back to {source}</button>' if isinstance(moves.move_destination(stop.source), str) else "")
+                + f'Move {subject} back to {source}</button>' if isinstance(moves.move_destination(stop.source), str) else "")
         name = group.removesuffix("s") if moved == 1 else group
         verb = "is" if moved == 1 else "are"
         lines.append(f'<p class="mv-line">The {moved} {name} that moved {verb} on {destination}.{back}</p>')
@@ -2104,6 +2103,8 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             status = '<strong>Runs.</strong> The resume message is not confirmed.'
         elif isinstance(state, moves.MemberMoveFailed):
             detail = move_failure_text(state.failure_kind, member.name, source="move row")
+            if state.failure_kind is moves.MoveFailureKind.ROW_HELD and row.waited_for:
+                detail = f"{row.waited_for[0].upper()}{row.waited_for[1:]} held its row."
             if isinstance(state, moves.MemberRetainedOnAccount):
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(state.account)}.'
             elif state.stopped:
@@ -2153,7 +2154,7 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
     if durations:
         return max(durations)
     settings = conf.read_or_repository("shutdown", missing_keys_from_repository=True)
-    return settings.value("move.start_default_seconds", lambda raw: conf.positive_whole_seconds(raw))
+    return settings.whole("move.start_default_seconds")
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
@@ -2181,13 +2182,14 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
         elif isinstance(state, moves.MemberMoving) and now is not None and (now - state.started).total_seconds() > usual:
             extra = (now - state.started).total_seconds() - usual
             text = f"takes {_move_duration(extra)} longer than usual."
-        elif row.retry_batch and isinstance(state, (moves.MemberMoving, moves.MoveQueued)):
+        elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoving, moves.MoveQueued)):
             target = state.target if isinstance(state, moves.MemberMoving) else move.target
-            text = f"starts on {html.escape(target)}." if isinstance(target, str) else "starts."
+            if isinstance(state, moves.MemberMoving) and not state.stopped:
+                text = "stops."
+            else:
+                text = f"starts on {html.escape(target)}." if isinstance(target, str) else "starts."
         elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
             text = "moved."
-        elif row.waited_for and isinstance(state, moves.MemberMoving):
-            text = "starts." if state.stopped else "stops."
         else:
             continue
         lines.append(f'<p class="mv-line">{html.escape(row.member.name)} {text}</p>')
@@ -2621,6 +2623,7 @@ section.mv-card{width:100%;box-sizing:border-box}
 .mv-head small{margin-left:10px;color:var(--ink-2);font-size:.82rem}
 .mv-status{display:flex;flex-wrap:wrap;align-items:center;margin:0 0 10px;min-height:22px;font-size:.93rem}
 .mv-status>strong{padding-right:11px}
+.mv-status small{font-size:inherit;color:var(--ink-2);border-inline-start:1px solid var(--line);padding:0 11px}
 .mv-count{display:inline-block;border-inline-start:1px solid var(--line);padding:0 11px;color:var(--ink-2)}
 .mv-status .mv-stop{margin-left:auto}
 .mv-bar{display:flex;gap:2px;height:7px;margin:0 0 14px;border-radius:5px;overflow:hidden}

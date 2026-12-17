@@ -254,6 +254,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("Did not start.</strong> Stopped by nate.", board)
         self.assertIn("1 needs recovery.", board)
         self.assertIn("The 1 unit that moved is on claude1.", board)
+        self.assertIn("Move it back to claude6", board)
 
     def test_the_last_pending_resume_message_waits_for_the_writer_to_end(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -299,7 +300,8 @@ class MovesBoardTests(unittest.TestCase):
         late = AT + timedelta(seconds=12)
         now = AT + timedelta(seconds=45)
         active = replace(move, members=(replace(row, state=moves.MemberMoving(late, "claude1")),))
-        self.assertIn("about 39 s left", accounts_page.moves_board((active,), now, timezone.utc))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf", "move.start_default_seconds=73\n")
+        self.assertIn("about 40 s left", accounts_page.moves_board((active,), now, timezone.utc))
         success = replace(row, state=moves.MemberMoved(AT, timedelta(minutes=1), target="claude1"))
         past = replace(move, batch_id="b" * 32, started=AT - timedelta(minutes=1), members=(success,))
         self.assertIn("about 27 s left", accounts_page.moves_board((active, past), now, timezone.utc))
@@ -369,16 +371,31 @@ class MovesBoardTests(unittest.TestCase):
 
     def test_a_held_member_waits_for_a_named_job_then_moves(self) -> None:
         move = move_progress_fixture()
-        row = replace(move.members[1], state=moves.MemberWaiting(AT, "herdr_upkeep.py", "claude1"))
+        row = replace(move.members[1], state=moves.MemberWaiting(AT, "the check of the session tabs", "claude1"))
         waiting = replace(move, members=(row,), initiator=moves.MoveInitiator.AUTOMATIC)
         card = accounts_page.moves_board((waiting,), AT, timezone.utc)
-        self.assertIn("praxis waits for herdr_upkeep.py to end.", card)
+        self.assertIn("praxis waits for the check of the session tabs to end.", card)
         self.assertNotIn("failed", card)
         self.assertNotIn('class="error"', card)
-        done = replace(row, state=move.members[0].state, waited_for="herdr_upkeep.py")
+        done = replace(row, state=move.members[0].state, waited_for="the check of the session tabs")
         card = accounts_page.moves_board((replace(waiting, members=(done,)),), AT, timezone.utc)
         self.assertIn("praxis moved.", card)
         self.assertNotIn("waits for", card)
+        failed = replace(done, state=moves.MemberMoveFailed(AT, timedelta(), moves.ROW_HELD_REASON,
+                                                            "claude1", failure_kind=moves.MoveFailureKind.ROW_HELD))
+        card = accounts_page.moves_board((replace(waiting, members=(failed,)),), AT, timezone.utc)
+        self.assertIn("The check of the session tabs held its row.", card)
+        self.assertNotIn("Another task", card)
+
+    def test_elsewhere_counts_a_retained_account_and_a_different_destination(self) -> None:
+        move = move_progress_fixture()
+        other = replace(move.members[0], state=moves.MemberMoved(AT, timedelta(), target="claude2"))
+        kept = replace(move.members[1], state=moves.MemberRetainedOnAccount(
+            AT, timedelta(), "Fixture refusal.", "claude1", account="claude3"))
+        board = accounts_page.moves_board((replace(move, members=(other, kept)),), AT, timezone.utc)
+        self.assertIn('aria-label="2 elsewhere"', board)
+        self.assertIn("Runs on claude3.", board)
+        self.assertNotIn('data-move-stage="running"', board)
 
     def test_move_again_updates_one_line_in_the_first_move(self) -> None:
         move = move_progress_fixture()
@@ -584,9 +601,10 @@ class MovesBoardTests(unittest.TestCase):
                        members=(*move.members, moves.MoveMemberProgress(moves.MoveMember("member-5", "second"), moves.MoveQueued())))
         board = accounts_page.moves_board((move,), AT, ZoneInfo("America/Los_Angeles"))
         self.assertEqual(move.reason, "claude3 refused: weekly limit")
-        self.assertIn("automatic · claude3 reached its weekly limit.", board)
+        self.assertEqual(moves.move_display_reason("refusal", ""), "Claude reaches its weekly limit")
+        self.assertIn("automatic · claude3 reached its weekly limit · Started", board)
         unknown = replace(move, reason="claude3 refused: unknown limit")
-        self.assertIn("automatic · claude3 reached a limit.", accounts_page.moves_board((unknown,), AT, timezone.utc))
+        self.assertIn("automatic · claude3 reached a limit · Started", accounts_page.moves_board((unknown,), AT, timezone.utc))
         self.assertNotIn("fixture@example.invalid", board)
         self.assertIn('data-move-stage="waiting">2</b> waiting', board)
         self.assertEqual(moves.move_display_reason("auto", "claude5 reached its weekly limit"),
@@ -760,6 +778,8 @@ class MovesBoardTests(unittest.TestCase):
                                                   shown_after_end=timedelta(minutes=3))
                 self.assertIn('<section class="card mv-card" aria-label="Moves">', board)
                 self.assertIn(f"Ended {end:%a %H:%M} UTC", board)
+                self.assertNotIn(" left</small>", board)
+                self.assertNotIn("longer than usual", board)
                 self.assertIn("<summary>1 producer needs attention</summary>", board)
                 self.assertEqual(accounts_page.moves_board((move,), end + timedelta(minutes=3), timezone.utc,
                                                            shown_after_end=timedelta(minutes=3)), "")

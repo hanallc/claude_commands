@@ -466,8 +466,11 @@ It locks and claims one member, then checks its source and sends SIGTERM before 
 A member that cannot stop does not delay other members.
 Each admitted member starts its resume after its own source exits.
 On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
-If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
-The child starts the watch when it records a held row and keeps the parent's deadline.
+If a move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
+An automatic move writes a request for a held row before transfer when the caller belongs to the batch or requests a detached move.
+Otherwise it writes the request when it takes the row.
+A recovery error after a confirmed start can skip the resume message, journal result, request removal and group admission completion.
+The child starts the watch when it records a held row. A hand move keeps the parent's deadline.
 A separate deadline check can prove and signal holders while the move prepares or starts a free row.
 The watch drops a row as soon as the move takes it.
 Before each signal, the watch checks that the move still waits for the row.
@@ -529,7 +532,7 @@ Success removes the move's own file under the locks.
 Failure leaves the file for retry.
 Each explicit group request checks all members, including members that appear to be on the target.
 If the live account matches the target, the request clears the earlier file under the native lock.
-A busy lock makes an automatic move report the row as pending.
+An automatic move waits for a busy row and checks the holder at the limit.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 The batch creates the default `move.log` directory and its parents before it opens the log.

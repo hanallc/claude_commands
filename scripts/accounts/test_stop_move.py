@@ -838,6 +838,7 @@ class StopMoveTests(unittest.TestCase):
 
         def resume(identity: str, account: str, *arguments: object) -> stop_resume.ClaudeUp:
             del arguments
+            # A signalled member resumes as soon as it stops. The stop request can arrive later.
             self.assertEqual((identity, account), (started, TARGET))
             return stop_resume.ClaudeUp(identity, "w1:p1", account)
 

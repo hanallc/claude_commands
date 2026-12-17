@@ -534,7 +534,8 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-A busy lock makes an automatic move report the row as pending.
+An automatic move starts free rows first and waits for other jobs up to `move.stuck_seconds`.
+A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 `retry` can run only a saved request.
@@ -1543,6 +1544,7 @@ The page hides the card when it has no lines.
 
 **Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
 
+Older retries without an original batch ID stay on separate lines.
 The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
 The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
 

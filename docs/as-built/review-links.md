@@ -1748,7 +1748,10 @@ The page uses the Accounts session read and later move results to resolve any kn
 The running count includes members that started on the target and members that were already there.
 The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
-Each confirmed start counts as **running**.
+Each confirmed start on the target counts as **running**.
+**Elsewhere** counts a session that kept its account or started on a different destination.
+The time estimate uses the same size and color as the count text.
+The card names the check of the session tabs while it holds a row and if the wait ends without a start.
 The page reads every `accounts_move_refresh_seconds` while a move runs.
 When a request fails before any member moves, the card shows **did not move** for the request. It has no member count or bar.
 **Earlier moves** includes every ended batch and any interrupted batch.
@@ -1770,7 +1773,7 @@ An eligible failed move offers **Move <unit> again**.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
 The retry record names the original batch. The page shows the latest attempt for each member in that batch.
-Clear removes the linked retries. A running retry keeps its original batch open.
+Clear removes the linked retries. A running retry keeps its original batch open. Clear names the retry when it refuses the request.
 The command handles the row lock, queue and wait limit.
 The attention row gives one of these details when it applies.
 

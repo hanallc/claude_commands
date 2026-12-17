@@ -2570,7 +2570,7 @@ def move_display_reason(cause: MoveCause, why: str) -> str:
         if refusal:
             window = {"weekly_fable": "Fable weekly", "five_hour": "five-hour"}.get(refusal[2], refusal[2])
             return f"{refusal[1]} refused: {window} limit"
-        return "quota refusal"
+        return "Claude reaches its weekly limit"
     return "credits off" if cause == "credits off" else "scheduled quota limit"
 
 
@@ -2585,7 +2585,7 @@ def _progress_reason(reason: object, origin: HandMoveSession | MoveInitiator) ->
     detail = reason if isinstance(reason, str) else ""
     if detail == "credits off":
         return detail
-    cause = "refusal" if detail in ("refusal", "quota refusal") or " refused: " in detail else "auto"
+    cause = "refusal" if detail in ("refusal", "quota refusal", "Claude reaches its weekly limit") or " refused: " in detail else "auto"
     return move_display_reason(cause, detail)
 
 
@@ -2963,7 +2963,11 @@ def clear_moves(batch_id: str | None) -> int:
                     raise
                 continue
             group = claude_move_group(progress.group)
-            if (path.stem in retry_parents or progress.active or (isinstance(record.ended, MoveNotEnded) and group is not None
+            if path.stem in retry_parents:
+                if batch_id is not None:
+                    raise ActiveMoveNotCleared("A retry is running. Clear this move after the retry ends.")
+                continue
+            if (progress.active or (isinstance(record.ended, MoveNotEnded) and group is not None
                     and group_stop_request(group, progress.batch_id, progress.selection_id) is not None)):
                 if batch_id is not None:
                     raise ActiveMoveNotCleared("A running move cannot be cleared.")
@@ -3730,6 +3734,7 @@ def local_move_retry_checks(history: Sequence[MoveProgress], live: Collection[tu
                             batch_ids: Collection[str]) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
     """Check retry eligibility on the machine that ran the move."""
     return {key: observation.check for key, observation in local_move_retry_observations(history, live, batch_ids).items()}
+
 
 def hand_move_ahead(identity: str, request_id: str) -> ClaimOwner | None:
     """Read the oldest live hand move before this request. The caller holds the claim lock."""

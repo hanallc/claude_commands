@@ -1406,7 +1406,7 @@ class MoveBatch:
     initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
     recovering: set[str] = field(default_factory=set)
     alerted: set[str] = field(default_factory=set)
-    launch_entries: Mapping[str, pane_record.PaneLaunch] = field(default_factory=dict)
+    launch_entries: Mapping[str, pane_record.PaneLaunch] = field(default_factory=dict[str, pane_record.PaneLaunch])
     source_accounts: dict[str, str] = field(default_factory=dict)
     saved_retries: dict[str, moves.SavedMoveRequestKey] = field(default_factory=dict)
     superseded_groups: dict[str, moves.MemberMoveRequest] = field(default_factory=dict)
@@ -4727,10 +4727,12 @@ def _waiting_job(row: RowHeld) -> str:
         arguments = []
     if not arguments:
         return "another job"
+    if any(Path(argument).name == "herdr_upkeep.py" for argument in arguments):
+        return "the check of the session tabs"
     name = Path(arguments[0]).name
     if name in ("stop_resume.py", "agents"):
         return _holder_operation(command)
-    return name or "another job"
+    return Path(name).stem.replace("_", " ").replace("-", " ") or "another job"
 
 
 def _show_row_wait(batch: MoveBatch, row: RowHeld, account: str) -> None:
@@ -6043,7 +6045,8 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
 
     def handoff(chosen: Mapping[str, str], account: str) -> None:
         watch.cancel()
-        watch.set_deadline()
+        if batch.user_command:
+            watch.set_deadline()
         _hand_over(_handoff_locked_moves(chosen, locks, account, why, warn_seconds, cause, source_accounts), held)
 
     with ExitStack() as cleanup:
@@ -6616,7 +6619,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             prepare_row = prepare
             watch = MoveHolderWatch(batch, settings, watches, local=True)
 
-            checked: set[str] = set()
+            checked_for_alerts: set[str] = set()
 
             def admit(rows: list[str]) -> bool:
                 for session in rows:
@@ -6658,9 +6661,9 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                         finish_stop_failure(session, failures.pop(session))
                 if watch.held:
                     finished = {key for key in batch.results.copy() if key not in submitted or submitted[key].done()}
-                    if finished - checked:
-                        _alert_pending_moves(batch, batch.launch_entries, finished=finished - checked)
-                        checked.update(finished)
+                    if finished - checked_for_alerts:
+                        _alert_pending_moves(batch, batch.launch_entries, finished=finished - checked_for_alerts)
+                        checked_for_alerts.update(finished)
                 return False
 
             try:

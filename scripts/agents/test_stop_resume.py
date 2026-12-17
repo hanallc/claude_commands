@@ -11642,7 +11642,8 @@ class MoveNowTests(unittest.TestCase):
         operation = uuid4().hex
         signals: list[int] = []
         first_signal_or_exit = Event()
-        events = iter((first_signal_or_exit,))
+        # The holder watch creates its wake event before the first scheduled stop.
+        events = iter((Event(), first_signal_or_exit))
 
         def make_event() -> Event:
             event = next(events, None)
@@ -13165,7 +13166,7 @@ finally:
             progress, = moves.read_move_progress()
             waiting = progress.members[0].state
             assert isinstance(waiting, moves.MemberWaiting)
-            self.assertEqual(waiting.holder, "herdr_upkeep.py")
+            self.assertEqual(waiting.holder, "the check of the session tabs")
             holder.close()
 
         with patch.object(time, "sleep", side_effect=release) as pause:
@@ -13174,5 +13175,5 @@ finally:
         self.assertEqual(results, [self.up("alpha"), self.up("beta")])
         self.assertEqual(self.moved, [["beta"], ["alpha"]])
         completed, = moves.read_move_progress()
-        self.assertEqual(completed.members[0].waited_for, "herdr_upkeep.py")
+        self.assertEqual(completed.members[0].waited_for, "the check of the session tabs")
         self.assertEqual(completed.moved_count, 2)
