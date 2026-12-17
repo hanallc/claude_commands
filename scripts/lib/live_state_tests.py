@@ -631,11 +631,13 @@ STAFF_CASES = frozenset({
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
     "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
+    "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture",
 })
 CONFIG_CASES = frozenset({
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
+    "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests",
     "AddUnitTestCase", "VerifyStepRoutesFixture", "ReviewPageTests", "HanaSourceTests", "SeededQuotaReminderFixture",
     "ListPageFixture",
