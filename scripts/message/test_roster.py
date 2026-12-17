@@ -1558,7 +1558,7 @@ class RosterTests(unittest.TestCase):
         self._write_session("named-freestanding", "registry-name", member.current_session, self.home, status="idle")
         status, lines, errors = self._run_main()
         self.assertEqual((status, errors), (0, []))
-        self.assertIn(f"freestanding registry-name [{address}] — claude, idle, freestanding session, ~",
+        self.assertIn(f"producer registry-name [{address}] — claude, idle, ~",
                       [line.strip() for line in lines])
         status, lines, errors = self._run_main("--json")
         self.assertEqual((status, errors), (0, []))
@@ -2797,6 +2797,24 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(decoded.name, "Mac director")
         self.assertIsInstance(decoded.account, roster.AccountAttributionUnavailable)
         self.assertEqual(decoded.registry_name, roster.NoRegistryName())
+
+    def test_roster_roles_match_staff_kinds_after_snapshot_exchange(self) -> None:
+        members: list[staff.StaffRow] = []
+        for kind in ("producer", "session", *TEST_KINDS):
+            identity = staff.StaffId(fixture_runtime_id(kind))
+            members.append(staff.StaffRow(identity, kind, kind, staff.STAFF_ROOT, current_session=identity))
+        entries = [self._entry(row.name, "freestanding", f"session:{row.current_session}") for row in members]
+        rows = roster._current_owner_entries(entries, staff.StaffSnapshot(tuple(members)))  # pyright: ignore[reportPrivateUsage]
+        expected = {row.name: row.kind for row in members}
+        live = self._entries()
+        for name in ("alpha", "unit-one", "alpha-test"):
+            member = staff.snapshot().by_current_session(roster.native_session_address(live[name]).partition(":")[2])
+            assert member is not None
+            rows.append(live[name])
+            expected[name] = member.kind
+        restored = roster.RosterSnapshot.decode(roster.RosterSnapshot(roster.Roster(rows, [])).encode()).result
+        self.assertEqual({row.name: "unit" if row.role == "unit director" else row.role for row in restored.entries},
+                         expected)
 
     def test_roster_prints_test_members_under_their_recorded_kinds(self) -> None:
         members: list[staff.StaffRow] = []

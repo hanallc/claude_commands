@@ -668,7 +668,7 @@ def rename_workers(owner: staff.StaffRow, client: herdr.Herdr) -> None:
 
 
 def agent_inventory(client: herdr.Herdr) -> list[herdr.AgentOccupant]:
-    """Read agent status for worker and freestanding displays."""
+    """Read the status of all agents in the panes."""
     return client.agents()
 
 
