@@ -3745,13 +3745,22 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.session("recipient", "recipient")
         failure = unit_lookup.ClaudeOwnerMismatch("the socket owner changed")
         for address in ("session:recipient", f"uds:{self.root / 'recipient.sock'}"):
+            plan = mock.Mock(return_value=send.ClaudeRoutingFailed(failure))
+            errors: list[int] = []
+
+            def check_pause(*_args: object, **_kwargs: object) -> review_hold.NoDirectorPause:
+                if plan.called:
+                    errors.append(errno.EBADF)
+                    raise OSError(errno.EBADF, "Bad file descriptor")
+                return review_hold.NoDirectorPause()
+
             with (self.subTest(address=address),
-                  mock.patch.object(send, "relay_plan", return_value=send.ClaudeRoutingFailed(failure)),
-                  mock.patch.object(review_hold, "director_pause",
-                                    side_effect=OSError(errno.EBADF, "Bad file descriptor")) as pause,
+                  mock.patch.object(send, "relay_plan", plan),
+                  mock.patch.object(review_hold, "director_pause", side_effect=check_pause),
                   mock.patch.object(review_hold, "start_kept_delivery") as start):
                 result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Notice."]))
-                pause.assert_called_once()
+                plan.assert_called_once()
+                self.assertEqual(errors, [errno.EBADF])
                 self.assertEqual(result, send.RecipientNotReached("failed", failure.reason))
                 start.assert_not_called()
                 self.assertEqual(self.kept_entries(self.staff_rows["recipient"]), [])
