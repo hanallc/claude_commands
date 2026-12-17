@@ -51,7 +51,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertLessEqual(text.count("recommended"), 1)
 
     def test_every_user_push_states_its_action_as_send_py_requires(self) -> None:
-        _ = write_registry(conf.path("models"), {"direct.claude": {"impl": "opus:ultra"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"roles": {"worker.implement": "codex:gpt-6-sol:high, claude:opus:ultra"}}, base_text=REGISTRY)
         claude = self.note("claude2.md", "active", "0", limit_reset_count="3")
         codex = self.note("codex1.md", "active", "0")
         spare = self.note("claude1.md", "inactive", "80", login="spare@example.invalid")

@@ -70,8 +70,6 @@ LOGIN_CARD_SETTINGS = (
 
 
 DOCUMENT_JOB_PROFILES = (
-    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
-     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
     ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
@@ -1619,8 +1617,8 @@ window.fetch=(url,options)=>{{
                  for label in ("claude1", "claude2", "claude3")}
         title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
         self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}"'
-                         + ' style="color:var(--quota-green)">40%</span>')
-        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40%</span>')
+                         + ' style="color:var(--quota-green)">40.0%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40.0%</span>')
         self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
     def test_quota_columns_use_the_configured_color_bands(self) -> None:
@@ -1663,8 +1661,8 @@ window.fetch=(url,options)=>{{
             targets = {target[0]: target for target in cast(
                 list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))}
             for index, (percent_texts, color) in enumerate(zip((
-                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3%"), ("40.0%", "40%"),
-                ("12.0%", "12%"), ("10.0%", "10%"),
+                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3.0%"), ("40.0%", "40.0%"),
+                ("12.0%", "12.0%"), ("10.0%", "10.0%"),
             ), colors, strict=True), start=1):
                 row = page.split(f'data-account-row="claude{index}">', 1)[1].split("</tr>", 1)[0]
                 cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", row)][3:5]
@@ -1677,7 +1675,7 @@ window.fetch=(url,options)=>{{
                 tone = "error" if color == red else "success" if color == green else "warning"
                 target = targets[f"claude{index}"]
                 self.assertEqual((target[3], target[5]), (tone, tone))
-            for label, expected in (("claude7", '<span class="error">0%</span>'),
+            for label, expected in (("claude7", '<span class="error">0.0%</span>'),
                                     ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
                 self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], expected)
@@ -2354,7 +2352,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         lines = cast(list[str], re.findall(r'<tr[^>]+data-account-row="[^"]+">(.*?)</tr>', table, re.S))
         cells = [cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S)) for line in lines]
         self.assertEqual([row[4] for row in cells[2:]], [accounts_page.DASH, "", "", ""])
-        self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9%", "100%"])
+        self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9.0%", "100.0%"])
         self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["2", "—", "—", "12", "0", "—"])
         self.assertEqual(cells[1][11], accounts_page.DASH)
         self.assertEqual([re.sub("<[^>]+>", "", row[12]) for row in cells], ["12", "3", "0", "—", "—", "—"])
@@ -3101,8 +3099,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
         families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
-        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
-        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        first = "[compact_windows]\nunit=283800\n[roles]\nunit=claude:fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[roles]\nunit=claude:opus:high\n" + families
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -3138,8 +3136,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
             (installed + "[roles]\nunit=claude:opus:high\n", {
-                "compact_windows": {"unit": "284000", "producer": "300000"},
-                "roles": {"unit": "claude:opus:high"},
+                'compact_windows': {'unit': '284000', 'producer': '300000'},
+                'roles': {'unit': 'claude:opus:high'},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
@@ -4028,7 +4026,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 encoded = re.search(r'data-move-targets="([^"]+)"', markup)
                 assert encoded is not None
                 targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
-                for label, text in (("claude1", expected), ("claude2", "42%")):
+                for label, text in (("claude1", expected), ("claude2", "42.0%")):
                     row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
                     self.assertIn(f'<span class="success" style="color:var(--quota-green)">{text}</span>', row)
                     self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
@@ -4036,12 +4034,20 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(orders["Fable left"], [0, 1])
                 self.assertEqual(orders["Fable left-reverse"], [1, 0])
 
-    def test_fable_left_uses_whole_percent_without_current_window_history(self) -> None:
+    def test_fable_left_shows_one_decimal_without_a_usage_rate(self) -> None:
+        for left, expected in ((37, "37.0%"), (37.46, "37.5%")):
+            with self.subTest(left=left):
+                row = replace(status_row("claude1"), fable_left_percent=left)
+                markup = accounts_page.board(replace(sort_reading(), rows=(row,)))
+                cells: list[str] = re.findall(r"<td[^>]*>(.*?)</td>", markup.split('data-account-row="claude1"', 1)[1])
+                self.assertEqual(re.sub("<[^>]+>", "", cells[4]), expected)
+
+    def test_fable_left_shows_one_decimal_without_current_window_history(self) -> None:
         fixture = self._fable_rate_fixture()
         for observed, reset, expected in (
-            (AT - run_out.MAX_GAP - timedelta(seconds=1), AT + timedelta(days=2), "42%"),
-            (AT - timedelta(minutes=2), AT + run_out.WEEK - timedelta(minutes=1), "42%"),
-            (AT, AT + run_out.WEEK - timedelta(minutes=1), "42%"),
+            (AT - run_out.MAX_GAP - timedelta(seconds=1), AT + timedelta(days=2), "42.0%"),
+            (AT - timedelta(minutes=2), AT + run_out.WEEK - timedelta(minutes=1), "42.0%"),
+            (AT, AT + run_out.WEEK - timedelta(minutes=1), "42.0%"),
             (AT - timedelta(minutes=2), AT, "—"),
         ):
             with self.subTest(observed=observed, reset=reset):
@@ -4051,7 +4057,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 self.assertIn(f">{expected}</span></td>", cell)
                 self.assertNotIn(">41.", cell)
 
-    def test_fable_left_uses_whole_percent_when_the_reset_cannot_be_verified(self) -> None:
+    def test_fable_left_shows_one_decimal_when_the_reset_cannot_be_verified(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
         reset = AT + timedelta(days=2)
         previous_reset = AT - timedelta(minutes=23)
@@ -4071,7 +4077,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn('<span class="success" style="color:var(--quota-green)">100%</span>', cell)
+                self.assertIn('<span class="success" style="color:var(--quota-green)">100.0%</span>', cell)
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -4132,6 +4138,26 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             markup = accounts_page.page().decode()
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+
+    def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
+        departure = now.replace(minute=13, second=34, microsecond=133519)
+        before = now.replace(minute=11, second=55, microsecond=0)
+        stored = [run_out.Reading(before - timedelta(minutes=age), 0) for age in range(60, -1, -10)]
+        history = run_out.AccountReadingHistory({"claude1": stored}, {})
+        row = replace(status_row("claude1"), weekly_left_percent=98, read_at=now,
+                      resets_at=now + timedelta(days=1), running_since=before)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            self.assertIn(">37.7%</td>", accounts_page.board(reading))
+            self._write_rate_role_selections(("units", "claude1", before - timedelta(minutes=1)),
+                                             ("units", "claude2", departure),
+                                             ("units", "claude3", departure + timedelta(minutes=1)))
+            arrivals = accounts.read_role_arrivals((), now)
+            markup = accounts_page.board(reading, role_arrivals=arrivals)
+        self.assertNotIn(">37.7%</td>", markup)
+        self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
 
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
@@ -5443,7 +5469,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "warning", "", ""],
+                              ["claude2", "12.4%", "#b294bb", "warning", "8.4%", "warning", "", ""],
                               ["claude4", "60.0%", "", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"]])
         self.assertIn('data-move-percent="0"', markup)
@@ -6195,7 +6221,7 @@ const codexCapacity=[{label:'codex1',left:'74.0%',picked:true},{label:'codex2',l
 const claudeCapacity=[{label:'claude1',left:'50.0%',picked:true},
  {label:'claude2',left:'74.0%',picked:false},{label:'claude3',left:'42.0%',picked:false}];
 const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'codex:sol':codexCapacity,'codex:astra':codexCapacity,
- 'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
+ 'claude:fable':[{label:'claude2',left:'60.0%',fable:'68.0%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 const queuedProfiles=[];
@@ -6625,7 +6651,7 @@ window.fetch=async(path,options)=>{
   choose('fbl51');await flush();
   check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3,' &&
    [...dialog.querySelectorAll('[name=target]:enabled')].map(input=>input.value).join(',')==='claude2' &&
-   field('[data-move-accounts]').innerText.includes('68%') &&
+   field('[data-move-accounts]').innerText.includes('68.0%') &&
    field('[data-move-accounts]').innerText.includes('Fable'),'Fable enables only the account with Fable capacity.');
   cancel.click();
 

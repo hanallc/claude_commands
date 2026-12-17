@@ -286,6 +286,8 @@ For a change that main already has, the entry takes the title and steps of the C
 add-entries also fills each entry on main that still has no check steps, when its commit has such a line.
 The fill changes the entry row and adds no new row. A rerun changes nothing.
 A fill whose line image is gone is named on stderr. The entry waits, and the other rows are written.
+To fill that entry, run `edit` with its text options and a new image.
+An entry is text only, so the edit can also leave out the image; then say so in `--see`.
 The report marks each row `added` or `filled`, and gives the two totals apart.
 The rehearsal reads the records that the write saves first, so it names the same rows as the write.
 The count keeps what each merge brought and the files of each commit in `delivery_walk.json` in the history folder.

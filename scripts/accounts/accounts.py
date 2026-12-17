@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import bisect
 import ctypes
 import errno
 import fcntl
@@ -3994,6 +3995,8 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         text = models_registry.registry_text(models_registry.registry_path(os.environ))
         sections = registry_rows.parse_registry(text)
         roles = registry_rows.role_values(text)
+    except registry_rows.ObsoleteRoleSection:
+        raise
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)
@@ -4010,19 +4013,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
             if profile.family == "claude":
                 families.add(refusals.model_family(profile.model, known))
     if ("roles", f"{role}.model") not in roles:
-        if group == "producers":
-            section, key = models_registry.PRODUCER_PROFILE_ROW
-            try:
-                profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
-            except ValueError:
-                families.add(refusals.UNKNOWN_FAMILY)
-            else:
-                if profile.family == "claude":
-                    families.add(refusals.model_family(profile.model, known))
-        else:
-            key = "director" if group == "units" else "showrunner"
-            model = sections.get("production.claude", {}).get(key, "").partition(":")[0]
-            families.add(refusals.model_family(model, known))
+        families.add(refusals.UNKNOWN_FAMILY)
     return frozenset(families)
 
 
@@ -4032,13 +4023,12 @@ def _hand_move_producer_settings(configuration: models_registry.LaunchModelConfi
     from scripts.production import staff
 
     names: tuple[str, ...] = ()
-    if registry_rows.approved_role_form(configuration.text):
-        try:
-            with settings_report_scope():
-                members = eligible_producers(staff.local_snapshot(), "claude")
-            names = tuple(dict.fromkeys(row.name for row in members))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+    try:
+        with settings_report_scope():
+            members = eligible_producers(staff.local_snapshot(), "claude")
+        names = tuple(dict.fromkeys(row.name for row in members))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
     for name in names or ("",):
         try:
             yield models_registry.producer_launch_settings(name=name, configuration=configuration)
@@ -7574,24 +7564,23 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
             by_role.setdefault(selection.role, []).append(selection)
 
     batches = sorted((move for move in history if move.started <= now), key=lambda move: move.started)
+    starts = [move.started for move in batches]
     arrivals: list[run_out.RoleArrival] = []
     for role, role_selections in by_role.items():
-        index = len(role_selections) - 1
-        destination = role_selections[index].account
-        while index > 0 and role_selections[index - 1].account == destination:
-            index -= 1
-        arrival = role_selections[index]
-        window = batches
-        if index + 1 < len(role_selections):
-            end = role_selections[index + 1].at
-            window = [move for move in batches if move.started < end]
-        source = arrival.source
-        if isinstance(source, run_out.UnknownMoveSource):
-            source = _recorded_move_source(arrival, window)
-        if isinstance(source, run_out.UnknownMoveSource):
-            source = (role_selections[index - 1].account if index > 0 else _inherited_move_source(arrival, selections))
-        if source != destination:
-            arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
+        for index, arrival in enumerate(role_selections):
+            destination = arrival.account
+            if index and role_selections[index - 1].account == destination:
+                continue
+            source = arrival.source
+            if isinstance(source, run_out.UnknownMoveSource):
+                first = bisect.bisect_left(starts, arrival.at)
+                end = (bisect.bisect_left(starts, role_selections[index + 1].at)
+                       if index + 1 < len(role_selections) else len(batches))
+                source = _recorded_move_source(arrival, batches[first:end])
+            if isinstance(source, run_out.UnknownMoveSource):
+                source = role_selections[index - 1].account if index else _inherited_move_source(arrival, selections)
+            if source != destination:
+                arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
     return tuple(arrivals)
 
 
@@ -7612,7 +7601,7 @@ def read_role_selections() -> tuple[RecordedRoleSelection, ...]:
 
 
 def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
-    """Read the role selections that explain the current assignments."""
+    """Read all role changes so later moves do not hide earlier departures."""
     try:
         selections = read_role_selections()
     except (OSError, UnicodeError):
@@ -7638,6 +7627,7 @@ class AccountUsageRateInputs:
     rows: Mapping[str, StatusRow]
     history: run_out.AccountReadingHistory
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
+    departures: Mapping[str, datetime]
 
 
 @dataclass(frozen=True)
@@ -7658,8 +7648,15 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                                    role_arrivals: Sequence[run_out.RoleArrival],
                                    history_source: RateHistorySource = RateHistorySource.FULL) -> AccountUsageRateInputs:
     latest: dict[str, run_out.RoleArrival] = {}
+    departures: dict[str, datetime] = {}
     for arrival in role_arrivals:
-        if arrival.at <= now and (arrival.role not in latest or latest[arrival.role].at <= arrival.at):
+        if arrival.at > now:
+            continue
+        if isinstance(arrival.source, note_file.NumberedAccountLabel) and arrival.source != arrival.destination:
+            label = arrival.source.label
+            if label not in departures or departures[label] < arrival.at:
+                departures[label] = arrival.at
+        if arrival.role not in latest or latest[arrival.role].at <= arrival.at:
             latest[arrival.role] = arrival
     arrivals = {
         row.label: tuple(arrival for role in row.selected_roles if (arrival := latest.get(role)) is not None
@@ -7672,7 +7669,7 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
         history = run_out.read_page_history(run_out.READINGS_LOG, run_out.page_history_start(now, lookback, reach))
     else:
         history = run_out.read_account_history(run_out.READINGS_LOG)
-    return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals)
+    return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals, departures)
 
 
 def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
@@ -7710,7 +7707,8 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
         reset = row.stored_weekly_reset
     return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback,
                                    last_rise_reach=inputs.last_rise_reach, histories=inputs.history.weekly,
-                                   current_reset=reset, arrivals=inputs.arrivals[label])
+                                   current_reset=reset, arrivals=inputs.arrivals[label],
+                                   departure=inputs.departures.get(label))
 
 
 class StatusAccountDocument(TypedDict):
@@ -12282,7 +12280,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(path)
             return 0
         if options.action == "placement":
-            print(placement_report(account_config=account_config))
+            try:
+                print(placement_report(account_config=account_config))
+            except registry_rows.ObsoleteRoleSection as error:
+                raise AccountsError(str(error)) from error
             return 0
         if options.action == "exec":
             if options.bare:

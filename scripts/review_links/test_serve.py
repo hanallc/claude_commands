@@ -129,9 +129,9 @@ def console_probe(actions: bytes) -> bytes:
   const response=await fetch('/console-step',{method:'POST',body:message});
   check(response.ok,'The fixture could not record the probe step.');
  };
- const until=async(test,message)=>{
+ const until=async(test,message,ms=7500)=>{
   await step(message);
-  const deadline=performance.now()+7500;
+  const deadline=performance.now()+ms;
   while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
   check(test(),message);
  };
@@ -9050,7 +9050,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
  box.dispatchEvent(paste);
  check(paste.defaultPrevented,'Studio did not handle the image paste.');
  const preview=()=>box.nextElementSibling?.querySelector('img');
- await until(preview,'Studio did not show the pasted image preview.');
+ // The server checks the image with ImageMagick, which can take the page request time under load.
+ const status=()=>box.parentElement.querySelector('.paste-image-status')?.textContent||'no status';
+ await until(()=>preview()||status()!=='no status'&&!status().startsWith('Saving'),
+             'Studio did not save the pasted image in time.',30000);
+ check(preview(),'Studio did not show the pasted image preview: '+status());
  const saved=await fetch(preview().src);
  check(saved.ok,'The pasted image could not be read.');
  const image=await createImageBitmap(await saved.blob());
@@ -23101,7 +23105,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                  "opus", (200, {"state": "saved"})),
                 ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
                  "fable", (400, fable_refusal)),
-                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                ("[roles]\nproducer=claude:fable:high\n",
                  "fable", (400, fable_refusal)),
             ):
                 with self.subTest(group="producers", model_rows=model_rows):

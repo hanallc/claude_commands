@@ -27,7 +27,7 @@ from scripts.agents import remote, stop_results
 from scripts.lib import conf, file_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
-from scripts.whoami import quota_alert, quota_state
+from scripts.whoami import quota_alert, quota_state, run_out
 from scripts.direct import progress_history
 from scripts.herdr import herdr
 from scripts.herdr import worker_panes
@@ -445,16 +445,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
         launch = self.broadcasts.record_command
 
-        def edit_fixture_assignments(editor: str, *arguments: str) -> None:
-            if editor == "agents_set_all_assignments":
-                family, = arguments
-                rows = dict.fromkeys(quota_alert.registry_assignments(), family)
-            elif editor == "agents_set_assignment":
-                key, family = arguments
-                rows = {key: family}
-            else:
-                self.fail(f"unexpected registry editor: {editor}")
-            _ = write_registry(conf.path("models"), {"assignments": rows}, update=True)
+        def edit_fixture_worker(editor: str, *arguments: str) -> None:
+            self.assertEqual(editor, "agents_set_assignment")
+            task, family, *options = arguments
+            self.assertEqual((task, options), ("direct", ["--include-roles", "--worker-default"]))
+            codex, claude = "codex:gpt-6-sol:high", "claude:opus:high"
+            pair = f"{claude}, {codex}" if family == "claude" else f"{codex}, {claude}"
+            _ = write_registry(conf.path("models"), {"roles": {"worker": pair}}, update=True)
 
         for left, credits, spare, queued, stops, moves_started, exit_delayed, cleanup_failed in (
             (1, "off", 0, False, 0, 0, False, ""),
@@ -672,7 +669,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 use_shell = cleanup_failed in ("", "recovered")
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
                       nullcontext() if use_shell else
-                      mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_assignments),
+                      mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_worker),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
                       mock.patch.object(herdr, "native_process", side_effect=native_process),
                       mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
@@ -791,7 +788,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                     self.assertEqual(self.swap.call_args.kwargs["worker_moves"], "detach")
                 if queued:
                     self.assertEqual(len(next_moves.read_next_moves()), 1)
-                    self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+                    self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
 
 class RecipientFailureTests(unittest.TestCase):
@@ -1011,6 +1008,27 @@ always=quota-notices
         self.assertEqual([push.id for push in self.noted], ["quota.codex_next_move"])
         self.assertEqual(self.sent, [])
 
+    def test_claude_next_move_reminder_reports_an_obsolete_role_section(self) -> None:
+        entry = next_moves.add_next_move("units", 1, "claude3")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        lines = self.alert([self.note("claude2.md", "active", "1")], self.now)
+        self.assertIn("quota status claude2: models.conf: obsolete section [production.claude]. Use [roles]", lines)
+        self.assertEqual((self.noted, self.sent), ([], []))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        with quota_alert.state_file() as state:
+            self.assertEqual(state["episodes"]["claude2"].get("push"), "due")
+
+    def test_claude_expiry_reminder_reports_an_obsolete_role_section(self) -> None:
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        note = self.note("claude2.md", "active", "10")
+        readings = [run_out.Reading(self.now - timedelta(minutes=step * 10), 90 - step)
+                    for step in range(12, -1, -1)]
+        lines = quota_alert._send_claude_expiry(note, readings, self.now,  # pyright: ignore[reportPrivateUsage]
+                                                quota_alert.ClaudeExpiryThreshold(10))
+        self.assertEqual(lines, ["quota Claude expiry claude2: models.conf: obsolete section [production.claude]. Use [roles]"])
+        self.assertEqual((self.noted, self.sent), ([], []))
+
     def test_unreadable_claude_history_makes_log_coverage_empty_for_the_reminder(self) -> None:
         entry = next_moves.add_next_move("units", 1, "claude3")
         history = accounts.roles_history_file()
@@ -1196,7 +1214,7 @@ always=quota-notices
 
     def test_claude_running_out_switches_nothing(self) -> None:
         _ = self.alert([self.note("claude2.md", "active", "0")], self.now)
-        self.assertEqual(self.assignments()["direct"], "codex")
+        self.assertEqual(self.assignments()["worker"], "codex")
         self.assertEqual(self.sent, [])
         self.assertEqual(len(self.noted), 1)
 

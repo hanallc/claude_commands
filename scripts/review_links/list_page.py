@@ -5619,6 +5619,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                              + f'{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
     request_timeout = settings.whole("page_request_timeout_seconds")
+    action_hover_hold = settings.whole("studio_action_hover_hold_ms")
     undo_seconds = settings_page.undo_seconds(root, settings)
     delivery_window = record_table.delivery_window_seconds(settings)
     park_retry = settings.number("frame_retry_seconds")
@@ -5649,6 +5650,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
+               + f' data-action-hover-hold-ms="{action_hover_hold}"'
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
                + f' data-undo-seconds="{undo_seconds}"'
                + f' data-undo-enabled="{str(undo_seconds > 0).lower()}"'
@@ -6951,29 +6953,45 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 
-let studioRowPress=null;
-function clearStudioRowPress(press){
- if(!press || studioRowPress!==press) return;
- studioRowPress=null;
- press.resolve();
+let studioPointerHold=null;
+function clearStudioPointerHold(hold){
+ if(!hold || studioPointerHold!==hold) return;
+ studioPointerHold=null;
+ clearTimeout(hold.timer);
+ hold.resolve();
 }
+// Hold the button briefly when the mouse enters it.
+document.addEventListener('pointerover',event=>{
+ if(!event.isPrimary || event.pointerType!=='mouse' || event.buttons || studioPointerHold) return;
+ const button=event.target instanceof Element &&
+  event.target.closest('[data-list-item] [data-feedback-form] button:is([value="question"],[value="read"])');
+ const duration=Number(content.dataset.actionHoverHoldMs);
+ if(!button || !duration || button.contains(event.relatedTarget)) return;
+ const hold={id:event.pointerId,button,...Promise.withResolvers()};
+ hold.timer=setTimeout(()=>clearStudioPointerHold(hold),duration);
+ studioPointerHold=hold;
+},true);
+document.addEventListener('pointerout',event=>{
+ const hold=studioPointerHold;
+ if(hold?.id===event.pointerId && hold.button && !hold.button.contains(event.relatedTarget)) clearStudioPointerHold(hold);
+},true);
 document.addEventListener('pointerdown',event=>{
  if(!event.isPrimary || event.button!==0) return;
- clearStudioRowPress(studioRowPress);
- if(event.target instanceof Element && event.target.closest('[data-list-item]'))
-  studioRowPress={id:event.pointerId,...Promise.withResolvers()};
+ clearStudioPointerHold(studioPointerHold);
+ if(event.target instanceof Element && event.target.closest('[data-list-item], [data-list] [data-filter-row] button[data-filter-value]'))
+  studioPointerHold={id:event.pointerId,...Promise.withResolvers()};
 },true);
-function finishStudioRowPress(event){
- const press=studioRowPress;
- if(press?.id!==event.pointerId) return;
+function finishStudioPointerHold(event){
+ const hold=studioPointerHold;
+ if(hold?.id!==event.pointerId) return;
  // Let the browser dispatch the click before any redraw moves the pressed control.
- setTimeout(()=>clearStudioRowPress(press),0);
+ setTimeout(()=>clearStudioPointerHold(hold),0);
 }
-for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioRowPress,true);
-document.documentElement.addEventListener('pointerleave',finishStudioRowPress);
-window.addEventListener('blur',()=>clearStudioRowPress(studioRowPress));
-async function waitForStudioRowPress(){
- while(studioRowPress) await studioRowPress.promise;
+for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioPointerHold,true);
+document.documentElement.addEventListener('pointerleave',finishStudioPointerHold);
+window.addEventListener('blur',()=>clearStudioPointerHold(studioPointerHold));
+async function waitForStudioPointerHold(){
+ while(studioPointerHold) await studioPointerHold.promise;
 }
 
 const actionPath=content.dataset.listPath || location.pathname;
@@ -7025,7 +7043,7 @@ function loadClosedRows(){
   const markup=await readClosedRows(readFrom);
   // Add the rows after the first contentful paint, so that paint never waits for them.
   await firstContentfulPaint();
-  await waitForStudioRowPress();
+  await waitForStudioPointerHold();
   // A refresh can replace the list without changing the Closed rows.
   const list=content;
   if(version!==list.dataset.closedVersion) return;
@@ -7724,7 +7742,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
      card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(item,card);
     }));
   }
-  await waitForStudioRowPress();
+  await waitForStudioPointerHold();
   if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
@@ -7779,7 +7797,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  const {detail_html:text}=result;
  const revision=result.detail_closed ? 'action:closed' : result.detail_revision;
  if(typeof revision!=='string' || typeof text!=='string') throw new Error();
- await waitForStudioRowPress();
+ await waitForStudioPointerHold();
  if(!view.currentItemRequest(request)) return;
  const detail=recordDetails(item);
  const active=document.activeElement;
@@ -9922,7 +9940,7 @@ async function refreshListCounts(source){
   versions.get(row.dataset.key)===row.dataset.listReviewVersion;
  try{
   const markup=await readListCounts(source);
-  await waitForStudioRowPress();
+  await waitForStudioPointerHold();
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
   if(source!==listCountsSource() || markup===undefined) return;
   const rows=pendingRows().filter(wasRequested);
@@ -10043,7 +10061,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
- applyDeliveredSeen(response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''"));
+ const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -10056,7 +10074,12 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioRowPress || listEditorOpen());
+ if(seenHeader){
+  await waitForStudioPointerHold();
+  if(!current()) return;
+  applyDeliveredSeen(seenHeader);
+ }
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -10129,7 +10152,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!current() || held()) return newer;
  }
  const facts=pageRefreshFacts(page);
- await waitForStudioRowPress();
+ await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));

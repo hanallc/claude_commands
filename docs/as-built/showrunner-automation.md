@@ -221,9 +221,10 @@ The queue survives a unit rename because its key is the fixed staff id.
 
 Use `/set_model` to update a role's live sessions during a turn or while idle.
 
-- `[assignments]` has `production=claude`; `[production.claude]` has `director=opus:xhigh`. There is no `[production.codex]`: unit directors launch only on Claude, and the showrunner is whichever session runs `/showrunner:produce`. The header Consumers list names `production unit directors (add_unit.py)`.
-- `director_agent(request) -> DirectorAgent(model, effort: DefaultEffort | Effort(value))` runs `bash -c 'source "$1" && agents_resolve production.director && printf …'` with the `models_config.sh` from the script's own checkout (`Path(__file__).resolve().parents[1] / "agents/models_config.sh"`); `MODELS_CONFIG_FILE` comes from the caller (default `~/.claude/config/models.conf`). A resolver failure is exit 2 with its first `ERROR:` line; a family other than `claude` is exit 2 with `unit directors launch only on claude; production.director resolves to <family> (<model>)`. Both happen in `preflight`, so `--check` refuses too. `--effort` is passed only for `Effort(value)`.
-- **One-family pinning** (`scripts/agents/models_config.sh`): a function with exactly one family set is pinned to it (`_agents_pinned_family`). Every-function switches (`agents_set_all_assignments <family>`, `agents_set_model <agent>` with no function) leave it as it is and add it to `AGENT_KEPT_FUNCTIONS`; `default_models.sh` prints `# kept production on claude: its only set`. A switch aimed at it (`agents_set_assignment production codex`, `agents_set_model <codex agent> production`, `agents_set_row production.director <codex agent>`) prints `ERROR: 'production' runs only on claude: [production.claude] is its only set.`, returns 1 and leaves the file untouched. `/default_models production.director <model>:<effort>` changes the row.
+- The `unit` row in `[roles]` sets the unit director default. Unit directors launch on Claude.
+- `director_agent` resolves the unit profile and adds the model and effort to the launch. `--check` also validates the profile.
+- `/default_models production.director <model>:<effort>` updates the unit director default.
+
 - **Resume** in `<LaunchUnits/>` uses `add_unit.py` and checks the live session and pane launch.
   It uses the model and effort from the latest real assistant turn.
   An explicit `--model` overrides the turn's model.
@@ -774,7 +775,8 @@ An empty optional time removes that time.
     It prints one line when the producer has no priority or the item is Closed or unavailable.
     If the item now belongs to another producer, the command prints that producer's name or staff ID.
     Set the item with `top-priority --id <n> --user-words "<nate's words>"` and get the same five lines.
-    Add `--clear` to clear the named item.
+    Clear the item with `top-priority --id <n> --clear --user-words "<nate's words>"`.
+    Set and clear require `--id` as the first argument after `top-priority`.
     Set and clear require nate's words and save them in the item log.
     A producer can name only its own item. Morty can name the item of any producer.
 
@@ -1712,30 +1714,72 @@ It can repeat the send under that key if it exits before it saves delivery confi
 `rca.py fixed` retires each alert key that joined the case unless a newer saved prompt holds the key.
 The watcher checks for a pending tool call when an idle or done pane no longer shows the prompt.
 The watcher retires the key when the prompt clears or the scan confirms the pane is gone.
-The watcher checks showrunner panes only for permission prompts.
-It checks producer panes only for top priority and delegate permission prompts.
+The watcher checks live producer, showrunner, unit, and worker panes for permission prompts.
+It checks a live unit for permission prompts even when the unit has no unfinished run or its showrunner is unavailable.
+After `prompt_alert_seconds` plus `prompt_grace_seconds`, the watcher checks the pane owner and reads the prompt again.
+The watcher compares the visible dialog with the recent physical lines before pressing Escape.
+It compares unwrapped text with unwrapped text when it checks for changes or verifies the Bash command.
+The watcher leaves the pane alone if the owner or prompt is uncertain.
+A password, passphrase, or token input field in or after the dialog prevents the watcher from pressing a key.
+The watcher saves the skip reason and time. It writes the reason to stderr.
+It saves a screen excerpt only if the screen shows a verified permission dialog.
+The watcher accepts wrapped choice text below its numbered choice.
+The watcher records Escape against the dialog and tool call.
+It sends the notice only after the dialog clears and the transcript proves refusal before execution.
+Codex can expose an approval request ID in its event stream.
+The watcher uses that ID when it appears in the transcript and uses the tool call ID otherwise.
+With only a tool call ID, a changed dialog starts a new attempt.
+The new dialog keeps its first-seen time while the watcher retires the previous alert.
+The watcher recognizes the Codex 0.178.0 permission grant choices.
+The watcher accepts structured declines for command execution and patch apply.
+If a legacy Codex rollout omits the command completion event, the refusal notice remains unsent after Escape.
+Ordinary Codex rollouts can omit approval events. Equal screens for the same tool call cannot identify separate approvals in that case.
+The existing owner notices and phone alerts still apply to unit and showrunner prompts that the watcher cannot refuse.
 
-The Bash ask rule `"Bash(*the_list.py top-priority*--id*)"` covers top priority changes.
-Nate installs the rule in `permissions.ask` by hand.
-The rule leaves the show command and the List page buttons available.
-The rule applies to Bash calls. It cannot stop calls to the List functions from Python.
-Stall-watch uses the pending Bash call in the transcript to identify a top priority change.
-It checks the executable, the `top-priority` subcommand and the full `--id` option.
-It reads shell substitutions as part of their arguments without running them.
+Nate replaces the old top priority rule with these Bash rules in `permissions.ask` by hand.
+
+```text
+Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py top-priority --id *)
+Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/the_list.py top-priority --id *)
+Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/the_list.py top-priority --id *)
+Bash(/Users/natemccoy/.claude/scripts/lib/py /Users/natemccoy/.claude/scripts/production/the_list.py top-priority --id *)
+Bash(scripts/lib/py scripts/production/the_list.py top-priority --id *)
+Bash(./scripts/lib/py scripts/production/the_list.py top-priority --id *)
+```
+
+The rules cover set and clear on natedev, the build Mac, and the MacBook Max.
+The relative forms apply from the `~/.claude` directory.
+Claude Code checks each command after a separator such as `&&` and strips leading assignments for ask rules.
+The installed Claude Code 2.1.334 Bash matcher removes `env` and `/usr/bin/env` with or without a separate `-C` directory argument.
+See https://code.claude.com/docs/en/permissions#compound-commands and the installed Bash matcher's `GL`, `_3`, and `_St` functions.
+The watcher checks each outer simple command for a listed prefix, with the same assignment and `env` forms.
+The rules leave the show command and the List page buttons available.
+Claude Code's trailing wildcard can also ask for a malformed call that ends at `--id`.
+The List CLI requires an item ID.
+The prefixes do not cover `python3`, other launcher or script paths, or the Python API.
+Claude Code can also ask for a nested command or for other wrapper forms.
+The watcher treats those prompts as ordinary permission prompts when it cannot identify a listed call.
+Quoted text in a grep pattern, a message, or a quoted heredoc does not match a listed prefix.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
 It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
 It uses the pane's text style to separate the description from the command.
+It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
-It records the refusal after Herdr acknowledges Escape or the transcript shows a refusal.
-It sends an urgent message to the caller and one note to nate for that call.
-It retries delivery from the saved refusal even if the transcript is unavailable.
+It logs the latest skip reason and time in the attempt and writes the reason to stderr.
+For a delay skip, it saves a plain excerpt if it verifies the permission dialog.
+It marks Escape as sent after Herdr acknowledges it.
+It sends an urgent message to the caller and one note to nate after the dialog clears and Claude Code records refusal before execution.
+A Claude Code result with `toolDenialUnanswered: "stream-closed"` also permits both notices as an unanswered refusal.
+A classifier block or an explicit manual refusal sends no notice.
+It retries delivery from the saved refusal if the transcript becomes unavailable.
 This path replaces the normal permission prompt alerts for that call.
-If the prompt closes first, stall-watch checks the saved call's transcript result for a refusal.
 A result that shows the command ran causes no refusal message.
 Claude Code can deny the prompt before the first watcher tick sees it.
 In that case, no refusal note goes to nate. The priority change still does not happen.
 If the watcher stops after the note push and before it saves the push, the next tick can send nate the same note again.
-If the watcher stops after Escape and before it saves the acknowledgement, it sends the notices only when the transcript shows the refusal.
+If the watcher stops after the caller send and before it saves delivery, the next tick can repeat the caller text once.
+If the watcher stops after Escape and before it saves the acknowledgement, it cannot credit itself with the refusal.
+If Nate answers No between the final pane read and Escape, the watcher can send the refusal notices.
 
 ### Delegate
 
@@ -1761,13 +1805,14 @@ It submits the words as they are and records them as script input for the hooks.
 The command reports delivery after it finds the new user turn in the target transcript.
 It saves the outcome, words, sender, and target in `~/.local/state/delegate/uses.jsonl`.
 
-In a producer pane, stall-watch uses the top priority path to verify an unattended delegate prompt and press Escape.
-The watcher confirms the refusal for the same call in the transcript before it sends the urgent message and note.
+The watcher uses the same pane and dialog checks for delegate and top priority prompts.
+It applies the delegate notices only to Claude producer panes.
+The watcher sends the urgent message and note after its own Escape clears the dialog and the transcript proves refusal before execution.
 It skips both notices if the use record shows a delivery from that producer session after the call began.
 The notices report the refusal. Delivery can remain unconfirmed if Escape interrupts the command before it saves the use record.
 If Claude Code denies the prompt first, the producer gets the tool refusal.
 
-Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. Units whose showrunner is not running remain unwatched; notices grant no permission to answer another pane. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
+Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. When a unit's showrunner is unavailable, the watcher checks the unit only for refusal. A notice does not grant permission to answer a prompt. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 
 The pass shares one absolute monotonic deadline across discovery, pane text and agent-status reads, sends and RCA work. Each discovery lookup receives a share of the remaining time, reserving time for later productions and inspection; a failed lookup prints once and leaves healthy results available in the same pass. The discovery result carries each failed production and its reason alongside the rows; one formatter renders log diagnostics, while single-value callers receive reason text without the command prefix; the showrunner listing, name, address and tree commands, and stall-watch, finish their healthy work before returning non-zero when a lookup failed. Single-name and address APIs still raise on unknown liveness rather than treating it as a stopped showrunner; incomplete registrations keep their existing warning-and-skip behavior. Herdr caps each pane command at the smaller of its usual 10 seconds and the remaining pass time. Once inspection time expires, each skipped unit prints one line and retains its saved prompt and idle state for the next pass. A status read that exhausts the budget also leaves that unit unchanged. Inspection ends `delivery_reserve_seconds` before the pass deadline (10 seconds in `config/stall_watch.conf`, read at use). This leaves time to deliver alerts found in that pass. The process snapshot shares the inspection deadline and reserves the configured cleanup time within it. A failed, timed-out or unavailable `ps` produces one process-snapshot diagnostic and unknown liveness, never an empty process table. That pass retains pane prompt and idle state, sends already pending deliveries and retires, then exits non-zero. Snapshot and sender children start in separate process groups. On timeout the watcher signals the owned group through the shared checked process-group helper, bounds pipe draining and child reaping by the cleanup deadline, and closes pipes that still remain open. A timed-out retire keeps its state for retry; neither inherited output pipes nor sender cleanup can extend the pass deadline. The pass reads and validates both sender limits once from `config/stall_watch.conf`, then shares them between the snapshot and delivery batch. An invalid override prints one sender-config diagnostic and uses the packaged limits, so pending relays and retires still run within the pass deadline; the pass returns non-zero after that work.
 
@@ -1849,7 +1894,7 @@ Copied pane marks do not select rows.
   Unrelated unit names are excluded because common names can hide the unit's own work.
   A common-word sibling name can still defer a bump.
 
-- Unit directors launch only on Claude. `production` has only `[production.claude]`; `claude --resume` never runs without resolved flags.
+- Unit directors launch on Claude. `claude --resume` uses the resolved model and effort.
 
 - `models_config.sh` is bash only (call it through `bash -c`) and must keep working under `/bin/bash` 3.2 (no associative arrays, no `${var,,}`).
 

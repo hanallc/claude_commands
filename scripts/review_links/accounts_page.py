@@ -994,8 +994,8 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
     return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
 
 
-def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left, 1) if 0 < measured_left < 1 else round(measured_left)
+def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> float:
+    measured = round(measured_left, 1)
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
         return measured
@@ -1068,7 +1068,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         measured_left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
-        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        fable_left = f"{shown_fable:.1f}%" if shown_fable is not None else "—"
         if shown_fable == 0 and fable is not None and fable > 0:
             fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
@@ -2373,21 +2373,16 @@ class NextJobProfileRevision(StrEnum):
 def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str:
     snapshot = models_registry.ConfigurationSources(
         models_registry.registry_path(), registry, registry_rows.configuration_rows(registry))
-    settings = {(row.section, row.key): row.value for row in snapshot.rows}
     jobs: list[str] = []
     for role in DOCUMENT_ROLES:
         setting = models_registry.role_setting(snapshot, role, "", "model")
         if isinstance(setting, models_registry.RoleSettingValue):
             profile = models_registry.parse_role_profiles(setting.value)[0].value()
-            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key), role_first=True,
-                approved=registry_rows.approved_role_form(registry))
+            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key))
             source = f"{section}.{key}"
         else:
-            family = settings.get(("assignments", "design_roles"), "codex")
-            section = f"design_roles.{family}"
-            pair = settings.get((section, role), "")
-            profile = f"{family}:{pair}" if pair else "Unavailable"
-            source = f"{section}.{role}"
+            profile = "Unavailable"
+            source = "roles.design_reviewer" if role == "reviewer" else f"roles.{role}"
         version = f' data-job-revision="{revision}"' if isinstance(revision, int) else ""
         jobs.append(f'<li data-job-profile="{role}"{version}><strong>{role}</strong> '
                     + f'<span data-job-setting title="{html.escape(source, quote=True)}">{html.escape(profile)}</span>'
@@ -4160,12 +4155,12 @@ function describePilotMove(preview){
 function moveProfileSource(source){
  if(!source) return '';
  if(source.endsWith('.model')) source=source.slice(0,-6);
- const defaults={producer:'Producer default',producer_defaults:'Producer default',unit:'Unit director default',
+ const defaults={producer:'Producer default',unit:'Unit director default',
   showrunner:'Showrunner default',worker:'Worker default','worker.impl':'Implementer default',
   'worker.test':'Tester default','worker.fix':'Repair worker default','worker.review':'Reviewer default',
-  designer:'Designer default',reviewer:'Reviewer default','worker.implement':'Implementer default',
-  'roles.designer':'Designer default','roles.reviewer':'Reviewer default','roles.design_reviewer':'Reviewer default',
-  'design_roles.codex.designer':'Designer default','design_roles.codex.reviewer':'Reviewer default'};
+  designer:'Designer default',reviewer:'Reviewer default',design_reviewer:'Reviewer default',
+  'worker.implement':'Implementer default','roles.designer':'Designer default',
+  'roles.reviewer':'Reviewer default','roles.design_reviewer':'Reviewer default'};
  if(Object.hasOwn(defaults,source)) return defaults[source];
  return /^(producer|showrunner|unit|worker)\./.test(source) ? 'Member override' : 'Role default';
 }

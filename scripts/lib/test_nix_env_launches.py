@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from dataclasses import replace
 import io
 import json
 import os
@@ -213,6 +214,9 @@ class HerdrLaunchTests(NixFixture):
         errors = io.StringIO()
         with isolated_staff_file(self.root / "staff.json", self.env), redirect_stderr(errors):
             member = unit_membership("child", "unit")
+            parent = staff.initial_snapshot().parent_of(member)
+            assert parent is not None
+            request = replace(request, production=replace(request.production, owner=parent))
             member = staff.set_worktree(member.id, staff.PresentWorktree(local_machine(), request.worktree), expected=member.worktree)
             _ = self.continued(lambda: add_unit.launch_session(request, add_unit.DirectorAgent("opus", add_unit.DefaultEffort()),
                 "resume", accounts.NamedAccount("claude3", self.home / ".claude3")))

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Source this from shell tests; arguments are path, then section/key=value rows.
-# --replace-section assignments makes the supplied assignment rows exhaustive,
-# matching Python's {"assignments": ExactRows({...})} override.
+# --replace-section roles uses only the supplied role rows,
+# matching Python's {"roles": ExactRows({...})} override.
 TEST_MODELS_REGISTRY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 write_test_registry() {
     MODELS_CONFIG_PUBLISH=0 "$TEST_MODELS_REGISTRY_DIR/py" "$TEST_MODELS_REGISTRY_DIR/test_models_registry.py" "$@"
