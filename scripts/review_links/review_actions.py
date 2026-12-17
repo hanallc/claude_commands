@@ -1330,7 +1330,7 @@ def recover_submission_deliveries(status: change_page.DeliveryStatus, review_pat
                 break
             record = update_registration.read_question_record(path, path.parent.parent.name)
             the_list.allocate_saved_question(record, members)
-        except (OSError, ValueError, RuntimeError, staff.StaffRefused) as error:
+        except (OSError, ValueError, RuntimeError, staff.StaffRefused, update_registration.RegistrationFailure) as error:
             print(f"List question recovery {path}: {error}", file=sys.stderr)
     for pending in review_submissions.pending_initial_deliveries(status.root, stopping=stopping):
         if stopping():

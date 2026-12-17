@@ -3605,6 +3605,9 @@ A Question report filed by `move-review-waits` keeps its ordinary List workflow.
 - `_reload_review` uses that path again during apply and live Review filing.
 - New questions use the List writer. A private Q record holds the conversation when the List has no keeper.
 - When the keeper returns, recovery reserves one List number and moves the conversation with its replies.
+- A retry keeps public messages and adds missing private messages before it updates the Q number link.
+- Recovery reports each invalid registration or conflicting message and continues with the next question.
+- If a refusal cannot get a Q number, filing fails and the refusal stays pending.
 - Legacy Question notes use the resolver in `file_saved_question` and `file_list_submission_question` until List 2973 phase 5.
 - `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
 - `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.

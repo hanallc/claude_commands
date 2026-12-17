@@ -3790,6 +3790,43 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
         write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
 
 
+def _merge_private_question(public: ListItem, private: ListItem) -> ListItem:
+    """Retain public edits after an interrupted link write."""
+    current, pending = public.conversation, private.conversation
+    if current is None or pending is None or current.first != pending.first or current.origin != pending.origin:
+        raise ListError("The saved conversations have different origins.")
+    messages = {message.id: message for message in current.messages}
+    for message in pending.messages:
+        if message.id in messages:
+            previous = messages[message.id]
+            if replace(message, intent=previous.intent) != previous:
+                raise ListError(f"The two copies disagree on message {message.id}.")
+            continue
+        if message.action in (list_exchange.ConversationAction.REPLY, list_exchange.ConversationAction.ANSWER):
+            if message.reply_to in current.replies() or message.reply_to in current.cancelled:
+                raise ListError(f"The public question {message.reply_to} already has a different result.")
+        if current.turn is list_exchange.ConversationTurn.CLOSED:
+            raise ListError("The public question closed before the private messages arrived.")
+        current = current.append(message)
+    if current is public.conversation and pending.cancelled <= current.cancelled:
+        return public
+    if pending.cancelled.intersection(current.replies()):
+        raise ListError("A private cancellation conflicts with a public reply.")
+    current = replace(current, cancelled=current.cancelled | pending.cancelled)
+    current = replace(current, turn=current.next_turn(end=pending.turn is list_exchange.ConversationTurn.CLOSED))
+    log = (*public.log, *(entry for entry in private.log if entry not in public.log))
+    merged = list_records.project_conversation_questions(replace(public, conversation=current, log=log,
+        updated=now(), unread_since=private.unread_since if isinstance(private.unread_since, datetime) else public.unread_since))
+    if current.turn is list_exchange.ConversationTurn.CLOSED:
+        return _move_question(merged, QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+    if current.turn is list_exchange.ConversationTurn.NATE and merged.state is ItemState.WORKING:
+        return _move_question(merged, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
+    if current.turn is not list_exchange.ConversationTurn.NATE and merged.state in (
+            ItemState.NEW, ItemState.ANSWERED):
+        return _move_question(merged, QuestionMove.FOLLOW_UP, ItemState.WORKING, now(), PAGE_SOURCE)
+    return merged
+
+
 def allocate_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
     """Publish a private conversation once. Keep its Q number and its original message IDs."""
     private = list_records.question_store(record.path)
@@ -3813,19 +3850,22 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
             path = store.path(identity)
             link = update_registration.question_link(record)
             with store.locked():
-                if path.exists():
-                    public = list_records.load(store.owner, identity)
-                    if public.native_question != origin:
-                        raise ListError("Another question owns the reserved List number.")
-                if link.read_text().strip() == f"{record.owner}/{record.path.name}":
-                    public = replace(item, number=destination.number, producer=route.producer, unit=route.unit)
+                existing = list_records.load(store.owner, identity) if path.exists() else None
+                if existing is not None and existing.native_question != origin:
+                    raise ListError("Another question owns the reserved List number.")
+                target = link.read_text().strip()
+                if target == f"{record.owner}/{record.path.name}":
+                    public = (_merge_private_question(existing, item) if existing is not None else
+                              replace(item, number=destination.number, producer=route.producer, unit=route.unit))
                     _require_active_producers((public.producer,), staff.authority_snapshot())
-                    with _keep_list_projection_on_error(store, path):
-                        _save(store, public)
-                    lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
-                    write_text_atomic(source.reservation.with_suffix(".saved"), "\n".join(lines) + "\n", new_file_mode=0o600)
-                    write_text_atomic(link, f"{store.owner}/{path.name}\n", new_file_mode=0o600)
-                elif not path.exists() or link.read_text().strip() != f"{store.owner}/{path.name}":
+                    receipt = source.reservation.with_suffix(".saved")
+                    with _keep_list_projection_on_error(store, path), record_store.keep_file_on_error(receipt):
+                        if public is not existing:
+                            _save(store, public)
+                        lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
+                        write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
+                        write_text_atomic(link, f"{store.owner}/{path.name}\n", new_file_mode=0o600)
+                elif existing is None or target != f"{store.owner}/{path.name}":
                     raise ListError("The saved question link changed.")
                 record.path.unlink()
                 sync_folder(record.path.parent)

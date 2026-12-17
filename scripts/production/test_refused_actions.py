@@ -873,7 +873,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
 
     @legacy_question_store()
-    def test_file_skips_an_unreadable_refusal_from_the_same_asker(self) -> None:
+    def test_file_reports_an_unreadable_number_and_keeps_the_old_refusal(self) -> None:
         self.call("old", "mv old archive", NOW - MINUTE)
         self.file("old")
         old, = self.questions()
@@ -882,17 +882,14 @@ class RefusedActionTests(RefusedActionFixture):
         old.path.symlink_to(missing)
         self.call("new", "mv new archive", NOW - 30)
 
-        with redirect_stderr(io.StringIO()) as errors:
-            self.file("new")
+        with (redirect_stderr(io.StringIO()) as errors, staff.supplied_snapshot(self.members),
+              patch.object(time, "time", return_value=NOW)):
+            self.assertEqual(refused_actions.main(self.file_words("new")), 1)
 
         self.assertIn(f"cannot read a refusal question at {old.path}", errors.getvalue())
         self.assertIn("cannot assign a question number", errors.getvalue())
         self.assertEqual(old.path.readlink(), missing)
-        path, = [path for path in old.path.parent.glob("question-*-refusal-*.md") if path != old.path]
-        new = update_registration.read_question_record(path, old.owner)
-        self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
-        self.assertNotIn("review_id", new.item)
-        self.assertIsNotNone(the_list.refusal_studio_item(new))
+        self.assertEqual(list(old.path.parent.glob("question-*-refusal-*.md")), [old.path])
 
     @legacy_question_store()
     def test_retry_refuses_an_unreadable_question_for_the_requested_refusal(self) -> None:
@@ -968,6 +965,29 @@ class RefusedActionTests(RefusedActionFixture):
                 assert isinstance(item.source, review_items.QuestionSource)
                 self.assertEqual(item.source.record, saved)
 
+    def test_number_failure_does_not_file_a_refusal_note(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        with (patch.object(record_store.LockedRecordNumbers, "next_id", side_effect=OSError("The number is unavailable.")),
+              staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            result = refused_actions.main(self.file_words("move"))
+        self.assertEqual(result, 1)
+        self.assertIn("The number is unavailable.", errors.getvalue())
+        self.assertEqual(self.questions(), [])
+        self.file("move")
+        question, = self.questions()
+        self.assertTrue(update_registration.list_question_path(question.path))
+        self.assertFalse(list(record_store.default_question_folder(question.owner).glob("*.md")))
+        self.scan()
+        self.assertEqual(self.questions(), [question])
+        self.run_command("resumed", self.identity("move"))
+        self.assertEqual(update_registration.read_question_record(question.path).status, "closed")
+        before = question.path.read_bytes()
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(question.path.read_bytes(), before)
+
     @legacy_question_store()
     def test_studio_withdrawal_records_history_for_an_unnumbered_question(self) -> None:
         self.call("move", "mv old archive", NOW - MINUTE)
@@ -979,8 +999,7 @@ class RefusedActionTests(RefusedActionFixture):
         del fields["review_id"]
         _ = question.path.write_text("\n".join("registration: " + json.dumps(fields) if line.startswith("registration: ")
                                               else line for line in text.splitlines()) + "\n")
-        with (patch.object(record_store.LockedRecordNumbers, "next_id", side_effect=OSError("The number is unavailable.")),
-              redirect_stderr(io.StringIO())):
+        with redirect_stderr(io.StringIO()):
             question, = self.questions()
             self.assertNotIn("review_id", question.item)
             now = datetime.fromtimestamp(NOW, timezone.utc)

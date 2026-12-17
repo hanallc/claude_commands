@@ -2150,14 +2150,11 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
         try:
             identity = numbers.next_id(path.parent)
         except OSError as error:
-            # An unrelated unreadable note can prevent safe number allocation.
-            print(f"refused-actions: cannot assign a question number: {error}", file=sys.stderr)
-            _write_question_text(record, _question_text(record, new_record=True), numbers)
-        else:
-            record.item["review_id"] = identity
-            record = _allocate_question(record, members)
-            with numbers.write(record.path, identity, owner, folder=path.parent, new_record=True):
-                _create_question(record, members)
+            raise OSError(f"cannot assign a question number: {error}") from error
+        record.item["review_id"] = identity
+        record = _allocate_question(record, members)
+        with numbers.write(record.path, identity, owner, folder=path.parent, new_record=True):
+            _create_question(record, members)
     console_text.clear_refusal(key)
     return record
 
@@ -3845,7 +3842,7 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
 
 
 def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) -> bool:
-    """Return True when the newest saved reply is these words or their saved simple form."""
+    """Check the selected Ask or the replies since the latest Ask for a repeat."""
     identity = _numbered_question_id(record)
     try:
         # TEMPORARY: removed in List 2973 phase 4
@@ -3859,12 +3856,22 @@ def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) 
         conversation = list_records.load_question_item(current.path).conversation
         if conversation is None:
             return False
-        target = next((ask for ask in reversed(conversation.messages)
-                       if ask.action is list_exchange.ConversationAction.ASK and ask.recipient is not None
-                       and ask.id not in conversation.cancelled
-                       and (not question_id or question_id in (ask.id, ask.source_slot))), None)
-        reply = conversation.replies().get(target.id) if target else None
-        return reply is not None and reply.words == console_text.saved_form(text.strip(), reply_review_key(current, question_id))
+        saved = console_text.saved_form(text.strip(), reply_review_key(current, question_id))
+        asks = {ask.id for ask in conversation.messages
+                if ask.action is list_exchange.ConversationAction.ASK and ask.recipient is not None
+                and ask.id not in conversation.cancelled
+                and (not question_id or question_id in (ask.id, ask.source_slot))}
+        replies = conversation.replies()
+        matches: set[str] = set()
+        for message in reversed(conversation.messages):
+            # A new Ask permits the same words again. Read marks do not start a new Ask.
+            if not question_id and message.id in asks:
+                break
+            if message.reply_to in asks and replies.get(message.reply_to) == message and message.words == saved:
+                matches.add(message.reply_to)
+        if len(matches) > 1:
+            raise RegistrationFailure("reply", "More than one Ask has this reply. Give the Ask ID.")
+        return bool(matches)
     elif "followup" in current.item:
         return False
     return exchanges[-1]["reply"] == console_text.saved_form(text.strip(), reply_review_key(current, question_id))
