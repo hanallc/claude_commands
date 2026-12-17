@@ -37,7 +37,7 @@ from scripts.direct import progress_history
 from scripts.copies import copies
 from scripts.copies import remote_test_support
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.copies.copies_test_support import fake_remote_removal, publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, fake_remote_removal, publish_mirror
 from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
@@ -5086,6 +5086,10 @@ fi
         else:
             self.assertEqual(staff.by_id(row.id), replacement)
 
+    def prepare_mirror_receiver(self) -> None:
+        _ = write_shutdown_fixture_setting(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+        _ = activate_fixture_receive(self.root)
+
     def check_deferred_retired_mirror(self, *, dashless: bool, linux_receiver: bool) -> None:
         self.park_without_worktree()
         row = staff.by_id(self.unit_staff_id)
@@ -5105,7 +5109,7 @@ fi
             return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **kwargs)
 
         with remote_test_support.local_remote_transport(self.root):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             with mock.patch.object(subprocess, "run", unavailable):
                 code, output = self.retire()
@@ -5263,7 +5267,7 @@ fi
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         before = staff.authority_snapshot()
         with local_mirror_removal_transport(self.root):
-            _ = write_shutdown_fixture_setting(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             path = Path(mirror.path)
             with build_folders.mac_mirror_hold(path, build_folders.MacMirrorHold.SHARED):
@@ -5392,7 +5396,7 @@ fi
         with (local_mirror_removal_transport(self.root),
               mock.patch.object(shutdown, "other_machine", return_value="mac"),
               mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
         self.assertEqual(code, 0, diagnostic)
@@ -5510,7 +5514,7 @@ fi
         mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         with local_mirror_removal_transport(self.root):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
         self.assertEqual(code, 0, diagnostic)

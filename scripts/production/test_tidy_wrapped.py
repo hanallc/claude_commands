@@ -39,7 +39,7 @@ from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli, process
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
-from scripts.copies.copies_test_support import copies_environment, fake_remote_removal
+from scripts.copies.copies_test_support import activate_fixture_receive, copies_environment, fake_remote_removal
 from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_proofs, reply_tokens, review_actions, review_items, review_later, review_submissions
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -851,6 +851,8 @@ class TidyWrappedTests(unittest.TestCase):
         mirror = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/done"), "done-session")
         with local_mirror_removal_transport(self.root):
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+            _ = activate_fixture_receive(self.root)
             # A test runner such as bwrap shares this process group, and the mirror record keeps the
             # group of its publisher. A managed publisher has its own session, so no runner is in the lease group.
             published = process_supervisor.run([sys.executable, "-c", PUBLISH_MIRROR, json.dumps(
