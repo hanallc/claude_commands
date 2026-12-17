@@ -21,7 +21,7 @@ from scripts.agents import shutdown, remote, stop_resume
 from scripts.agents.stop_results import StopResult
 from scripts.worktree import worktree_links
 from scripts.agents.shutdown_cli_test_support import (
-    DIRECTOR, RetireUnitFixture, SEAT, git, setUpModule as setUpModule, write_shutdown_fixture_setting,
+    DIRECTOR, RetireUnitFixture, SEAT, git, setUpModule as setUpModule,
 )
 
 
@@ -305,7 +305,7 @@ class RetireUnitTests(RetireUnitFixture):
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         before = staff.authority_snapshot()
         with local_mirror_removal_transport(self.root):
-            _ = write_shutdown_fixture_setting(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             path = Path(mirror.path)
             with build_folders.mac_mirror_hold(path, build_folders.MacMirrorHold.SHARED):
@@ -434,7 +434,7 @@ class RetireUnitTests(RetireUnitFixture):
         with (local_mirror_removal_transport(self.root),
               mock.patch.object(shutdown, "other_machine", return_value="mac"),
               mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
         self.assertEqual(code, 0, diagnostic)
@@ -506,7 +506,7 @@ class RetireUnitTests(RetireUnitFixture):
         mirror = remote_copy_records.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         with local_mirror_removal_transport(self.root):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
         self.assertEqual(code, 0, diagnostic)

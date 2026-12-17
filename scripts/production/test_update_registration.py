@@ -27,7 +27,7 @@ from scripts.agents import shutdown
 from scripts.agents import remote
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
-from scripts.production.staff_test_support import fixture_member, showrunner_relationship
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
 from scripts.console_text.test_support import ConsoleEditingReviewer, real_review_question, rewriting_reader, using_console_reviewer
 
@@ -200,6 +200,7 @@ class ProducerQuestionTests(RegistrationFixture):
         question = prepared.questions[0].record
         self.assertIn(question.path, sources)
         self.assertIn("Choose the next project?", next_item.show("question", urgency.URGENT, None))
+        _ = fixture_list_producer()
         _ = staff.rename(self.producer.id, "renamed-dwight")
         self.assertEqual([question.tab for question in change_browser.prepare(browser, status).questions], ["renamed-dwight"])
 

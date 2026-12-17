@@ -357,7 +357,7 @@ parse_routing_arguments() {
                     fi
                     ;;
                 --linux-only)
-                    # L2602 part a (bob, section 4a): the worker states the Linux output fact; the queue picks the machine.
+                    # L2602 part a (producer, section 4a): the worker states the Linux output fact; the queue picks the machine.
                     if [[ "$CMD" != build ]]; then
                         echo 'verify.sh: --linux-only is a build flag: verify.sh build <package> --linux-only.' >&2
                         exit 2
@@ -4204,7 +4204,7 @@ run_natedev_followup() {
         restore+=$(declare -p "$name" 2>/dev/null || printf 'unset %s' "$name")$'\n'
     done
     local VERIFY_STEP_RESTORE=$restore${VERIFY_STEP_RESTORE:-}
-    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, bob 11:22).
+    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, producer 11:22).
     local LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 VERIFY_NATEDEV_FOLLOWUP=1
     "$@"

@@ -941,14 +941,15 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(review_actions, "prepare_submission_deliveries", side_effect=OSError("Delivery setup stopped.")):
-                failed = self.new_item_http(body, finished=True)
-            self.assertEqual(failed.status, 503, failed.body)
+                filed = self.new_item_http(body, finished=True)
+            self.assertEqual(filed.status, 200, filed.body)
             original, = investigation.records(owner.id)
             self.assertEqual(the_list.records(owner.id), [])
             deliver.assert_not_called()
             with patch.object(server, "page_captures", serve.PageCaptures(self.root / ".review-link-empty-captures")):
                 retry = self.new_item_http(body, finished=True)
                 self.assertEqual(retry.status, 200, retry.body)
+                self.assertEqual(json.loads(retry.body)["list_number"], json.loads(filed.body)["list_number"])
                 saved = cast(dict[str, str], json.loads(retry.body))
                 self.assertEqual(self.new_item_http(body, finished=True).status, 200)
                 replacement = server.page_captures.start(capture, limit=FIXTURE_CAPTURE_LIMIT)
@@ -1003,7 +1004,7 @@ addEventListener('DOMContentLoaded', async () => {
                       capture_sender("send_message") as send):
                     with patch.object(review_actions, "prepare_submission_deliveries",
                                       side_effect=OSError("Delivery setup stopped.")):
-                        self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                        self.assertEqual(self.new_item_http(body, finished=True).status, 200 if page == "list" else 503)
                     filed, = (record for record in investigation.records(owner.id) if record.question == draft.words)
                     if old_receipt:
                         folder = self.submission_draft_folder(draft.request_id)

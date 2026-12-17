@@ -695,6 +695,22 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
     return path, _parse_draft([*fields, assignee, reference])
 
 
+def _filed_reply(draft: PendingListDraft) -> ServerReply | None:
+    """Confirm the saved request against the List row. A number reservation alone proves no filing."""
+    from scripts.review_links import review_actions
+
+    try:
+        saved = review_submissions.filed_list_submission(draft.request_id, draft.recipient)
+        if saved is None:
+            return None
+        fields = review_actions.submission_list_receipt(saved, staff.snapshot())
+        if "list_url" in fields:
+            return ServerReply(200, {**fields, "id": saved.id, "reply_owner": saved.owner})
+    except (OSError, ValueError, staff.StaffRefused):
+        return None
+    return None
+
+
 def post_item(address: for_you.ConsoleAddress, options: Options, item_type: ItemType,
               draft: PendingListDraft, words: str, *,
               filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling =
@@ -702,9 +718,15 @@ def post_item(address: for_you.ConsoleAddress, options: Options, item_type: Item
               caller: FilingIdentity = LEGACY_FILING_CALLER) -> ServerReply:
     """Retry an unconfirmed POST with the same draft ID and recipient."""
     def send(current: Options) -> ServerReply:
-        return exchange(address, "POST", review_page.NEW_ITEM_PATH,
-                        request_body(current, item_type, draft.recipient, words, draft.assignee, draft.request_id, draft.routing,
-                                     filing=filing, caller=caller))
+        body = request_body(current, item_type, draft.recipient, words, draft.assignee, draft.request_id, draft.routing,
+                            filing=filing, caller=caller)
+        try:
+            reply = exchange(address, "POST", review_page.NEW_ITEM_PATH, body)
+        except ServerUnavailable:
+            if filed := _filed_reply(draft):
+                return filed
+            raise
+        return (_filed_reply(draft) or reply) if reply.status == 503 else reply
 
     try:
         reply = send(options)
@@ -875,7 +897,7 @@ def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, membe
             _ = review_submissions.selected_recipient(mapped.producer.id, members)
         except record_store.SubmissionConflict as error:
             raise FilingRefused(FilingRefusal.UNAVAILABLE_PRODUCER, str(error)) from error
-    keeper = the_list.producer_id(members, "morty")
+    keeper = the_list.list_producer_row(members).id
     run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
     if run.start.astimezone(UTC) <= the_list.now():
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, "The start must be in the future.")
@@ -929,9 +951,9 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
         owner = page_frame.console_owner(members, notice.recipient)
         if isinstance(owner, staff.LegacyOwner) or members.by_id(notice.recipient) is None:
             outcome, error = change_page.console_words_outcome(
-                notice.recipient, "morty", message, key, notice.recipient, "--recipient-kind", notice.role)
+                notice.recipient, the_list.list_sender_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
-            outcome, error = change_page.owned_words_outcome(owner, "morty", message, key, "--recipient-kind", notice.role)
+            outcome, error = change_page.owned_words_outcome(owner, the_list.list_sender_name(members), message, key, "--recipient-kind", notice.role)
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:
@@ -1239,7 +1261,7 @@ def main(arguments: list[str] | None = None) -> int:
             _review_draft(key, args.item_type, run.words)
             _say_schedule(filing.readback)
             requester = (list_records.RequestedBy.NATE if isinstance(caller, LegacyFilingCaller)
-                         else the_list.requester_for(caller.row))
+                         else caller.row.id)
             source = command_filing.source if isinstance(command_filing, new_item_dialog.CommandFiling) else SOURCE
             saved = filing.save(source=source, requested_by=requester)
             console_text.clear_refusal(key)

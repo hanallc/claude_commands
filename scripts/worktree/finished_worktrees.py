@@ -322,6 +322,20 @@ def finish(path: Path, *, discard: bool = False,
                                           discard=discard)
 
 
+def kept_branch_receiver() -> str:
+    """Name the holder of the kept-branches duty, who decides about a pushed branch that is not on main."""
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.KEPT_BRANCHES)
+    except (staff.StaffUnreadable, staff.StaffRefused) as error:
+        cause = " ".join(str(error).split())
+        return (f"Send this line to the showrunner: the {staff.Duty.KEPT_BRANCHES} holder is unknown: {cause}. "
+                + "Check it with: agents duty list")
+    if isinstance(holder, staff.NoDutyHolder):
+        return (f"Send this line to the showrunner: no staff row holds the {staff.Duty.KEPT_BRANCHES} duty. "
+                + f"Run: agents duty move {staff.Duty.KEPT_BRANCHES} --to <staff>")
+    return f"Send this line to {holder.name} through the showrunner."
+
+
 def finish_command(path: Path, *, discard: bool = False) -> int:
     """Run `worktrees.py finish`: print one line and return its exit code."""
     try:
@@ -339,7 +353,7 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
                   + "finish --discard drops the work and both branches.")
             return FinishExit.UNCOMMITTED_WORK.value
         case worktrees.NotOnMain(path=kept, reason=reason, pushed=True):
-            print(f"{kept} kept: the branch is on origin and not on main: {reason}. Send this line to bob.")
+            print(f"{kept} kept: the branch is on origin and not on main: {reason}. {kept_branch_receiver()}")
             return FinishExit.PUSHED_NOT_ON_MAIN.value
         case worktrees.NotOnMain(path=kept, reason=reason) | worktrees.Kept(path=kept, reason=reason):
             print(f"{kept} kept: {reason}")

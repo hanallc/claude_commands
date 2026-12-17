@@ -1,7 +1,8 @@
 """Record nate's yes for new public Hana names, and verify it again at check time (Lists 2968 and 3007).
 
-nate gives the yes in the dwight tab, or on the Review, List or Mockups page. `record` saves a pointer
-to the source of the yes. The public item check reads each pointer and verifies the yes again from the source:
+A producer shows nate a review item with its public names. nate gives the yes in that producer's tab,
+or on the Review, List or Mockups page. `record` saves a pointer to the source of the yes. The public item check
+reads each pointer and verifies the yes again from the source:
 
 1. The source reader (behavior_request.source_words) gives the yes as words nate typed or sent.
    A session record needs a prompt record line. A List record or a staff question gives the page answers.

@@ -33,7 +33,7 @@ from scripts.herdr import pane_reader, herdr
 from scripts.herdr import worker_panes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
-from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -1100,6 +1100,7 @@ always=quota-notices
                              [str(row.id) for row in members[1:]])
 
     def test_recipient_identity_merges_ids_names_and_the_here_exclusion(self) -> None:
+        _ = fixture_list_producer()
         from scripts.message import sessions
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
@@ -1179,6 +1180,7 @@ always=quota-notices
         self.assertEqual(self.sent, [])
 
     def test_current_session_is_found_up_the_process_tree(self) -> None:
+        _ = fixture_list_producer()
         from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member
 

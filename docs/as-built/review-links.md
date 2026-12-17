@@ -2247,6 +2247,9 @@ The server logs the reason it skipped the List row.
 The window keeps the dialog open and names the saved Review item if it could not file a List row.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
+The server replies before it prepares notices for List reports, proposals, and command filings.
+If the reply fails, the command checks the saved receipt for the draft and recipient.
+It reports success only when the List row confirms the filing. A reserved number alone does not confirm it.
 A retry of the same command uses those saved IDs even if the assignee name changes.
 While the result is uncertain, a retry checks those IDs before it checks the route for a new filing.
 The saved assignee ID can recover a draft after removal of the staff row.
@@ -2401,7 +2404,8 @@ It shows under the chip for its state, then under Answered. Mark read returns it
 The log order decides which came first.
 A question that Nate asks does not change the chip.
 Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
-`producer-answering`, `waiting-answer`, and `morty-answering` select Working.
+`producer-answering` and `waiting-answer` select Working.
+The retired value `morty-answering` is removed: a saved link with it opens the default view (List 3016).
 `scheduled` selects New.
 `done` selects Closed.
 All includes every item, including parked and Closed items, when the Settings switch shows closed items.
@@ -3070,13 +3074,16 @@ The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
-A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
+A kept message, a queued message, a batched message, a send with no result header and a busy key leave delivery unconfirmed.
+For a staff recipient, such a result is held: the sender has the words of the key.
+A held send gets no second try, and it stays held until the staff receipt of the key (List 3052).
 Only `send.py` manages a pending question after the first send.
 When the relay reports that it used all tries without a receipt, the review server records a failure.
 It alerts once and removes the delivery from recovery.
 A restart cannot start another round for that delivery.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
-A List notice that stays unconfirmed waits for confirmation and recovers.
+A List notice that stays unconfirmed waits for its staff receipt.
+A repost, a Retry or a recovery sends no copy of a held notice; the staff receipt finishes it.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.
@@ -4632,6 +4639,7 @@ Tests use a zero pause.
 Each round sends once to every recipient that has not succeeded.
 The server pauses once between rounds.
 These retry settings exclude questions.
+A kept, queued, batch, in-flight or unknown result for a staff recipient is held and gets no second try.
 The showrunner receives its first attempt before any recipient receives a second attempt.
 Review uses the record and saved attempt to identify each message.
 Retries and recovery use the same key for each staff recipient.
@@ -4666,7 +4674,7 @@ The server saves the copy before it claims the first message.
 For a Scheduled draft, the List saves the copy with the item before the server sends the assignment notices.
 Send and Retry attempt the saved copy even when an assignment notice needs a retry.
 The copy omits the main recipient's reply command.
-Retry sends only copies whose delivery is unconfirmed.
+Retry sends only copies whose delivery is unconfirmed and not held.
 An answered item never sends its new-item notice or assignee copy again (List 2985).
 A retry or startup recovery of an already sent notice first reads the item.
 When the item no longer waits for a reply, the server marks the notice delivered and sends nothing.
@@ -4934,7 +4942,8 @@ The Alert recovery thread retries pending alerts after a restart and without ano
 After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
 The server keeps the time of the last unsuccessful send across restarts.
 When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
-The first delivered alert starts the interval in `accounts.conf` under `fault_bug.repeat_minutes` (normally 24 hours).
+The first delivered alert starts the repeat interval.
+`save_fault.repeat_minutes` in `review_links.conf` sets this interval. The default is 1440 minutes.
 A failed attempt does not start the interval.
 Each key normally allows three messages in that interval.
 

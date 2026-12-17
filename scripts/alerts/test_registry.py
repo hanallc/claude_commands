@@ -127,9 +127,10 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
         self.assertIs(alert.switch, registry.Switch.ON)
 
-    def test_save_fault_has_no_hold_and_uses_the_accounts_repeat(self) -> None:
+    def test_save_fault_has_no_hold_and_uses_its_own_repeat(self) -> None:
         alert, = (row for row in registry.alerts() if row.number == 79)
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "fault_bug.repeat_minutes=45\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "review_links.conf", "save_fault.repeat_minutes=45\n")
+        self.assertEqual(registry.parts_source(alert.repeats), "review_links.conf save_fault.repeat_minutes")
         self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
         self.assertEqual(alert.clears, "A save succeeds on that page or all failed sources load, disappear or leave Review")
         self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")

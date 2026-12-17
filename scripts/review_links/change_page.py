@@ -1005,9 +1005,7 @@ def _legacy_list_question_store(listing: record_store.NumberedRecords,
         inferred = replace(listing, owner=staff.StaffId(folder.parent.name))
         if inferred.path(source.item_id).resolve() == path:
             return inferred
-    keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
-    if keeper is None:
-        raise ValueError("The List keeper is unavailable.")
+    keeper = record_store.list_keeper_row(conf.read_or_repository("console"), staff.snapshot())
     configured = replace(listing, owner=keeper.id)
     if configured.path(source.item_id).resolve() != path:
         raise ValueError("The List question source has moved.")
@@ -3298,7 +3296,11 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pending_recipients: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
                       confirm: bool = False) -> list[DeliveryFailure]:
-    """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
+    """Retry failed sends, and unconfirmed sends that are not held.
+
+    A held send (kept, queued, batch, in flight or unknown for a staff recipient) gets no second try: the sender has
+    the words of the key, and another try only adds a copy (List 3052). The staff receipt confirms it.
+    """
     remaining = recipients
     ended: list[DeliveryFailure] = []
     failures: list[DeliveryFailure] = []

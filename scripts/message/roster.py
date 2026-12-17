@@ -1602,6 +1602,10 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                     if not isinstance(entry.thread, CodexThread) or entry.thread.thread_id not in durable_threads]
     unit_workers.extend(durable_roles)
     worker_threads.update(durable_threads)
+    interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
+                                    worker_threads=worker_threads, membership=membership, participants=participants)
+    # Send uses the foreground pane when the daemon also lists its thread.
+    pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
         owner, daemon = result.owner, result.sessions
@@ -1625,11 +1629,9 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 daemon=owner,
             )
             for session in daemon
-            if session.thread_id not in worker_threads
+            if session.thread_id not in worker_threads and session.thread_id not in pane_threads
             and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)
         )
-    interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
-                                    worker_threads=worker_threads, membership=membership, participants=participants)
     problems.extend(interactive.problems)
     excluded = diagnostics.excluded_sessions
     claude = {key: entry for key, entry in claude.items() if key not in worker_threads}

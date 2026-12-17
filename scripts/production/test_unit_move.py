@@ -817,6 +817,22 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(sys, "platform", "linux")):
             self.assertEqual(unit_move.processes_inside(self.source), [23, 31, 41])
 
+    def test_folder_move_carries_the_pending_branch_rename(self) -> None:
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                if interrupted:
+                    _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
+                    _ = self.git("worktree", "move", "--force", "--force", str(self.source), str(self.destination))
+                backend = FolderSessionFixture(self.owner, live=False)
+                with backend.installed():
+                    result = self.move_folder()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_moved(backend)
+                self.assertEqual(unit_move.pending_rename(self.owner.id),
+                                 pending._replace(source=self.destination, destination=self.destination))
+
     def test_running_unit_stops_moves_and_resumes_current_session(self) -> None:
         from scripts.agents import detached_run_process
         from scripts.lib import unit_runs
@@ -2395,6 +2411,28 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                            dict(os.environ), self.checkout)
                         self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
                         self.assertEqual(file_versions(self.root), before)
+
+    def test_rename_recovers_the_branch_at_the_current_staff_path(self) -> None:
+        from scripts.agents import shutdown
+
+        for target in ("requested", "replacement", "completed"):
+            with self.subTest(target=target), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                _ = self.git("worktree", "move", str(self.source), str(self.destination))
+                row = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), self.destination),
+                                         expected=self.owner.worktree)
+                if target == "completed":
+                    _ = self.git("branch", "-m", pending.branch, cwd=self.destination)
+                branch = pending.branch if target == "completed" else target
+                plan = shutdown.rename_plan(str(row.id), row.name, to_branch=branch)
+                self.assertEqual(unit_move.pending_rename(row.id), pending)
+                backend = FolderSessionFixture(row, live=False)
+                with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+                    _ = shutdown.rename_apply_unit(plan)
+                self.assertIsNone(unit_move.pending_rename(row.id))
+                self.assertEqual(unit_move.checked_out_branch(self.destination), branch)
+                self.assertFalse(self.source.exists())
 
     def test_pending_rename_refuses_an_unrecorded_path_or_branch(self) -> None:
         from scripts.agents import shutdown
