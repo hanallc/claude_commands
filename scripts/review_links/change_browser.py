@@ -924,7 +924,7 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
 
         _ = update_registration.write_selected_item(
             question.record, production, "answer", lambda item, moment: item.update(asked_by=asker.id),
-            close=True, history=record_result, closed_by="nate")
+            close=True, history=record_result, closed_by="nate", answer_words=words)
         return None
 
     ask: change_page.SavedNativeAsk | None = None
@@ -961,7 +961,7 @@ def save_question_record(production: update_registration.QuestionScope, question
         records = update_registration.selected_question_records([question.record.path], (), None, owner=question.owner)
         if not records or records[0].owner != question.owner or records[0].status != 'open':
             raise review_items.ReviewRecordChanged('This question is no longer open.')
-        current = records[0]
+        current = replace(records[0], check_owner=question.record.check_owner)
         item = current.item
         pending = item.get('followup')
         if pending != question.record.item.get('followup'):
@@ -977,7 +977,7 @@ def save_question_record(production: update_registration.QuestionScope, question
                 events = review_events.append(events, review_events.ReviewLog(now, 'nate', event))
         if outcome in ('answer', 'feedback'):
             current.item["closed_by"] = "nate"
-            current = replace(current, status='closed')
+            current = replace(current, status="closed", answer_words=words)
         elif outcome in ('followup', 'question'):
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
@@ -1139,7 +1139,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
                                      before_write=claim_delivery, recipient=recipient)
             else:
                 claim_delivery()
-                if checked_route or outcome == "question":
+                if checked_route or outcome == "question" or update_registration.list_question_path(question.record.path):
                     ask = save_checked_queue_outcome(route, question, outcome, words, recipient)
                 else:
                     saved_relay = save_outcome(production, question, outcome, words, identities)

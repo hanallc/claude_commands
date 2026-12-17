@@ -508,7 +508,7 @@ def studio_review_delivery(page: ReviewPage) -> bool:
 
 def _is_studio_refusal_answer(page: UserQuestionPage, row: str) -> bool:
     return (page.saved.get("kind") == "answer" and page.saved.get("studio_delivery_row") == row
-            and page.review_list.match(refusal_answer_index.SOURCE_PATTERN))
+            and refusal_answer_index.question_path(page.review_list))
 
 
 @dataclass(frozen=True)
@@ -1588,7 +1588,7 @@ class DeliveryStatus:
         question = Path(fields["review_list"])
         row = fields["row"]
         track = (refusal_answer_index.track(refusal_answer_index.delivery_path(path), question)
-                 if question.match(refusal_answer_index.SOURCE_PATTERN) and "/Studio/" in row else nullcontext())
+                 if refusal_answer_index.question_path(question) and "/Studio/" in row else nullcontext())
         with track:
             atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
 

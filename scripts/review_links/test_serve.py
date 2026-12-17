@@ -643,7 +643,9 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     def assert_no_saved_submission_page(self, path: Path) -> None:
         note = Issue(path, record_store.read_header(path, strict=True))
-        if note.value("record_type") == "question":
+        if update_registration.list_question_path(path):
+            fields = update_registration.read_review_question(path).item.get("review_submission")
+        elif note.value("record_type") == "question":
             registration = cast(dict[str, object], json.loads(note.value("registration")))
             fields = registration["review_submission"]
         elif note.value("kind") in ("bug", "investigation"):
@@ -1065,6 +1067,10 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(set(saved), {"id", "key", "version", "reply_owner"})
         self.assertEqual(saved["reply_owner"], producer.id)
         self.assertEqual(cache.get().records[saved["key"]].owner, producer.id)
+        path = review_items.source_path(cache.get().records[saved["key"]])
+        self.assertEqual(path.name, saved["id"] + ".md")
+        self.assertIsNotNone(list_records.load_question_item(path).conversation)
+        self.assertFalse(list(record_store.default_question_folder(producer.id).glob("*.md")))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_bug_with_none_goes_to_morty_to_assign(self) -> None:
@@ -3654,6 +3660,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                 answered_marker=scenario == "staff unavailable with answered marker")
 
     def test_restart_files_a_studio_question_before_claiming_its_notice(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
@@ -3688,6 +3695,27 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(notice["rows"], [item.id])
         self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
 
+    @contextmanager
+    def legacy_question_store(self) -> Generator[None]:
+        """Reproduce the split store that a restart must still recover."""
+        def legacy(record: update_registration.QuestionRecord, _members: staff.StaffSnapshot) -> None:
+            text = update_registration._question_text(record, new_record=True)  # pyright: ignore[reportPrivateUsage]
+            assert text is not None
+            record.path.parent.mkdir(parents=True, exist_ok=True)
+            record_store.create_record_text(record.path, text)
+
+        def original_path(record: update_registration.QuestionRecord, _members: staff.StaffSnapshot
+                          ) -> update_registration.QuestionRecord:
+            return record
+
+        with (patch.object(update_registration, "_allocate_question", side_effect=original_path),
+              patch.object(update_registration, "_create_question", side_effect=legacy)):
+            yield
+
+    def staged_legacy_question(self, request: new_item_dialog.NewItemRequest) -> review_submissions.SavedSubmission:
+        with self.legacy_question_store():
+            return review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+
     def test_restart_defers_the_studio_notice_until_the_saved_question_returns(self) -> None:
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
@@ -3696,7 +3724,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         backup = self.root / "question-backup.md"
         save_row = the_list._save  # pyright: ignore[reportPrivateUsage]
 
@@ -3737,7 +3765,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         self.assertIsInstance(review_submissions.list_filing_route(saved), dict)
         self.assertFalse(reservation.exists())
@@ -3786,7 +3814,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         backup = route.rename(route.with_suffix(".bak"))
@@ -3829,7 +3857,7 @@ addEventListener('DOMContentLoaded', async () => {
             _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         if route_state == "skipped":
@@ -3878,7 +3906,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
@@ -3942,7 +3970,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
@@ -3996,7 +4024,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         before = route.read_bytes()
@@ -4035,7 +4063,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         original_route = route.read_bytes()
@@ -4077,7 +4105,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         review_actions.ensure_submission_list_item(saved.address)
         original, = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(original.number, 1)
@@ -4107,7 +4135,7 @@ addEventListener('DOMContentLoaded', async () => {
                 owner = fixture_member("producer", name="layout-owner")
                 request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                                   page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-                saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+                saved = self.staged_legacy_question(request)
                 reservation = review_submissions.list_filing_reservation(saved)
                 destination = list_destination.ListDestination(keeper.id, 1)
                 pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -4145,7 +4173,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         review_actions.ensure_submission_list_item(saved.address)
         row, = the_list.records(keeper.id, include_closed=True)
         reservation = review_submissions.list_filing_reservation(saved)
@@ -4189,7 +4217,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         before = route.read_bytes()
@@ -4247,7 +4275,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.ListFilingUnavailable)
         pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -4295,7 +4323,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         marker = reservation.with_name("first-message.json")
         pending = marker.read_bytes()
@@ -4447,6 +4475,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((receipt["list_number"], receipt["key"]), (row.number, row.report.evidence_key))
 
     def test_list_draft_retries_after_failed_delivery_setup(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         from scripts.review_links.test_review_submissions import PNG
 
         image = base64.b64decode(PNG)
@@ -9713,7 +9742,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                 (new_item_dialog.SubmissionKind.PROPOSAL, producer.id)):
             with staff.supplied_snapshot(members):
                 for archive_inside in (True, False):
-                    saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
+                    with self.legacy_question_store():
+                        saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
                     self.assertEqual(saved.path.parent, issues if recipient == owner.id else
                                      record_store.state_root() / recipient / (kind.value + "s"))
                     proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
@@ -9782,7 +9812,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         members = staff.StaffSnapshot((owner,))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         with staff.supplied_snapshot(members):
-            saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
+            with self.legacy_question_store():
+                saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
         proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
         owner_line = f"production_id: {owner.id}\n".encode()
         self.assertTrue(owner_line in clean)
@@ -9826,7 +9857,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         members = staff.StaffSnapshot((parent, child))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         with staff.supplied_snapshot(members):
-            saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
+            with self.legacy_question_store():
+                saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
         proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
         old_owner = f"production_id: {child.id}\n".encode()
         new_owner = f"production_id: {parent.id}\n".encode()
@@ -9890,7 +9922,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         for stage in ("enumeration", "header", "locked reread"):
             with self.subTest(stage=stage), staff.supplied_snapshot(members):
-                saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
+                with self.legacy_question_store():
+                    saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
                 _ = self.put_legacy_reply_proof_in_note(saved)
                 self.check_vanished_proof_source(saved.path, stage)
                 self.assertFalse(saved.path.exists())
@@ -11747,7 +11780,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         kind = new_item_dialog.SubmissionKind.QUESTION
         request = case.submission_request(kind, owner.id)
         with capture_sender('send_to_staff'):
-            created = self.new_item_http(self.new_item_body(request), finished=True)
+            with self.legacy_question_store():
+                created = self.new_item_http(self.new_item_body(request), finished=True)
         self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
         key = sent['key']
@@ -12437,6 +12471,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return case, key, list_page.ListRecord(keeper.id, item)
 
     def test_studio_card_reads_a_refusal_filed_after_the_snapshot(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         case = self.review_fixture()
         with patch.object(answer_sources, "file_saved_question"):
             question = case.file_refusal(case.fixture.unit)
@@ -13903,6 +13938,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return list_records.load(keeper, f"L{row.number}")
 
     def test_studio_marks_a_second_linked_question_read_without_closing_the_item(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
@@ -14003,7 +14039,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
-            created = self.new_item_http(self.new_item_body(request), finished=True)
+            with self.legacy_question_store():
+                created = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
         key = sent["key"]
@@ -14101,7 +14138,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
-            created = self.new_item_http(self.new_item_body(request), finished=True)
+            with self.legacy_question_store():
+                created = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
         key = sent["key"]
@@ -18293,6 +18331,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         from scripts.review_links.test_review_submissions import request
 
         case = self.review_fixture()

@@ -1559,7 +1559,11 @@ class NoListFiling:
 
 def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
     """Read the saved List filing route or the assignee that still needs a route."""
-    folder = _request_folder(saved.request_id)
+    return request_filing_route(saved.request_id)
+
+
+def request_filing_route(request_id: str) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
+    folder = _request_folder(request_id)
     try:
         routing = (folder / "list-filing.json").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -1568,7 +1572,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         return NoListFiling()
     fields = cast(object, json.loads(routing))
     if not isinstance(fields, dict):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     values = cast(dict[str, object], fields)
     if isinstance(values.get("skipped"), str):
         return NoListFiling()
@@ -1581,7 +1585,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
             unit, source = values.get("unit"), values.get("source")
             if not (isinstance(owner, str) and isinstance(producer, str)
                     and isinstance(unit, str) and isinstance(source, str)):
-                raise OSError(f"Invalid List route for request {saved.request_id}.")
+                raise OSError(f"Invalid List route for request {request_id}.")
             return ListFilingUnavailable(reason, PendingProducerFiling(
                 staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
@@ -1591,7 +1595,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     unit, source = values.get("unit"), values.get("source")
     if not (isinstance(keeper, str) and isinstance(owner, str) and isinstance(producer, str)
             and isinstance(unit, str) and isinstance(source, str)):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     route = ListFilingRoute(keeper=staff.StaffId(keeper), owner=staff.StaffId(owner), producer=staff.StaffId(producer),
                            unit=unit, source=source)
     if isinstance(author, str):
@@ -1599,7 +1603,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     if "unit_id" in values:
         unit_id = values["unit_id"]
         if not isinstance(unit_id, str) or not unit_id:
-            raise OSError(f"Invalid List unit ID for request {saved.request_id}.")
+            raise OSError(f"Invalid List unit ID for request {request_id}.")
         route["unit_id"] = staff.StaffId(unit_id)
     return route
 

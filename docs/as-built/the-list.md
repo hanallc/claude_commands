@@ -192,16 +192,20 @@ A saved reply link proves the order of a single question and answer when the tim
 A record without a verified message order stays in the archive if the writer cannot save the item.
 See the history move instructions in `review-links.md`.
 
-Staff and Studio start each new question on a List item.
+Staff, Studio and refusal cards use the List writer when they create a question.
 The item stores the Q number and the first message together.
-The owner index at `list-question-links/<owner>/Q<number>` contains only the keeper and the List filename.
-For older questions, the command to answer or withdraw checks the source and the linked List item.
-A saved reply clears only its own follow-up. The command checks both records for that reply.
-For a conversation with a verified source, the List item stores the ordered messages, origin, and turn.
-List, Studio, and Review save each new Ask before they send it.
-The saved message, turn, request receipt, and send intent share one record update.
-A retry uses the saved intent. The reply identifies the Ask it answers.
-An older reply leaves a newer unanswered Ask waiting.
+The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
+The same writer records replies there. Review gives no public List receipt for that item.
+Answer and withdraw check pending questions under the List lock.
+The question queue saves the answer words before delivery.
+Studio reads the pending question and replies from the conversation.
+The original staff command selects the latest open follow-up.
+If the last message is the same reply, the command reports success without another write.
+A new Ask lets the command accept the same words again.
+For old Q numbers, the command checks the legacy record and files a missing List item when it can verify the link.
+List and Review reuse a saved send intent when the request has a stable ID.
+Without a request ID, Review assigns a new ID and sends the List reply command.
 When the turn is Nate's, the first question's direction selects Questions or Answered.
 When the turn is the owner's, the item shows who is answering.
 Records with an unresolved source binding still use the previous flow.
