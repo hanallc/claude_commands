@@ -29,4 +29,4 @@ class DetachedRunRecordTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()
