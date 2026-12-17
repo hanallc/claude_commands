@@ -843,7 +843,7 @@ The drain saves exits while delivery is in progress. It uses `detached_runs.live
 The process that drains the queue uses its own source for `finish --save-only`.
 Start a test gate with the installed launcher. The test module and its waiter use state under temporary folders.
 A failed push saves the send error as pending delivery.
-The finished run leaves the live-run limit and keeps its record and log.
+The finished run keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 Only one start cleanup runs per folder. A second cleanup skips a busy folder.

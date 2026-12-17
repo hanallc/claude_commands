@@ -1813,7 +1813,6 @@ esac
 # from another program, such as a Python gate, runs attached.
 # Exit 3 means the caller is not a worker, unit director or showrunner, or the
 # Claude session did not type the call; this call then runs attached.
-# Exit 4 refuses the run at its live-run limit; never run that command attached.
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
 DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
@@ -1824,7 +1823,7 @@ finish_verify_detach() {
         exit "$status"
     fi
     case "$status" in
-        0|4|125|126) exit "$status" ;;
+        0|125|126) exit "$status" ;;
         3) ;;
         *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
     esac

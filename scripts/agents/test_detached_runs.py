@@ -15,7 +15,6 @@ import hashlib
 import io
 import json
 import math
-import multiprocessing
 import os
 import select
 import shlex
@@ -51,7 +50,6 @@ from scripts.agents import detached_run_process, detached_run_record, detached_r
 from scripts.agents.detached_runs import deliver_in_fresh_process
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.astra import astra_roles
-from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
@@ -63,7 +61,6 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
-from scripts.herdr.worker_panes import worker_run
 from scripts.herdr import test_worker_panes as pane_support
 from scripts.message import review_hold, roster, send, send_later, sessions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -217,7 +214,6 @@ class DetachedRunsTests(unittest.TestCase):
         write_session_retries_fixture(config)
         self.stack.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         self.sent = []
-        _ = self.stack.enter_context(patch.object(treekey, "tree_key", return_value="key-1"))
 
         fixture = set_up_fixture(self.stack.callback, StaffTestCase())
         _, self.unit, _ = fixture.tree()
@@ -286,7 +282,7 @@ class DetachedRunsTests(unittest.TestCase):
         path = self.record(command)
         if not pid:
             pid = private_supervisor(self, path)
-        self.update_record(path, tree_key="key-1", pid=pid)
+        self.update_record(path, pid=pid)
         return path
 
     def test_damaged_record_does_not_hide_a_live_run(self) -> None:
@@ -339,17 +335,13 @@ class DetachedRunsTests(unittest.TestCase):
                             _ = reader()
                         self.assertIs(raised.exception, error)
 
-    def test_twin_and_worker_records_require_a_readable_folder(self) -> None:
+    def test_worker_records_require_a_readable_folder(self) -> None:
         runs = self.session / detached_runs.DETACHED_RUNS_DIR
         runs.mkdir()
         error = PermissionError(13, "Permission denied", str(runs))
-        for name, reader in (
-                ("live_twin", lambda: detached_runs.live_twin(runs, self.worker_id, ["fixture"], "key-1")),
-                ("worker_runs", lambda: detached_runs.worker_runs(runs, WORKER))):
-            with self.subTest(reader=name), patch("os.scandir", side_effect=error):
-                with self.assertRaises(PermissionError) as raised:
-                    _ = reader()
-                self.assertIs(raised.exception, error)
+        with patch("os.scandir", side_effect=error), self.assertRaises(PermissionError) as raised:
+            _ = detached_runs.worker_runs(runs, WORKER)
+        self.assertIs(raised.exception, error)
 
     def seat_runs(self, count: int) -> list[Path]:
         """Create live supervisors for distinct runs for the fixture worker."""
@@ -360,19 +352,8 @@ class DetachedRunsTests(unittest.TestCase):
         for index in range(count):
             path = source.with_name(f"live-{index}.json")
             _ = path.write_text(template)
-            guard = LauncherHangGuard("live-run limit fixture")
-            child = subprocess.Popen([*SUPERVISOR_STAND_IN, "detached_runs.py", "supervise", str(path)],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            self.addCleanup(child.wait, timeout=guard.remaining())
-            self.addCleanup(child.kill)
-            assert child.stdin is not None and child.stdout is not None
-            self.addCleanup(child.stdin.close)
-            self.addCleanup(child.stdout.close)
-            self.assertTrue(select.select([child.stdout], [], [], guard.remaining())[0])
-            self.assertEqual(child.stdout.readline(), "ready\n")
             self.update_record(path, run_id=f"live-{index}", label=f"check {index}",
-                               command=["fixture", str(index)], pid=child.pid,
-                               tree_key="key-1")
+                               command=["fixture", str(index)], pid=private_supervisor(self, path))
             paths.append(path)
         return paths
 
@@ -798,7 +779,6 @@ class DetachedRunsTests(unittest.TestCase):
 
         with self.subTest(target="worker shares the director's name"):
             member = self.record_worker(self.unit.name, fixture_runtime_id("shared-detached-target"))
-            _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=1\n")
             command = ["shared-name-check"]
             director_run = self.live_run(command)
             self.update_record(director_run, worker=self.unit.name, staff_id=self.unit.id)
@@ -824,14 +804,10 @@ class DetachedRunsTests(unittest.TestCase):
         renamed = staff.rename(self.worker_id, "renamed-worker")
         with patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()):
             with self.subTest(target="renamed owner"):
-                spawned, output = self.start(command, to=renamed.name)
-                spawned.assert_not_called()
-                self.assertIn(f"run {original.stem} is already running", output)
-                with self.supervisor_spawns() as spawn, contextlib.redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.session), "--to",
-                                                        renamed.name, "--", "other command"]), 4)
-                spawn.assert_not_called()
-                self.assertIn(original.stem, errors.getvalue())
+                spawned, _ = self.start(command, to=renamed.name)
+                spawned.assert_called_once()
+                new_path = Path(cast(list[str], spawned.call_args.args[0])[1])
+                self.assertEqual(worker_lifecycle.read_json_object(new_path)["staff_id"], renamed.id)
 
             with self.subTest(target="another owner receives the old name"):
                 replacement = self.record_worker(WORKER, fixture_runtime_id("reused-detached-target"))
@@ -839,21 +815,6 @@ class DetachedRunsTests(unittest.TestCase):
                 spawned.assert_called_once()
                 new_path = Path(cast(list[str], spawned.call_args.args[0])[1])
                 self.assertEqual(worker_lifecycle.read_json_object(new_path)["staff_id"], replacement.id)
-
-            legacy_command = ["legacy-owner-check"]
-            self.update_record(original, staff_id="", command=legacy_command)
-            legacy_before = original.read_bytes()
-            for limit in (1, 3):
-                with self.subTest(target="legacy record has no owner ID", limit=limit):
-                    _ = write_config_fixture(self.root / "config/detached_runs.conf", f"live_run_limit={limit}\n")
-                    with (self.supervisor_spawns() as spawn, contextlib.redirect_stderr(io.StringIO()) as errors,
-                          contextlib.redirect_stdout(io.StringIO()) as output):
-                        self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.session), "--to",
-                                                            WORKER, "--", *legacy_command]), 2)
-                    spawn.assert_not_called()
-                    self.assertEqual(output.getvalue(), "")
-                    self.assertIn(f"{original}: a matching run has no owner staff ID", errors.getvalue())
-                    self.assertEqual(original.read_bytes(), legacy_before)
 
     def test_a_director_without_a_run_folder_starts_in_its_run_or_its_staff_folder(self) -> None:
         # List 1079: a unit director's copies.py and verify.sh calls detach and name no run folder.
@@ -1000,29 +961,24 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(record.get("exit_code"), 0)
         self.assertEqual(result_file.read_text(), str(start_folder))
 
-    def test_start_refuses_at_the_live_run_limit_without_a_record_or_supervisor(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=3\n")
-        paths = self.seat_runs(3)
-        before = {path: path.read_bytes() for path in paths}
-        with patch.object(subprocess, "Popen") as popen, \
-                contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER,
-                                   "--label", "fourth check", "--", "new-check"])
-        self.assertEqual(code, 4)
-        popen.assert_not_called()
-        self.assertEqual(out.getvalue(), "")
-        self.assertEqual(set(paths[0].parent.glob("*.json")), set(paths))
-        self.assertEqual({path: path.read_bytes() for path in paths}, before)
-        self.assertEqual(list(paths[0].parent.glob("*.log")), [])
-        self.assertIn("live-run limit 3", err.getvalue())
-        for index in range(3):
-            self.assertIn(f"live-{index}: check {index}", err.getvalue())
-        self.assertIn("next message", err.getvalue())
-        self.assertIn("more files in one run", err.getvalue())
+    def test_a_worker_starts_five_live_runs_of_the_same_command_on_the_same_files(self) -> None:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        command = ["fixture", "check"]
 
-    def test_a_finished_run_frees_a_place_for_the_next_start(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=3\n")
+        def launch(path: Path, *args: object) -> SimpleNamespace:
+            del args
+            return SimpleNamespace(pid=private_supervisor(self, path))
+
+        with (patch.object(detached_runs, "_launch_supervisor", side_effect=launch),
+              contextlib.redirect_stdout(io.StringIO())):
+            for _ in range(5):
+                self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.session),
+                                                     "--to", WORKER, "--", *command]), 0)
+        live = detached_runs.live_runs(runs, WORKER, identity=self.worker_id)
+        self.assertEqual(len({run["run_id"] for run in live}), 5)
+        self.assertEqual([run["command"] for run in live], [command] * 5)
+
+    def test_start_deletes_a_finished_run_without_an_open_pass(self) -> None:
         paths = self.seat_runs(3)
         self.update_record(paths[0], status="finished", exit_code=0)
         popen, _ = self.start(["new-check"])
@@ -1367,16 +1323,13 @@ class DetachedRunsTests(unittest.TestCase):
     def test_start_completes_cancelled_run_after_releasing_start_lock(self) -> None:
         self.set_pass("active", 0)
         settings = self.root / "config/detached_runs.conf"
-        _ = write_config_fixture(settings, "live_run_limit=3\n")
         original = settings.read_text()
-        for outcome, expected in (("start", 0), ("twin", 0), ("limit", 4), ("unusable config", 2)):
+        for outcome, expected in (("start", 0), ("unusable config", 2)):
             with self.subTest(outcome=outcome):
                 path = self.finished_run("cancelled", pid=DEAD_PID, exit_code=143, completion_pending=True)
-                if outcome in ("twin", "limit"):
-                    _ = self.seat_runs(3)
                 if outcome == "unusable config":
-                    _ = settings.write_text("# whole: 1..\nlive_run_limit=invalid\n")
-                command = ["fixture", "1"] if outcome == "twin" else ["new-check"]
+                    _ = settings.write_text("# range: 0.1..60\nresult_push_retry_seconds=invalid\n")
+                command = ["new-check"]
                 with (self.completion_that_prunes(path) as completed,
                       self.supervisor_spawns() as spawn,
                       contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
@@ -1933,8 +1886,7 @@ class DetachedRunsTests(unittest.TestCase):
             self.assertEqual(self.run_files(path.stem), [])
             self.assertEqual(shared_state_defaults.read_stop_confirmation(request_id), "stopped")
 
-    def test_a_gone_supervisor_holds_no_place_at_the_limit(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=3\n")
+    def test_start_finishes_a_run_with_a_gone_supervisor(self) -> None:
         self.set_pass("active", 0.0)  # The open pass keeps the ended run for its reader.
         paths = self.seat_runs(3)
         self.update_record(paths[0], pid=DEAD_PID)
@@ -1942,85 +1894,7 @@ class DetachedRunsTests(unittest.TestCase):
         popen.assert_called_once()
         self.assertEqual(json.loads(paths[0].read_text())["status"], "finished")
 
-    def test_a_live_twin_still_wins_at_the_live_run_limit(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=3\n")
-        paths = self.seat_runs(3)
-        for state in ("supervised", "orphan with a live command"):
-            with self.subTest(state=state):
-                if state == "orphan with a live command":
-                    owner = os.getpid()
-                    started = process_start.process_start(owner)
-                    assert isinstance(started, process_start.Started)
-                    self.update_record(paths[1], pid=DEAD_PID, command_pid=owner, command_started=started.start)
-                popen, output = self.start(["fixture", "1"])
-                popen.assert_not_called()
-                self.assertIn("run live-1 is already running", output)
-                self.assertEqual(set(paths[0].parent.glob("*.json")), set(paths))
-
-    def test_start_reads_the_live_run_limit_from_config(self) -> None:
-        paths = self.seat_runs(1)
-        config = self.root / "config/detached_runs.conf"
-        _ = write_config_fixture(config, "live_run_limit=1\n")
-        with patch.object(subprocess, "Popen") as popen, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER,
-                                   "--", "new-check"])
-        self.assertEqual(code, 4)
-        popen.assert_not_called()
-        self.assertIn("live-run limit 1", err.getvalue())
-        _ = write_config_fixture(config, "live_run_limit=2\n")
-        accepted, _ = self.start(["new-check"])
-        accepted.assert_called_once()
-        self.assertEqual(len(list(paths[0].parent.glob("*.json"))), 2)
-
-    def test_another_seat_does_not_use_this_seats_live_run_places(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=3\n")
-        paths = self.seat_runs(3)
-        reviewer = self.record_worker("unit-review", fixture_runtime_id("another-seat-review"))
-        popen, _ = self.start(["new-check"], to=reviewer.name)
-        popen.assert_called_once()
-        self.assertEqual(len(list(paths[0].parent.glob("*.json"))), 4)
-
-    def test_parallel_starts_cannot_exceed_one_configured_place(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=1\n")
-        runs = self.session / detached_runs.DETACHED_RUNS_DIR
-        runs.mkdir()
-        context = multiprocessing.get_context("fork")
-        ready = context.Barrier(5)
-        guard = LauncherHangGuard("parallel detached starts")
-
-        def start(index: int, announcement: int) -> int:
-            _ = os.write(announcement, b"ready\n")
-            os.close(announcement)
-            _ = ready.wait(timeout=guard.remaining())
-            with (patch.object(worker_panes, "worker_run", worker_run),
-                  patch.object(detached_run_process, "supervisor_match", return_value=True),
-                  patch.object(treekey, "tree_key", return_value="fixture-tree"),
-                  patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=4321))):
-                return detached_runs.main(["start", "--session-dir", str(self.session),
-                                           "--to", WORKER, "--", "check", str(index)])
-
-        with ForkChildren() as children, (runs / ".start.lock").open("a") as admission:
-            fcntl.flock(admission, fcntl.LOCK_EX)
-            processes: list[ForkChild] = []
-            announcements: list[int] = []
-            for index in range(4):
-                reader, writer = children.pipe()
-                processes.append(children.start(
-                    lambda index=index, writer=writer: start(index, writer),
-                    close_fds=(admission.fileno(),), pass_fds=(writer,)))
-                announcements.append(reader)
-            for announcement in announcements:
-                self.assertTrue(select.select([announcement], [], [], guard.remaining())[0])
-                self.assertEqual(os.read(announcement, 6).decode(), "ready\n")
-            _ = ready.wait(timeout=guard.remaining())
-            fcntl.flock(admission, fcntl.LOCK_UN)
-            results = [child.result(timeout=guard.remaining()) for child in processes]
-        self.assertCountEqual([result.returncode for result in results], [0, 4, 4, 4],
-                              [(result.stdout, result.stderr) for result in results])
-        self.assertEqual(len(list(runs.glob("*.json"))), 1)
-
     def test_start_and_reap_preserve_an_unpublished_record_under_the_start_lock(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=1\n")
         script = """
 import fcntl
 import sys
@@ -2033,7 +1907,6 @@ def lock(fd, operation):
     return flock(fd, operation)
 with (patch.object(fcntl, 'flock', lock),
       patch.object(detached_runs, 'deliver', return_value='fixture'),
-      patch.object(detached_runs.treekey, 'tree_key', return_value='key-1'),
       patch.object(detached_runs.subprocess, 'Popen', return_value=SimpleNamespace(pid=4321))):
     args = [sys.argv[1], '--session-dir', sys.argv[2]]
     if sys.argv[1] == 'start':
@@ -2041,7 +1914,7 @@ with (patch.object(fcntl, 'flock', lock),
     code = detached_runs.main(args)
 sys.exit(code)
 """
-        for verb, expected in (("start", 4), ("reap", 0)):
+        for verb in ("start", "reap"):
             with self.subTest(verb=verb):
                 path = self.live_run(["fixture", "publishing"])
                 supervisor = cast(int, json.loads(path.read_text())["pid"])
@@ -2062,12 +1935,17 @@ sys.exit(code)
                     finally:
                         fcntl.flock(admission, fcntl.LOCK_UN)
                     output, errors = child.communicate(timeout=guard.remaining())
-                self.assertEqual(child.returncode, expected, output + errors)
+                self.assertEqual(child.returncode, 0, output + errors)
                 self.assertEqual(json.loads(path.read_text())["status"], "running")
-                self.assertEqual(list(path.parent.glob("*.json")), [path])
+                added = set(path.parent.glob("*.json")) - {path}
+                if verb == "start":
+                    new_path, = added
+                    self.assertEqual(worker_lifecycle.read_json_object(new_path)["command"], ["new-check"])
+                    new_path.unlink()
+                else:
+                    self.assertEqual(added, set())
 
-    def test_a_supervisor_holds_a_place_when_start_exits_before_its_pid_write(self) -> None:
-        _ = write_config_fixture(self.root / "config/detached_runs.conf", "live_run_limit=1\n")
+    def test_a_supervisor_publishes_its_pid_when_start_exits_before_its_pid_write(self) -> None:
         queue = self.finisher_queue()
         script = f"""
 import os
@@ -2082,8 +1960,7 @@ def publish(path, record):
         os._exit(99)
     write_record(path, record)
 with (observe_fixture_finishers(Path({str(queue)!r})),
-      patch.object(detached_runs, '_write_record', publish),
-      patch.object(detached_runs.treekey, 'tree_key', return_value='key-1')):
+      patch.object(detached_runs, '_write_record', publish)):
     detached_runs.main(sys.argv[1:])
 """
         command = """
@@ -2119,39 +1996,10 @@ sys.exit(1)
                 self.assertTrue(detached_run_process.supervises(record["pid"], paths[0]))
                 supervisor = os.pidfd_open(record["pid"])
                 try:
-                    with patch.object(subprocess, "Popen") as popen, \
-                            contextlib.redirect_stderr(io.StringIO()) as errors:
-                        code = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER,
-                                               "--", "another-check"])
-                    self.assertEqual(code, 4, errors.getvalue())
-                    popen.assert_not_called()
-                    self.assertEqual(list(paths[0].parent.glob("*.json")), paths)
                     connection.sendall(b"x")
                     self.assertTrue(select.select([supervisor], [], [], guard.remaining())[0])
                 finally:
                     os.close(supervisor)
-
-    # hana_catalyst-inspectors started one lint run three times after an interrupt (2026-10-21).
-    def test_a_second_identical_start_names_the_live_run_and_starts_nothing(self) -> None:
-        command = ["bash", "verify.sh", "lint", "hana"]
-        _ = self.live_run(command)
-        popen, output = self.start(command)
-        popen.assert_not_called()
-        self.assertIn(f"run r1 is already running for {WORKER}", output)
-        self.assertIn("next message", output)
-        self.assertEqual(len(list((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json"))), 1)
-
-    def test_a_start_after_the_files_changed_or_with_no_tree_key_starts_a_new_run(self) -> None:
-        command = ["bash", "verify.sh", "lint", "hana"]
-        _ = self.live_run(command)
-        for key in ("key-2", None):
-            with patch.object(treekey, "tree_key", return_value=key):
-                popen, _ = self.start(command)
-            popen.assert_called_once()
-        records = [cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-                   for path in (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")]
-        # The key-2 run has no live supervisor, so the last start reaps it and deletes it: its worker has no open pass.
-        self.assertEqual(sorted(str(record.get("tree_key")) for record in records), ["", "key-1"])
 
     def test_another_command_seat_or_folder_starts_a_new_run(self) -> None:
         command = ["bash", "verify.sh", "lint", "hana"]
@@ -2163,8 +2011,7 @@ sys.exit(1)
         owner = staff.by_id(self.unit.id)
         assert owner is not None
         _ = staff.set_worktree(owner.id, staff.PresentWorktree("natedev", self.root), expected=owner.worktree)
-        with patch.object(treekey, "tree_key", return_value="key-after-folder-move"):
-            popen, _ = self.start(command)
+        popen, _ = self.start(command)
         popen.assert_called_once()
 
     def test_a_run_whose_supervisor_is_dead_or_another_process_starts_a_new_run(self) -> None:
@@ -3926,7 +3773,7 @@ exit 143
         with self.subTest(case="ps times out for both running and finished records"):
             finished = self.finished_run("awaiting-completion", pid=DEAD_PID, completion_pending=True)
             running = self.record(["pending supervisor"]).replace(path.with_name("pending-supervisor.json"))
-            self.update_record(running, run_id=running.stem, pid=DEAD_PID, tree_key="key-1")
+            self.update_record(running, run_id=running.stem, pid=DEAD_PID)
             ready = self.record(["ready to reap"]).replace(path.with_name("ready-to-reap.json"))
             self.update_record(ready, run_id=ready.stem, pid=0, started_at=0)
             saved = (running.read_bytes(), finished.read_bytes())
@@ -3938,7 +3785,6 @@ exit 143
             with (patch.object(Path, "exists", exists_without_proc),
                   patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 5))):
                 self.assertEqual(detached_runs.reap_orphans(str(self.session)), [ready.stem])
-                self.assertIsNotNone(detached_runs.live_twin(running.parent, self.worker_id, ["pending supervisor"], "key-1"))
                 popen, _ = self.start(["new command"])
                 popen.assert_called_once()
             self.assertEqual((running.read_bytes(), finished.read_bytes()), saved)
@@ -4518,7 +4364,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
         no_recorder = self.fixture.root / "director-without-recorder"
         self.assertFalse((no_recorder / unit_runs.STATE_FILE).exists())
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
               contextlib.redirect_stdout(io.StringIO()) as output):
             # List 1079: a director that names no run folder starts in its open run or its staff folder.
@@ -4563,7 +4408,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
         for stopped in (False, True):
             with (self.subTest(stopped=stopped),
                   patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
-                  patch.object(treekey, "tree_key", return_value="private-tree"),
                   patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)),
                   contextlib.redirect_stdout(io.StringIO())):
                 self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--",
@@ -4602,7 +4446,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertNotEqual(unit.id, showrunner.id)
         run_dir = self.fixture.root / "showrunner-state"
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": showrunner.current_session}),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
               contextlib.redirect_stdout(io.StringIO()) as output):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(run_dir), "--", "private-land"]),
@@ -4636,7 +4479,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
             with self.subTest(session_dir=requested_run):
                 before = set(runs.glob("*.json"))
                 with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
-                      patch.object(treekey, "tree_key", return_value="private-tree"),
                       patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
                       contextlib.redirect_stdout(io.StringIO()),
                       contextlib.redirect_stderr(io.StringIO()) as errors):
@@ -4683,7 +4525,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 output = io.StringIO()
                 route = [] if implicit else ["--session-dir", str(self.run_dir), "--to", "test"]
                 with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
-                      patch.object(treekey, "tree_key", return_value="private-tree"),
                       patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)),
                       contextlib.redirect_stdout(output)):
                     code = detached_runs.main(["start", *route, "--", "true"])
@@ -4832,7 +4673,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def reap_showrunner_result_at_start(self, path: Path) -> None:
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": self.fixture.parent.current_session}),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(detached_runs, "_launch_supervisor", return_value=SimpleNamespace(pid=0)),
               patch.object(detached_runs, "_resume_orphan_result") as resume):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "next-check"]), 0)
@@ -7843,7 +7683,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         dispatch, _ = self.begin_pane_pass(row)
         record = self.record(row)
         record.update(pid=DEAD_PID, command_group=DEAD_PID, command_started="private-start",
-                      pane_dispatch_id=dispatch, tree_key="private-tree")
+                      pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         saved = path.read_bytes()
@@ -7870,7 +7710,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         with (patch.object(detached_run_process, "supervises", return_value=False),
               patch.object(detached_run_process, "supervisor_records", return_value={})):
             with patch.object(detached_runs, "_group_is_live", return_value=True):
-                self.assertEqual(detached_runs.live_twin(path.parent, row.id, ["true"], "private-tree"), pending)
                 self.assertEqual(detached_runs.live_runs(path.parent, row.name), [pending])
                 self.assertEqual(detached_runs.live_runs_in_folders({self.run_dir: identities}), [pending])
                 self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
@@ -7911,7 +7750,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
               patch.object(progress_history, "active_dispatch", return_value=progress_history.ActiveDispatchUnavailable(reason)),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=DEAD_PID)),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               contextlib.redirect_stdout(io.StringIO())):
             self.assertEqual(detached_runs.main(["start", "--", "true"]), 0)
         runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
@@ -8109,7 +7947,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         row = self.fixture.worker(family="codex")
         record = self.record(row)
         dispatch, _ = self.begin_pane_pass(row)
-        record.update(pid=DEAD_PID, tree_key="fixture-tree", pane_dispatch_id=dispatch)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
 
@@ -8126,7 +7964,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertNotIn("delivered_at", pending)
         with patch.object(detached_run_process, "supervises", return_value=True):
             self.assertEqual(detached_runs.live_runs(path.parent, row.name), [])
-            self.assertIsNone(detached_runs.live_twin(path.parent, row.id, record["command"], "fixture-tree"))
         receipts, other_passes = detached_runs.worker_results(path.parent, row, since=0, pane_dispatch_id=dispatch)
         self.assertEqual(set(receipts), {record["run_id"]})
         self.assertEqual(other_passes, set())
@@ -9633,7 +9470,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         director = self.fixture.parent
         record = self.record(director, "old-result")
         path = Path(record["log"]).with_suffix(".json")
-        record["tree_key"] = "private-tree"
         write_text_atomic(path, json.dumps(record))
 
         def start_during_delay(_delay: float) -> None:
@@ -9650,7 +9486,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         refusal = send.Result("refused", "fixture refusal")
         accepted = send.Result("sent", "result received")
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=DEAD_PID)) as spawn,
               patch.object(send, "send", side_effect=[refusal, accepted]),
               patch.object(waiter_fixture, "run_command", return_value=9),
@@ -9674,7 +9509,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         write_text_atomic(relay_path, json.dumps(relay))
 
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)) as spawn,
               patch.object(send, "send", return_value=send.Result("sent", "director received the message")) as push):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "true"]), 0)
@@ -10971,7 +10805,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             return {"agent_status": herdr.AgentStatus.DONE, "interactive_ready": False}
 
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
-              patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)),
               patch.object(detached_runs, "_launch_start_cleanup") as launch_cleanup,
               patch.object(self.fixture.world, "readiness", side_effect=readiness),
@@ -11543,7 +11376,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 if case == "deferred":
                     record.update(delivery="deferred: worker pane is closed", completion_pending=False)
                 if case == "offline":
-                    record.update(status="running", pid=DEAD_PID, tree_key="private-tree")
+                    record.update(status="running", pid=DEAD_PID)
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
                 self.assertIsNotNone(staff.retire(row.id))
@@ -11612,20 +11445,9 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
     def assert_offline_director_result(self, record: detached_runs.RunRecord, path: Path) -> None:
         self.holder_sender.close()
         self.fixture.world.remove_pane("w1:p0")
-        tree_key = "private-tree"
         command = record["command"]
         name = record["worker"]
         destination = f"staff:{self.fixture.parent.id}"
-        identity = staff.StaffId(record["staff_id"])
-        with patch.object(detached_run_process, "supervises", return_value=False):
-            for ended in (False, True):
-                with (self.subTest(command_ended=ended),
-                      patch.object(detached_runs, "_command_has_ended", return_value=ended)):
-                    twin = detached_runs.live_twin(path.parent, identity, command, tree_key)
-                    if ended:
-                        self.assertIsNone(twin)
-                    else:
-                        self.assertIsNotNone(twin)
         with (patch.object(send, "STATE", self.fixture.root / "messages"),
               patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(roster, "peer_roster", return_value=roster.Roster([], [])),
@@ -11642,7 +11464,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
 
         _ = self.fixture.worker(name, family="codex")
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}),
-              patch.object(treekey, "tree_key", return_value=tree_key),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--to", name,
                                                 "--", *command]), 0)
