@@ -2795,7 +2795,7 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         state = review_page.linked_change_state(change)
-        marker = question_path.NEW_ANSWER_HTML if change.key in unread else ''
+        marker = question_path.NEW_ANSWER_HTML if target.unread_questions or change.key in unread else ''
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)

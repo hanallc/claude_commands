@@ -76,6 +76,30 @@ def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
 
 
 class ListPageTests(ListPageFixture):
+    def seed_old_change_ask(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
+                            row: str, words: str) -> None:
+        """Keep the phase 4 migration tests on the previous record format."""
+        question = change_page.OpenQuestion("list-" + uuid4().hex[:8], words, change_page.NoDelivery())
+        with status.locked():
+            slots = status.slots(page, row)
+            change_page.retain_linked_exchange(status, page, change_page.answer_row(replace(page, rows=(row,)), row),
+                                               slots, page.production)
+            status.write_slots(page, row, replace(slots, question=question))
+        change_review.record_review_log(page.review_list, row, "question: " + words, page.production,
+                                        feedback_request_id=question.question_id)
+
+    def open_work_question(self, item: list_records.ListItem, row: str) -> question_record.Question:
+        saved = list_records.load(MORTY.id, item.id)
+        question, = [entry for entry in list_question_delivery.work_questions(saved, "sdlc/" + row)
+                     if entry.answer is None]
+        return question
+
+    def reply_to_work_question(self, item: list_records.ListItem, row: str, words: str) -> None:
+        question = self.open_work_question(item, row)
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                            "--question", question.question_id, "--text", words]), 0)
+
     def refusal_question_fixture(self) -> tuple[update_registration.QuestionRecord, list_records.ListItem]:
         folder = record_store.default_question_folder(MORTY.id)
         record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-refusal-{uuid4().hex}.md",
@@ -3884,7 +3908,8 @@ window.fetch=()=>new Promise(resolve=>{
                                  producer=item.producer, unit=item.unit, source='nate', reservation=destination),
                              destination)
             change_review.record_review_log(page.review_list, 'C1', f'moved to List item {item.number}', page.production)
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             _ = the_list.close(MORTY.id, item.id, 'Removed.', source=list_records.PAGE_SOURCE)
 
             reply = 'The window stays open.'
@@ -3913,7 +3938,7 @@ window.fetch=()=>new Promise(resolve=>{
             assert isinstance(report.report, list_records.ListReport)
             self.assertEqual(report.report.evidence_key, 'sdlc/C2')
 
-            self.save_linked_change_request(item, status, 'C2', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C2', 'Does the window stay open?')
             request = status.slots(page, 'C2').question
             assert isinstance(request, change_page.OpenQuestion)
             _ = list_page.submit(status.root, urlencode(self.fields(original, 'remove')), status)
@@ -3936,7 +3961,7 @@ window.fetch=()=>new Promise(resolve=>{
             result = change_review.save_verdict(page.review_list, 'C1', 'not works: The window closes.',
                                                 page.production, validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', reply)
             saved = list_records.load(MORTY.id, item.id)
             _ = list_page.submit(status.root, urlencode(self.rendered_list_read(saved, status)), status)
@@ -3965,7 +3990,7 @@ window.fetch=()=>new Promise(resolve=>{
                 yield result
 
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             saved = list_records.load(MORTY.id, item.id)
             fields = self.rendered_list_read(saved, status)
@@ -4002,7 +4027,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(!row(1).querySelector('[data-new-answer]'),'The item has no New answer mark.');
 """)
             self.assertEqual(console.news(status.root, pages, 'review'), ())
-            self.answer_linked_change(page, status, 'C1', reply)
+            self.reply_to_work_question(item, 'C1', reply)
             self.assertEqual(console.news(status.root, pages, 'review'), ('studio',))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -4030,9 +4055,9 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
@@ -4048,7 +4073,7 @@ window.fetch=()=>new Promise(resolve=>{
  const second=exchange.indexOf('Does this also work on Images?');
  check(first>=0 && first<answer && answer<second,'The first answer appears between the two questions.');
 """)
-            self.answer_linked_change(page, status, 'C1', 'It also works on Images.')
+            self.reply_to_work_question(item, 'C1', 'It also works on Images.')
             self.check_studio_linked_changes(r"""
  turn();
  const exchange=()=>change(1).querySelector('[data-change-exchange]')?.textContent;
@@ -4062,7 +4087,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_follow_up_keeps_a_question_saved_only_in_its_slot(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
             legacy_id = 'legacy-question'
             stamp = NOW - timedelta(minutes=2)
             with status.locked():
@@ -4082,7 +4107,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
             saved_log = change_page.answer_row(replace(page, rows=('C1',)), 'C1')['Review log']
             self.assertIn('question: Which layout fits?', saved_log)
-            self.answer_linked_change(page, status, 'C1', 'The Images view uses it.')
+            self.reply_to_work_question(item, 'C1', 'The Images view uses it.')
             self.check_studio_linked_changes(r"""
  turn();
  const exchange=()=>change(1).querySelector('[data-change-exchange]');
@@ -4133,8 +4158,8 @@ window.fetch=()=>new Promise(resolve=>{
  thumb(1,'not works').click();
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work during a question');
 """)
-            self.assertIsInstance(status.slots(page, 'C1').question, change_page.OpenQuestion)
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.assertIsNone(self.open_work_question(item, 'C1').answer)
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  await openChange(2);
  press(2,'validate','Please check the recipient hint.');
@@ -4151,8 +4176,8 @@ window.fetch=()=>new Promise(resolve=>{
  check(!change(2).querySelector('.change-check-pending'),'The verdict ends the check.');
  check(!change(2).querySelector('details').open,'The change stays collapsed.');
 """)
-            self.assertIsInstance(status.slots(page, 'C2').question, change_page.OpenQuestion)
-            self.answer_linked_change(page, status, 'C2', 'It works on phones.')
+            self.assertIsNone(self.open_work_question(item, 'C2').answer)
+            self.reply_to_work_question(item, 'C2', 'It works on phones.')
             self.assertFalse(status.slots(page, 'C2').validation_requested)
             self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.WORKING)
             check = next(delivery for delivery in deliveries if delivery.row == 'C2')
@@ -4187,7 +4212,8 @@ window.fetch=()=>new Promise(resolve=>{
     def test_answered_question_marks_its_linked_change_answer_read(self) -> None:
         item = self.answered_list_question()
         with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
@@ -4205,7 +4231,8 @@ window.fetch=()=>new Promise(resolve=>{
     def test_answered_question_refuses_read_when_a_linked_answer_arrives(self) -> None:
         item = self.answered_list_question()
         with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             item = list_records.load(MORTY.id, item.id)
             stale = self.rendered_list_read(item, status)
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
@@ -4350,7 +4377,8 @@ window.fetch=()=>new Promise(resolve=>{
         source = self.add("Check the linked Question")
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
  await openRow(row(2));
@@ -4392,7 +4420,7 @@ window.fetch=()=>new Promise(resolve=>{
  if(!card.querySelector('details').open) card.querySelector('summary').click();
  await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
 """)
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(target, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
  const works=()=>card().querySelector('[data-change-verdict="works"]');
@@ -4533,7 +4561,7 @@ window.fetch=()=>new Promise(resolve=>{
  await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
  check(!overlay.querySelector('[data-feedback-form] [value="read"]'),'Mark read starts absent.');
 """)
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(target, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  const overlay=dialog.querySelector('[data-list-item]');
  turn();
@@ -4955,9 +4983,7 @@ window.fetch=()=>new Promise(resolve=>{
             change_review.record_review_log(page.review_list, 'C1', f'closed: {earlier}', page.production,
                                             who=change_review.BACKFILL_CLOSER)
             self.save_linked_change_request(item, status, 'C1', 'question', question)
-        request = status.slots(page, 'C1').question
-        assert isinstance(request, change_page.OpenQuestion)
-        self.assertEqual(request.text, question)
+        self.assertEqual(self.open_work_question(item, 'C1').words, question)
         reopened = next(row for row in change_review.pending(page.review_list) if row['#'] == 'C1')
         self.assertFalse(reopened.get('Verdict'))
         self.assertIn(change_review.BACKFILL_CLOSER, reopened['Review log'])
@@ -5109,7 +5135,7 @@ window.fetch=()=>new Promise(resolve=>{
  }
 """)
             self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.WORKING)
-            self.answer_linked_change(page, status, 'C1', 'The owner filter resets.')
+            self.reply_to_work_question(item, 'C1', 'The owner filter resets.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(1).querySelector('.question-unread'),'the answer');
@@ -5133,7 +5159,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = the_list.mark_read(MORTY.id, item.id, source='nate')
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
         item = list_records.load(MORTY.id, item.id)
         answer, = list_records.unread_answer_ids(item)
@@ -5179,7 +5205,7 @@ window.fetch=()=>new Promise(resolve=>{
         with (patch.object(change_review, '_commit'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
               self.studio_review_server() as origin):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             closed = the_list.close(MORTY.id, item.id, 'The check is complete.', source='morty')
             self.assertTrue(the_list.has_open_question_to_nate(closed))
@@ -5240,7 +5266,7 @@ window.fetch=()=>new Promise(resolve=>{
         item = list_records.load(row.keeper, f'L{row.number}')
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             closed = the_list.close(row.keeper, item.id, 'The width works.', source=OWNER.name,
                                     assigned_to=the_list.ListCloseCaller(OWNER, False))
@@ -5270,11 +5296,11 @@ window.fetch=()=>new Promise(resolve=>{
               patch.object(review_actions, 'file_linked_change_reply'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
               self.studio_review_server() as origin):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the dialog stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the dialog stay open?')
             self.answer_linked_change(page, status, 'C1', 'The dialog stays open.')
-            self.save_linked_change_request(item, status, 'C2', 'question', 'Do the labels fit?')
+            self.seed_old_change_ask(page, status, 'C2', 'Do the labels fit?')
             self.answer_linked_change(page, status, 'C2', 'The labels fit.')
             closed = the_list.close(MORTY.id, item.id, 'The width works.', source='morty')
             self.assertIs(closed.question_kind, list_records.NoQuestionItem.ORDINARY)
@@ -5312,7 +5338,7 @@ window.fetch=()=>new Promise(resolve=>{
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
             _ = the_list.mark_read(MORTY.id, item.id, source='nate')
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             before = list_records.load(MORTY.id, item.id)
             answer, = list_records.unread_answer_ids(before)
@@ -5467,7 +5493,7 @@ window.fetch=()=>new Promise(resolve=>{
         _, page, status = self.linked_change_records(item)
         words = 'The window stays open.'
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', words)
             before = list_records.load(MORTY.id, item.id)
             self.assertTrue(any(isinstance(reply, list_records.ReturnedAnswerId) and reply.source_key == 'sdlc/C1'
@@ -5514,9 +5540,9 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_answer_uses_the_item_mark_read(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
@@ -5539,7 +5565,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(console.news(status.root, pages, 'studio'), ())
             self.assertEqual(console.news(status.root, pages, 'review'), ())
 
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.assertEqual(console.news(status.root, pages, 'review'), ('studio',))
 
             fields = self.rendered_list_read(list_records.load(MORTY.id, item.id), status)
@@ -5758,7 +5784,7 @@ window.fetch=()=>new Promise(resolve=>{
  press(5,'question','Does New item also work from the Images page?');
  await ready(()=>change(5).querySelector('[data-change-exchange]'),'the saved question');
 """)
-            self.answer_linked_change(page, status, 'C5', 'Yes. The Images page keeps New item above the dialog.')
+            self.reply_to_work_question(item, 'C5', 'Yes. The Images page keeps New item above the dialog.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(5).querySelector('.question-unread'),'the unread answer');

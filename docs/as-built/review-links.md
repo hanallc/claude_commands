@@ -2,6 +2,15 @@
 
 Review links let a session on natedev or on the Mac show files to the user in a browser. The session copies the named files into a snapshot folder and prints one short URL per file. The user clicks the URL in a terminal, often an ssh session from the Mac into natedev, and the file opens in a browser on the Mac. The URL holds the Tailscale IPv4 address of the machine that has the files, so no file goes from one machine to the other. Markdown files open as rendered pages.
 
+## Questions on work items
+
+Ask question on a linked Change, Picture, Investigation, Bug, Proposal or Efficiency card.
+The List item shows your question before the owner replies.
+The Change and Picture cards show the messages from the List item.
+A retry with the same words and recipient on the same card reuses the open question.
+Cards without a List item keep their own question route.
+Phase 4 moves the earlier records. Until then, old reply commands still use those records.
+
 ## How it works
 
 | File | Role |

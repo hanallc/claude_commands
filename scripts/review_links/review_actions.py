@@ -232,7 +232,13 @@ def linked_change_target(keeper: staff.StaffId, item: list_records.ListItem | li
             or source.row.get(change_review.ITEM) != item.id):
         return None
     owner = staff.StaffId('') if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-    return change_page.LinkedChange(keeper, item.id, owner, item.producer)
+    questions = list_question_delivery.work_questions(item, change.key) if isinstance(item, list_records.ListItem) else ()
+    unread = list_records.unread_answer_ids(item) if questions and isinstance(item, list_records.ListItem) else ()
+    replies = item.conversation.replies() if questions and isinstance(item, list_records.ListItem) and item.conversation else {}
+    authors = tuple((q.question_id, staff.StaffId(reply.sender)) for q in questions
+                    if (reply := replies.get(q.question_id)) is not None and isinstance(reply.sender, str))
+    return change_page.LinkedChange(keeper, item.id, owner, item.producer, questions,
+                                    tuple(q.question_id for q in questions if q.question_id in unread), authors)
 
 
 def read_linked_change_target(address: str, change: review_items.ReviewItem) -> change_page.LinkedChange:
@@ -345,6 +351,8 @@ def clear_wait(item: review_items.ReviewItem, status: change_page.DeliveryStatus
 def track_question(delivery: change_page.MessageDelivery, key: str, words: str,
                    status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
     """Use the shared question ID for non-change exchanges and recovered messages."""
+    if isinstance(delivery, change_page.PageQuestionSend):
+        return delivery
     with status.locked():
         slots = status.slots(delivery.page, delivery.row)
         question = slots.question
@@ -1364,11 +1372,33 @@ def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
     return message
 
 
+def work_question(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus,
+                  verify_revision: Callable[[], object] | None
+                  ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str] | None:
+    destination = item.moved_report
+    if isinstance(item.source, review_items.InvestigationSource):
+        if isinstance(item.source.record.list_destination, list_destination.ListDestination):
+            destination = item.source.record.list_destination
+    if isinstance(item.exchange_handoff, review_items.FiledReviewExchange):
+        destination = item.exchange_handoff.destination
+    if not isinstance(destination, list_destination.ListDestination):
+        destination = the_list.review_fallback_destination(item.key)
+    if not isinstance(destination, list_destination.ListDestination):
+        return None
+    if verify_revision is not None:
+        _ = verify_revision()
+    delivery = list_question_delivery.ask_work(destination.keeper, f"L{destination.number}", item.key,
+                                               item.owner, words, status)
+    return delivery, "question sent"
+
+
 def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                          status: change_page.DeliveryStatus, *,
                          verify_revision: Callable[[], object] | None = None, feedback_revision: str = '',
                          exact_copy: bool = False
                          ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
+    if action == "question" and (saved_question := work_question(item, words, status, verify_revision)) is not None:
+        return saved_question
     source = item.source
     assert isinstance(source,review_items.InvestigationSource)
     record = source.record
@@ -1428,6 +1458,8 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
                     verify_revision: Callable[[], object] | None = None, feedback_revision: str = ''
                     ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
     """Apply Approve, Decline, Send feedback or Ask question to a proposal or an efficiency."""
+    if action == "question" and (saved_question := work_question(item, words, status, verify_revision)) is not None:
+        return saved_question
     source = item.source
     if action in ('feedback','question') and not words.strip():
         raise question_record.AnswerRefused('enter your words')

@@ -2284,6 +2284,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_startup_resumes_an_image_question_after_the_sender_stops(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record["id"], "Which check passed?", self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         path = self.status.path(delivery.page, delivery.row)
         with (patch.object(change_page, "send_question", side_effect=SystemExit),
               self.assertRaises(SystemExit)):
@@ -2304,6 +2305,7 @@ class ImageQuestionTests(ImagesFixture):
             with self.subTest(keep_files=keep_files):
                 identity = self.register()["id"]
                 delivery = images.ask_question(self.root, identity, "Which check passed?", self.status)
+                assert isinstance(delivery, change_page.MessageDelivery)
                 path = self.status.path(delivery.page, delivery.row)
                 assert isinstance(delivery, change_page.PageQuestionSend)
                 assert isinstance(delivery.job, change_page.QuestionJob)
@@ -2596,6 +2598,7 @@ class ImageQuestionTests(ImagesFixture):
         record = self.register()
         other = self.register('An image without a question')
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         change_page.deliver(delivery, self.status)
         path = self.status.path(delivery.page, delivery.row)
 
@@ -2633,6 +2636,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_a_failed_send_mark_records_failure_before_transport_runs(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         with (patch.object(atomic_file, 'sync_folder', side_effect=OSError('Cannot sync the send mark.')),
               redirect_stderr(StringIO()) as output):
             change_page.deliver(delivery, self.status)

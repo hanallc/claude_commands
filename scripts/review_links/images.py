@@ -37,7 +37,7 @@ from scripts.message.address import STAFF_PREFIX
 from scripts.production.delivery_state import QuestionSendState
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production import new_item_answer, record_store, staff, the_list
-from scripts.review_links import pasted_image, picture_links, staff_names
+from scripts.review_links import list_question_delivery, pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
 from scripts.review_links.image_store import AnswerDraft as _AnswerDraft, feedback_round as feedback_round
 from scripts.review_links.image_store import images_root as images_root, records as records
@@ -555,6 +555,11 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
     item: ImageListEntry = ImageListReading.UNLINKED
     if "list_item" in record and (show_answer_form or record.get("review_brief")):
         item = (list_records or ImageListRecords()).read(record, record["list_item"])
+    if isinstance(item, ListItem):
+        questions = list_question_delivery.work_questions(item, f"image/{record['id']}")
+        if questions:
+            record = {**record, "questions": [*record.get("questions", []),
+                                               *(question_record.stored(question) for question in questions)]}
     actions = saved_attempts
     if show_answer_form:
         image_token = request_token(token, record["id"])
@@ -1063,10 +1068,14 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *, save_on
 
 
 def ask_question(root: Path, identity: str, words: str, status: change_page.DeliveryStatus
-                 ) -> change_page.MessageDelivery:
+                 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     store = image_store.ImageQuestionStore(images_root(root))
     folder = store.folder(identity)
     record = image_store.read_record(folder)
+    if "list_item" in record:
+        item = record["list_item"]
+        return list_question_delivery.ask_work(_linked_image_keeper(record, item), item, f"image/{identity}",
+                                               staff.StaffId(record["owner"]), words, status)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
     return page_question.ask(store, target, words, status)
 
@@ -1083,6 +1092,7 @@ class ImageReplyStore(image_store.ImageQuestionStore):
 
 
 def answer_question(root: Path, identity: str, question_id: str, text: str) -> None:
+    # Phase 4 moves old picture questions to the List.
     result = page_question.answer(ImageReplyStore(images_root(root)), identity, question_id, text)
     if isinstance(result, page_question.AnswerRefused):
         raise question_record.AnswerRefused(result.reason)

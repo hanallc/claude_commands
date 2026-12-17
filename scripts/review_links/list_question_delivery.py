@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -185,6 +186,48 @@ def ask_question(
         with suppress(OSError):
             preparation.unlink()
         return delivery
+
+
+def work_prefix(key: str) -> str:
+    return "work/" + hashlib.sha256(key.encode()).hexdigest() + "/"
+
+
+def work_questions(item: list_records.ListItem, key: str) -> tuple[question_record.Question, ...]:
+    if item.conversation is None:
+        return ()
+    prefix = work_prefix(key)
+    ids = {message.local_question for message in item.conversation.messages if message.request.startswith(prefix)}
+    return tuple(question for question in item.questions if question.question_id in ids)
+
+
+def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
+             words: str, status: change_page.DeliveryStatus
+             ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
+    """Save the question on its work item. Reuse an open request from the same card."""
+    words = words.strip()
+    if not words or not recipient:
+        raise question_record.AnswerRefused("Enter a question and select a recipient.")
+    try:
+        with the_list.locked_store(keeper) as locked:
+            item = list_records.load(keeper, identity)
+            if item.state is list_records.ItemState.CLOSED:
+                raise question_record.AnswerRefused("This List item is closed.")
+            questions = work_questions(item, key)
+            repeated = next((question for question in questions if question.answer is None
+                             and question.words == words and question.recipient_id(keeper) == recipient), None)
+            if repeated is not None and item.conversation is not None:
+                message = next(entry for entry in item.conversation.messages if entry.local_question == repeated.question_id)
+            else:
+                saved = the_list.save_message(
+                    keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                    words=words, request=work_prefix(key) + secrets.token_hex(16), recipient=recipient,
+                    notify=True, locked_store=locked)
+                if saved is None:
+                    raise question_record.AnswerRefused("The List cannot verify the earlier conversation.")
+                item, message = saved.item, saved.message
+    except (list_records.ListError, FileNotFoundError) as error:
+        raise question_record.AnswerRefused(str(error)) from error
+    return claim_saved_question(keeper, item, message, status)
 
 
 def saved_question(item: list_records.ListItem, request: str) -> list_exchange.Message | None:
