@@ -1988,6 +1988,9 @@ with open(sys.argv[1], "a") as lock:
                                                               side_effect=OSError("fixture proxy error")))
                 if zero_write or fault in ("write", "write-timeout", "prefix-write"):
                     _ = faults.enter_context(mock.patch.object(socket.socket, "sendall", new=interrupt_recipient_write))
+                if reviewed_zero_write or worker_notice:
+                    # Exercise recovery for claims that predate the queue handoff.
+                    _ = faults.enter_context(mock.patch.object(send, "_can_keep_transport", return_value=False))
                 if reviewed_zero_write:
                     with redirect_stdout(io.StringIO()) as output:
                         code = registered_main(["--here", *arguments])
@@ -2001,17 +2004,6 @@ with open(sys.argv[1], "a") as lock:
                     blocked.assert_not_called()
                     return
                 first = send.send(options)
-                if unkeyed:
-                    expected = f"cannot forward through the checked socket: {detail}; delivery unconfirmed"
-                    self.assertIsInstance(first, send.UncertainRelayDelivery)
-                    self.assertNotIsInstance(first, send.RecipientNotReached)
-                    self.assertEqual(first.outcome, "failed")
-                    self.assertEqual(first.detail, expected)
-                    with redirect_stdout(io.StringIO()) as output:
-                        self.assertEqual(registered_main(["--here", *arguments]), 3)
-                    self.assertEqual(output.getvalue(), f"FAILED: {expected}\n")
-                    self.assertEqual(send.read_queue(queue), [])
-                    return
             self.assertIn(detail, first.detail)
             if worker_notice:
                 self.assertIsInstance(first, send.UncertainRelayDelivery)
@@ -2045,31 +2037,22 @@ with open(sys.argv[1], "a") as lock:
                     self.assertEqual(send.send(options).outcome, "skipped")
                 blocked.assert_not_called()
                 return
-            if fault in ("write", "write-timeout", "forwarded-timeout"):
-                self.assertIsInstance(first, send.UncertainRelayDelivery)
-                self.assertEqual(first.outcome, "failed")
-                if fault == "write-timeout":
-                    self.assertEqual(first.detail, "cannot forward through the checked socket: timed out; delivery unconfirmed")
-                self.assertEqual(send.read_queue(queue), [])
-                states = cast(send.KeyStates, json.loads((self.root / "keys.json").read_text()))
-                pending, = send.pending_deliveries(states[fault]).values()
-                assert "postmaster" in pending
-                self.assertEqual(pending["postmaster"]["stage"], "relay-unconfirmed")
-                with mock.patch.object(send, "run") as blocked:
-                    self.assertEqual(send.send(options).outcome, "pending")
-                blocked.assert_not_called()
-                return
-            self.assertNotIsInstance(first, send.UncertainRelayDelivery)
-            if fault == "exit":
-                self.assertIsInstance(first, send.RecordedDeliveryAcceptance)
-            elif fault in ("prefix-write", "zero-byte-prefix"):
-                self.assertNotIsInstance(first, send.RecipientNotReached)
-            elif not review_rejection:
-                self.assertIsInstance(first, send.RecipientNotReached)
             if fault in ("setup", "submit"):
                 with listener.accept()[0] as closed:
                     closed.settimeout(3)
                     self.assertEqual(closed.recv(1), b"")
+            if not review_rejection and fault not in ("exit", "connect"):
+                self.assertEqual(first.outcome, "kept", first.detail)
+                entry, = send.read_queue(queue)
+                self.assertEqual(entry["key"], None if unkeyed else fault)
+                self.assertIn(f"Notice for {fault}", send.pending(address))
+                self.assertEqual(send.pending(address), "")
+                return
+            self.assertNotIsInstance(first, send.UncertainRelayDelivery)
+            if fault == "exit":
+                self.assertIsInstance(first, send.RecordedDeliveryAcceptance)
+            elif not review_rejection:
+                self.assertIsInstance(first, send.RecipientNotReached)
             retry_at = send.now()
             if fault == "exit":
                 self.assertEqual(first.outcome, "queued")

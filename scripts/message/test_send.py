@@ -8,6 +8,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.checkout_test_support import python_tool_source
 import io
 import builtins
+import errno
 import fcntl
 import json
 import os
@@ -1924,7 +1925,28 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.log()[-1]["via"], "postmaster")
 
-    def test_review_key_keeps_one_unconfirmed_relay_across_sender_processes(self) -> None:
+    def test_socket_timeout_keeps_the_approved_message_until_release(self) -> None:
+        self.session("recipient", "Recipient")
+        error = "Failed to send to uds:/tmp/delivery.sock: Timed out sending to /tmp/delivery.sock"
+        events = stream(INIT, call(STAND_IN), answer(json.dumps({"success": False, "message": error})))
+        response = send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET,
+                                               send.RelayRequestForwarded("t1", "hello"))
+        for staff_delivery in (False, True):
+            result = send.read_relay(response, "hello", staff_delivery=staff_delivery)
+            assert isinstance(result, send.UncertainRelayDelivery)
+            self.outcome = result
+            address = "session:recipient"
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(send.main(["--here", "--to", address, "--from", "Sender", "--text", "hello"]), 0)
+            self.assertEqual(output.getvalue(), f"KEPT: {error}; delivery unconfirmed\n")
+            entry, = send.read_queue(send.queue_for(address))
+            self.assertEqual(entry["text"], "hello")
+            self.assertIn("hello", send.pending(address))
+            self.assertEqual(send.pending(address), "")
+
+    def test_legacy_review_key_keeps_one_unconfirmed_relay_across_sender_processes(self) -> None:
+        # Reproduce a claim from before the queue handoff.
+        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
@@ -1941,7 +1963,9 @@ class SendTests(SendFixture):
             self.assertIn("FAILED: postmaster delivery is unconfirmed", ordinary.getvalue())
         self.assertEqual(len(self.relayed), 1)
 
-    def test_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
+    def test_legacy_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
+        # Reproduce a claim from before the queue handoff.
+        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=2\n")
@@ -3685,7 +3709,9 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual([item.key for item in self.relayed], [key])
         self.assertEqual(self.kept_entries(member), [])
 
-    def test_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
+    def test_legacy_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
+        # Reproduce a claim from before the queue handoff.
+        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         key = "worker-completion:exhausted:done"
@@ -3714,6 +3740,48 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(self.kept_entries(member), [])
         self.assertTrue(any(marker.get("relay_failed") for marker in
                             send.pending_deliveries(send.read_key_states()[key]).values()))
+
+    def test_pause_error_preserves_a_failed_owner_check(self) -> None:
+        self.session("recipient", "recipient")
+        failure = unit_lookup.ClaudeOwnerMismatch("the socket owner changed")
+        for address in ("session:recipient", f"uds:{self.root / 'recipient.sock'}"):
+            plan = mock.Mock(return_value=send.ClaudeRoutingFailed(failure))
+            errors: list[int] = []
+
+            def check_pause(*_args: object, **_kwargs: object) -> review_hold.NoDirectorPause:
+                if plan.called:
+                    errors.append(errno.EBADF)
+                    raise OSError(errno.EBADF, "Bad file descriptor")
+                return review_hold.NoDirectorPause()
+
+            with (self.subTest(address=address),
+                  mock.patch.object(send, "relay_plan", plan),
+                  mock.patch.object(review_hold, "director_pause", side_effect=check_pause),
+                  mock.patch.object(review_hold, "start_kept_delivery") as start):
+                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Notice."]))
+                plan.assert_called_once()
+                self.assertEqual(errors, [errno.EBADF])
+                self.assertEqual(result, send.RecipientNotReached("failed", failure.reason))
+                start.assert_not_called()
+                self.assertEqual(self.kept_entries(self.staff_rows["recipient"]), [])
+                self.assertEqual(self.relayed, [])
+
+    def test_pause_check_with_a_bad_descriptor_keeps_the_socket_notice(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        address = f"uds:{self.root / f'{member.current_session}.sock'}"
+        options = local_options(["--to", address, "--from", "fixture", "--text", "The work is complete."])
+        with (mock.patch.object(review_hold, "start_kept_delivery") as start,
+              mock.patch.object(review_hold, "director_pause", side_effect=OSError(errno.EBADF, "Bad file descriptor"))):
+            result = send.send(options)
+            self.assertEqual(result.outcome, "kept", result.detail)
+            start.assert_called_once_with(member.id)
+        entry, = self.kept_entries(member)
+        self.assertEqual(entry["text"], "The work is complete.")
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual([message.text for message in self.relayed], [entry["text"]])
+        self.assertEqual(self.kept_entries(member), [])
 
     def test_a_keyed_notice_retried_during_a_busy_lock_delivers_one_kept_copy(self) -> None:
         member = self.staff_rows["recipient"]
@@ -4327,20 +4395,22 @@ class ReadRelayTests(ShutdownTestCase):
         result = self.read_relay(stream(INIT, call(STAND_IN), refused), no_write)
         self.assertEqual(result, send.Result("queued", "No agent named bogus is reachable. Use ListAgents."))
 
-    def test_recipient_refusal_after_the_write_is_unconfirmed(self) -> None:
-        for refused in (answer("recipient refused", error=True),
-                        answer('{"success":false,"message":"recipient refused"}')):
-            with self.subTest(result=refused):
-                result = self.read_relay(stream(INIT, call(STAND_IN), refused))
-                self.assertIsInstance(result, send.UncertainRelayDelivery)
-                self.assertEqual(result, send.Result("failed", "recipient refused; delivery unconfirmed"))
+    def test_explicit_denials_do_not_enter_the_transport_queue(self) -> None:
+        for reason in ("approval denied", "Failed to send to uds:/tmp/relay.sock: payload rejected"):
+            for refused in (answer(reason, error=True), answer(json.dumps({"success": False, "message": reason}))):
+                events = stream(INIT, call(STAND_IN), refused)
+                with self.subTest(reason=reason, reply=refused):
+                    self.assertEqual(self.read_relay(events), send.Result("refused", reason))
+                    self.assertIsInstance(self.read_relay(events, send.RelayRequestNotForwarded()), send.RefusedRelayRequest)
+                    response = send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET, self.FORWARDED)
+                    self.assertIsInstance(send.read_relay(response, "hello", staff_delivery=True), send.CheckedRelayRejection)
 
     def test_review_relay_preserves_an_explicit_rejection_after_forwarding(self) -> None:
         refusal = answer('{"success":false,"message":"No agent named bogus is reachable."}')
         events = stream(INIT, call(STAND_IN), refusal)
         observed = send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET, self.FORWARDED)
         ordinary = send.read_relay(observed, "hello")
-        self.assertIsInstance(ordinary, send.UncertainRelayDelivery)
+        self.assertEqual(ordinary, send.Result("refused", "No agent named bogus is reachable."))
         result = send.read_relay(observed, "hello", review_delivery=True)
         self.assertEqual(result, send.Result("failed", "No agent named bogus is reachable."))
 
@@ -4351,7 +4421,7 @@ class ReadRelayTests(ShutdownTestCase):
             (send.RelayRequestForwarded("t3", "hello"),
              send.UncertainRelayDelivery("failed", "2 SendMessage calls; delivery unconfirmed")),
             (send.RelayRequestNotForwarded(), send.RecipientNotReached("failed", "2 SendMessage calls")),
-            (self.FORWARDED, send.UncertainRelayDelivery("failed", "matched two sessions; delivery unconfirmed")),
+            (self.FORWARDED, send.Result("refused", "matched two sessions")),
         ):
             with self.subTest(forward=forward):
                 result = self.read_relay(events, forward)
