@@ -168,13 +168,33 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 4)
         self.assertEqual(queue.call_count, 2)
 
-    def test_staff_repeat_checks_do_not_use_native_or_raw_claims(self) -> None:
+    def test_staff_repeat_finds_deliveries_to_current_and_former_sessions(self) -> None:
+        started = send.now()
+        identity = staff.StaffId("fixed")
+        former = staff.OwnerReceipt(identity, staff.StaffId("middle"), "claude", send.machine(), started)
+        self.session("fixed", "original")
+        self.session("current", "resources")
+        for current, previous in (("fixed", "fixed"), ("current", "current"), ("current", "fixed"), ("current", "middle")):
+            with self.subTest(current=current, previous=previous):
+                self.staff_rows = {"fixed": staff.StaffRow(identity, "unit", "resources", staff.StaffRoot(),
+                    current_session=staff.StaffId(current), unit_type=staff.UnitDetails("direct"), owner_receipts=(former,))}
+                key = f"review:{current}-{previous}"
+                claims = {f"session:{previous}": started.isoformat()}
+                _ = (self.root / "keys.json").write_text(json.dumps({key: {"last": claims}}))
+                for flags in ([], ["--recipient-key", "fixed", "--review-delivery"]):
+                    result = self.send("--to", "staff:fixed", "--key", key, "--repeat-minutes", "30",
+                                       "--text", "Notice", *flags)
+                    self.assertEqual(result.outcome, "skipped", result.detail)
+                    self.assertEqual(self.claims(key), claims)
+        self.assertEqual(self.relayed, [])
+
+    def test_staff_repeat_checks_do_not_use_unrelated_sessions_or_raw_claims(self) -> None:
         self.session("current", "resources")
         self.staff_rows = {"fixed": staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),
                                                   current_session=staff.StaffId("current"), unit_type=staff.UnitDetails("direct"))}
         started = send.now()
         socket_address = f"uds:{self.root / 'current.sock'}"
-        native_claims = {address: started.isoformat() for address in ("session:current", socket_address)}
+        native_claims = {address: started.isoformat() for address in ("session:unrelated", socket_address)}
         path = self.root / "keys.json"
         _ = path.write_text(json.dumps({"notice": {"last": native_claims}}))
         options = local_options(["--to", "fixed", "--key", "notice", "--repeat-minutes", "30", "--text", "Notice"])
@@ -185,7 +205,6 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {**native_claims,
                                                "staff:fixed": (started + timedelta(minutes=1)).isoformat()})
         self.assertEqual(len(self.relayed), 1)
-
     def test_pending_repeat_retains_a_settings_notice_until_a_retry_delivers(self) -> None:
         from scripts.settings import local_key_notices as notices
 
@@ -386,12 +405,19 @@ class SendTests(SendFixture):
         entry = self.claude_row("recipient", "morty")
         started = send.now()
         options = local_options(["--to", "session:recipient", "--key", "notice", "--repeat-minutes", "30", "--text", "Notice"])
-        with (mock.patch.object(send, "now", return_value=started),
+        named = options._replace(selection=send.RosterLookup("morty"))
+        expires = started + timedelta(minutes=30)
+        with (mock.patch.object(send, "now", return_value=started) as clock,
               mock.patch.object(roster, "roster", return_value=roster.Roster([entry], []))):
             self.assertEqual(send.send(options).outcome, "sent")
-            self.assertEqual(send.send(options._replace(selection=send.RosterLookup("morty"))).outcome, "sent")
+            clock.return_value = expires - timedelta(seconds=1)
+            self.assertEqual(send.send(named).outcome, "skipped")
             self.assertEqual(send.send(options).outcome, "skipped")
-        self.assertEqual(self.claims("notice"), {"staff:recipient": started.isoformat(), "session:recipient": started.isoformat()})
+            self.assertEqual(self.claims("notice"), {"session:recipient": started.isoformat()})
+            self.assertEqual(len(self.relayed), 1)
+            clock.return_value = expires
+            self.assertEqual(send.send(named).outcome, "sent")
+        self.assertEqual(self.claims("notice"), {"staff:recipient": expires.isoformat(), "session:recipient": started.isoformat()})
         self.assertEqual(len(self.relayed), 2)
 
     def test_failed_alias_claim_keeps_an_older_successful_logical_claim(self) -> None:
