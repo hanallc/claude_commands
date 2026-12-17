@@ -2173,14 +2173,7 @@ def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRe
             and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
 
 
-def _hash_prefix(transcript: BinaryIO, length: int, update: Callable[[bytes], None]) -> None:
-    """Hash the exact bytes through the last complete line."""
-    while length:
-        chunk = transcript.read(min(length, 1024 * 1024))
-        if not chunk:
-            raise OSError("The transcript ended before its saved position.")
-        update(chunk)
-        length -= len(chunk)
+_PRUNE_WINDOW = 4096
 
 
 def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
@@ -2199,25 +2192,31 @@ def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultRece
         if same and size == info.st_size and saved.get("mtime") == info.st_mtime_ns:
             return set()
         with open_transcript(source) as transcript:
-            digest = sha256()
+            window = bytearray()
+
+            def remember(line: bytes) -> None:
+                window.extend(line[-_PRUNE_WINDOW:])
+                del window[:-_PRUNE_WINDOW]
+
             verified = False
-            if (same and isinstance(size, int) and isinstance(offset, int) and 0 <= offset <= size < info.st_size
-                    and source.suffix != ".zst"):
-                _hash_prefix(transcript, offset, digest.update)
-                verified = saved.get("prefix") == digest.hexdigest()
+            if (same and isinstance(offset, int) and 0 <= offset <= info.st_size and source.suffix != ".zst"):
+                length = min(offset, _PRUNE_WINDOW)
+                _ = transcript.seek(offset - length)
+                window.extend(transcript.read(length))
+                verified = saved.get("window") == sha256(window).hexdigest()
             if verified:
                 pending = set(keys)
                 replied: set[str] = set()
             else:
-                digest = sha256()
+                window.clear()
                 _ = transcript.seek(0)
-                pending, replied = _verify_pane_prefixes(transcript, receipts, digest.update)
-            if pending and any(_is_final_reply(entry) for entry in _prune_transcript_records(transcript, digest.update)):
+                pending, replied = _verify_pane_prefixes(transcript, receipts, remember)
+            if pending and any(_is_final_reply(entry) for entry in _prune_transcript_records(transcript, remember)):
                 replied.update(pending)
                 pending.clear()
             if pending:
                 data = {"file": [info.st_dev, info.st_ino], "size": info.st_size, "mtime": info.st_mtime_ns,
-                        "offset": transcript.tell(), "prefix": digest.hexdigest(),
+                        "offset": transcript.tell(), "window": sha256(window).hexdigest(),
                         "receipts": {key: keys[key] for key in pending}}
                 write_text_atomic(mark, json.dumps(data))
             else:
@@ -4700,8 +4699,11 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             return deferred
         if isinstance(delivery, send.WorkerInputBoxNotReady):
             deferred = save_outcome(DEFERRED_WORKER_RESULT + delivery.detail)
-            if _input_box_notice_due(path) and isinstance(input_lock, AcquireWorkerInputLock):
-                _ = after_unlock.callback(_send_input_box_notice, path)
+            if _input_box_notice_due(path):
+                if isinstance(input_lock, AcquireWorkerInputLock):
+                    _ = after_unlock.callback(_send_input_box_notice, path)
+                else:
+                    input_lock.defer_until_unlock((path, "input box notice"), partial(_send_input_box_notice, path))
             return deferred
         if isinstance(delivery, send.WorkerResultNotReady):
             return save_outcome(WORKER_READINESS_PENDING)
@@ -4989,9 +4991,6 @@ def submit_finished_worker_result(run: Path, worker: staff.StaffRow, *,
         replay = _worker_delivery_replay(delivery, worker_input, resume_parked)
         if _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
             _handle_late_delivery_failure(input_lock, path)
-        elif (replay is WorkerResultReplay.RETRY and pane_wait == CompletionPaneWait.ALLOW
-              and not isinstance(input_lock, AcquireWorkerInputLock)):
-            _resume_result_after_unlock(input_lock, path)
         if replay is not WorkerResultReplay.NONE:
             return replay
     return WorkerResultReplay.NONE
@@ -5375,7 +5374,9 @@ def _alert_due(record: RunRecord, limit: int) -> bool:
         record.get("push_alert_delivery") or record.get("push_retries", 0) >= limit)
 
 
-def _count_failed_push(path: Path, delivery: str) -> None:
+def _count_failed_push(path: Path, delivery: str, *, checking_receipt: bool = False) -> None:
+    if not (delivery.startswith(FAILED_RESULT_PUSH) or checking_receipt and delivery.startswith(UNCONFIRMED_RESULT_PUSH)):
+        return
     with record_lock(path):
         current = _read_record(path)
         if current.get("delivery") == delivery and _needs_push_retry(current):
@@ -5393,7 +5394,6 @@ def _retry_result_delivery_once(path: Path) -> RunRecord | SupervisedResultPrune
         return record
     alert_due = _alert_due(record, limit)
     try:
-        relay_retry = _relay_only_retry(record)
         if alert_due:
             _alert_failed_push(path, check_receipt=bool(record.get("push_alert_delivery")))
         elif _awaits_pane_receipt(record):
@@ -5421,8 +5421,7 @@ def _retry_result_delivery_once(path: Path) -> RunRecord | SupervisedResultPrune
                 _ = _finish_record(path, record)
             if _failed_pane_attempt(record) and delivery.startswith(DEFERRED_WORKER_RESULT):
                 return _read_record(path)
-            if relay_retry and _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
-                _count_failed_push(path, delivery)
+            _count_failed_push(path, delivery, checking_receipt=record.get("delivery", "").startswith(UNCONFIRMED_RESULT_PUSH))
             _send_staged_push_alert(path, check_receipt=True)
         current = _read_record_if_present(path)
         if current is None:
@@ -5882,9 +5881,7 @@ def _attempt_finished_delivery(path: Path, record: RunRecord) -> int:
                       else "the delivery process saved no outcome")
             _ = _save_delivery(path, _result_send_not_started(current, detail), if_current="")
         record = _read_record(path)
-        # A definite failure spends one attempt. An uncertain push starts receipt checks.
-        if record.get("delivery", "").startswith(FAILED_RESULT_PUSH):
-            _count_failed_push(path, record.get("delivery", ""))
+        _count_failed_push(path, record.get("delivery", ""))
     elif _waiter_result_retry_pending(record):
         result = _retry_result_delivery_once(path)
         if result is SupervisedResultPruned.REMOVED:

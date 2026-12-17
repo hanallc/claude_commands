@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from threading import Barrier, Event, current_thread
@@ -1830,6 +1831,7 @@ class DetachedRunsTests(unittest.TestCase):
 
     def test_start_cleanup_skips_a_locked_folder_and_reads_only_new_transcript_bytes(self) -> None:
         transcript = self.save_pass_stage()
+        append_transcript_message(transcript, "user", "x" * 1_000_000)
         path = self.finished_run("pending", delivery=f"sent: worker {WORKER} at w1:p1")
         self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
         cleanup = detached_runs.OrphanReapResult()
@@ -1840,6 +1842,24 @@ class DetachedRunsTests(unittest.TestCase):
                 opened.assert_not_called()
         finish_fixture_start_cleanup(path.parent, cleanup, path, self.session)
         self.assertTrue(path.exists())
+        with transcript.open("ab") as stream:
+            _ = stream.write(b"{}\n")
+        bytes_read = 0
+
+        def counted(read: Callable[[int], bytes], size: int = -1) -> bytes:
+            nonlocal bytes_read
+            data = read(size)
+            bytes_read += len(data)
+            return data
+
+        with transcript.open("rb") as reader:
+            read, readline = reader.read, reader.readline
+            with (patch.object(transcripts, "open_transcript", return_value=contextlib.nullcontext(reader)),
+                  patch.object(reader, "read", side_effect=partial(counted, read)),
+                  patch.object(reader, "readline", side_effect=partial(counted, readline))):
+                finish_fixture_start_cleanup(path.parent, cleanup, path, self.session)
+        self.assertGreaterEqual(bytes_read, 3)
+        self.assertLessEqual(bytes_read, 4096 + 3)
         reply = b'{"type":"assistant","message":{"role":"assistant","content":"Read."}}'
         with transcript.open("ab") as stream:
             _ = stream.write(reply)
@@ -10458,6 +10478,28 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertIn("worker pane is closed", self.notices[0][1])
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: holder received the result")
 
+    def test_one_turn_end_attempts_delivery_only_once_when_the_input_box_is_hidden(self) -> None:
+        row = self.fixture.worker(family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id="",
+                      delivery=detached_runs.WORKER_READINESS_PENDING)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        path.with_suffix(".delivery-wait").touch()
+        hidden = send.WorkerInputBoxNotReady("retry", "the Codex input box is not shown")
+        with (patch.object(send, "deliver_worker_text", return_value=hidden) as push,
+              patch.object(detached_runs, "_wake_finisher") as wake):
+            with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                replay = detached_runs.submit_finished_worker_result(
+                    self.run_dir, row, worker_input=detached_runs.WorkerResultInput.TURN_ENDED, input_lock=hold)
+            self.assertIs(replay, detached_runs.WorkerResultReplay.RETRY)
+            self.finish_retries(path)
+            push.assert_called_once()
+            wake.assert_not_called()
+        self.assertEqual(worker_lifecycle.read_json_object(path)["input_box_waits"], 1)
+
     def test_hidden_input_box_wait_takes_no_message_lock_and_starts_one_finisher_for_three_results(self) -> None:
         row = self.fixture.worker(family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
@@ -10630,6 +10672,35 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 detached_runs.resume_pending_worker_results(self.run_dir, row.id)
             spawn.assert_not_called()
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: received")
+
+    def test_three_failed_pushes_after_a_readiness_wait_send_one_alert(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row)
+        record.update(status="finished", pid=DEAD_PID, exit_code=7)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        queue = self.fixture.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        (queue / path.with_suffix(".delivery-job").name).symlink_to(path)
+        pending = send.WorkerResultNotReady("retry", "worker is not ready for input")
+        refusal = send.RefusedRelayRequest("failed", "fixture refusal")
+        with (patch.object(send, "deliver_worker_text", return_value=pending) as push,
+              patch.object(send, "send", return_value=send.Result("sent", "alert received")) as alert,
+              patch.object(detached_runs, "_wake_finisher")):
+            self.finish_retries(path)
+            push.assert_called_once()
+            self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.WORKER_READINESS_PENDING)
+            push.reset_mock()
+            push.return_value = refusal
+            detached_runs.resume_pending_worker_results(self.run_dir, row.id)
+            for count in (1, 2, 3):
+                status = detached_runs.main(["deliver-finished", str(path), "--automatic"])
+                self.assertEqual(status, detached_runs.FINISH_RETRY if count < 3 else detached_runs.FINISH_RETRY_NOW)
+                self.assertEqual(push.call_count, count)
+                alert.assert_not_called()
+            self.finish_retries(path)
+            self.assertEqual(push.call_count, 3)
+            alert.assert_called_once()
 
     def test_a_failed_push_stops_at_the_retry_limit_and_resumes_once_on_a_worker_event(self) -> None:
         row = self.fixture.worker()
