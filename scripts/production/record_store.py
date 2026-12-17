@@ -1635,6 +1635,10 @@ class NumberedRecords:
                 _ = check()
             yield
 
+    def question_lock(self, identity: str, question: str) -> Path:
+        """Use the same lock for a List question send and its answer."""
+        return self.path(identity).with_name(f".{identity}-{question}.lock")
+
     def lock_path(self) -> Path:
         return self.folder() / ".lock"
 

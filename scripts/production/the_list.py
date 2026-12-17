@@ -503,9 +503,13 @@ def save_message(
                 raise ListError("The question has no saved message to follow.")
             if not reply_to and conversation.messages:
                 reply_to = conversation.messages[-1].id
-        elif not any(message.id == reply_to and message.action is list_exchange.ConversationAction.ASK
-                     for message in conversation.messages) or reply_to in replies or reply_to in conversation.cancelled:
-            raise ListError("The selected question has no open reply.")
+            reply_question = ""
+        else:
+            target = next((message for message in conversation.messages
+                           if message.id == reply_to and message.action is list_exchange.ConversationAction.ASK), None)
+            if target is None or reply_to in replies or reply_to in conversation.cancelled:
+                raise ListError("The selected question has no open reply.")
+            reply_question = target.local_question
         question_ids = [question.question_id for question in item.questions]
         question_ids.extend(reserved_questions)
         question_ids.extend(entry.what.question.question_id for entry in item.log
@@ -534,8 +538,7 @@ def save_message(
             receipt = QuestionRequestReceipt(PageRequest(request, "question", words), local_id, followup)
             changed = replace(changed, log=(*changed.log, ItemChange(moment, receipt, PAGE_SOURCE)))
         elif action is list_exchange.ConversationAction.REPLY:
-            target = next(message for message in conversation.messages if message.id == reply_to)
-            event = QuestionAnswered(target.local_question) if target.local_question else None
+            event = QuestionAnswered(reply_question) if reply_question else None
             if event is not None:
                 changed = replace(changed, log=(*changed.log, ItemChange(moment, event, log_source or str(sender))))
             changed = replace(changed, unread_since=moment)
@@ -550,7 +553,9 @@ def save_message(
                 elif item.question_kind is NoQuestionItem.ORDINARY and changed.state in MARKABLE_STATES:
                     changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, log_source or str(sender))
         try:
-            _save_ask_changes(store, item, changed)
+            guard = exclusive(store.question_lock(identity, reply_question)) if reply_question else nullcontext()
+            with guard:
+                _save_ask_changes(store, item, changed)
         except AtomicDurabilityUnconfirmed:
             saved = list_records.load(keeper, identity)
             if saved.conversation != changed.conversation:
@@ -9570,7 +9575,8 @@ class ListQuestionStore:
             elif changed.state in MARKABLE_STATES:
                 changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, answerer.member.name)
             try:
-                _save(store, changed)
+                with exclusive(store.question_lock(item, question_id)):
+                    _save(store, changed)
             except AtomicDurabilityUnconfirmed:
                 if list_records.load(self.keeper, item) != changed:
                     raise

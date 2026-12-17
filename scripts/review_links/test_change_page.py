@@ -5357,6 +5357,40 @@ class ChangePageTests(unittest.TestCase):
         alert.assert_called_once()
         self.assertEqual(transport.call_count, 3 * count)
 
+    def test_review_pending_survives_a_refusal_and_restart(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        pending = self.showrunner_id
+        recipients = (pending, self.unit.id)
+        job = status.ask(self.page, "C1", "Which groups?", recipients=recipients)
+        assert isinstance(job, change_page.QuestionDelivery)
+        delivery = change_page.MessageDelivery(self.page, "C1", recipients, job.text, job.attempt)
+        calls: list[tuple[staff.StaffId, str]] = []
+
+        def send_once(recipient: staff.StaffId, _sender: str, _text: str, *, key: str) -> change_page.DeliveryOutcome:
+            calls.append((recipient, key))
+            if recipient != pending:
+                return change_page.DeliveryConfirmed()
+            if len(calls) == 1:
+                return change_page.DeliveryUnconfirmed()
+            raise RuntimeError("No route.")
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send_once),
+              patch.object(change_page, "alert_delivery_failures") as alert):
+            change_page.deliver(delivery, status)
+            self.assertTrue(status.has_deferred_questions())
+            restarted = change_page.DeliveryStatus(self.root)
+            change_page.recover_pending(restarted)
+            self.assertTrue(restarted.has_deferred_questions())
+            alert.assert_not_called()
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as confirmed:
+            change_page.recover_deferred_questions(restarted)
+        self.assertEqual(sum(recipient == self.unit.id for recipient, _ in calls), 1)
+        confirmed.assert_called_once()
+        self.assertEqual(confirmed.call_args.args[0], pending)
+        self.assertEqual(confirmed.call_args.kwargs["key"], calls[0][1])
+        self.assertFalse(restarted.has_deferred_questions())
+        self.assertFalse(status.slots(delivery.page, delivery.row).intents())
+
     def test_review_question_keeps_a_pending_send_for_recovery(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)

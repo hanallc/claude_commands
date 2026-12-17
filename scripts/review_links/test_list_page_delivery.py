@@ -1324,6 +1324,24 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(questions[1].recipient_id(MORTY.id), renamed.id)
         self.assertEqual(send.call_args.args[0], renamed.id)
 
+    def test_list_send_keeps_only_the_question_lock(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("The question lock")
+        store = list_records.item_store(MORTY.id)
+        fields = self.fields(item, "question", words="Which check passed?")
+        delivery = list_page.submit(root, urlencode(fields), change_page.DeliveryStatus(root))
+        locks: list[file_lock.LockResult] = []
+
+        def send(*_args: str) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            for path in (store.question_lock(item.id, "Q1"), store.lock_path()):
+                with file_lock.exclusive(path, wait=False) as result:
+                    locks.append(result)
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
+            list_page.deliver(delivery)
+        self.assertEqual(locks, [file_lock.LockResult.BUSY, file_lock.LockResult.ACQUIRED])
+
     def test_accepted_question_sends_once_when_job_cleanup_fails(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)

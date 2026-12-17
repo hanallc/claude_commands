@@ -2549,6 +2549,49 @@ class ImageQuestionTests(ImagesFixture):
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
 
+    def test_picture_send_starts_under_the_answer_lock(self) -> None:
+        record = self.register()
+        locks: list[file_lock.LockResult] = []
+
+        def send(*_args: str) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            with file_lock.exclusive(images.images_root(self.root) / image_store.LOCK, wait=False) as result:
+                locks.append(result)
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
+            self.ask(record)
+        self.assertEqual(locks, [file_lock.LockResult.BUSY])
+
+    def test_visible_ready_after_sync_failure_does_not_stall(self) -> None:
+        record = self.register()
+        publish = change_page.publish_question_attempt
+
+        def fail_sync(path: Path, attempt: delivery_state.QuestionAttempt) -> None:
+            publish(path, attempt)
+            if attempt.state is delivery_state.QuestionSendState.READY:
+                raise atomic_file.AtomicDurabilityUnconfirmed("Cannot sync READY.")
+
+        with patch.object(change_page, "publish_question_attempt", side_effect=fail_sync):
+            self.ask(record)
+        path, = self.root.glob(change_page.DELIVERY_PREFIX + "*")
+        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
+        self.assertEqual(images.render(self.status).decode().count("Question not delivered."), 1)
+        self.assertEqual(self.sent, [])
+
+    def test_startup_retries_a_temporary_question_read_error(self) -> None:
+        record = self.register()
+        delivery = images.ask_question(self.root, record["id"], "Which check passed?", self.status)
+        assert isinstance(delivery, change_page.PageQuestionSend)
+        assert isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        status = change_page.DeliveryStatus(self.root)
+        with patch.object(delivery_state, "read_fields", side_effect=OSError("Temporary read error")):
+            change_page.recover_review_messages(status)
+        self.assertTrue(status.has_deferred_questions())
+        change_page.recover_deferred_questions(status)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(status.has_deferred_questions())
+
     def test_ready_write_failure_keeps_the_saved_question_and_shows_a_notice(self) -> None:
         record = self.register()
         publish = change_page.publish_question_attempt
