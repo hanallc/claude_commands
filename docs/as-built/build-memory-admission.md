@@ -203,6 +203,15 @@ The count uses the same slot use and limit as AWS admission.
 The service saves the refusal at local admission in the `aws_gate_state` field of the admitted record in `queue_times.jsonl`.
 A gate that excludes AWS by request has no AWS refusal text or field.
 
+Merge checkpoint gates, batch module probes and Rust merge steps submit the merge test run kind (List 1670).
+Each machine line puts merge test runs before standard runs and priority entries.
+A move across the group boundary stops at the edge of the group.
+The reply reports the resulting place and explains the group boundary.
+The run kind changes only the order in a line. It does not change the targets of a run.
+A Claude gate follows the AWS-first rule, and a Hana or Rust merge step uses its usual targets.
+After the AWS daily limit stops new runs, a merge test run waits like other runs.
+A gate with `--outside-daily-limit` keeps its usual right to start AWS past the limit.
+
 `cloud_progress.publish(sidecar, progress)` writes `<sidecar>.cloud.json` with the shared atomic writer.
 `CloudProgress(state, size_vcpus, failed_modules, updated_at)` stores the cloud state.
 `CloudState` names `requesting`, `setup`, `running`, and `uploading`.

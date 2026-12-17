@@ -18,7 +18,7 @@ from functools import cache
 from heapq import merge
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
-from typing import ClassVar, Literal, NewType, TypedDict, cast
+from typing import ClassVar, Literal, NewType, TypedDict, cast, override
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
@@ -910,6 +910,9 @@ class ListItem:
     retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
+    question_history: str = ""
+    question_registration: str = ""
+    conversation: list_exchange.Conversation | None = None
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1208,6 +1211,26 @@ ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | Que
 
 
 LogContent = str | ListEvent
+
+
+class UnallocatedQuestions(record_store.NumberedRecords):
+    """Use the private Q number until a List keeper can allocate a public number."""
+
+    def __init__(self, owner: staff.StaffId) -> None:
+        super().__init__(owner, "unallocated-list", "L", "List question", ListError)
+
+    @override
+    def path(self, identity: str) -> Path:
+        return super().path(identity).with_name(f"Q{identity[1:]}.md")
+
+
+def question_store(path: Path) -> record_store.NumberedRecords:
+    owner = staff.StaffId(path.parent.parent.name)
+    return UnallocatedQuestions(owner) if path.parent.name == "unallocated-list" else item_store(owner)
+
+
+def load_question_item(path: Path, sources: list[Path] | None = None) -> ListItem:
+    return load_from_store(question_store(path), "L" + path.stem[1:], kept_zone(), sources=sources)
 
 
 def item_store(keeper: staff.StaffId) -> record_store.NumberedRecords:
@@ -2539,6 +2562,10 @@ def item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
     return texts, body
 
 
+def project_conversation_questions(item: ListItem) -> ListItem:
+    return replace(item, questions=list_exchange.project_questions(item.questions, item.conversation))
+
+
 def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
                  exchanges: tuple[list_exchange.FiledExchange, ...],
                  origin: NativeQuestionItem | NoQuestionItem, *,
@@ -2594,8 +2621,11 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     keyless_question_kind=keyless_kind,
                     marks=read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
-                    closed_by=fields.get("closed_by", ""))
-    return _project_wait_state(item, stored_state)
+                    closed_by=fields.get("closed_by", ""),
+                    question_history=fields.get("question_history", ""),
+                    question_registration=fields.get("question_registration", ""),
+                    conversation=list_exchange.decode_conversation(fields.get("conversation", "")))
+    return _project_wait_state(project_conversation_questions(item), stored_state)
 
 
 def _project_wait_state(item: ListItem, state: ItemState | LegacyWaitState) -> ListItem:
@@ -2874,7 +2904,16 @@ def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
     """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
     changes = _unread_question_replies(item) if question else unread_changes(item, include_park_receipts=True)
-    return _reply_times(changes)
+    replies = _reply_times(changes)
+    if item.conversation is not None and isinstance(origin := item.native_question, NativeQuestionItem):
+        prefix = origin.source_key + "/"
+        reads = tuple(read_through(entry) for entry in item.log if isinstance(entry.what, MarkedRead))
+        for message in item.conversation.messages:
+            if (message.request and message.action is list_exchange.ConversationAction.REPLY
+                    and message.reply_to.startswith(prefix) and isinstance(message.time, datetime)
+                    and question_path.answer_is_unread(message.time, reads)):
+                replies[ReturnedAnswerId(origin.source_key, message.reply_to.removeprefix(prefix))] = message.time
+    return replies
 
 
 def _reply_times(changes: Iterable[ItemChange]) -> dict[UnreadAnswerId, datetime]:

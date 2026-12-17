@@ -884,8 +884,9 @@ def claim_lane_status(paths: StatePaths, claim: HeldClaim, scope: ClaimScope, *,
                     and claim.scope.name == mirror_name))
     if not overlaps or not run_is_live(claim.record):
         return LaneClaimStatus.NO_LIVE_CLAIM
-    if (mac and claim.record.get("copy") is not True and cleanup_claim_matches(paths, claim, scope)
-            and recoverable_kept_claim(claim.record)):
+    # A kept claim whose owner ended holds only leftovers, so the next run takes over its cleanup.
+    # This holds for an ended copy too; a copy whose owner still runs stays held.
+    if mac and cleanup_claim_matches(paths, claim, scope) and recoverable_kept_claim(claim.record):
         return LaneClaimStatus.RECOVERABLE_CLEANUP
     return LaneClaimStatus.HELD
 

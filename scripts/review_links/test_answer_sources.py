@@ -38,11 +38,14 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
-from scripts.review_links import list_question_delivery
+from scripts.agents.remote import local_machine
+from scripts.production.production_doc import Production
+from scripts.notify import push_reference, review
+from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
-    reply_tokens, review_items, review_later, review_page, review_submissions, staff_names,
+    reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
@@ -496,6 +499,8 @@ class AnswerSourceTests(unittest.TestCase):
         exchange, = row.filed_exchanges
         self.assertEqual(exchange.source_key, update_registration.staff_question_source_key(record))
         self.assertEqual(again.path, record.path)
+        self.assertEqual(record.path, saved_path)
+        self.assertFalse(list(record_store.default_question_folder(record.owner).glob("*.md")))
         self.assertEqual(sorted(folder.glob("L*.md")), [damaged, saved_path])
         self.assertEqual(damaged.read_text(), words)
         self.assertEqual(saved_path.read_bytes(), before_retry)
@@ -667,6 +672,47 @@ class AnswerSourceTests(unittest.TestCase):
                 self.assertIn("How long?", str(error.exception))
                 self.assertIn(OWNER.name, str(error.exception))
 
+    def test_copy_proof_detects_a_missing_wait_line_and_wrong_counts(self) -> None:
+        record = self.cut_native_question("copy-check", waiting=True)
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        source = answer_sources.conversation_source(record, MEMBERS)
+        assert source is not None
+
+        def check() -> dict[str, str]:
+            return prove_list_conversation.check_row(KEEPER.id, item, source.conversation, MEMBERS)
+
+        self.assertEqual(check()["expected"], "answering")
+        with patch.object(list_page, "question_answering_note", return_value=""), self.assertRaises(AssertionError):
+            _ = check()
+        with patch.object(list_page, "count_list_row", return_value=True), self.assertRaises(AssertionError):
+            _ = check()
+        with (patch.object(list_records, "unread_answer_ids", side_effect=[frozenset(), frozenset({"Q1"})]),
+              self.assertRaises(AssertionError)):
+            _ = check()
+
+    def test_original_command_replies_to_an_imported_followup(self) -> None:
+        record = self.cut_native_question("source-only")
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        record = self.cut_native_question("source-only", waiting=True)
+        source = answer_sources.conversation_source(record, MEMBERS)
+        assert source is not None
+        saved = the_list.save_message(KEEPER.id, item.id, sender=list_exchange.Nate.USER,
+                                      action=list_exchange.ConversationAction.ASK, words="How long?",
+                                      request="second", recipient=OWNER.id, source=source.exchanges)
+        assert saved is not None
+        self.assertEqual(len(saved.item.filed_exchanges), 1)
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(update_registration.ProducerQuestions(OWNER), record.item["text"], "Two minutes.")
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        _, original, second, reply = current.conversation.messages
+        self.assertEqual((reply.reply_to, reply.words), (original.id, "Two minutes."))
+        self.assertNotIn(second.id, current.conversation.replies())
+        self.assertEqual(current.conversation.turn, OWNER.id)
+        self.assertEqual(update_registration.read_question_record(record.path).item, record.item)
+
     def test_command_close_checks_the_pending_studio_followup_on_its_row(self) -> None:
         scope = update_registration.ProducerQuestions(OWNER)
         for close in (update_registration.answer, update_registration.withdraw):
@@ -725,20 +771,24 @@ class AnswerSourceTests(unittest.TestCase):
                 with (patch.object(update_registration, "review_console_reply", return_value=console_text.Settled("Two minutes.")),
                       patch.object(update_registration, "_file_list_exchange"), redirect_stdout(io.StringIO())):
                     update_registration.reply(scope, record.item["text"], "Two minutes.")
-                saved = update_registration.read_question_record(record.path)
-                self.assertNotIn("followup", saved.item)
-                assert "followups" in saved.item and "answered_at" in saved.item
-                self.assertEqual(saved.item["followups"][-1]["reply"], "Two minutes.")
-                self.assertEqual(list_records.load(KEEPER.id, item.id), item)
+                self.assertEqual(update_registration.read_question_record(record.path).item, record.item)
+                saved = list_records.load(KEEPER.id, item.id)
+                assert saved.conversation is not None
+                reply = saved.conversation.messages[-1]
+                self.assertEqual(reply.words, "Two minutes.")
+                self.assertFalse(the_list.has_open_followup(saved))
+                assert isinstance(reply.time, datetime)
 
                 if newer_ask:
+                    self.assertIs(saved.state, list_records.ItemState.CLOSED)
+                    _ = the_list.reopen(KEEPER.id, item.id, source="nate")
                     status = change_page.DeliveryStatus(self.review)
                     _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                         list_records.PageRequest(f"newer-{close.__name__}", "question", "What should we test next?"), status)
                     current = list_records.load(KEEPER.id, item.id)
                     followup, = (question for question in current.questions if question.answer is None)
                     self.assertGreater(datetime.fromisoformat(followup.asked_at),
-                                       datetime.fromisoformat(saved.item["answered_at"]))
+                                       reply.time)
                     with self.assertRaisesRegex(update_registration.RegistrationFailure, "waits for a follow-up answer"):
                         _ = close(scope, record.item["text"])
                     self.assertEqual(update_registration.read_question_record(record.path).status, "open")
@@ -764,11 +814,11 @@ class AnswerSourceTests(unittest.TestCase):
                     update_registration.reply(scope, title, "Two minutes.")
 
                 saved = update_registration.read_question_record(record.path)
-                self.assertNotIn("followup", saved.item)
+                self.assertEqual(saved.item, record.item)
                 waiting = list_records.load(KEEPER.id, item.id)
                 second, = waiting.questions
                 self.assertIsNone(second.answer)
-                first, = (exchange for exchange in waiting.filed_exchanges if exchange.exchange_id == "followup:1")
+                first, = (exchange for exchange in the_list.displayed_exchanges(waiting) if exchange.exchange_id == "followup:1")
                 self.assertIsInstance(first.answer, list_exchange.ExchangeAnswer)
                 assert isinstance(first.answer, list_exchange.ExchangeAnswer) and isinstance(first.answer.time, datetime)
                 self.assertGreater(first.answer.time, datetime.fromisoformat(second.asked_at))
@@ -1580,6 +1630,314 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIs(item["state"], review_items.ReviewState.DONE)
         _ = row.write_bytes(saved)
         self.assertNotIn(key, {entry["key"] for entry in review_page.build_snapshot(self.review).entries})
+
+    def test_showrunner_and_unit_ask_use_the_list_without_question_notes(self) -> None:
+        doc = self.root / "production.md"
+        _ = doc.write_text("# Example\n")
+        parent = replace(ASKER, doc=staff.LiveDoc(local_machine(), doc))
+        unit = replace(member(4, "unit", "layout"), parent=staff.ReportsTo(parent.id))
+        members = staff.StaffSnapshot((parent, unit, KEEPER))
+        production = Production(doc, parent.name, "main", self.root, self.root / "log.md", user_zone(), parent)
+        with (staff.supplied_snapshot(members), redirect_stdout(io.StringIO()),
+              patch.object(review, "review_question", return_value=review.QuestionAccepted("Which plan?"))):
+            for sender, reference in ((parent, ""), (unit, unit.id)):
+                parts = update_registration.QuestionParts(ask="Which plan?", context="", items=[], recommend="", choices=[])
+                update_registration.ask(production, "Choose a plan for " + sender.name, parts, reference,
+                    update_registration.Ranking(), identities=update_registration.QuestionStaff.for_record(members))
+        saved = update_registration.question_records_for_document(doc, update_registration.QuestionStaff.for_record(members))
+        self.assertEqual({question.asker for question in saved}, {unit.id, parent.id})
+        self.assertEqual({question.path.name for question in saved}, {"L1.md", "L2.md"})
+        self.assertFalse(list(record_store.default_question_folder(parent.id).glob("*.md")))
+
+    def test_old_number_finds_a_reply_target_without_a_list_item(self) -> None:
+        key = self.native("legacy", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+            "review_id": "Q19", "followup": {"text": "How long?", "sent": "2026-11-24T15:00", "recipient": OWNER.id}})
+        target = review_items.read_reply_target(self.review, f"{OWNER.name}/Q19", MEMBERS)
+        self.assertEqual(target.key, key)
+        assert isinstance(target.source, review_items.QuestionSource)
+        self.assertEqual(the_list.records(KEEPER.id), [])
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply_record(target.source.record, "Two minutes.", OWNER.name,
+                                              identities=update_registration.QuestionStaff.for_record(MEMBERS))
+        item, = the_list.records(KEEPER.id)
+        assert item.conversation is not None
+        self.assertEqual(item.conversation.messages[-1].words, "Two minutes.")
+
+    def test_old_number_finds_a_reply_target_after_filing(self) -> None:
+        key = self.native("legacy", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+            "review_id": "Q19", "followup": {"text": "How long?", "sent": "2026-11-24T15:00", "recipient": OWNER.id}})
+        target = review_items.read_reply_target(self.review, f"{OWNER.name}/Q19", MEMBERS)
+        self.assertEqual(target.key, key)
+        assert isinstance(target.source, review_items.QuestionSource)
+        answer_sources.file_saved_question(target.source.record, MEMBERS)
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply_record(target.source.record, "Two minutes.", OWNER.name,
+                                              identities=update_registration.QuestionStaff.for_record(MEMBERS))
+        item, = the_list.records(KEEPER.id)
+        assert item.conversation is not None
+        self.assertEqual(item.conversation.messages[-1].words, "Two minutes.")
+
+    def registered_staff_question(self) -> update_registration.QuestionRecord:
+        entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",
+                                                    asked_by=OWNER.id)
+        update_registration.store_questions(update_registration.ProducerQuestions(OWNER), [entry],
+            update_registration.QuestionStaff.for_record(MEMBERS), last=(entry,))
+        saved = update_registration.numbered_question(OWNER.id, "Q1")
+        assert saved is not None
+        return saved
+
+    def test_staff_withdraw_retires_the_notice_without_a_second_list_lock(self) -> None:
+        saved = self.registered_staff_question()
+        with patch("scripts.notify.question_pushes.answer_saved") as retire:
+            update_registration.withdraw(update_registration.ProducerQuestions(OWNER), saved.item["text"])
+        retire.assert_called_once_with(saved.path)
+        self.assertEqual(update_registration.read_question_record(saved.path, OWNER.id).status, "closed")
+
+    def test_queue_answer_saves_the_words_on_the_list(self) -> None:
+        saved = self.registered_staff_question()
+        question = change_browser.WaitingQuestion(review_items.question_record_key(saved), OWNER.name,
+                                                   saved, OWNER, OWNER.id, OWNER.name)
+        _ = change_browser.submit_question(question, "answer", "Plan A.", change_page.DeliveryStatus(self.review))
+        row = list_records.load(KEEPER.id, saved.path.stem)
+        assert row.conversation is not None
+        self.assertEqual(row.conversation.replies()[row.conversation.first].words, "Plan A.")
+
+    def test_staff_question_starts_on_the_list_and_keeps_the_reply_number(self) -> None:
+        entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",
+                                                     asked_by=OWNER.id)
+        update_registration.store_questions(update_registration.ProducerQuestions(OWNER), [entry],
+            update_registration.QuestionStaff.for_record(MEMBERS), last=(entry,))
+        item, = the_list.records(KEEPER.id)
+        assert item.conversation is not None
+        self.assertEqual([message.words for message in item.conversation.messages], ["Which plan?"])
+        saved = update_registration.numbered_question(OWNER.id, "Q1")
+        assert saved is not None
+        self.assertEqual(saved.path, list_records.item_store(KEEPER.id).path(item.id))
+        push = push_reference.admission_reference("decision.choices", str(saved.path))
+        assert push["kind"] == "question"
+        self.assertEqual(push["since"], FILED)
+        self.assertFalse(list(record_store.default_question_folder(OWNER.id).glob("*.md")))
+        target = review_items.read_reply_target(self.review, f"{OWNER.name}/Q1", MEMBERS)
+        self.assertEqual(target.key, update_registration.staff_question_source_key(saved))
+        action = review_actions.list_question_action(saved, "answer", "Plan A.", change_page.DeliveryStatus(self.review),
+                                                      OWNER.id, request="", verify_revision=lambda: None)
+        self.assertIsNotNone(action)
+        result = list_records.load(KEEPER.id, item.id)
+        assert result.conversation is not None
+        self.assertEqual(result.conversation.replies()[result.conversation.first].words, "Plan A.")
+        with self.assertRaisesRegex(ValueError, "closed"):
+            _ = push_reference.admission_reference("decision.choices", str(saved.path))
+
+    def studio_record(self) -> update_registration.QuestionRecord:
+        request = f"r6-{'7' * 32}-question-{OWNER.id}"
+        submission = origin(request)
+        parts = update_registration.QuestionParts(ask="Which plan?", context="", items=[], recommend="", choices=[])
+        return update_registration._file_question(  # pyright: ignore[reportPrivateUsage]
+            update_registration.QuestionRecord(record_store.default_question_folder(OWNER.id) / "sent.md",
+                OWNER.id, OWNER.id, {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+                "asked_by": OWNER.id, "parts": parts, "followup": {"text": "Which plan?", "sent": FILED},
+                "review_submission": new_item_dialog.stored_submission(submission)}, "open"))
+
+    def test_registered_close(self) -> None:
+        from scripts.lib.file_lock import wait_limit
+        saved = self.registered_staff_question()
+        with wait_limit(2):
+            row = the_list.close(KEEPER.id, saved.path.stem, "Resolved.", source=OWNER.name,
+                                 assigned_to=the_list.ListCloseCaller(OWNER, False))
+        self.assertEqual(row.closing_words, "Resolved.")
+        self.assertEqual(update_registration.read_question_record(saved.path, OWNER.id).status, "closed")
+
+    def two_asks(self, first: str) -> update_registration.QuestionRecord:
+        record = self.registered_staff_question()
+        for request, words in (("first", first), ("second", "How long?")):
+            self.assertIsNotNone(the_list.save_message(KEEPER.id, record.path.stem, sender=list_exchange.Nate.USER,
+                action=list_exchange.ConversationAction.ASK, words=words, request=request, recipient=OWNER.id))
+        return record
+
+    def test_identical_asks(self) -> None:
+        record = self.two_asks("How long?")
+        self.assertTrue(answer_sources.save_source_reply(record, MEMBERS, words="Two minutes.",
+                                                         question_id="Q1", prompt="How long?"))
+        conversation = list_records.load_question_item(record.path).conversation
+        assert conversation is not None
+        self.assertEqual(tuple(conversation.replies()), ("Q1",))
+
+    def test_read_retry(self) -> None:
+        record = self.two_asks("How much?")
+        scope = update_registration.ProducerQuestions(OWNER)
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(scope, record.item["text"], "Two minutes.")
+            _ = the_list.mark_read(KEEPER.id, record.path.stem, source=list_records.PAGE_SOURCE,
+                                   page_request=list_records.PageRequest("ack", "read", "Thanks."))
+            update_registration.reply(scope, record.item["text"], "Two minutes.")
+        conversation = list_records.load_question_item(record.path).conversation
+        assert conversation is not None
+        self.assertEqual(tuple(conversation.replies()), ("Q2",))
+
+    def test_repeat_after_two_replies_keeps_the_first_ask_open(self) -> None:
+        record = self.two_asks("How much?")
+        _ = the_list.save_message(KEEPER.id, record.path.stem, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which day?", request="third", recipient=OWNER.id)
+        scope = update_registration.ProducerQuestions(OWNER)
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(scope, record.item["text"], "Monday.")
+            update_registration.reply(scope, record.item["text"], "Two minutes.")
+            before = record.path.read_bytes()
+            update_registration.reply(scope, record.item["text"], "Two minutes.")
+        self.assertEqual(record.path.read_bytes(), before)
+        self.assertEqual(update_registration.read_question_record(record.path).pending_id, "Q1")
+        sent = self.studio_record()
+        sent_before = sent.path.read_bytes()
+        key = update_registration.ByQuestionKey(update_registration.open_item_key(record))
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            with self.assertRaises(update_registration.RegistrationFailure):
+                update_registration.reply(scope, record.item["text"], "Ten dollars.")
+            update_registration.reply(scope, key, "Ten dollars.")
+            update_registration.mark_important(scope, key)
+            current = update_registration.read_question_record(record.path)
+            self.assertEqual(current.item.get("urgency"), "user")
+            _ = update_registration.followup(scope, key, "Which day?")
+            update_registration.reply(scope, key, "Monday.")
+            current = update_registration.read_question_record(record.path)
+            self.assertFalse(current.pending_id)
+            with patch("scripts.notify.question_pushes.answer_saved") as retire:
+                update_registration.withdraw(scope, key)
+            retire.assert_called_once_with(record.path)
+        self.assertEqual(sent.path.read_bytes(), sent_before)
+        self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+
+    def test_ambiguous_repeat_requires_an_ask_id(self) -> None:
+        record = self.two_asks("How much?")
+        _ = the_list.save_message(KEEPER.id, record.path.stem, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which day?", request="third", recipient=OWNER.id)
+        for identity, prompt in (("Q3", "Which day?"), ("Q2", "How long?")):
+            self.assertTrue(answer_sources.save_source_reply(record, MEMBERS, words="Unknown.",
+                                                             question_id=identity, prompt=prompt))
+        before = record.path.read_bytes()
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(update_registration.RegistrationFailure, "Ask ID"):
+                update_registration.reply(update_registration.ProducerQuestions(OWNER), record.item["text"], "Unknown.")
+            update_registration.reply_record(record, "Unknown.", OWNER.name,
+                identities=update_registration.QuestionStaff.for_record(MEMBERS), question_id="Q2")
+        self.assertEqual(record.path.read_bytes(), before)
+
+    def interrupted_publication(self) -> tuple[update_registration.QuestionRecord, Path]:
+        with patch.object(record_store, "list_keeper", return_value=None):
+            record = self.studio_record()
+        link = update_registration.question_link(record)
+        private = record.path.read_bytes()
+        target = link.read_bytes()
+        the_list.allocate_saved_question(record, MEMBERS)
+        public, = update_registration.list_question_paths(OWNER.id)
+        # Restore the state after publication and before the link write.
+        _ = record.path.write_bytes(private)
+        _ = link.write_bytes(target)
+        return record, public
+
+    def test_retry_merges_private_reply_with_public_ask(self) -> None:
+        record, public = self.interrupted_publication()
+        assert "review_submission" in record.item
+        request = new_item_dialog.read_submission(record.item["review_submission"]).request_id
+        _ = the_list.save_message(KEEPER.id, public.stem, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which day?", request="next", recipient=OWNER.id)
+        self.assertTrue(answer_sources.save_source_reply(record, MEMBERS, words="Plan A.",
+                                                         question_id=request, prompt="Which plan?"))
+        the_list.allocate_saved_question(record, MEMBERS)
+        item = list_records.load_question_item(public)
+        assert item.conversation is not None
+        self.assertEqual([message.words for message in item.conversation.messages],
+                         ["Which plan?", "Which day?", "Plan A."])
+        self.assertEqual(item.conversation.replies()[item.conversation.first].words, "Plan A.")
+        self.assertEqual(update_registration.read_question_record(public).pending_id, "Q1")
+
+    def test_retry_preserves_the_public_reply_before_the_link_changes(self) -> None:
+        record, public = self.interrupted_publication()
+        item = list_records.load_question_item(public)
+        assert item.conversation is not None
+        _ = the_list.save_message(KEEPER.id, item.id, sender=OWNER.id, action=list_exchange.ConversationAction.REPLY,
+                                  words="Plan A.", reply_to=item.conversation.first, request="public-reply")
+        before = public.read_bytes()
+        the_list.allocate_saved_question(record, MEMBERS)
+        self.assertEqual(public.read_bytes(), before)
+        self.assertEqual(list(update_registration.list_question_paths(OWNER.id)), [public])
+        self.assertFalse(record.path.exists())
+
+    def test_invalid_registration_does_not_stop_private_recovery(self) -> None:
+        with patch.object(record_store, "list_keeper", return_value=None):
+            record = self.studio_record()
+        bad = record.path.with_name("Q999.md")
+        fields, body = list_records.question_store(record.path).read("L" + record.path.stem[1:])
+        fields["id"] = "L999"
+        fields["number"] = "999"
+        fields["question_registration"] = json.dumps([OWNER.id, "open", {"asked_by": OWNER.id}])
+        list_records.question_store(bad).write("L999", fields, body)
+        with (patch.object(Path, "glob", return_value=iter((bad, record.path))),
+              redirect_stderr(io.StringIO()) as errors):
+            review_actions.recover_submission_deliveries(change_page.DeliveryStatus(self.review), "/review")
+        self.assertIn(str(bad), errors.getvalue())
+        self.assertIn("invalid question registration", errors.getvalue())
+        self.assertFalse(record.path.exists())
+        self.assertEqual(len(list(the_list.records(KEEPER.id))), 1)
+
+    def test_keeper_returns(self) -> None:
+        with patch.object(record_store, "list_keeper", return_value=None):
+            record = self.studio_record()
+            assert "review_submission" in record.item
+            request = new_item_dialog.read_submission(record.item["review_submission"]).request_id
+            self.assertTrue(answer_sources.save_source_reply(record, MEMBERS, words="Plan A.",
+                                                             question_id=request, prompt="Which plan?"))
+        for _ in range(2):
+            review_actions.recover_submission_deliveries(change_page.DeliveryStatus(self.review), "/review")
+        item, = the_list.records(KEEPER.id)
+        self.assertFalse(record.path.exists())
+        self.assertEqual(list(update_registration.list_question_paths(OWNER.id)), [list_records.item_store(KEEPER.id).path(item.id)])
+        assert item.conversation is not None
+        self.assertEqual([message.words for message in item.conversation.messages], ["Which plan?", "Plan A."])
+
+    def test_studio_creates_one_list_item_and_scoped_reply(self) -> None:
+        saved = self.studio_record()
+        assert "review_submission" in saved.item
+        request = new_item_dialog.read_submission(saved.item["review_submission"]).request_id
+        item, = the_list.records(KEEPER.id)
+        self.assertEqual(saved.path, list_records.item_store(KEEPER.id).path(item.id))
+        self.assertFalse(list(record_store.default_question_folder(OWNER.id).glob("*.md")))
+        self.assertTrue(answer_sources.save_source_reply(saved, MEMBERS, words="Plan A.", question_id=request,
+                                                         prompt="Which plan?"))
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        self.assertEqual([message.words for message in current.conversation.messages], ["Which plan?", "Plan A."])
+        current_record = update_registration.read_review_question(saved.path, OWNER.id)
+        self.assertNotIn("followup", current_record.item)
+        update_registration.review_sent_question(current_record, update_registration.ProducerQuestions(OWNER), "read", "")
+        self.assertEqual(update_registration.read_review_question(saved.path, OWNER.id).status, "closed")
+
+    def test_list_ask_accepts_the_original_staff_reply_command(self) -> None:
+        scope = update_registration.ProducerQuestions(OWNER)
+        entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",
+                                                     asked_by=OWNER.id)
+        update_registration.store_questions(scope, [entry], update_registration.QuestionStaff.for_record(MEMBERS),
+                                            last=(entry,))
+        item, = the_list.records(KEEPER.id)
+        saved = update_registration.numbered_question(OWNER.id, "Q1")
+        assert saved is not None
+        first = review_actions.list_question_action(saved, "question", "What is the cost?",
+            change_page.DeliveryStatus(self.review), OWNER.id, request="review-ask", verify_revision=lambda: None)
+        assert first is not None
+        send = first[0]
+        if isinstance(send, change_page.PageQuestionSend) and isinstance(send.job, change_page.QuestionJob):
+            send.job.release()
+        delivery = list_question_delivery.ask_question(KEEPER.id, item.id,
+            list_records.PageRequest("ask-again", "question", "How long?"), change_page.DeliveryStatus(self.review))
+        if isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob):
+            delivery.job.release()
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(scope, entry["text"], "Two minutes.")
+            update_registration.reply(scope, entry["text"], "Two minutes.")
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        _, earlier, prompt, reply = current.conversation.messages
+        self.assertNotIn(earlier.id, current.conversation.replies())
+        self.assertEqual((reply.reply_to, reply.words), (prompt.id, "Two minutes."))
 
     def test_keyed_staff_ask_retry_files_the_existing_question(self) -> None:
         request = reply_proofs.StaffQuestionRequestKey("the-same-request")

@@ -32,17 +32,17 @@ from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
                                            command_daily_limit)
-from scripts.build_queue import admission_client, admission_records, ci_cargo_front
+from scripts.build_queue import admission_client, admission_protocol, admission_records, ci_cargo_front, placement
 from scripts.copies import copies
-from scripts.build_queue.admission_test_support import caller_admission
-from scripts.production import delivery_store, land_queue, merge_checkpoint
+from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
+from scripts.production import delivery_store, land_queue, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
 from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 
-from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_stop, scratch, step_report
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, scratch, step_report
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -66,6 +66,80 @@ def setUpModule() -> None:
 
 
 class ParentProductionTests(unittest.TestCase):
+    def test_merge_checkpoint_marks_gate_commands_and_runs_verify_directly(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            folder = Path(temporary).resolve()
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            gate = ("env", "FIXTURE_MERGE=1", "scripts/lib/py",
+                    str(Path(checkpoint_gate.__file__).with_name("gate.py")), "--tests-only")
+            verify = ("./verify.sh", "test", "fixture")
+            commands = (gate, verify)
+            result = subprocess.CompletedProcess(gate, 0, "", "")
+            with mock.patch.object(subprocess, "run", return_value=result) as run:
+                _ = merge_checkpoint.run_checkpoint_tests(production, (), commands, frozenset(), frozenset(),
+                    folder / "test.log", "fixture-tip", "fixture-base", checkpoint="fixture-tip",
+                    base_tip="")
+            submitted = [cast(list[str], call.args[0]) for call in run.call_args_list]
+            self.assertEqual(len(submitted), 2)
+            self.assertIn("--merge-test", submitted[0])
+            self.assertEqual(submitted[1], list(verify))
+            self.assertEqual(cast(dict[str, str], run.call_args_list[1].kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
+
+    def test_rust_merge_test_ranks_ahead_of_an_older_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            folder = fixture.root
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            command = ("./verify.sh", "test", "fixture")
+            result = subprocess.CompletedProcess(command, 0, "", "")
+            with mock.patch.object(subprocess, "run", return_value=result) as run:
+                _ = merge_checkpoint.run_checkpoint_tests(production, (), (command,), frozenset(), frozenset(),
+                    folder / "test.log", "fixture-tip", "fixture-base", checkpoint="fixture-tip",
+                    base_tip="")
+            environment = cast(dict[str, str], run.call_args.kwargs.get("env", dict(os.environ)))
+            fixture.free(0)
+            fixture.hold_starts()
+            older = fixture.request()
+            self.assertIsInstance(fixture.server.handle_request(older)[0], admission_protocol.Wait)
+            fixture.clock.advance(1)
+            rust = fixture.request()
+            with mock.patch.dict(os.environ, {**environment, "CLAUDE_SESSION_NAME": "rust-merge",
+                    "BUILDLOG_VERIFY_VERB": "test", "BUILDLOG_VERIFY_CALL": "verify.sh test fixture",
+                    "BUILDLOG_VERIFY_POSITION": "1", "BUILDLOG_VERIFY_TOTAL": "1"}, clear=True):
+                request = admission_client.step_request(list(rust.argv), rust.cwd, rust.owner, rust.since,
+                    rust.sidecar, rust.episode, rust.profile)
+            self.assertIsInstance(fixture.server.handle_request(request)[0], admission_protocol.Wait)
+            self.assertEqual(fixture.queue_pids(), [rust.owner.pid, older.owner.pid])
+            self.assertEqual(request.identity.run_kind, placement.MERGE_TEST_RUN)
+
+    def test_land_group_tip_marks_its_gates_as_merge_test_runs(self) -> None:
+        # A land group (run_to_end) sent its gate without the merge test mark (List 1670, live 12:53 +07 Dec 17).
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            folder = Path(temporary).resolve()
+            _ = subprocess.run(["git", "init", "-q", str(folder)], check=True)
+            _ = subprocess.run(["git", "-C", str(folder), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                                "commit", "-q", "--allow-empty", "-m", "fixture"], check=True)
+            tip = subprocess.run(["git", "-C", str(folder), "rev-parse", "HEAD"], check=True, capture_output=True,
+                                 text=True).stdout.strip()
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            gate = ["python3", "scripts/production/gate.py", "--tests-only"]
+            marks: list[tuple[str, ...]] = []
+
+            def run_steps(*_: object, **_options: object) -> tuple[mock.Mock]:
+                marks.append(checkpoint_gate.merge_test_options(gate))
+                return (mock.Mock(result=merge_bisect.Passed(), retried=()),)
+
+            with (mock.patch.object(checkpoint_gate, "restore_test_tree"),
+                  mock.patch.object(checkpoint_gate, "test_steps",
+                                    return_value=(checkpoint_gate.CheckpointTestStep("gate", gate, folder),)),
+                  mock.patch.object(checkpoint_gate, "run_test_steps", side_effect=run_steps)):
+                result = merge_checkpoint._test_group_tip(  # pyright: ignore[reportPrivateUsage]
+                    production, (), (), tip, tip, folder / "test.log")
+            self.assertEqual(result.results, {merge_bisect.CommandId(".", tuple(gate)): merge_bisect.Passed()})
+            self.assertEqual(marks, [(copies.MERGE_TEST_FLAG,)])
+
     def test_parent_production_resolves_the_parent_at_the_time_of_use(self) -> None:
         # List 921: a batch row read the parent document at its path from before a folder move.
         captured = cast(production_doc.Production, object())
@@ -2218,8 +2292,8 @@ raise SystemExit(1)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
             tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-            self.assertEqual(command[2:15], [
-                "run", "--repo", str(self.gate_checkout), "--commit", tip,
+            self.assertEqual(command[2:16], [
+                "run", "--repo", str(self.gate_checkout), "--commit", tip, "--merge-test",
                 "env", "HERDR_BIN=/nonexistent/herdr", "--",
                 "python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
             ])
@@ -2227,9 +2301,9 @@ raise SystemExit(1)
             tested.append(tip)
             if len(tested) < 3:
                 _ = self.git("merge-base", "--is-ancestor", checkpoint, tip)
-                self.assertEqual(command[15:], [])
+                self.assertEqual(command[16:], [])
                 return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
-            self.assertEqual(command[15:], ["--module", "lib/test_fixture.py"])
+            self.assertEqual(command[16:], ["--module", "lib/test_fixture.py"])
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
@@ -2605,7 +2679,9 @@ class GateScopeTests(unittest.TestCase):
 
         _ = subprocess.run(["systemctl", "--user", "stop", caller], capture_output=True, timeout=60, check=True)
 
-        self.assertFalse(Path(f"/proc/{held_text}").exists())
+        # List 2778: the stop returns once the scope is empty. The ended held process can still be a zombie
+        # until its new parent reaps it, so its /proc entry can remain for a short time.
+        self.assertIsInstance(process_start.process_start(int(held_text)), (process_start.Gone, process_start.Zombie))
         self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())
 
 

@@ -31,6 +31,9 @@ Use `/astra_review --retry <run folder>` to continue a fresh job or read its sav
    Report a busy or unavailable reviewer. Do not start a replacement.
    Other callers use the consultation route by default.
    The consultation pane uses Codex `gpt-6-astra` at `xhigh` with read-only access and approval `never`.
+   The sandbox hides host processes. The `host_diagnostics` MCP tools show them: `list_processes`, `list_locks` and `read_process`.
+   Every Codex Astra reviewer gets these tools: the fresh job, the consultation pane, the unit route and the held reviewer.
+   These tools only read. They run outside the sandbox and need no approval.
    The launcher reads the review from the transcript, then closes the pane.
    - **Claude:** run it with `run_in_background: true`, tell the caller in one
      line that the astra review is running, then end the turn or do other work.

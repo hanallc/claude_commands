@@ -1311,7 +1311,8 @@ A failed Mac advance names the published local commit and leaves retry to main s
 Tests use independent scratch repositories.
 The modules in `scripts/production/` cover these subjects:
 
-1. `test_gate.py`: checkpoints and change review.
+1. `test_gate.py` checks folders, module ownership, processes, bytecode and placement.
+   The `_checkout`, `_modules`, `_push` and `_recovery` parts check checkpoints, change review and recovery.
 2. `test_gate_ledger.py`: certified passes.
 3. `test_gate_targeted.py`: affected selection.
 4. `test_gate_suites.py`: jobs, resources, reruns and types.
@@ -1519,8 +1520,12 @@ Ancestry holds on a root commit, a tree change, a conflict, or a configured cust
 The hold names the first such commit by its short hash and subject.
 A row that repeats a checkpoint in the batch receives instructions to resume it alone.
 
-`test_merge_checkpoint_batch.py` checks fresh and resumed red batches, operator commits during validation, and the next queued item.
-`test_merge_checkpoint_rerun.py` covers shared publication and recovery after interruption.
+`test_merge_checkpoint_batch.py` checks shared publication and scans the production files.
+The `_resume`, `_interrupt`, `_publish` and `_stop` parts check batch recovery.
+The `_claims`, `_validation`, `_conflicts` and `_carried` parts check groups.
+`test_merge_checkpoint_rerun.py` checks publisher records and review recovery.
+The `_interrupt`, `_handoff`, `_groups`, `_publication` and `_return` parts check recovery after interruption.
+`checkpoint_run_test_support.py` supplies shared fixtures for these tests and the fast-track tests.
 
 Findings-ledger tests remain in `scripts/direct/test_findings.py`, with `findings_test_support.py` restoring one private fixture seed at the same path for each case. Commands execute the real CLI in-process with a fresh module namespace, so every invocation rereads configuration and all ledger, event, parser and locking code stays active. Stable-ID persistence across invocations and unusable-configuration cases retain real Python subprocesses. All original test bodies and assertions are retained.
 
@@ -1606,7 +1611,9 @@ It keeps successful reads of objects addressed by full hash for one `reconcile` 
 Reads of refs and ancestry stay fresh, because another process can move them.
 Snapshot ref writes and recovery ref deletes use one `update-ref --stdin` batch.
 `copies.refresh_remotes` fetches both mappings in one fetch.
-The change took `test_fast_track` from 7,158 to 6,433 Git processes and the copies tests from 497 to 319 fetches.
+Before the split, the change reduced Git processes from 7,158 to 6,433 in `test_fast_track.py`.
+It reduced fetches from 497 to 319 in the copies tests.
+Fast-track tests now also use the `_restore`, `_recovery`, `_checks`, `_queue`, `_stall`, `_limits` and `_push` parts.
 
 A successful check creates a `fast-track(<unit>): <why>` commit with `Fast-Track: <unit>`.
 The shared `scripts.lib.main_push_lock` helper protects the final fetch and fast-forward push.
@@ -1646,7 +1653,7 @@ Temporary checkouts use their own fetches and refs.
     The registry paths are `CONFIG`, `NOTIFIER_STATE_DIR`, `SHOWRUNNER_STATE_DIR`, `SESSIONS`, and `SEND`.
 - `ImmutableGitSeed.create(root, branch, author, email, files)` builds one checkout plus a bare origin per test class, with `GIT_CONFIG_GLOBAL=/dev/null`. `copy_to(checkout, origin)` copies both trees and repoints the remote, so each case has private refs, config, index and origin without re-running git setup.
 - Converted modules retain a `subprocess_cli=True` case for parsing, exit status, and executable behavior.
-  `scripts.mac_test.test_offload` imports `scripts.production.cli_fixture` by package name.
+  `scripts.mac_test.test_offload_claims` and `scripts.mac_test.test_offload_commands` import `scripts.production.cli_fixture` by package name.
 
 **Session host fakes.** Production, message, and shutdown tests use `scripts/herdr/fake_herdr.py` through `HERDR_BIN`.
 They also use `scripts/production/fake_unit_host.py`.

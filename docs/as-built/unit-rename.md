@@ -155,7 +155,7 @@ See `production-rename.md` for the showrunner move steps.
 
 ## Tests
 
-`scripts/agents/test_shutdown_cli.py` covers row names, display repair, live messages, deferred moves, and idle recovery.
+`scripts/agents/test_shutdown_cli_rename.py` covers row names, display repair, live messages, deferred moves, and idle recovery.
 The `test_unit_move.py` module covers interruption recovery across the folder and branch operations.
 The `test_herdr.py` module covers the new tab position and the saved order of other tabs.
 Tests use private staff records, private processes, and fake sessions and terminals.

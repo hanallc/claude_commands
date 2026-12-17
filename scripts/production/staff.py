@@ -91,6 +91,12 @@ class Duty(StrEnum):
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
     ACCOUNT_FAULTS = "account-faults"
+    SAVE_FAULTS = "save-faults"
+    # The showrunner whose name fills the agent values of push text examples (List 3021).
+    SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
+
+
+SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT,))
 
 
 @dataclass(frozen=True)
@@ -6821,9 +6827,10 @@ class DutyMove(NamedTuple):
     destination: str
 
 
-def can_take_duty(row: StaffRow) -> bool:
-    return (row.kind in ("unit", "showrunner", "producer") and _current_staff_row(row)
-            and not isinstance(row.exited, Exited))
+def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
+    """Tell if the row can hold each duty. Only a showrunner holds a showrunner duty."""
+    kinds = ("showrunner",) if SHOWRUNNER_DUTIES.intersection(duties) else ("unit", "showrunner", "producer")
+    return row.kind in kinds and _current_staff_row(row) and not isinstance(row.exited, Exited)
 
 
 def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
@@ -6845,8 +6852,9 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
         new = record.resolve_member_reference(to)
-        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new):
-            raise StaffRefused(f"{to}: choose an active unit, showrunner, or producer by staff ID or unique name")
+        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new, (duty,)):
+            kinds = "showrunner" if duty in SHOWRUNNER_DUTIES else "unit, showrunner, or producer"
+            raise StaffRefused(f"{to}: choose an active {kinds} by staff ID or unique name")
         if expected_holder is not None:
             if not isinstance(old, StaffRow) or old.id != expected_holder:
                 raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
@@ -6875,7 +6883,7 @@ def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | 
         return False
     duties = tuple(dict.fromkeys(row.duties))
     if to is None:
-        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member)),
+        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, duties)),
                             key=lambda member: (member.kind, record.qualified_name(member), member.id))
         names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
         command = ["agents", "retire", row.id]
