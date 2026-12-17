@@ -233,7 +233,7 @@ __PAGE_FRAME_STYLE__
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
 /* The Now sentence of a merge group is the main fact of its tip, so it keeps full contrast. */
 .tip .long.wide { opacity: 1; }
-/* nate, 12-01 (List 1086), bob 22:20: a step tooltip is as wide as its longest line.
+/* nate, 12-01 (List 1086), producer 22:20: a step tooltip is as wide as its longest line.
    The columns are the labels, the values and the title status. The title spans the label and value columns,
    so a long title adds no width to the label column. The title and each label stay on one line. */
 #tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) { min-width: min-content;
@@ -2479,7 +2479,7 @@ function progressRows(row, data) {
 function bisectingGroup(group) {
   return Boolean(group.subset && (group.round > 1 || group.active < group.changes));
 }
-// nate via dwight, Dec 12 08:09 (List 2696): every merge hover has this one form, and each count has its noun.
+// nate via the producer, Dec 12 08:09 (List 2696): every merge hover has this one form, and each count has its noun.
 // The user, Dec 15 (List 2696): Now is full sentences across the tip, below the counts.
 function mergeGroupFields(group, readAt) {
   return [{...field(`Merge group for ${group.repository}`, '', 'title'), wide: true},
@@ -5301,7 +5301,7 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
-    // nate via dwight, Dec 11 (List 2696): a merge row shows its progress whole, and its time says what it counts.
+    // nate via the producer, Dec 11 (List 2696): a merge row shows its progress whole, and its time says what it counts.
     const mergeRow = w.key?.startsWith("land-group:");
     // The user, Dec 15 (List 2696): a merge row names its merge unit and showrunner; the merge icon marks a merge.
     const labels = mergeRow ? {name: w.name, unit: ownerText(w.unit), owner: ownerText(w.showrunner), step: ""} : queueRowLabels(w);
@@ -6053,7 +6053,7 @@ reducedCapMotion.addEventListener("change", () => {
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
-// bob, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
+// producer, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
 function breakableName(text) {
   return String(text).split(/(?<=::|_)(?=.)/).map(esc).join("<wbr>");
 }

@@ -1,6 +1,6 @@
 """Record the yes nate types for new public Hana names, and verify it again at check time (List 2968).
 
-dwight shows nate a review item with its public names, and nate types his answer in the dwight tab.
+A producer shows nate a review item with its public names, and nate types his answer in that producer's tab.
 `record` saves a pointer to that typed prompt. The public item check reads each pointer and verifies the
 prompt again from the session record:
 

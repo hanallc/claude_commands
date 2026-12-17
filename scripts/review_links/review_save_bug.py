@@ -115,7 +115,7 @@ def file_source_failure(label: str, reason: str) -> None:
 @lru_cache(maxsize=4096)
 def _file_source_failure(store: Path, label: str, reason: str) -> None:
     members = staff.snapshot()
-    keeper = the_list.producer_id(members, 'morty')
+    keeper = the_list.list_keeper_row(members).id
     attempt = hashlib.sha256(repr((store, label, reason)).encode()).hexdigest()[:32]
     failure = review_submissions.ReviewSaveFailure('/console/review.html', label, reason, '', attempt,
                                                    title=review_submissions.REVIEW_LOAD_BUG_TITLE)

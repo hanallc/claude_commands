@@ -1,4 +1,4 @@
-"""Keep The List as numbered records under morty's fixed staff ID."""
+"""Keep The List as numbered records under the List producer's fixed staff ID."""
 from __future__ import annotations
 
 try:
@@ -181,8 +181,6 @@ class ReportRetry(Enum):
 
 
 def requester_for(member: staff.StaffRow) -> ListRequester:
-    if member.name in RequestedBy:
-        return RequestedBy(member.name)
     return member.id
 
 
@@ -4832,7 +4830,7 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
         if delivery is None:
             raise ListError("there is no matching scheduled run to confirm")
         if caller.id not in (delivery.owner, keeper):
-            raise ListError("only the owner or morty can confirm a scheduled run")
+            raise ListError("only the owner or the List producer can confirm a scheduled run")
         confirmation = delivery.confirmation
         moment = now()
         if confirmation is RunResult.CONFIRMED:
@@ -5126,7 +5124,7 @@ def fire_scheduled(interval: timedelta) -> None:
         return
     deadline = monotonic() + operation_deadline.remaining(_SCHEDULED_CHECK_SENDS * _scheduled_send_seconds())
     with operation_deadline.within(deadline):
-        keeper = producer_id(staff.snapshot(), "morty")
+        keeper = list_keeper_row(staff.snapshot()).id
         store = item_store(keeper)
         cursor = store.folder() / ".scheduled-scan"
         try:
@@ -6440,7 +6438,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def require_related(number: int) -> None:
         _ = read_reference(number)
 
-    # A type is a label, not work: a Closed item takes a new type and stays Closed (morty, 12-01).
+    # A type is a label, not work: a Closed item takes a new type and stays Closed (the List producer, 12-01).
     type_only = (set(changes) == {"item_type"} and mark_edit == NO_MARK_EDIT and not schedule_edits and not add_evidence
                  and isinstance(page_edit, NoPageRequest))
     sets_work_type = isinstance(kind := changes.get("item_type"), ItemType) and kind is not ItemType.QUESTION
@@ -7959,7 +7957,7 @@ def owner_queue[QueueEntry: (ListItem, ListSummary)](
 ) -> tuple[QueueRow[QueueEntry], ...]:
     """Read the owner's Working, Queued and New items in that order (List 1103).
 
-    A Question item has no work, so the queue and its counts leave it out (morty, 12-01).
+    A Question item has no work, so the queue and its counts leave it out (the List producer, 12-01).
     """
     mine = {item.id: item for item in items if item.owner == owner and item_type(item) is not ItemType.QUESTION}
     order = {identity: index for index, identity in enumerate(queue_order.read(owner))}
@@ -8286,7 +8284,7 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
         _open(item)
         team_owner = isinstance(details, GoRequestDetails) and requester == item.owner == details.team
         if requester not in (keeper, item.producer) and not team_owner:
-            raise ListError("only the item's producer or morty can open an ask")
+            raise ListError("only the item's producer or the List producer can open an ask")
         ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     return _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
@@ -8300,7 +8298,7 @@ def withdraw_ask(keeper: staff.StaffId, identity: str, ask_id: str, reason: str,
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if caller.id not in (keeper, item.producer):
-            raise ListError("only the item's producer or morty can withdraw an ask")
+            raise ListError("only the item's producer or the List producer can withdraw an ask")
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError(f"{identity} has no open ask {ask_id}")
         return replace(item, asks=tuple(replace(ask, status=AskWithdrawnState(moment)) if ask.ask_id == ask_id else ask
@@ -8581,7 +8579,9 @@ def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffI
     # Studio saves its own follow-ups and their replies on the List row.
     for ask in _pending_question_followups(item):
         if isinstance(ask, question_record.Question):
-            return _followup_refusal(ask.words, ask.recipient_id(keeper), keeper, "morty")
+            list_keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
+            return _followup_refusal(ask.words, ask.recipient_id(keeper), keeper,
+                                     *(() if list_keeper is None else (list_keeper.id,)))
         if replies.get(ask.exchange_id) != ask.question.split():
             recipient = ask.answerer
             return _followup_refusal(ask.question, recipient.name if isinstance(recipient, list_exchange.RecordedAnswerer)
@@ -8857,15 +8857,15 @@ class NoQuestionAnswerer(StrEnum):
     ABSENT = "absent"
 
 
-class _NoActiveMorty(Enum):
+class _NoListKeeper(Enum):
     UNAVAILABLE = "unavailable"
 
 
 @dataclass(frozen=True)
 class _QuestionAnswerer:
-    """The caller and the active morty ID, if available."""
+    """The caller and the active List producer ID, if available."""
     member: staff.StaffRow
-    morty: staff.StaffId | _NoActiveMorty
+    list_keeper: staff.StaffId | _NoListKeeper
 
 
 class ListQuestionRoute(Enum):
@@ -8939,8 +8939,8 @@ class ListQuestionStore:
             raise question_record.AnswerRefused("This item has no open question with that id.")
         answerer = self.answerer
         allowed = (self.keeper, question.recipient_id(self.keeper))
-        if answerer is NoQuestionAnswerer.ABSENT or answerer.member.id not in (*allowed, answerer.morty):
-            raise question_record.AnswerRefused("Only the question recipient or morty can answer.")
+        if answerer is NoQuestionAnswerer.ABSENT or answerer.member.id not in (*allowed, answerer.list_keeper):
+            raise question_record.AnswerRefused("Only the question recipient or the List producer can answer.")
         return answerer
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
@@ -9782,7 +9782,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     """An urgent notice passes the recipient's review hold at once."""
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *delivery, urgent=urgent)
+                                     "--from", list_keeper_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
@@ -9967,7 +9967,7 @@ def goal_main(argv: list[str] | None = None) -> int:
         if producer is None or producer not in staff.active(members, "producer"):
             raise ListError("Run this command in a producer session.")
         if args.action == "set":
-            keeper = _record_keeper(_active_morty(members), producer.id, args.item, args.keeper,
+            keeper = _record_keeper(_active_list_keeper(members), producer.id, args.item, args.keeper,
                                     policy=_KeeperRouting.CALLER_FIRST)
             card = _set_goal(producer.id, args.item, keeper=keeper)
         elif args.action == "note":
@@ -9982,7 +9982,7 @@ def goal_main(argv: list[str] | None = None) -> int:
 
 
 _KEEPER_HELP = "the staff ID of the record keeper"
-_CALLER_FIRST_HELP = " (defaults to your folder if it holds the item, else morty's)"
+_CALLER_FIRST_HELP = " (defaults to your folder if it holds the item, else the List producer's)"
 
 
 class _KeeperRouting(StrEnum):
@@ -9990,14 +9990,12 @@ class _KeeperRouting(StrEnum):
     CONFIGURED = "configured"
 
 
-def _active_morty(members: staff.StaffSnapshot) -> staff.StaffId | _NoActiveMorty:
-    try:
-        return producer_id(members, "morty")
-    except ListError:
-        return _NoActiveMorty.UNAVAILABLE
+def _active_list_keeper(members: staff.StaffSnapshot) -> staff.StaffId | _NoListKeeper:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
+    return _NoListKeeper.UNAVAILABLE if keeper is None else keeper.id
 
 
-def _record_keeper(morty: staff.StaffId | _NoActiveMorty, caller: staff.StaffId, identity: str,
+def _record_keeper(list_keeper: staff.StaffId | _NoListKeeper, caller: staff.StaffId, identity: str,
                    chosen: staff.StaffId | None, *, policy: _KeeperRouting) -> staff.StaffId:
     """Select the List folder for the command.
 
@@ -10011,9 +10009,9 @@ def _record_keeper(morty: staff.StaffId | _NoActiveMorty, caller: staff.StaffId,
         own = item_store(caller)
         if own.valid_id(identity) and os.path.lexists(own.path(identity)):
             return caller
-    if morty is _NoActiveMorty.UNAVAILABLE:
-        raise ListError("default List routing requires one active morty staff row")
-    return morty
+    if list_keeper is _NoListKeeper.UNAVAILABLE:
+        raise ListError("default List routing requires one active List producer staff row")
+    return list_keeper
 
 
 @cache
@@ -10091,7 +10089,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = start.add_argument("--eta", help="the ETA, if the item has none")
     _ = start.add_argument("--work-group", help="the tip branch; items in one tip share it")
     for command in (queue, move, start):
-        _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
+        _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to the List producer's)")
     for name in ("add", "update", "deliver", "not-fixed", "park", "unpark", "close", "reopen", "mark-read",
                  "clean-evidence", "link", "unlink", "list"):
         command = commands.add_parser(name)
@@ -10106,11 +10104,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--id", required=True)
         if name == "update":
             _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP
-                                     + ". Producers and Morty must supply --keeper for a legacy item. "
+                                     + ". Producers and the List producer must supply --keeper for a legacy item. "
                                      + "Owner updates refuse --keeper. They try a unique legacy folder "
                                      + "if the item is absent from the configured List folder.")
         elif name in ("deliver", "not-fixed"):
-            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
+            _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to the List producer's)")
         if name == "not-fixed":
             _ = command.add_argument("--words", required=True, help="nate's words, quoted as he said them")
             _ = command.add_argument("--reason", required=True,
@@ -10136,7 +10134,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
             _ = command.add_argument("--do", help="At that time, do this")
             _ = command.add_argument("--repeat", help="RFC 5545 rule, or empty to remove the repeat")
-            _ = command.add_argument("--requested-by", metavar="nate|dwight|STAFF_ID")
+            _ = command.add_argument("--requested-by", metavar="nate|STAFF_ID")
             _ = command.add_argument("--blocked-by", nargs="*")
             _ = command.add_argument("--related-to", nargs="*")
         if name in ("update", "park", "close"):
@@ -10198,11 +10196,18 @@ def _check_cli_source_and_evidence(source: str | None, add_evidence: str | None)
         validate_one_line(add_evidence, "evidence to add")
 
 
-def _cli_list_keeper(record: staff.StaffSnapshot) -> staff.StaffRow:
+def list_keeper_row(record: staff.StaffSnapshot) -> staff.StaffRow:
+    """The active List producer, found by its fixed staff id in page.list.owner."""
     keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
     if keeper is None:
         raise ListError("The List keeper is unavailable.")
     return keeper
+
+
+def list_keeper_name(record: staff.StaffSnapshot) -> str:
+    """The List producer's current name, for a sender label."""
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
+    return keeper.name if keeper is not None else "the List producer"
 
 
 def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, caller: ListOwnerUpdateCaller) -> None:
@@ -10211,7 +10216,7 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
                                if key not in {"command", "id"} and value is not None
                                and value is not ScheduleScope.UNSPECIFIED)
     identity = _cli_item_id(cast(str, args.id))
-    keeper = _cli_list_keeper(record).id
+    keeper = list_keeper_row(record).id
     if not record_store.saved_path_exists(item_store(keeper).path(identity)):
         keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
         keeper = _single_list_folder_keeper(identity, keepers.values())
@@ -10296,24 +10301,24 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
             raise ListError("the current session has no current owner proof")
         filer = caller.row
 
-    morty = producer_id(record, "morty")
+    list_producer = list_keeper_row(record).id
     caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
     assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED
-    keeper = _cli_list_keeper(record).id
+    keeper = list_keeper_row(record).id
     changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
     title = cast(str, args.title)
     require_title_limit(title)
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
-    if isinstance(filer, staff.StaffRow) and base_kind(filer.kind) == "producer" and filer.id != morty:
+    if isinstance(filer, staff.StaffRow) and base_kind(filer.kind) == "producer" and filer.id != list_producer:
         if changes.get("producer", filer.id) != filer.id:
             raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
         assigned_to = filer.id
         changes["producer"] = filer.id
         source = filer.name
-    if number is not None and caller_id != morty:
-        raise ListError("only morty can choose an item number")
+    if number is not None and caller_id != list_producer:
+        raise ListError("only the List producer can choose an item number")
     owner = changes.get("owner")
     if owner is None:
         raise ListError(OWNER_REFUSAL)
@@ -10392,7 +10397,7 @@ def main(argv: list[str] | None = None) -> int:
         if caller is None:
             raise ListError("the current session has no staff row")
         if name == "confirm":
-            keeper = producer_id(record, "morty")
+            keeper = list_keeper_row(record).id
             identity = cast(str, args.id)
             confirm_scheduled(keeper, identity, caller, run_key=cast(str, args.run))
             print(f"confirmed {identity}")
@@ -10411,19 +10416,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if name == "answer":
             identity, question = cast(str, args.id), cast(str, args.question)
-            answer_morty = _active_morty(record)
-            keeper = _record_keeper(answer_morty, caller.id, identity, cast(staff.StaffId | None, args.keeper),
+            answer_keeper = _active_list_keeper(record)
+            keeper = _record_keeper(answer_keeper, caller.id, identity, cast(staff.StaffId | None, args.keeper),
                                     policy=_KeeperRouting.CALLER_FIRST)
-            answerer = _QuestionAnswerer(caller, answer_morty)
+            answerer = _QuestionAnswerer(caller, answer_keeper)
             text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {identity} {question}")
             return 0
-        morty = producer_id(record, "morty")
-        list_keeper = _cli_list_keeper(record)
-        keeper = list_keeper.id
+        list_keeper = list_keeper_row(record)
+        list_producer = keeper = list_keeper.id
         if name == "ask":
             kind = AskKind(cast(str, args.kind))
             details = _cli_go_details(args, kind, record)
@@ -10445,30 +10449,30 @@ def main(argv: list[str] | None = None) -> int:
                 saved = close_go_in_tab(keeper, identity, ask_id, caller=caller)
             print(f"{identity} {ask_id} {saved.state}")
             return 0
-        # Only morty updates every field of every item, in each keeper's folder.
-        assigned_to = AllItems.INCLUDED if caller.id == morty else caller.id
+        # Only the List producer updates every field of every item, in each keeper's folder.
+        assigned_to = AllItems.INCLUDED if caller.id == list_producer else caller.id
         if name == "model-move":
-            if caller.id != morty:
-                raise ListError(f"only morty can run {name}")
+            if caller.id != list_producer:
+                raise ListError(f"only the List producer can run {name}")
             print(model_move_plan(keeper, record), end="")
             return 0
         if name == "type-move":
-            if caller.id != morty:
-                raise ListError(f"only morty can run {name}")
+            if caller.id != list_producer:
+                raise ListError(f"only the List producer can run {name}")
             print(type_move(keeper, record, write=cast(bool, args.write)), end="")
             return 0
         if name == "mark-move":
-            if caller.id != morty:
-                raise ListError(f"only morty can run {name}")
+            if caller.id != list_producer:
+                raise ListError(f"only the List producer can run {name}")
             print(mark_move(keeper, write=cast(bool, args.write)), end="")
             return 0
         if name == "eta-move":
-            if caller.id != morty:
-                raise ListError(f"only morty can run {name}")
+            if caller.id != list_producer:
+                raise ListError(f"only the List producer can run {name}")
             return _cli_eta_move(keeper, record, write=cast(bool, args.write))
         if name in ("move-review-bugs", "move-review-waits"):
-            if caller.id != morty:
-                raise ListError(f"only morty can run {name}")
+            if caller.id != list_producer:
+                raise ListError(f"only the List producer can run {name}")
             if name == "move-review-bugs":
                 destinations = move_review_bugs(record)
             else:
@@ -10503,7 +10507,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "tag":
             if assigned_to is AllItems.INCLUDED:
                 if source is None:
-                    parser.error("tag requires --source for morty")
+                    parser.error("tag requires --source for the List producer")
             else:
                 if caller.awaits_legacy_removal:
                     raise ListError(f"{caller.name}: retired producer. Choose an active producer.")
@@ -10525,9 +10529,9 @@ def main(argv: list[str] | None = None) -> int:
                                               and value is not ScheduleScope.UNSPECIFIED)
             reassigns = cast(str | None, args.producer) is not None or cast(str | None, args.owner) is not None
             if keeper != list_keeper.id and reassigns:
-                raise ListError("move the item to morty's List before you change its producer or owner")
+                raise ListError("move the item to the List producer's List before you change its producer or owner")
             if assigned_to is AllItems.INCLUDED and source is None:
-                parser.error("update requires --source for morty")
+                parser.error("update requires --source for the List producer")
             mark_edit = _cli_mark_edit(args)
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
@@ -10556,7 +10560,7 @@ def main(argv: list[str] | None = None) -> int:
             if assigned_to is not AllItems.INCLUDED:
                 delivered = deliver(keeper, identity, facts, source=source or "", assigned_to=caller)
             elif source is None:
-                parser.error("deliver requires --source for morty")
+                parser.error("deliver requires --source for the List producer")
             else:
                 delivered = deliver(keeper, identity, facts, source=source)
             print(f"{identity} {delivered.item.state.value}")
@@ -10569,7 +10573,7 @@ def main(argv: list[str] | None = None) -> int:
             if assigned_to is not AllItems.INCLUDED:
                 reopened = not_fixed(keeper, identity, words, reason, source=source or "", assigned_to=caller)
             elif source is None:
-                parser.error("not-fixed requires --source for morty")
+                parser.error("not-fixed requires --source for the List producer")
             else:
                 reopened = not_fixed(keeper, identity, words, reason, source=source)
             print(f"{identity} {reopened.state.value}")
@@ -10590,7 +10594,7 @@ def main(argv: list[str] | None = None) -> int:
                 _print_top_priority(list_records.load(keeper, identity), record)
             return 0
         if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
-            raise ListError(f"only morty can run {name}")
+            raise ListError(f"only the List producer can run {name}")
         assert source is not None
         if name == "clean-evidence":
             changed, unchanged = clean_evidence(keeper, source=source)

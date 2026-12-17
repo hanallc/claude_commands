@@ -243,7 +243,7 @@ QUESTION_PILLS = {ListChip.QUESTION: "state-needs-me", ListChip.ANSWERING: "stat
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
-                 "morty-answering": ListChip.WORKING, "done": ListChip.CLOSED}
+                 "done": ListChip.CLOSED}
 
 FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
 FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
@@ -1917,7 +1917,7 @@ KIND_ROLES = {"unit": "unit director", "session": "standalone session"}
 
 def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> str:
     """Show the staff role and parent in the Go box."""
-    if member.kind == "producer" and member.name == "morty":
+    if member.kind == "producer" and member.id == staff.list_keeper_id():
         return "the " + names.role_label("producer", "List producer")
     article, role = (UNIT_ROLES[member.unit_type.value]
                      if isinstance(member.unit_type, staff.UnitDetails) and not is_test_kind(member.kind)

@@ -1300,7 +1300,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                             continue
                         raise CheckerFailure("invalid build history generation answer")
                     if isinstance(request, wire.MachinePermissionRequest):
-                        # The service saves the permission, then answers with its end (builds 17:50, dwight's allow-machines).
+                        # The service saves the permission, then answers with its end (builds 17:50, the producer's allow-machines).
                         if isinstance(reply, wire.MachinePermissionGranted):
                             return reply
                         raise CheckerFailure("invalid machine permission answer")

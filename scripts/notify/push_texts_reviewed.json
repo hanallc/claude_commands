@@ -114,7 +114,7 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: nate via morty and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate via the List producer and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
       "sha256": "723b36bdc09af416bf385e4090f4049e3f018715847a47e507ee24b0cf4924f8",
       "time": "2026-12-03T21:27:57.959194-05:00"
     },
@@ -133,7 +133,7 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: nate via morty and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate via the List producer and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
       "sha256": "723b36bdc09af416bf385e4090f4049e3f018715847a47e507ee24b0cf4924f8",
       "time": "2026-12-03T21:28:07.339746-05:00"
     }
@@ -1268,7 +1268,7 @@
           "rule": "first-150-stand-alone"
         }
       ],
-      "reviewer": "user-spec: nate, brain adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate, producer adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
       "sha256": "1cfa7ae480ccee94fe5f20e16b86c32c1e1b58add7362477606b0133f51022d5",
       "time": "2026-11-24T16:23:49.297665-05:00"
     },
@@ -1291,7 +1291,7 @@
           "rule": "push-one-action"
         }
       ],
-      "reviewer": "user-spec: nate, brain adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate, producer adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
       "sha256": "1cfa7ae480ccee94fe5f20e16b86c32c1e1b58add7362477606b0133f51022d5",
       "time": "2026-11-24T16:23:42.738478-05:00"
     },
@@ -1314,7 +1314,7 @@
           "rule": "first-150-stand-alone"
         }
       ],
-      "reviewer": "user-spec: nate, brain adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate, producer adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
       "sha256": "1cfa7ae480ccee94fe5f20e16b86c32c1e1b58add7362477606b0133f51022d5",
       "time": "2026-11-24T16:23:56.264699-05:00"
     }
@@ -1437,7 +1437,7 @@
   "stall_watch.top_priority_refused": {
     "typical": {
       "objections": [],
-      "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. Bob gave GO with the working title.",
+      "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. The producer gave GO with the working title.",
       "sha256": "24670ada6d97eb157892f0f38e2646456ef6c4eb5b1c451d746126969c932b73",
       "time": "2026-12-16T09:00:00+07:00"
     }

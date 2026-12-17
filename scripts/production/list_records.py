@@ -29,6 +29,7 @@ from scripts.production import delivery_state, record_store, repeat_rule, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
+from scripts.production.development_roles import base_kind
 
 
 class ListError(ValueError):
@@ -94,7 +95,7 @@ class NoItemType(Enum):
     ABSENT = "no type"
 
 
-# A failed change is a Bug and a validation is a Task (morty, item 941).
+# A failed change is a Bug and a validation is a Task (the List producer, item 941).
 TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
                   ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
                   ReportKind.VALIDATION: ItemType.TASK, ReportKind.QUESTION: ItemType.QUESTION,
@@ -147,7 +148,7 @@ class NoRepairRevision(Enum):
 
 class RequestedBy(StrEnum):
     NATE = "nate"
-    DWIGHT = "dwight"
+
 
 
 SessionRequester = NewType("SessionRequester", str)
@@ -575,7 +576,8 @@ IMAGE_ANSWER_SOURCE = "nate via Images"
 _LEGACY_RECEIPT = "List request receipt: "
 
 
-_LEGACY_FEEDBACK = "Feedback to morty: "
+# Old records start page feedback with "Feedback to <the List producer's name>: ".
+_LEGACY_FEEDBACK = re.compile(r"Feedback to [\w-]+: ")
 
 
 TAG_CHANGE_NOTE = "Tags: "
@@ -1637,7 +1639,20 @@ def read_requester(value: str) -> ListRequester:
         session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
         if new_item_dialog.valid_filing_session(session):
             return SessionRequester(value)
+    if (named := _named_requester(value)) is not None:
+        return named
     raise ListError("invalid requester")
+
+
+def _named_requester(name: str) -> staff.StaffId | None:
+    """An old record names a producer as its requester; read it as that producer's staff id (List 3016)."""
+    try:
+        record = staff.snapshot()
+    except (staff.StaffUnreadable, staff.StaffAbsent):
+        return None
+    found = [row.id for row in record.all_rows
+             if base_kind(row.kind) == "producer" and name in row.current_and_former_names]
+    return found[0] if len(found) == 1 else None
 
 
 def _validate_unit(value: str) -> None:
@@ -2142,9 +2157,10 @@ def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callab
                         return ChangeVerdict(key, words)
     action, _, fields = note.partition(" ")
     try:
-        if is_page_source(source) and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
-            receipt = note.startswith(_LEGACY_RECEIPT)
-            prefix = _LEGACY_RECEIPT if receipt else _LEGACY_FEEDBACK
+        feedback = _LEGACY_FEEDBACK.match(note)
+        if is_page_source(source) and (feedback or note.startswith(_LEGACY_RECEIPT)):
+            receipt = feedback is None
+            prefix = _LEGACY_RECEIPT if feedback is None else feedback.group()
             activity = json_fields(cast(object, json.loads(note.removeprefix(prefix))))
             if not receipt:
                 _ = activity.setdefault("action", "tell")
@@ -2915,7 +2931,7 @@ def is_page_request_receipt(entry: ItemChange) -> bool:
 
 def _is_feedback(entry: ItemChange) -> bool:
     return is_page_source(entry.source) and (isinstance(entry.what, PageFeedback)
-        or isinstance(entry.what, str) and entry.what.startswith(_LEGACY_FEEDBACK))
+        or isinstance(entry.what, str) and _LEGACY_FEEDBACK.match(entry.what) is not None)
 
 
 def is_page_source(source: str) -> bool:

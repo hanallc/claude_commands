@@ -195,9 +195,9 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
                 path.unlink(missing_ok=True)
 
 
-def _protect_morty(row: staff.StaffRow) -> None:
-    if row.name.casefold() == "morty":
-        raise ValueError("morty: keep the List producer")
+def _protect_list_producer(row: staff.StaffRow) -> None:
+    if row.id == staff.list_keeper_id():
+        raise ValueError(f"{row.name}: keep the List producer")
 
 
 def _document_folder(row: staff.StaffRow) -> Path:
@@ -250,7 +250,7 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
                 raise ValueError(f"{path}: the saved rename no longer matches its producer")
         if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise ValueError(f"{old}: no active producer")
-        _protect_morty(row)
+        _protect_list_producer(row)
         _require_local(row)
         with (staff.slot_operation("producer-first-" + previous, previous),
               staff.slot_operation("producer-first-" + new, new),
@@ -503,7 +503,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
         if row is None:
             _require_no_admission(reference)
             raise ValueError(f"{reference}: no producer row")
-        _protect_morty(row)
+        _protect_list_producer(row)
         _require_local(row)
         path = _path("retire", row.id)
         name = row.name
@@ -581,15 +581,16 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         raise ValueError(str(error)) from error
     if questions:
         raise ValueError(f"{row.name}: close its open questions before retirement")
-    keeper = lookup("morty", record)
+    keeper_id = staff.list_keeper_id()
+    keeper = record.by_id(keeper_id) if keeper_id is not None else None
     if keeper is None:
-        raise ValueError("morty: no List producer row")
+        raise ValueError("no List producer row")
     saved: dict[str, object] = _read(path)
     if saved and (session := _text(saved, "session")) != row.current_session:
         raise ValueError(f"{row.name}: retirement belongs to session {session}. Current session is {row.current_session}.")
-    destination = (record.by_id(staff.StaffId(_text(saved, "destination"))) if saved else lookup(to or "morty", record))
+    destination = (record.by_id(staff.StaffId(_text(saved, "destination"))) if saved else lookup(to, record) if to else keeper)
     if destination is None or destination not in staff.active(record, "producer") or destination.id == row.id:
-        raise ValueError(f"{to or 'morty'}: choose a different active producer")
+        raise ValueError(f"{to or keeper.name}: choose a different active producer")
     if to and to not in (destination.name, destination.id, destination.current_session):
         raise ValueError(f"{row.name}: finish the retirement to {destination.name}")
     if to or destination.id != keeper.id:

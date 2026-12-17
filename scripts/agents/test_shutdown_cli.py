@@ -1023,7 +1023,7 @@ class RetiredTestStateTests(StaffTestCase):
         with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
               mock.patch.object(staff, "require_stopped"),
               mock.patch.object(producer_lifecycle, "_require_local"),
-              mock.patch.object(producer_lifecycle, "_protect_morty")):
+              mock.patch.object(producer_lifecycle, "_protect_list_producer")):
             self.check_cleanup(member, ["retire", member.name], retry=True)
         self.assertIsNone(staff.authority_snapshot().by_id(member.id))
 

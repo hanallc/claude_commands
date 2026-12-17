@@ -1,4 +1,4 @@
-"""The session root in the one unused-folder sweep (List 2828, bob's rule set m2196).
+"""The session root in the one unused-folder sweep (List 2828, the producer's rule set m2196).
 
 A session folder is <session root>/<folder> (scripts/lib/session_folder.py). The sweep does not read a dot name,
 claude-<uid> (tmp_sweep) or run (unit_runs). An unreadable folder is skipped.

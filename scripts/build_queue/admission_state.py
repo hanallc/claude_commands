@@ -335,7 +335,7 @@ class ServiceState:
     # The assignment takes the permission of the member who pinned the episode.
     pinned_episodes: dict[str, str] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
-    # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
+    # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (producer 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
     mac_off_reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading, kw_only=True)

@@ -4048,7 +4048,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             failure = review_submissions.ReviewSaveFailure(page, card, reason, words, attempt)
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()
-                keeper = the_list.producer_id(members, "morty")
+                keeper = the_list.list_keeper_row(members).id
                 with staff.supplied_snapshot(members):
                     item = review_save_bug.file_review_save_bug(failure, keeper, members)
             if isinstance(item, list_records.ListItem):

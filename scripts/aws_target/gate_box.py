@@ -391,7 +391,7 @@ try:
             output.write(f'gate_pid={os.getpid()}\n')
     except OSError:
         pass
-    # bob, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
+    # The producer, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
     suite_location = gate_runner.GateBoxParent(build_folders.configured_gate_root())
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
