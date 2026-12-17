@@ -534,7 +534,9 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-An automatic move starts free rows first and waits for other jobs up to `move.stuck_seconds`.
+An automatic move starts free rows first. At `move.stuck_seconds`, it sends SIGTERM to the confirmed holder of a busy row.
+It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+It sends SIGKILL if the same job still holds the row after the grace period.
 A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
@@ -1553,7 +1555,7 @@ A later success replaces the failed count and line. An older session read cannot
 The card uses the longest successful start for this group on this machine before the move or latest retry.
 Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
 It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
-A waiting row shows the expected start time after the job ends.
+While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.
 
 The heading and attention table use the group name. Each count uses its own singular or plural form.

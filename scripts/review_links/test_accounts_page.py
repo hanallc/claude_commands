@@ -306,7 +306,12 @@ class MovesBoardTests(unittest.TestCase):
         past = replace(move, batch_id="b" * 32, started=AT - timedelta(minutes=1), members=(success,))
         self.assertIn("about 27 s left", accounts_page.moves_board((active, past), now, timezone.utc))
         waiting = replace(active, members=(replace(row, state=moves.MemberWaiting(AT, "job")),))
-        self.assertIn("The start then takes about 60 s.", accounts_page.moves_board((waiting, past), now, timezone.utc))
+        starting = replace(move.members[1], state=moves.MemberMoving(late, "claude1", stopped=True))
+        mixed = replace(waiting, members=(starting, *waiting.members))
+        board = accounts_page.moves_board((mixed, past), now, timezone.utc)
+        self.assertIn('aria-label="1 waiting, 1 starting"', board)
+        self.assertIn("The start then takes about 60 s.", board)
+        self.assertNotIn(" left</small>", board)
 
     def test_dec_17_producer_estimate_each_second(self) -> None:
         move = replace(move_progress_fixture(), group="producers", machine="natedev")

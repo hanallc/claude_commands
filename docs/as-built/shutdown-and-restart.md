@@ -433,7 +433,10 @@ A user command takes a row that another operation holds:
 
 Automatic moves also keep rows that another job locks. They start the free members first.
 The scheduled move checks the remaining rows while the free members start. Each free row keeps its original batch.
-A hand claim still has priority. Both kinds of move check the holder at the same time limit.
+A hand claim still has priority.
+At `move.stuck_seconds`, both hand and automatic moves end the job that holds the row.
+They send SIGTERM even if the job still makes progress. The check of the session tabs can lose a producer start this way.
+They send SIGKILL if the same job still holds the row after `kill_grace_seconds`.
 After the wait, the scheduled move reads the panes and session registry again.
 A free member publishes its result and releases its row before the batch ends.
 The watchdog can recover a stopped unit while another member waits.
@@ -532,7 +535,8 @@ Success removes the move's own file under the locks.
 Failure leaves the file for retry.
 Each explicit group request checks all members, including members that appear to be on the target.
 If the live account matches the target, the request clears the earlier file under the native lock.
-An automatic move waits for a busy row and checks the holder at the limit.
+At `move.stuck_seconds`, an automatic move sends SIGTERM to the confirmed holder, even if the job still makes progress.
+It sends SIGKILL if the job still holds the row after the grace period.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 The batch creates the default `move.log` directory and its parents before it opens the log.
@@ -550,10 +554,13 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends one phone push for the members that still need help.
+The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
+An alert error does not stop the move.
 The push shows qualified names and gives a short command to retry pending moves.
 If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
 The group and target identify the phone push for repeat suppression.
+For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.

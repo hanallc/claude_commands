@@ -2161,6 +2161,8 @@ def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> st
     remaining = 0.0
     for row in move.members:
         state = row.state
+        if isinstance(state, moves.MemberWaiting):
+            return ""
         if isinstance(state, moves.MoveQueued):
             remaining = max(remaining, usual)
         elif isinstance(state, moves.MemberMoving):

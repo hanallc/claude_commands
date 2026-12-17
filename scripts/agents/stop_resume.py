@@ -4205,7 +4205,7 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
                        failure_id=failure_stay.failure_id if isinstance(failure_stay, FailureStayDeadline) else "")
 
 
-def _send_move_push(push: RenderedPush, key: str) -> bool:
+def _send_move_push(push: RenderedPush, key: str, *, require_sent: bool = False) -> bool:
     from scripts.message import send_budget, send_result
     from scripts.notify import push_texts, review
 
@@ -4224,7 +4224,7 @@ def _send_move_push(push: RenderedPush, key: str) -> bool:
             result.header.outcome in ("sent", "skipped", "kept", "replaced")):
         print("shutdown: the sender did not confirm the move result", file=sys.stderr)
         return False
-    return True
+    return not require_sent or result.header.outcome == "sent"
 
 
 # The Restart failed row on the Alerts page (scripts/alerts/registry.py).
@@ -5251,13 +5251,21 @@ def record_refused_hand_move(member: str, target: str, reason: str,
     _publish_batch_progress(batch, ended=True)
 
 
+def _try_pending_alert(batch: MoveBatch, entries: Mapping[str, pane_record.PaneLaunch], *,
+                       finished: set[str] | None = None) -> None:
+    try:
+        _alert_pending_moves(batch, entries, finished=finished)
+    except Exception as error:
+        print(f"shutdown: could not report pending moves: {error}", file=sys.stderr)
+
+
 def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.PaneLaunch], *,
                          finished: set[str] | None = None) -> None:
     from scripts.notify.phone_footer import phone_message_limit
     from scripts.notify.push_texts import render
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
-    names: list[str] = []
+    pending: dict[str, str] = {}
     for session, result in batch.results.copy().items():
         if session in batch.alerted or (finished is not None and session not in finished):
             continue
@@ -5274,10 +5282,10 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
         except (OSError, ValueError):
             continue
         if isinstance(current, moves.LatestMoveRequest) and current.request_id == batch.request_id:
-            batch.alerted.add(session)
-            names.append(member.name or "unnamed session")
-    if not names:
+            pending[session] = member.name or "unnamed session"
+    if not pending:
         return
+    names = list(pending.values())
     machine = remote.local_machine()
     group = batch.intent.group if isinstance(batch.intent, moves.FollowGroupAccount) else ""
     destination = f"for {group}" if group else f"to {batch.target}"
@@ -5288,11 +5296,23 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
         needs_shorter_body = len(push.phone_message) > phone_message_limit(push.sender, push.id)
     except conf.Unusable:
         needs_shorter_body = False
+    selected = batch.automatic and isinstance(batch.intent, moves.SelectedGroupMove)
+    if selected and needs_shorter_body and len(pending) > 1:
+        sessions = list(pending)
+        middle = len(sessions) // 2
+        _try_pending_alert(batch, entries, finished=set(sessions[:middle]))
+        _try_pending_alert(batch, entries, finished=set(sessions[middle:]))
+        return
     if needs_shorter_body:
         push = render(push.id, **(push.values | {"body":
             f"{len(names)} sessions did not finish their move {destination}. "
             + f"Read the pending list on {machine} with `{moves.MOVE_COMMAND} result`."}))
-    _ = _send_move_push(push, f"account-move:{group}:{batch.target}")
+    key = f"account-move:{group}:{batch.target}"
+    if selected:
+        # A later failure in the same move needs its own repeat window.
+        key += ":" + sha256("\0".join(sorted(pending)).encode()).hexdigest()
+    if _send_move_push(push, key, require_sent=True):
+        batch.alerted.update(pending)
 
 
 def _group_excludes_test_members(intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget, *, retry: bool) -> bool:
@@ -5450,7 +5470,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
     finally:
         _move_batch.reset(token)
         if entries or batch.native_sessions:
-            _alert_pending_moves(batch, entries)
+            _try_pending_alert(batch, entries)
 
 
 def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSnapshot, *, check_presence: bool
@@ -6662,7 +6682,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 if watch.held:
                     finished = {key for key in batch.results.copy() if key not in submitted or submitted[key].done()}
                     if finished - checked_for_alerts:
-                        _alert_pending_moves(batch, batch.launch_entries, finished=finished - checked_for_alerts)
+                        _try_pending_alert(batch, batch.launch_entries, finished=finished - checked_for_alerts)
                         checked_for_alerts.update(finished)
                 return False
 

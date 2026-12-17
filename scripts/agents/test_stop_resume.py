@@ -9064,7 +9064,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_a_live_move_keeps_its_result_after_the_start_window(self) -> None:
         from scripts.message import review_hold
-        from scripts.message.test_send import STAND_IN, approve_relay_call, expected_relay_text, relay_wire
+        from scripts.message.send_test_support import STAND_IN, approve_relay_call, expected_relay_text, relay_wire
         from scripts.production import session_staff
         from scripts.whoami import mac_fallback_token
 
@@ -11933,6 +11933,33 @@ with operation as activity, ExitStack() as locks:
               patch.object(time, "sleep", side_effect=advance)):
             return stop_resume.move_sessions(list(references), "claude3", why="by hand", user_command=True,
                                              source_accounts=dict.fromkeys(references, source_account))
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_scheduled_move_ends_the_proved_holder_at_the_limit_then_moves_the_row(self) -> None:
+        identity = str(uuid4())
+        operation = uuid4().hex
+        signals: list[int] = []
+        _ = write_config_fixture(self.root / "config/shutdown.conf",
+                                 "move.stuck_seconds=0.01\nkill_grace_seconds=5\nupkeep_row_wait_seconds=5\n"
+                                 + "move_stop_margin_seconds=3\n")
+        with self.hung_operation("resume", row=identity) as child, ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (identity,), signals)
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", return_value=self.up(identity)))
+            _ = stack.enter_context(patch.object(stop_resume, "_run_moves", side_effect=AssertionError("hand path")))
+            limit = stack.enter_context(patch.object(limit_stops, "record"))
+            result, = stop_resume.move_sessions([identity], "claude3", why="weekly limit", cause="auto",
+                                                intent=moves.SelectedGroupMove("units", operation, operation))
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(result, self.up(identity))
+            self.assertEqual(signals, [123])
+            limit.assert_called_once()
+            self.assertEqual(limit.call_args.args[:2], (limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"),
+                                                        conf.read("shutdown").number("move.stuck_seconds")))
+            record = moves.read_tracked_move(operation)
+            self.assertIsInstance(record.ended, datetime)
+            self.assertEqual(record.progress.moved_count, 1)
+            self.assertTrue(record.progress.members[0].waited_for)
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_a_hand_move_ends_a_proved_slot_holder_and_moves_the_row(self) -> None:
