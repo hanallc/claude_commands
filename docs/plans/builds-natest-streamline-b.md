@@ -424,7 +424,7 @@ The class columns count original methods. They include the held candidates.
 | release/test_release.py | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 4 | 2.641 |
 | review_links/test_change_page.py | 139 | 139 | 0 | 0 | 0 | 0 | 0 | 0 | 139 | 139 | 39.809 |
 | review_links/test_review_link.py | 31 | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 31 | 31 | 5.978 |
-| review_links/test_serve.py (before List 929) | 36 | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 36 | 36 | 1.885 |
+| review_links/test_serve.py | 36 | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 36 | 36 | 1.885 |
 | screen_record/test_screen_record.py | 29 | 27 | 0 | 0 | 0 | 0 | 2 | 0 | 28 | 29 | 8.828 |
 | settings/test_ensure_git_filters.py | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 0.588 |
 | settings/test_git_filters_retire.py | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 2 | 0.242 |

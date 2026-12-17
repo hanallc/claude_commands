@@ -527,7 +527,7 @@ User request 11-15 10:24: before and after shots side by side, with one metadata
 - `scripts/disks/disks_page.py` and `scripts/disks/disks.html` — measure reservation, button rendering, and generation checks.
 - `scripts/disks/measure.py` and `scripts/lib/file_lock.py` — child reservation and `ExclusiveLock` ownership.
 - `scripts/review_links/serve.py` and `scripts/review_links/page_frame.py` — the POST returns `state`, `target`, `slots`, and `sessions`. `createPageRefresh()` exposes `setStatus()`.
-- `scripts/disks/test_disks_page.py`, `scripts/disks/test_measure.py`, `scripts/lib/test_file_lock.py`, `scripts/review_links/test_page_frame.py`, and `scripts/review_links/test_serve_actions.py` — generation, lock handoff, and browser or route tests.
+- `scripts/disks/test_disks_page.py`, `scripts/disks/test_measure.py`, `scripts/lib/test_file_lock.py`, `scripts/review_links/test_page_frame.py`, and `scripts/review_links/test_serve.py` — generation, lock handoff, and browser or route tests.
 - `docs/plans/builds-report.md` — the Disks generation completion rule.
 
 **Gotchas:** `ExclusiveLock.close()` closes one handle. `release()` unlocks the inherited lock for both processes. Legacy data has generation zero.
@@ -546,7 +546,7 @@ The Review table clips the first line by character count and available width. Se
 - `config/production.conf` and `scripts/production/update_registration.py` — the limit and title validation.
 - `scripts/review_links/review_page.py` — one-line rows and the full-title fallback.
 - `docs/question_template.md` and `commands/showrunner/produce.md` — the title rule and the use of `--context` and `--item`.
-- `scripts/production/test_update_registration_questions.py` and `scripts/review_links/test_review_page*.py` — filing and rendering tests.
+- `scripts/production/test_update_registration_questions.py` and `scripts/review_links/test_review_page.py` — filing and rendering tests.
 
 **Gotchas:** CLI help names the setting. The CLI reads its value when it checks a title. The details check preserves block boundaries in the text.
 
@@ -582,7 +582,7 @@ Images refreshes after each action and polls during question delivery. Images an
 - `scripts/review_links/images.py`, `scripts/review_links/serve.py`, and `scripts/review_links/change_page.py` — image actions and the delivery claim. The POST responds before delivery.
 - `scripts/review_links/page_frame.py` and `scripts/review_links/review_page.py` — shared focus restoration.
 - `commands/show_image.md` — the answer command.
-- `scripts/review_links/test_page_question.py`, `scripts/review_links/test_images.py`, `scripts/review_links/test_review_page*.py`, `scripts/review_links/test_change_page.py`, and `scripts/review_links/test_serve*.py` — storage, delivery, route, and refresh fixtures.
+- `scripts/review_links/test_page_question.py`, `scripts/review_links/test_images.py`, `scripts/review_links/test_review_page.py`, `scripts/review_links/test_change_page.py`, and `scripts/review_links/test_serve.py` — storage, delivery, route, and refresh fixtures.
 
 **Gotchas:** An answer that arrives during an earlier feedback send takes priority. An open question keeps the card visible even when an older feedback mark exists.
 
@@ -816,7 +816,7 @@ The test server joins its request handlers before fixture cleanup and gives each
 **Files:**
 - `scripts/production/change_review.py`, `scripts/production/test_change_review.py`
 - `scripts/review_links/change_page.py`, `review_actions.py`, `review_later.py`, `serve.py`, `efficiency_reviews.py`
-- their tests: `test_change_page.py`, `test_review_actions.py`, `test_serve*.py`, `test_review_page*.py`
+- their tests: `test_change_page.py`, `test_review_actions.py`, `test_serve.py`, `test_review_page.py`
 - the nightly ledger writer under `scripts/nightly_review/` and its test
 
 **Workers:** 1 writer (`design`).
@@ -871,7 +871,7 @@ The test server joins its request handlers before fixture cleanup and gives each
 
 **Files:**
 - `scripts/review_links/images.py`, `scripts/review_links/review_page.py`, the shared module for the helper (for example `scripts/review_links/change_browser.py` or `page_frame.py`)
-- `scripts/review_links/test_images.py`, `scripts/review_links/test_review_page*.py`
+- `scripts/review_links/test_images.py`, `scripts/review_links/test_review_page.py`
 
 **Workers:** 1 writer (`review4`).
 

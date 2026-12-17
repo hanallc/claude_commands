@@ -186,7 +186,7 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 - `scripts/review_links/serve.py`, `scripts/review_links/console.py`, `scripts/review_links/accounts_page.py` — endpoint, validation and form state.
 - `scripts/agents/set_model.py`, `scripts/accounts/accounts.py` — test-member move proof and cleanup log.
 - `scripts/astra/design_roles.py`, `scripts/hooks/codex_hooks.py` — fixture variable.
-- `scripts/review_links/test_serve.py` (account routes), `scripts/review_links/test_accounts_page.py`, `scripts/hooks/test_codex_hooks.py` — regressions.
+- `scripts/review_links/test_serve.py`, `scripts/review_links/test_accounts_page.py`, `scripts/hooks/test_codex_hooks.py` — regressions.
 
 **Binds later work:**
 - Phase 10 builds the move form and adds the request record to the family-switch path.
@@ -435,9 +435,9 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 2. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
 3. Publish the request record on the family-switch path, as on the same-family path (`set_model.py:1420`, `stop_resume.py:1545`). A second listener replays an original Claude-to-Codex move and waits for native proof. Add a family switch case to `test_accounts_http_recovers_the_published_profile_on_a_second_listener`.
 
-**Files:** `scripts/review_links/accounts_page.py`, `scripts/review_links/test_accounts_page.py`, `scripts/review_links/test_serve.py` (account routes), `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `docs/as-built/accounts.md`.
+**Files:** `scripts/review_links/accounts_page.py`, `scripts/review_links/test_accounts_page.py`, `scripts/review_links/test_serve.py`, `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `docs/as-built/accounts.md`.
 
-**Acceptance gate** Run the affected gate with `review_links/test_serve.py` and `review_links/test_accounts_page.py`. Check the full control table at 1400 × 900 against the approved mockup.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
 
 ### Phase 11 — Add the test role kinds  · status: done
 
