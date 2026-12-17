@@ -1035,6 +1035,13 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
+def request_kept_delivery(identity: StaffId) -> None:
+    """The sender starts delivery when it releases its own pause lock."""
+    mark_kept(identity)
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        start_kept_delivery(identity)
+
+
 def clear_kept_mark(identity: StaffId) -> None:
     kept_marker(identity).unlink(missing_ok=True)
 
