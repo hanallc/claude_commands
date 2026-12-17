@@ -853,6 +853,24 @@ class RunAskTests(unittest.TestCase):
         other = self.step(wire.RunIdentity(self.asking_run.pid + 1, self.asking_run.start_time))
         self.assertNotEqual(other.constraints.selection, placement.PinnedHost("mac"), "another run is not pinned")
 
+    def test_a_permission_for_one_run_sends_no_other_run_of_the_member_to_that_machine(self) -> None:
+        """L3069: an unused permission once sent each new run of the member to the Mac, natedev runs too."""
+        def routes(run: wire.RunIdentity) -> tuple[object, set[str]]:
+            saved = self.step(run).constraints
+            return saved.selection, {candidate.destination.target for candidate in saved.candidates}
+
+        runs = (wire.RunIdentity(self.asking_run.pid + 1, self.asking_run.start_time),
+                wire.RunIdentity(self.asking_run.pid + 2, self.asking_run.start_time + "1"))
+        before = [routes(run) for run in runs]
+        _ = self.allowed()
+        server = self.case.fixture.server
+        held = dict(server.machine_permissions)
+        for run, unpinned in zip(runs, before, strict=True):
+            self.assertNotEqual(unpinned[0], placement.PinnedHost("mac"), run)
+            self.assertEqual(routes(run), unpinned, run)
+        self.assertEqual(server.machine_permissions, held, "the other runs leave the permission with its own run")
+        self.assertEqual(self.step().constraints.selection, placement.PinnedHost("mac"), "the run that holds it")
+
     def test_a_refused_run_reads_one_line_and_the_ask_ends(self) -> None:
         ask = self.waiting().ask
         self.assertEqual(self.answer(ask, wire.AskRefuse("the Mac runs the shots")), wire.Ok())
