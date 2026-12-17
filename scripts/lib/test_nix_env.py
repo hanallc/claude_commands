@@ -15,7 +15,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from scripts.copies import copies
-from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env, scratch, verify_script_pin
+from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env, scratch, session_folder, verify_script_pin
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.nix_env_test_support import HELPER, ROOT, NixFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -634,7 +634,8 @@ class RegisteredCloneTests(GitNixFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        locations = {copy_record.ROOT_ENV: str(self.root / "scratch"),
+        locations = {session_folder.ROOT_ENV: str(self.root / "session"),
+                     copy_record.ROOT_ENV: str(self.root / "scratch"),
                      copy_record.COPIES_ENV: str(self.root / "copies")}
         self.env.update(locations)
         os.environ.update(locations)
@@ -667,6 +668,15 @@ class RegisteredCloneTests(GitNixFixture):
             {"args": ["allow", str(checkout / ".envrc")], "cwd": str(checkout)},
             {"args": ["export", "json"], "cwd": str(checkout)}])
 
+    def test_session_clone_loads_only_the_recorded_envrc(self) -> None:
+        repository = self.repository(self.home / "rust/repo")
+        checkout = self.clone(repository, session_folder.configured_root() / "worker/clone-hana")
+        envrc = checkout / ".envrc"
+        self.assertTrue(nix_env.trusted_envrc(envrc))
+        self.assertIsInstance(nix_env.ensure(checkout, {**self.env, "DIRENV_DENY": "1"}), nix_env.Loaded)
+        _ = envrc.write_text("use another flake\n", encoding="utf-8")
+        self.assertFalse(nix_env.trusted_envrc(envrc))
+
     def test_task_clone_parent_with_matching_envrc_requires_explicit_approval(self) -> None:
         repository = self.repository(self.home / "rust/repo")
         checkout = self.clone(repository)
@@ -696,13 +706,16 @@ class RegisteredCloneTests(GitNixFixture):
         self.assert_clone_refused(checkout)
 
     def test_clone_without_test_hana_clone_requires_explicit_approval(self) -> None:
-        checkout = self.clone(self.repository(self.home / "rust/repo"))
-        path = checkout / copy_record.RECORD
-        fields = cast(dict[str, object], json.loads(path.read_text()))
-        del fields["test_hana_clone"]
-        _ = path.write_text(json.dumps(fields), encoding="utf-8")
-        self.assertIsNone(copy_record.record_path(checkout))
-        self.assert_clone_refused(checkout)
+        repository = self.repository(self.home / "rust/repo")
+        for parent in (copy_record.root(), session_folder.configured_root() / "worker"):
+            with self.subTest(parent=parent):
+                checkout = self.clone(repository, parent / "task")
+                path = checkout / copy_record.RECORD
+                fields = cast(dict[str, object], json.loads(path.read_text()))
+                del fields["test_hana_clone"]
+                _ = path.write_text(json.dumps(fields), encoding="utf-8")
+                self.assertIsNone(copy_record.record_path(checkout))
+                self.assert_clone_refused(checkout)
 
     def test_clone_from_untrusted_source_requires_explicit_approval(self) -> None:
         checkout = self.clone(self.repository(self.root / "outside/repo"))
