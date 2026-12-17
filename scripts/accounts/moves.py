@@ -1712,6 +1712,7 @@ class MoveMemberProgress:
     resume_message: MoveResumeMessage | None = field(default=None, kw_only=True)
     resume_command: str = field(default="", kw_only=True)
     waited_for: str = field(default="", kw_only=True)
+    retry_batch: str = field(default="", kw_only=True, compare=False)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):
@@ -1747,6 +1748,7 @@ class MoveProgress:
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
     ended_at: datetime | None = field(default=None, kw_only=True, compare=False)
     writer_dead: bool = field(default=False, kw_only=True, compare=False)
+    retry_of: str = field(default="", kw_only=True)
 
     @property
     def active(self) -> bool:
@@ -2764,12 +2766,15 @@ def _decode_tracked_move(batch_id: str, fields: dict[str, object]) -> TrackedMov
         stopped = StoppedGroupMove(source, _progress_time(stop.get("ended")), restored, restored_account)
     previous = fields.get("previous_selection")
     machine = fields.get("machine", "")
+    retry_of = fields.get("retry_of", "")
+    if not isinstance(retry_of, str) or (retry_of and not re.fullmatch(r"[a-f0-9]{32}", retry_of)):
+        raise ValueError("invalid original move")
     staged_revision = fields.get("staged_revision", "")
     if not isinstance(machine, str) or not isinstance(staged_revision, str):
         raise ValueError("invalid move machine or staged revision")
     claude_group = claude_move_group(group)
     progress = MoveProgress(batch_id, group, target, reason, origin, _progress_time(fields.get("started")),
-                            rows, cause, selection_id=selection_id, stopped=stopped,
+                            rows, cause, selection_id=selection_id, stopped=stopped, retry_of=retry_of,
                             stop_allowed=bool(selection_id) and fields.get("stop_allowed") is True,
                             previous_selection=decode_previous_group_selection(claude_group, previous)
                             if previous is not None and claude_group is not None else None, machine=machine,
@@ -2792,6 +2797,8 @@ def encode_move_progress(record: TrackedMove) -> str:
               "started": progress.started.isoformat(), "updated": record.updated.isoformat(),
               "ended": record.ended.isoformat() if isinstance(record.ended, datetime) else None,
               "pid": owner.pid, "start": owner.start, "members": [_encode_member(row) for row in progress.members]}
+    if progress.retry_of:
+        fields["retry_of"] = progress.retry_of
     if progress.selection_id:
         fields["selection_id"] = progress.selection_id
     if progress.stop_allowed:
@@ -2933,6 +2940,17 @@ def clear_moves(batch_id: str | None) -> int:
     removed = 0
     with ExitStack() as lock:
         _ = lock.enter_context(file_lock.exclusive(directory / ".lock"))
+        retry_parents: set[str] = set()
+        for candidate in directory.glob("*.json"):
+            try:
+                child = read_tracked_move(candidate.stem)
+            except (OSError, ValueError):
+                continue
+            parent = child.progress.retry_of
+            if parent and visible_move_progress(child).active:
+                retry_parents.add(parent)
+            if batch_id is not None and parent == batch_id:
+                paths.append(candidate)
         for path in paths:
             try:
                 record = read_tracked_move(path.stem)
@@ -2944,7 +2962,7 @@ def clear_moves(batch_id: str | None) -> int:
                     raise
                 continue
             group = claude_move_group(progress.group)
-            if (progress.active or (isinstance(record.ended, MoveNotEnded) and group is not None
+            if (path.stem in retry_parents or progress.active or (isinstance(record.ended, MoveNotEnded) and group is not None
                     and group_stop_request(group, progress.batch_id, progress.selection_id) is not None)):
                 if batch_id is not None:
                     raise ActiveMoveNotCleared("A running move cannot be cleared.")
@@ -2993,7 +3011,8 @@ def clear_moves(batch_id: str | None) -> int:
                     receipt.unlink(missing_ok=True)
                 admission_directory.rmdir()
             path.unlink(missing_ok=True)
-            removed += 1
+            if not progress.retry_of:
+                removed += 1
     return removed
 
 

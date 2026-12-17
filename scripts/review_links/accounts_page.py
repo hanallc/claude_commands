@@ -1880,8 +1880,40 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
+def _join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.MoveProgress, ...]:
+    """Show the newest attempt for each member in the original batch."""
+    batches = {move.batch_id: move for move in history}
+    if not any(move.retry_of for move in history):
+        return tuple(history)
+    for retry in sorted((move for move in history if move.retry_of), key=lambda move: move.started):
+        parent = batches.get(retry.retry_of)
+        if (parent is None or parent is retry or parent.retry_of or parent.machine != retry.machine
+                or retry.initiator is not moves.MoveInitiator.CONSOLE or len(retry.members) != 1):
+            continue
+        attempt, = retry.members
+        old = next((row for row in parent.members if row.member.reference == attempt.member.reference), None)
+        if (old is None or old.kind is moves.MoveMemberKind.REQUEST
+                or attempt.kind is moves.MoveMemberKind.REQUEST or not isinstance(retry.target, str)
+                or (not isinstance(old.state, moves.MoveQueued) and old.state.target != retry.target)):
+            continue
+        member = replace(attempt, member=old.member, retry_batch=retry.batch_id)
+        members = tuple(member if row is old else row for row in parent.members)
+        end = max(_move_ended_at(parent), _move_ended_at(retry))
+        batches[parent.batch_id] = replace(parent, members=members, ended_at=end if not retry.active else None,
+                                           stop_allowed=parent.stop_allowed and parent.active)
+        del batches[retry.batch_id]
+    # Keep the position of the most recent attempt.
+    visible: dict[str, moves.MoveProgress] = {}
+    for move in history:
+        key = move.batch_id if move.batch_id in batches else move.retry_of
+        if key in batches:
+            visible[key] = batches[key]
+    return tuple(visible.values())
+
+
 def _checked_move_history(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading
                           ) -> tuple[tuple[moves.MoveProgress, ...], set[tuple[str, str]]]:
+    history = _join_move_retries(history)
     local: list[moves.MoveProgress] = []
     remote: dict[str, list[moves.MoveProgress]] = {}
     routes = moves.recorded_move_routes({move.machine for move in history})
@@ -2132,7 +2164,10 @@ def _move_member_lines(move: moves.MoveProgress) -> str:
         state = row.state
         if isinstance(state, moves.MemberWaiting):
             text = f"waits for {html.escape(state.holder)} to end."
-        elif row.waited_for and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
+        elif row.retry_batch and isinstance(state, (moves.MemberMoving, moves.MoveQueued)):
+            target = state.target if isinstance(state, moves.MemberMoving) else move.target
+            text = f"starts on {html.escape(target)}." if isinstance(target, str) else "starts."
+        elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
             text = "moved."
         elif row.waited_for and isinstance(state, moves.MemberMoving):
             text = "starts." if state.stopped else "stops."

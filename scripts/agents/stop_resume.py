@@ -3889,6 +3889,8 @@ _STOP_RESUME_PROGRAM = Path(__file__).resolve()
 _DETACHED_START_SECONDS = 15
 _WARN_SEND_SECONDS = 15
 _MOVE_INITIATOR_ENV = "ACCOUNTS_MOVE_INITIATOR"
+_RETRY_BATCH_ENV = "ACCOUNTS_RETRY_BATCH"
+_console_retry: ContextVar[str] = ContextVar("console_retry", default="")
 
 
 class DetachedStartupUnconfirmed(OSError):
@@ -3997,6 +3999,9 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
     if initiator is moves.MoveInitiator.CONSOLE:
         environment[_MOVE_INITIATOR_ENV] = initiator.value
         origin = (f"{_MOVE_INITIATOR_ENV}={initiator.value}",)
+        if parent := _console_retry.get():
+            environment[_RETRY_BATCH_ENV] = parent
+            origin += (f"{_RETRY_BATCH_ENV}={parent}",)
     log_options = ["--log", str(log)]
     if log_fd is not None:
         log_options.extend(("--log-fd", "1"))
@@ -5045,11 +5050,12 @@ def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mappi
     if selected is not None and previous is None and role_map.is_role_map_host():
         previous = moves.read_previous_selection(selected.group, selected.selection_id)
     references = {session: row.member.reference for session, row in members.items()}
+    retry_of = os.environ.pop(_RETRY_BATCH_ENV, "") if batch.is_retry_command and initiator is moves.MoveInitiator.CONSOLE else ""
     progress = moves.MoveProgress(batch.request_id, group, moves.move_destination(batch.target),
                                   moves.move_display_reason(cause, why), initiator, started,
                                   tuple({row.member.reference: row for row in members.values()}.values()), cause=cause,
                                   selection_id=selected.selection_id if selected is not None else "",
-                                  stop_allowed=selected is not None, previous_selection=previous,
+                                  stop_allowed=selected is not None, previous_selection=previous, retry_of=retry_of,
                                   step_times=batch.preparation.step_times if batch.preparation is not None else {})
     if isinstance(batch.origin, DetachedMoveRequest) or (
             isinstance(batch.intent, moves.SelectedGroupMove) and batch.intent.initial_batch):
@@ -6651,8 +6657,11 @@ def start_console_retry(batch_id: str, reference: str) -> ConsoleRetryStarted | 
                     return ConsoleRetryRefused(reason)
             raise
         return ConsoleRetryStarted()
-    _ = _detach(_retry_batch_arguments(reference, target), "move",
-                initiator=moves.MoveInitiator.CONSOLE)
+    token = _console_retry.set(batch_id)
+    try:
+        _ = _detach(_retry_batch_arguments(reference, target), "move", initiator=moves.MoveInitiator.CONSOLE)
+    finally:
+        _console_retry.reset(token)
     return ConsoleRetryStarted()
 
 

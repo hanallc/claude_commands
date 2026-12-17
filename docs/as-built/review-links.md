@@ -1760,6 +1760,8 @@ A pending resume message shows this warning only if the record has an end mark o
 An eligible failed move offers **Move <unit> again**.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.
+The retry record names the original batch. The page shows the latest attempt for each member in that batch.
+Clear removes the linked retries. A running retry keeps its original batch open.
 The command handles the row lock, queue and wait limit.
 The attention row gives one of these details when it applies.
 

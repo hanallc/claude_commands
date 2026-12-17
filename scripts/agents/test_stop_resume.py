@@ -10858,6 +10858,23 @@ class MoveNowTests(unittest.TestCase):
     def up(name: str, target: str = "claude3") -> stop_resume.ClaudeUp:
         return stop_resume.ClaudeUp(name, "w1:p1", target)
 
+    def test_console_retry_records_the_original_batch(self) -> None:
+        at = datetime.now(timezone.utc)
+        original = "a" * 32
+        failed = moves.MemberMoveFailed(at, timedelta(), "busy", "claude3")
+        row = moves.MoveMemberProgress(moves.MoveMember("alpha", "alpha"), failed)
+        move = moves.MoveProgress(original, "units", "claude3", "", moves.MoveInitiator.AUTOMATIC, at, (row,))
+        moves.finish_move_progress(moves.TrackedMove(move, moves.own_claim_owner(), at))
+        with patch.object(subprocess, "run") as launch:
+            self.assertIsInstance(stop_resume.start_console_retry(original, "alpha"), stop_resume.ConsoleRetryStarted)
+        environment = cast(dict[str, str], launch.call_args.kwargs["env"])
+        self.assertEqual(environment["ACCOUNTS_RETRY_BATCH"], original)
+        with patch.dict(os.environ, environment):
+            _ = stop_resume.move_sessions(["alpha"], "claude3", why="retry account move",
+                                          user_command=True, initiator=moves.MoveInitiator.CONSOLE)
+        retry, = (entry for entry in moves.read_move_progress() if entry.batch_id != original)
+        self.assertEqual(retry.retry_of, original)
+
     def test_mixed_move_resumes_the_live_member_before_test_preflight(self) -> None:
         live = staff.StaffId(str(uuid4()))
         test = staff.StaffId(str(uuid4()))

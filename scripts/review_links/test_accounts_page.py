@@ -337,6 +337,26 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("praxis moved.", card)
         self.assertNotIn("waits for", card)
 
+    def test_move_again_updates_one_line_in_the_first_move(self) -> None:
+        move = move_progress_fixture()
+        old = replace(move, members=move.members[:2])
+        at = AT + timedelta(minutes=2)
+        row = replace(old.members[1], state=moves.MemberMoving(at, "claude1", stopped=True))
+        retry = replace(old, batch_id="e" * 32, retry_of=old.batch_id, started=at, members=(row,),
+                        initiator=moves.MoveInitiator.CONSOLE)
+        unrelated = replace(retry, retry_of="")
+        separate = accounts_page._join_move_retries((unrelated, old))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(separate), 2)
+        for attempt, text, count in ((retry, "praxis starts on claude1.", "1 starting, 1 running"),
+                                     (replace(retry, members=(replace(row, state=moves.MemberMoved(
+                                         at, timedelta(seconds=30), target="claude1")),)), "praxis moved.", "2 running")):
+            history, actions = accounts_page._checked_move_history((attempt, old), sort_reading())  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual([item.batch_id for item in history], [old.batch_id])
+            card = accounts_page.moves_board(history, at, timezone.utc, actions)
+            self.assertIn(text, card)
+            self.assertIn(f'aria-label="{count}"', card)
+            self.assertNotIn("mv-attention", card)
+
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"),

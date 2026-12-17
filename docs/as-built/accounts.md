@@ -1537,6 +1537,8 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+
 The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
 The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
 
