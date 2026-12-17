@@ -50,6 +50,9 @@ from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, fol
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
 from scripts.lib.folder_publication import (
+    ARCHIVE_ROOT_KEY as ARCHIVE_ROOT_KEY,
+    archive_path as archive_path,
+    archive_root as archive_root,
     BuildCopy as BuildCopy,
     CiOutput as CiOutput,
     EmptyPublicationHold as EmptyPublicationHold,
@@ -2882,6 +2885,9 @@ def may_remove_build_path(path: Path) -> bool:
     root = _root_for_paths(physical)
     if path_within(root, physical):
         return False
+    archive = archive_root()
+    if archive_path(path.absolute(), root, archive) or archive_path(physical, root, archive):
+        return False
     if (physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
@@ -3936,14 +3942,20 @@ def _copy_owner_record(path: Path, form: BuildCopy, fields: dict[str, object]) -
 
 
 USER_REMOVAL_ROOTS = build_folder_lock.USER_REMOVAL_ROOTS
-BUILD_ROOT_EXCEPTIONS = USER_REMOVAL_ROOTS | frozenset({
+BUILD_ROOT_EXCEPTIONS = build_folder_lock.ProtectedBuildNames(USER_REMOVAL_ROOTS | frozenset({
     _UNIT_LOCKS, _CLAIM_LOCKS, "sccache", "session", "lost+found", "old-cargo", "old-paths", "old-claude",
-})
+}))
+
+
+def copy_exclusions() -> Callable[[str], bool]:
+    """Select the exclusions for one copy inventory."""
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+    return lambda name: excluded(name) or name.startswith("old-") or name in ("cargo", "paths", "hana-ci")
 
 
 def excluded_build_root_child(name: str) -> bool:
     """Identify root entries that the copy inventories must skip."""
-    return name in BUILD_ROOT_EXCEPTIONS or name.startswith("old-") or name in ("cargo", "paths", "hana-ci")
+    return copy_exclusions()(name)
 
 
 def _has_copy_layout(path: Path) -> bool:
@@ -4014,7 +4026,7 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
 
 
 def copy_unit_folders(root: Path, *,
-                      exclude_root_child: Callable[[str], bool] = BUILD_ROOT_EXCEPTIONS.__contains__
+                      exclude_root_child: Callable[[str], bool] | UseConfiguredValue = UseConfiguredValue.CURRENT
                       ) -> Iterator[Path | UnknownFolderLease]:
     """List possible unit directories, including empty units and unreadable paths."""
     try:
@@ -4024,6 +4036,8 @@ def copy_unit_folders(root: Path, *,
     except OSError as error:
         yield UnknownFolderLease(root, str(error))
         return
+    if isinstance(exclude_root_child, UseConfiguredValue):
+        exclude_root_child = BUILD_ROOT_EXCEPTIONS.for_scan()
     for repo in repositories:
         if exclude_root_child(repo.name) or is_temporary_build_folder(repo):
             continue
@@ -4164,8 +4178,9 @@ def _kept_copies_in_unit(unit: Path, directory: int) -> Iterator[KeptCopy]:
 def _kept_copy_directories(parent: Path, directory: int, *, repositories: bool = False) -> Iterator[str]:
     with os.scandir(directory) as entries:
         children = {entry.name: entry for entry in entries}
+        excluded = copy_exclusions() if repositories else None
         for name, entry in children.items():
-            if repositories and excluded_build_root_child(name):
+            if excluded and excluded(name):
                 continue
             if is_temporary_build_folder(parent / name, directory_entries=children):
                 continue
@@ -5134,7 +5149,7 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
         raise RemovalTreeChanged(f"{path}: the removal path is outside {alias}")
     canonical = real / path.relative_to(alias)
     in_lock_tree = any(canonical.is_relative_to(build / name) for name in (_UNIT_LOCKS, _CLAIM_LOCKS))
-    if (canonical in (real, build, Path("/build")) or not canonical.name
+    if (archive_path(canonical, build) or canonical in (real, build, Path("/build")) or not canonical.name
             or in_lock_tree != (area is RemovalArea.UNIT_LOCKS)):
         raise RemovalTreeChanged(f"{path}: the removal path is protected")
     guest = folder_publication.guest_removal_root.get()
@@ -6789,8 +6804,11 @@ def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, 
 
     Skip the root exceptions, the protected names, old-* folders and links. Report an unverified path.
     """
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+    if isinstance(protected, build_folder_lock.ProtectedBuildNames):
+        protected = protected.fixed
     for repo in sorted(_form_children(root)):
-        if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
+        if excluded(repo.name) or repo.name in protected or repo.name.startswith("old-"):
             continue
         yield from repository_folder_forms(repo)
 
