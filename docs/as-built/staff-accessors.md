@@ -528,6 +528,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
 | `scripts/production/stall_watch.py` | read | The snapshot shows the unit's showrunner and the destinations in the merge line. |
+| `scripts/production/stall_watch_test_support.py` | fixture | Creates private staff records and updates unit worktrees and runs. |
 | `scripts/production/store_owner.py` | read | snapshot |
 | `scripts/production/stranded_checkpoints.py` | read | active, StaffRow, StaffSnapshot; finds the active showrunner of a checkpoint's unit |
 | `scripts/production/style_units.py` | read | snapshot |
@@ -569,7 +570,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
-| `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a typed yes record |
+| `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a saved yes record |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |

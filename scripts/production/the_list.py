@@ -134,6 +134,7 @@ class ListChip(StrEnum):
     ALL = "all"
     NEW = "new"
     WORKING = "working"
+    LATE = "late"
     NEEDS_ME = "needs-me"
     # Item 1037: a question item is in one of three chips until it closes.
     # Question: the question waits for nate's answer.
@@ -468,7 +469,7 @@ def save_message(
     unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
     locked_store: _LockedListStore | None = None, source_slot: str = "", review_unavailable: str = "",
-    supersedes: str = "",
+    supersedes: frozenset[str] | None = None, reserved_questions: tuple[str, ...] = (),
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
     with (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked:
@@ -492,10 +493,11 @@ def save_message(
         replies = conversation.replies()
         if opened:
             if supersedes:
-                if supersedes in replies or supersedes in conversation.cancelled or not any(
-                        ask.id == supersedes and ask.recipient is not None for ask in conversation.messages):
+                open_ids = {ask.id for ask in conversation.messages if ask.recipient is not None
+                            and ask.id not in replies and ask.id not in conversation.cancelled}
+                if not supersedes <= open_ids:
                     raise ListError("The previous question changed.")
-                conversation = replace(conversation, cancelled=conversation.cancelled | {supersedes})
+                conversation = replace(conversation, cancelled=conversation.cancelled | supersedes)
             if recipient is None:
                 raise ListError("A question needs a recipient.")
             if reply_to and not any(message.id == reply_to for message in conversation.messages):
@@ -506,6 +508,7 @@ def save_message(
                      for message in conversation.messages) or reply_to in replies or reply_to in conversation.cancelled:
             raise ListError("The selected question has no open reply.")
         question_ids = [question.question_id for question in item.questions]
+        question_ids.extend(reserved_questions)
         question_ids.extend(entry.what.question.question_id for entry in item.log
                             if isinstance(entry.what, QuestionClosed))
         local_id = f"Q{1 + max((int(key[1:]) for key in question_ids), default=0)}" if opened else ""
@@ -515,7 +518,10 @@ def save_message(
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
                                         intent, local_id, recipient if opened else None, unavailable_producer, source_slot,
                                         review_unavailable)
-        changed = _append_message(item, conversation, message, moment)
+        current = item
+        if opened and supersedes:
+            current = replace(item, questions=tuple(q for q in item.questions if q.question_id not in supersedes))
+        changed = _append_message(current, conversation, message, moment)
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,
                                   origin=PageNoticeOrigin.CLI, carries_action_words=True)
@@ -795,14 +801,24 @@ def _with_working_eta(item: ListItem) -> ListItem:
     return replace(item, eta=eta) if eta != item.eta else item
 
 
-def eta_due(eta: Eta) -> datetime | None:
+def eta_due(eta: Eta, *, zone: tzinfo | None = None) -> datetime | None:
     if isinstance(eta, datetime):
         return eta
     if isinstance(eta, date) and eta < date.max:
-        return datetime.combine(eta + timedelta(days=1), time.min, tzinfo=user_zone())
+        return datetime.combine(eta + timedelta(days=1), time.min, tzinfo=zone or user_zone())
     if isinstance(eta, EtaRange):
         return eta.latest
     return None
+
+
+def late_reason(item: ListItem | ListSummary, moment: datetime, *, zone: tzinfo | None = None) -> str:
+    """Use the end of a date or range as the deadline."""
+    if item.state is not ItemState.WORKING:
+        return ""
+    due = eta_due(item.eta, zone=zone)
+    if due is None:
+        return "Late: no ETA"
+    return "Late: the ETA passed" if due < moment else ""
 
 
 _SOURCE_CLOCK = re.compile(r"(?:^|(?<=[\s,]))(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
@@ -1937,7 +1953,10 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
     stamps: dict[Path, record_store.FileStamp] = {}
     limit = _projection_cache_limit() if projection_limit is None else projection_limit
     projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, limit, stamps)
-    if not pending and isinstance(projection, ListProjection):
+    # A display projection has the turn but omits the question that explains the wait.
+    if (not pending and isinstance(projection, ListProjection)
+            and (projection.studio.display.conversation is None
+                 or isinstance(projection.studio.display.conversation.turn, list_exchange.ConversationTurn))):
         revision = stamps[path]
         item = projection.studio.display
         if all(exchange.source_key not in exchange_keys for exchange in item.filed_exchanges):
@@ -2011,7 +2030,7 @@ class SavedHandoffMatch(Enum):
 type HandoffReadErrorHandler = Callable[[Path, Exception, SavedHandoffMatch], None]
 
 
-HANDOFF_INDEX_VERSION = 1
+HANDOFF_INDEX_VERSION = 2
 
 
 def handoff_index_path() -> Path:
@@ -2089,6 +2108,9 @@ def _handoff_row(keeper: staff.StaffId, item: ListItem) -> HandoffIndexRow | Non
     report_keys: list[str] = []
     if isinstance(report := item.report, ListReport):
         report_keys = sorted({report.evidence_key, *([report.submission_scope] if report.submission_scope else [])})
+    if item.conversation is not None and not isinstance(item.conversation.turn, list_exchange.ConversationTurn):
+        report_keys = sorted(set(report_keys).union(key for key in item.reviews
+                                                   if key.startswith(("proposal/", "investigation/", "efficiency/"))))
     if not exchange_keys and not report_keys:
         return None
     return {"keeper": keeper, "id": item.id, "exchange_keys": exchange_keys, "report_keys": report_keys}
@@ -3899,7 +3921,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
                                  action=list_exchange.ConversationAction.ASK, words=pending["text"],
                                  request=secrets.token_hex(24), recipient=pending.get("recipient", record.asker),
-                                 source_slot=record.delivery_id, supersedes=record.supersedes,
+                                 source_slot=record.delivery_id,
+                                 supersedes=frozenset({record.supersedes}) if record.supersedes else None,
                                  locked_store=locked)
             if saved is None:
                 raise ListError("Cannot save the follow-up.")
@@ -5715,7 +5738,48 @@ def fire_scheduled(interval: timedelta) -> None:
         if resume_after != previous:
             write_text_atomic(cursor, resume_after + "\n")
         with suppress(TimeoutError):
-            remind_unanswered_questions(store, staff.snapshot())
+            members = staff.snapshot()
+            remind_unanswered_questions(store, members)
+            remind_late_producers(store, members, now())
+
+
+def remind_late_producers(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime) -> None:
+    """The single scheduled job retries unfinished sends on the next check."""
+    local = moment.astimezone(user_zone())
+    if local.time() < time.fromisoformat(conf.read("the_list").text("late_working_time")):
+        return
+    day = local.date().isoformat()
+    receipts = store.folder() / ".late-working"
+    complete = receipts / "complete"
+    if complete.exists() and complete.read_text().strip() == day:
+        return
+    rows: list[ListItem | ListSummary] = display_projected_list_records(
+        lambda row: row.summary, lambda _, item, _projection: item)
+    groups: dict[staff.StaffId, list[str]] = {}
+    for item in rows:
+        operation_deadline.check()
+        if reason := late_reason(item, moment, zone=local.tzinfo):
+            groups.setdefault(item.producer, []).append(f"L{item.number} {item.title[:80]} — {reason}")
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    finished = True
+    for producer, lines in groups.items():
+        receipt = receipts / producer
+        if receipt.exists() and receipt.read_text().strip() == day:
+            continue
+        target = members.by_id(producer)
+        if target is None:
+            continue
+        if _scheduled_send_budget_is_short(operation_deadline.remaining()):
+            return
+        try:
+            text = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
+            _send_assignment_notice(target, text, once_key=f"list-late:{day}:{producer}", accept_deferred=True)
+            write_text_atomic(receipt, day + "\n", new_file_mode=0o600)
+        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            finished = False
+            print(f"the_list: {producer}: late Working items: {error}", file=sys.stderr)
+    if finished:
+        write_text_atomic(complete, day + "\n", new_file_mode=0o600)
 
 
 class QuestionReminder(StrEnum):

@@ -3142,7 +3142,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_ask_question_and_one_owner_answer_command_for_each_type(self) -> None:
         decisions = self.decisions()
         question = self.question()
-        ready = self.investigation()
+        ready = self.legacy_investigation()
         keys = (question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}',*decisions)
         for key in keys:
             with self.subTest(key=key):

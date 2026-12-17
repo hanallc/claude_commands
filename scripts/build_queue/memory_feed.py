@@ -3140,6 +3140,8 @@ def need_in_next_part(steps: Sequence[admission_records.RunningStep]) -> bool:
 def wait_why(reason: admission_records.WaitingStepReason) -> str:
     """Name the resource or queue action that a waiter needs."""
     match reason:
+        case placement.AllTargetsExcluded():
+            return reason.text()
         case admission_records.MachineChoiceWait():
             return "machine choice"
         case admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()):
@@ -3274,6 +3276,8 @@ def aws_first_lines(step: admission_records.WaitingStep) -> tuple[str, ...]:
 
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
+    if isinstance(step.reason, placement.AllTargetsExcluded):
+        return step.reason.text()
     reasons: dict[str, str] = {}
     aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
@@ -5730,6 +5734,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = admission_client.memory_safety_floor_text(cause.reserve)
         elif isinstance(cause, admission_records.HomeHeld):
             reason = home_hold_reason(cause)
+        elif isinstance(cause, placement.AllTargetsExcluded):
+            reason = cause.text()
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):

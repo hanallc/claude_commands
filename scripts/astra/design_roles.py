@@ -1140,7 +1140,7 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
             caller = staff.snapshot().by_current_session(staff.runtime_id())
             if caller is None or base_kind(caller.kind) not in ('unit', 'showrunner'):
                 _save(_set_lifecycle(design, role, RoleNotOpened(creation_claim, 'not_started')))
-                raise RoleRefused('staff: caller: not opened: caller is not a unit or showrunner')
+                raise RoleRefused('staff: caller: not opened: caller is not a unit or showrunner. ' + staff.ASTRA_REVIEW_HELP)
             parent = caller.id
         name = instance_name(instance)
         design = _set_instance(design, replace(instance, parent=parent,

@@ -384,7 +384,7 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
-                   open_followup: bool, parked: bool, matches_tags: bool) -> bool:
+                   open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
     chips = (chip,)
     membership = conversation_membership(entry.item)
     if membership is None and agent_question and entry.item.state is not list_records.ItemState.CLOSED:
@@ -394,6 +394,8 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
             chips = (chip, ListChip.NEEDS_ME, ListChip.QUESTION) if open_ask else (chip, ListChip.QUESTION)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
+    if late:
+        chips += (ListChip.LATE,)
     effective = next((choice for choice in chips if choice == selected["show"]), chip)
     show_counts = counts["show"]
     before = show_counts["all"]
@@ -415,7 +417,7 @@ def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: 
     The selected chip always shows. Closed is left out when the Studio setting hides closed items.
     """
     question_type = item_type == type_value(list_records.ItemType.QUESTION)
-    question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED) if counts[chip]))
+    question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED, ListChip.LATE) if counts[chip]))
     return [record_table.Chip(chip.value, chip.label, counts[chip],
                               hidden=chip != show and ((chip not in question_chips) if question_type
                                                        else chip in QUESTION_CHIPS and not counts[chip]))
@@ -2552,7 +2554,7 @@ SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link
                    + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
                    + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
-WHOLE_ITEM_ON_MAIN = '<span class="link-main">—</span>'
+ON_MAIN = '<span class="link-main">on main</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
 START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
 DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
@@ -2782,10 +2784,13 @@ def change_verdict_cell(state: review_items.ReviewState,
 
 
 def on_main_cell(merged: str, main: change_review.MainReader) -> str:
-    """Say if the row's merge is on main. A whole-item row has no merge, so it shows a dash (List 2929)."""
+    """Say if the row's work is on main.
+
+    A whole-item row stands for the work of an item closed before Dec 16, which is on main (nate, List 2929).
+    """
     if merged == old_changes.WHOLE_ITEM:
-        return WHOLE_ITEM_ON_MAIN
-    return '<span class="link-main">on main</span>' if main.on_main(merged) else NOT_ON_MAIN
+        return ON_MAIN
+    return ON_MAIN if main.on_main(merged) else NOT_ON_MAIN
 
 
 def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
@@ -2805,7 +2810,7 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         state = review_page.linked_change_state(change)
-        marker = question_path.NEW_ANSWER_HTML if change.key in unread else ''
+        marker = question_path.NEW_ANSWER_HTML if target.unread_questions or change.key in unread else ''
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
@@ -3514,7 +3519,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
-              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts) -> str:
+              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "") -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -3596,6 +3601,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
     state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
+    if late_reason:
+        attributes["late-reason"] = late_reason
+        state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
     if reply.chip is ListChip.ANSWERED or (item.conversation is not None and replies.list_ids):
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
@@ -3768,6 +3776,7 @@ class NoTagRemoval(Enum):
 
 
 class SavedActionState(TypedDict):
+    late_reason: str
     unread: str
     unread_sort: float
     item_state: str
@@ -3877,6 +3886,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
+                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "parked": str(parked).lower(), "parked_until": parked_until,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
@@ -5652,13 +5662,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
+        late_reason = the_list.late_reason(entry.item, today, zone=zone)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
             and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
-                               matches_tags=matches_tags))
+                               matches_tags=matches_tags, late=bool(late_reason)))
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
@@ -5681,7 +5692,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
-                        reply=reply, unparked_reply=unparked_reply, facts=row_facts)
+                        reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason)
         if linked:
             linked_row = row
         else:
@@ -6233,6 +6244,7 @@ overflow-wrap:anywhere}
 .list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}
 .list-state.state-working{color:light-dark(#1f5fae,#5aa8ff);background:light-dark(#e8f1fd,rgb(90 168 255/.13))}
 .list-state.state-needs-me{color:light-dark(#835600,#edc46d);background:light-dark(#fdf3dc,rgb(237 196 109/.15))}
+.list-table small[data-late-reason]{color:var(--warning)}
 .list-state-note{display:block;font-weight:600}
 .list-state-note[hidden]{display:none}
 .list-state-note.state-blocked{color:light-dark(#b42323,#ff7070)}
@@ -6999,8 +7011,9 @@ function listRowChip(data){
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
- if(data.conversationChip || data.state==='Closed') return [chip];
- const chips=[chip],parked=isParked(data) && data.askedAfterPark!=='true';
+ const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
+ if(data.conversationChip || data.state==='Closed') return chips;
+ const parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.agentQuestion==='true'){
   if(chip==='answered' && data.openAsk==='true') chips.push('needs-me','question');
   else if((chip==='needs-me' && data.openAsk==='true') || (chip==='answered' && !parked)) chips.push('question');
@@ -7025,7 +7038,7 @@ function showQuestionChips(type){
 function questionRuleHides(button,type){
  const value=filterControl.value(button);
  return type===questionType ? !questionTypeChips.has(value) &&
-  !(['needs-me','delivered'].includes(value) && Number(button.dataset.filterCount)>0)
+  !(['needs-me','delivered','late'].includes(value) && Number(button.dataset.filterCount)>0)
   : questionChips.has(value) && button.dataset.filterCount==='0';
 }
 /** Keep a selected Show chip that the question rule hides; another hidden chip falls back to All. */
@@ -7950,6 +7963,7 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 }
 
 function applyListReply(item,result){
+ if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
  if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
  if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
  if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
@@ -7980,6 +7994,14 @@ function showListState(item,value,marks=item.dataset.marks){
   pills.append(pill);
  }
  cell.querySelectorAll(':scope > .list-state').forEach(pill=>pill.remove());
+ cell.querySelector('small[data-late-reason]')?.remove();
+ if(value==='Working' && item.dataset.lateReason){
+  const late=document.createElement('small');
+  late.className='warning';
+  late.dataset.lateReason='';
+  late.textContent=item.dataset.lateReason;
+  pills.append(late);
+ }
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
  if(note) note.hidden=Boolean(visibleReply) || !savedMarks.includes(note.dataset.stateNote);
@@ -8894,6 +8916,7 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.unpark_reply_pill==='string') item.dataset.unparkReplyPill=result.unpark_reply_pill;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
+   if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
    syncConfirmed(metadataOnly);
    const stateCell=showListState(item,confirmed.state,confirmed.marks);
    if(typeof result.sequence_state_html==='string'){

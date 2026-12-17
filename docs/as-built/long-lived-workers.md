@@ -827,9 +827,10 @@ Worker restore reports a saved exit status and its log path while completion is 
 `finish` saves a delivery job, marks the run finished, and removes the command-active marker and the exit file.
 One finisher schedules deliveries for a folder. It starts one short process per attempt.
 Different workers can receive results in parallel. Each worker receives results in finish order.
+After a worker accepts a result, completion retries can run beside the next delivery to that worker.
 An EX_CONFIG exit stops new deliveries for the folder.
 The next exit can finish while a delivery is in progress.
-The folder finisher reads a record again only when its job, exit, queue link, or signal note changes.
+The folder finisher reads a record again only when the record, job, exit, queue link, or signal note changes.
 A result that needs a worker event releases the delivery slot. Later results can then reach other workers.
 The worker event resumes delivery or checks for a receipt. A deferred result waits without a delivery process, a transcript read, or a message lock.
 `start` and `finish-pending` move legacy result entries into `$XDG_STATE_HOME/detached-run-results`.

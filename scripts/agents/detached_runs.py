@@ -384,17 +384,26 @@ FOLDER_FINISH_LOCK = ".finish-results.lock"
 DELIVERY_JOB_SUFFIX = ".delivery-job"
 
 
-def _private_run_root() -> Path | None:
+@dataclass(frozen=True)
+class PrivateRunRoot:
+    path: Path
+    source: str
+
+
+def _private_run_root() -> PrivateRunRoot | None:
     from scripts.lib import testing_marker
 
-    if root := os.environ.get("DEVTOOLS_TEST_RUN_FOLDER") or os.environ.get("GATE_MODULE_TEMP_DIR"):
-        return Path(root)
+    for variable in ("DEVTOOLS_TEST_RUN_FOLDER", "GATE_MODULE_TEMP_DIR"):
+        if root := os.environ.get(variable):
+            return PrivateRunRoot(Path(root), variable)
     if active := testing_marker.active_test_run_folder():
-        return active
+        return PrivateRunRoot(active, "the active test marker")
     source = Path(__file__).resolve().parents[2]
-    if (os.environ.get("COPIES_COMMAND_LEASE_FDS") or os.environ.get("NUMBERED_COPY_LOCK_FD")
-            or _copy_source(source)):
-        return source
+    for variable in ("COPIES_COMMAND_LEASE_FDS", "NUMBERED_COPY_LOCK_FD"):
+        if os.environ.get(variable):
+            return PrivateRunRoot(source, variable)
+    if _copy_source(source):
+        return PrivateRunRoot(source, "a numbered copy source")
     return None
 
 
@@ -409,14 +418,14 @@ def _run_environment() -> dict[str, str]:
     """Keep the same private queue when a child uses the installed scripts."""
     environment = dict(os.environ)
     if root := _private_run_root():
-        environment["XDG_STATE_HOME"] = str(root / "state")
-        environment["DEVTOOLS_TEST_RUN_FOLDER"] = str(root)
+        environment["XDG_STATE_HOME"] = str(root.path / "state")
+        environment["DEVTOOLS_TEST_RUN_FOLDER"] = str(root.path)
     return environment
 
 
 def _run_state() -> Path:
     if root := _private_run_root():
-        return root / "state"
+        return root.path / "state"
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 
 
@@ -424,9 +433,14 @@ def _finish_queue() -> Path:
     return _run_state() / FINISH_QUEUE_NAME
 
 
-def _local_run_path(path: Path) -> bool:
+def _local_run_path(path: Path, *, report: bool = False) -> bool:
     root = _private_run_root()
-    return root is None or path.resolve().is_relative_to(root.resolve())
+    if root is None or path.resolve().is_relative_to(root.path.resolve()):
+        return True
+    if report:
+        print(f"detached_runs: {path} is outside the private run root {root.path} "
+              + f"(set by {root.source}). Started nothing.", file=sys.stderr)
+    return False
 
 
 def _finish_source_queue(source: Path) -> Path:
@@ -3847,7 +3861,7 @@ def command_start(args: argparse.Namespace) -> int:
     done_file = str(getattr(args, "done_message_file", "") or "")
     director_dir = str(getattr(args, "director_dir", "") or "") or session_dir
     runs = _runs_dir(session_dir).resolve()
-    if not _local_run_path(runs):
+    if not _local_run_path(runs, report=True):
         return 2
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
@@ -6216,24 +6230,47 @@ def command_finish_folder(args: argparse.Namespace) -> int:
     delay = conf.read("detached_runs").number("result_push_retry_seconds")
     stop_due: dict[Path, float] = {}
     blocked: set[Path] = set()
-    deliveries: dict[str, subprocess.Popen[bytes]] = {}
-    delivery_due: dict[str, float] = {}
+    # Pending results share a worker slot. Each accepted result retries completion in its own slot.
+    deliveries: dict[str | Path, tuple[Path, subprocess.Popen[bytes]]] = {}
+    delivery_due: dict[Path, float] = {}
     delivery_blocked = False
     records: dict[Path, tuple[tuple[tuple[int, int], ...], RunRecord]] = {}
     from scripts.lib.release_waiter import LocalReleaseEvents, local_release_waiter
+
+    def cached_record(path: Path, files: tuple[Path, ...]) -> RunRecord | None:
+        stamp = tuple(_queue_stamp(file) for file in files)
+        cached = records.get(path)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        record = _read_record_if_present(path)
+        if record is not None:
+            records[path] = (stamp, record)
+        return record
 
     queue = _finish_queue()
     with local_release_waiter(runs, queue) as changes:
         while True:
             changes.arm()
+            with cancellation.deferred_stops():
+                for slot, (path, child) in list(deliveries.items()):
+                    cancellation.check()
+                    status = child.poll()
+                    if status is None:
+                        continue
+                    del deliveries[slot]
+                    if status == os.EX_CONFIG:
+                        delivery_blocked = True
+                    elif status not in (0, FINISH_RETRY_NOW):
+                        delivery_due[path] = time.monotonic() + delay
             now = time.monotonic()
             next_attempt = now + delay
             active = False
-            ready: dict[str, tuple[tuple[str, str], Path]] = {}
+            ready: dict[str | Path, tuple[tuple[str, str], Path]] = {}
             paths = sorted(set(runs.glob("*.json")) | {exit_file.with_suffix(".json") for exit_file in runs.glob("*.exit")})
             if isinstance(changes, LocalReleaseEvents):
                 changes.wake_files = tuple(file for path in paths for file in (
                     _delivery_job(path), queue / f"{path.stem}.signaled"))
+            running = {item[0] for item in deliveries.values()}
             for path in paths:
                 if delivery_blocked:
                     break
@@ -6243,19 +6280,13 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 job = _delivery_job(path)
                 queued = (queue / path.name).is_symlink()
                 waiting = _waiting_job(path)
-                if not (queued or job.is_symlink() or waiting.exists()):
+                if not (queued or job.is_symlink() or waiting.exists() or path in running):
                     _ = records.pop(path, None)
                     continue
                 try:
                     signaled = queue / f"{path.stem}.signaled"
-                    stamp = tuple(_queue_stamp(file) for file in (job, waiting, exit_file, queue / path.name, signaled))
-                    cached = records.get(path)
-                    if cached and cached[0] == stamp:
-                        record = cached[1]
-                    else:
-                        record = _read_record_if_present(path)
-                        if record is not None:
-                            records[path] = (stamp, record)
+                    files = (path, job, waiting, exit_file, queue / path.name, signaled)
+                    record = cached_record(path, files)
                     if record and signaled.is_file() and stop_due.get(path) != 0:
                         stopped = _signal_waiter_command(path, record, stop_due.get(path), now)
                         stop_due[path] = stopped
@@ -6275,54 +6306,45 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             if status:
                                 blocked.add(path)
                                 continue
-                            record = _read_record_if_present(path)
+                            record = cached_record(path, files)
                     if record is not None and record["status"] == "finished":
                         if queued and not exit_file.is_file():
                             (queue / path.name).unlink(missing_ok=True)
                             signaled.unlink(missing_ok=True)
+                        slot: str | Path = record["staff_id"] or record["worker"]
+                        if (_result_delivery_accepted(record.get("delivery", ""))
+                                and not _waiter_result_retry_pending(record)):
+                            if slot in deliveries and deliveries[slot][0] == path:
+                                deliveries[path] = deliveries.pop(slot)
+                            slot = path
                         if job.is_symlink() or waiting.exists():
-                            owner = record["staff_id"] or record["worker"]
                             candidate = (_finish_order(record), path)
-                            if owner not in ready or candidate < ready[owner]:
-                                ready[owner] = candidate
+                            if slot not in ready or candidate < ready[slot]:
+                                ready[slot] = candidate
                 except (OSError, ValueError, SystemExit) as error:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
                     active = True
-            completed = False
-            with cancellation.deferred_stops():
-                for owner, child in list(deliveries.items()):
-                    cancellation.check()
-                    status = child.poll()
-                    if status is None:
-                        continue
-                    del deliveries[owner]
-                    completed = True
-                    if status == os.EX_CONFIG:
-                        delivery_blocked = True
-                    elif status not in (0, FINISH_RETRY_NOW):
-                        delivery_due[owner] = time.monotonic() + delay
-            if completed:
-                continue
             # The oldest result keeps its place while it waits for a worker event.
-            ready = {owner: item for owner, item in ready.items() if _delivery_job(item[1]).is_symlink()}
+            ready = {slot: item for slot, item in ready.items() if _delivery_job(item[1]).is_symlink()}
             if not delivery_blocked:
-                for owner, (_, path) in ready.items():
-                    if owner in deliveries:
+                for slot, (_, path) in ready.items():
+                    if slot in deliveries or path in running:
                         continue
-                    due = delivery_due.get(owner, 0.0)
+                    due = delivery_due.get(path, 0.0)
                     if due > now:
                         next_attempt = min(next_attempt, due)
                         continue
                     try:
-                        deliveries[owner] = _launch_finished_delivery(path)
+                        deliveries[slot] = (path, _launch_finished_delivery(path))
                     except OSError as error:
                         print(f"detached_runs: could not start result delivery: {error}", file=sys.stderr)
-                        delivery_due[owner] = time.monotonic() + delay
+                        delivery_due[path] = time.monotonic() + delay
             if delivery_blocked and not deliveries:
                 return os.EX_CONFIG
             if not (active or deliveries or ready):
                 return 0
-            _wait_for_results(changes, deliveries.values(), max(0.0, next_attempt - time.monotonic()))
+            children = [item[1] for item in deliveries.values()]
+            _wait_for_results(changes, children, max(0.0, next_attempt - time.monotonic()))
 
 
 def command_record_exit(args: argparse.Namespace) -> int:
@@ -6385,7 +6407,7 @@ def _stop_record(argument: str) -> Path | None:
 
 def command_stop(args: argparse.Namespace) -> int:
     path = _stop_record(str(getattr(args, "record", "")))
-    if path is None or not _local_run_path(path):
+    if path is None or not _local_run_path(path, report=True):
         return 1
     try:
         if stop_command(path, str(getattr(args, "reason", ""))):
@@ -6496,8 +6518,8 @@ def main(argv: list[str] | None = None) -> int:
     verb = cast(str, args.verb)
     for field_name in ("folder", "record", "session_dir"):
         target = str(getattr(args, field_name, ""))
-        if target and not (verb == "stop" and "/" not in target) and not _local_run_path(Path(target)):
-            return 2
+        if target and not (verb == "stop" and "/" not in target) and not _local_run_path(Path(target), report=True):
+            return 1 if verb == "stop" else 2
     try:
         if (verb == "start"
                 and _finish_source_queue(_main_checkout(Path(__file__).resolve().parents[2])) == _finish_queue()):

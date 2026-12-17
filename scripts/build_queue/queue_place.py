@@ -694,9 +694,11 @@ def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = F
                     output(answer.wait, since=answer.since)
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
-                if isinstance(answer.wait, (wire.Wait, wire.PlacementResourceWait)):
+                if isinstance(answer.wait, (wire.Wait, wire.PlacementResourceWait)) or output.exclusion_line:
                     admission_client.save_wait_notice(files.notice, output, answer.wait,
                                                       admission_client.CLOCK.monotonic(), request.episode)
+                elif saved is not None and saved.exclusion_line:
+                    files.notice.unlink(missing_ok=True)
                 return 0
             if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
                 output.placement_notices(answer, placement_events=False)

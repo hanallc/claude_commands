@@ -1610,8 +1610,9 @@ class DurableRolesTests(HeldRolePaneCase):
         caller = self.panes.command_case.fixture.worker("caller")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": str(caller.current_session)}):
             with self.assertRaisesRegex(design_roles.RoleRefused,
-                                        "staff: caller: not opened: caller is not a unit or showrunner"):
+                                        "staff: caller: not opened: caller is not a unit or showrunner") as refusal:
                 _ = self.open_designer()
+        self.assertIn(staff.ASTRA_REVIEW_HELP, str(refusal.exception))
         self.assertEqual(self.launches, [])
         path, = design_roles.state_root().glob("*/design.json")
         instance = self.instance(design_roles.read_design(path.parent.name), "designer")
