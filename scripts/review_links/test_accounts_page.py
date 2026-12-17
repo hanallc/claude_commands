@@ -497,7 +497,11 @@ class MovesBoardTests(unittest.TestCase):
                                          {(move.batch_id, "member-2")})
         self.assertIn("units → destination unavailable", board)
         self.assertIn('data-move-stage="running">1</b> running', board)
-        self.assertIn('data-move-stage="not moved">1</b> not moved', board)
+        self.assertIn('data-move-stage="not moved">2</b> not moved', board)
+        self.assertIn('aria-label="1 waiting, 1 running, 2 not moved"', board)
+        self.assertEqual(board.count('<td class="left">praxis</td>'), 1)
+        self.assertEqual(board.count('<td class="left">fastest</td>'), 1)
+        self.assertIn('<td class="left">praxis</td><td class="left"><strong>Did not start.</strong>', board)
         self.assertIn('<td class="left">fastest</td><td class="left"><strong>Not moved.</strong></td>', board)
         self.assertNotIn("Move fastest again", board)
         self.assertIn("Move praxis again", board)
@@ -7333,7 +7337,7 @@ window.fetch=async(path,options)=>{
   resultRows=[pending,failure];
   await send(accountPreview);
   check(dialog.open && alert.textContent===failure.reason && receipt(unitMembers[0],'pending') &&
-   receipt(unitMembers[3],'failed') && counts()==='1 pending · 1 not moved' &&
+   receipt(unitMembers[3],'failed') && counts()==='1 pending · 1 failed' &&
    mark(unitMembers[0])==='pending' && mark(unitMembers[3])==='failed','Results and member rows show the same failure.');
   cancel.click();openRole();await flush();
   const beforeRetry=previews.length;
