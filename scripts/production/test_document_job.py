@@ -906,6 +906,37 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(plan.read_text(), "# Caller plan\n")
         self.assertEqual(unrelated.read_text(), "Ordinary worker session.\n")
 
+    def test_brief_proves_through_a_linked_transcript_folder(self) -> None:
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        brief = astra_work.DocumentBrief(parent.id, "linked-store", "reviewer", "",
+                                        str(self.root), "Read the plan.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
+        profile = astra_work.JobProfile("codex", "fixture", "high", "", "codex2")
+        job = astra_work.reserve_document_job(folder, brief, profile)
+        native = fixture_runtime_id(job.name)
+        shared = self.root / "shared-sessions"
+        source = shared / "2026" / "12" / "17" / f"rollout-2026-12-17T09-15-16-{native}.jsonl"
+        home = self.root / "codex2"
+        home.mkdir()
+        (home / "sessions").symlink_to(shared, target_is_directory=True)
+        reply = f"The fixture reviewed the plan.\nDONE {job.id}"
+        _ = (folder / "brief.md").write_text(brief.prompt)
+        _ = CollectorFixture().write_codex_session(source, native)
+        records = source.read_text().splitlines()
+        for event in ({"type": "task_started"}, {"type": "user_message", "message": brief.prompt},
+                      {"type": "agent_message", "message": reply}, {"type": "task_complete"}):
+            records.append(json.dumps({"type": "event_msg", "payload": event}))
+        _ = source.write_text("\n".join(records) + "\n")
+        submitting = astra_work.JobBriefSubmitting(remote.local_machine(), "2026-12-17T14:15:13+00:00", "fixture-herdr",
+                                                   str(home), native, "w1:p1", "fixture-terminal", "", 123)
+        astra_work.write_document_job(folder, replace(job, launch=submitting))
+
+        proved = document_job.document_job_at_stop(folder)
+
+        assert isinstance(proved.launch, astra_work.JobLaunchProved)
+        self.assertEqual(proved.launch.session_store, str(source.parent))
+        self.assertEqual(document_job.document_job_reply(folder, proved, native, str(source)), reply)
+
     def test_completed_job_with_no_log_or_a_missing_turn_records_unmeasured_usage(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         for partial_log in (False, True):
