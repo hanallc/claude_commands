@@ -529,7 +529,8 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
         for action, label in (("approved", "Approved"), ("feedback", "Send Feedback")))
     returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question"')
                          if question else "")
-    return (f'<form method="post" data-image-form data-question-round="{question_round}" data-owner-reference="{html.escape(owner_reference, quote=True)}">'
+    question_data = f' data-question-round="{question_round}"' if question_round and question_round != round_id else ""
+    return (f'<form method="post" data-image-form{question_data} data-owner-reference="{html.escape(owner_reference, quote=True)}">'
             + f'<input type="hidden" name="image" value="{identity}">'
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
@@ -2186,7 +2187,7 @@ async function submit(event) {
     body.set('recipients', recipients);
     body.set('receiver', sendReceiver(event.submitter) ?? '');
   }
-  if (question) body.set('feedback_round', form.dataset.questionRound || draft.round);
+  if (question && form.dataset.questionRound) body.set('feedback_round', form.dataset.questionRound);
   if (!question) {
     if (draft.ownerReference) body.set('owner_reference', draft.ownerReference);
     body.set('feedback_round', draft.retryAction === action ? draft.retryRound ?? draft.round : draft.round);
