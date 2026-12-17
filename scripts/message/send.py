@@ -175,7 +175,7 @@ from scripts.message.review_hold import (
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
 )
 from scripts.message.send_result import (
-    HANDOFF_HEADER, HANDOFF_UNREAD, HandoffWait,
+    HANDOFF_HEADER, HANDOFF_UNREAD, REPEAT_GUARD_DETAIL, HandoffWait,
     Outcome as Outcome, EXIT as EXIT, OUTCOME_HEADERS as OUTCOME_HEADERS,
     OutcomeHeader as OutcomeHeader, NoOutcomeHeader as NoOutcomeHeader, parse_outcome as parse_outcome,
     ConfirmedSendOutcome as ConfirmedSendOutcome, UnconfirmedSendOutcome as UnconfirmedSendOutcome,
@@ -10096,7 +10096,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
         if held.held:
             if message.review_delivery:
                 record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.HELD)
-            return RepeatGuardHeld("held", f"repeat guard: copy {held.copies} held; owner notice queued")
+            return RepeatGuardHeld("held", f"{REPEAT_GUARD_DETAIL}copy {held.copies} held; owner notice queued")
         reservation = review_hold.reserved_batch(batch_key) if urgent and message.key else review_hold.NoReservedMessageBatch.EMPTY
         if (isinstance(reservation, review_hold.ReservedMessageBatch)
                 and isinstance(once_relay_status(reservation.receipt), BatchSubmissionUnconfirmed)):
@@ -10646,7 +10646,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     elif guarded.held:
         if options.review_delivery and isinstance(route, CodexPaneRecipient):
             record_acceptance(identity, started, wait=HandoffWait.HELD)
-        new_message_result = RepeatGuardHeld("held", f"repeat guard: copy {guarded.copies} held; owner notice queued")
+        new_message_result = RepeatGuardHeld("held", f"{REPEAT_GUARD_DETAIL}copy {guarded.copies} held; owner notice queued")
 
     def deliver() -> Result:
         nonlocal claim_result, log_route
