@@ -199,6 +199,10 @@ The total is 1,618.6 median CPU s over 122 files, largest first.
 - `test_verify_ssh_targets_retained.py`
 - `test_verify_ssh_targets_retry.py`
 - `test_verify_ssh_targets_routing.py`
+- `test_verify_ssh_targets_routing_cost.py`
+- `test_verify_ssh_targets_routing_dispatch.py`
+- `test_verify_ssh_targets_routing_lint.py`
+- `test_verify_ssh_targets_routing_pins.py`
 - `test_verify_step_refusal.py`
 - `test_verify_step_state.py`
 - `test_verify_target_platform.py`
