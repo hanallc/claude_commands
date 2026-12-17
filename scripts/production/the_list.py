@@ -438,7 +438,7 @@ def save_message(
     unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
     locked_store: _LockedListStore | None = None, source_slot: str = "", review_unavailable: str = "",
-    supersedes: frozenset[str] = frozenset(), reserved_questions: tuple[str, ...] = (),
+    supersedes: frozenset[str] | None = None, reserved_questions: tuple[str, ...] = (),
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
     with (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked:
@@ -3879,7 +3879,7 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
                                  action=list_exchange.ConversationAction.ASK, words=pending["text"],
                                  request=secrets.token_hex(24), recipient=pending.get("recipient", record.asker),
                                  source_slot=record.delivery_id,
-                                 supersedes=frozenset({record.supersedes}) if record.supersedes else frozenset(),
+                                 supersedes=frozenset({record.supersedes}) if record.supersedes else None,
                                  locked_store=locked)
             if saved is None:
                 raise ListError("Cannot save the follow-up.")
