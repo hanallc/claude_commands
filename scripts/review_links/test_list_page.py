@@ -4066,7 +4066,9 @@ window.fetch=()=>new Promise(resolve=>{
              'the second question');
  check(change(1).querySelector('summary [data-new-answer]'),'The change keeps its New answer mark.');
  check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
- check(answerChip().dataset.filterCount==='1','The item stays in Answers.');
+ check(document.getElementById('filter-show-answered').dataset.filterCount==='0' &&
+       document.getElementById('filter-show-answering').dataset.filterCount==='1',
+       'Only Answering includes the open follow-up.');
  const exchange=change(1).querySelector('[data-change-exchange]').textContent;
  const first=exchange.indexOf('Does the window stay open?');
  const answer=exchange.indexOf('The window stays open.');
@@ -5784,7 +5786,7 @@ window.fetch=()=>new Promise(resolve=>{
  press(5,'question','Does New item also work from the Images page?');
  await ready(()=>change(5).querySelector('[data-change-exchange]'),'the saved question');
 """)
-            self.reply_to_work_question(item, 'C5', 'Yes. The Images page keeps New item above the dialog.')
+            self.reply_to_work_question(item, 'C5', 'Yes. The Images page keeps the button above the dialog.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(5).querySelector('.question-unread'),'the unread answer');
@@ -5825,14 +5827,17 @@ window.fetch=()=>new Promise(resolve=>{
  check(!change(3).querySelector('.change-check-pending'),'Works ends the check.');
  thumb(3,'not works').click();
  await ready(()=>thumb(3,'not works').getAttribute('aria-pressed')==='true','a verdict after the check');
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
  await openChange(5);
  press(5,'question','Does the button remain at the top?');
  await ready(()=>change(5).querySelector('[data-change-exchange]')?.textContent.includes('Does the button remain at the top?'),
              'the second question');
  check(!!change(5).querySelector('summary [data-new-answer]'),'A second question keeps the first answer unread.');
- check(change(5).querySelector('[data-change-exchange]').textContent.includes('The Images page keeps New item'),
+ check(change(5).querySelector('[data-change-exchange]').textContent.includes('The Images page keeps the button'),
        'The first unread answer stays visible.');
- check(document.getElementById('filter-show-answered').dataset.filterCount==='1' && !row(1).hidden,'The item stays under Answers.');
+ check(document.getElementById('filter-show-answered').dataset.filterCount==='0' &&
+       document.getElementById('filter-show-answering').dataset.filterCount==='1',
+       'Only Answering includes the open follow-up.');
  const fetchPage=window.fetch;
  let readRequest;
  window.fetch=(path,options)=>{
@@ -5843,9 +5848,7 @@ window.fetch=()=>new Promise(resolve=>{
  };
  try{itemRead().click();}finally{window.fetch=fetchPage;}
  if(!(await readRequest)?.ok) throw new Error('Mark read did not save.');
- await ready(()=>row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
- document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
- await openRow(row(1));
+ await ready(()=>!row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
  await ready(()=>change(1).getClientRects().length,'the open item');
  thumb(1,'not works').click();
  await ready(()=>heading()==='Changes · 0 of 5 closed','changing a Works verdict');
