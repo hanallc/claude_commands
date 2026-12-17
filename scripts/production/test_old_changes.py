@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
@@ -168,6 +170,26 @@ class OnMainCellTest(unittest.TestCase):
         main = change_review.MainReader()
         with mock.patch.object(change_review.MainReader, "on_main", side_effect=AssertionError("read main")):
             self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.ON_MAIN)
+
+
+
+class OptionsTest(unittest.TestCase):
+    def test_the_repositories_and_the_default_list_come_from_the_options(self) -> None:
+        with mock.patch.object(old_changes, "run", return_value=[]) as run:
+            status = old_changes.main(["--production", "doc.md", "--repository", "~/one=alpha",
+                                       "--repository", "/two=beta", "--default-list", "gamma"])
+        self.assertEqual(status, 0)
+        self.assertEqual(run.call_args.args, (Path("doc.md"), old_changes.ListNames(
+            {Path("~/one").expanduser(): "alpha", Path("/two"): "beta"}, "gamma")))
+
+    def test_a_missing_option_or_a_pair_with_no_list_is_refused(self) -> None:
+        for arguments in (["--default-list", "gamma"], ["--repository", "/two=beta"],
+                          ["--repository", "/two", "--default-list", "gamma"]):
+            with (self.subTest(arguments=arguments), mock.patch.object(old_changes, "run") as run,
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped):
+                _ = old_changes.main(["--production", "doc.md", *arguments])
+            self.assertEqual(stopped.exception.code, 2)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

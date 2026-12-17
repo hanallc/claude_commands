@@ -16136,6 +16136,21 @@ class VerifyRunSlotTests(unittest.TestCase):
                 self.assertIsInstance(reply, wire.Wait)
                 self.assertNotIn(request.episode, fixture.server.reservations)
 
+    def test_a_bad_exempt_unit_admits_the_waiter_and_warns(self) -> None:
+        with exempt_staff(), AdmissionFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                     "lanes.natedev.fixture=1\nlanes.exempt_unit=fixture-absent\n")
+            request = fixture.request(step="gate")
+            peer = fixture.connect(request)
+            _ = fixture.server.run_pass()
+            self.assertFalse([reply for reply in peer.replies() if isinstance(reply, wire.Refused)])
+            self.assertIn(request.episode, fixture.server.reservations)
+            warnings = [entry.diagnostic for entry in records.read_memory_config(report=False).diagnostics]
+            self.assertEqual(len(warnings), 1)
+            for part in ("build_targets", "lanes.exempt_unit='fixture-absent'", "no staff row has this ID or name",
+                         land_runs.STAFF_ROWS_COMMAND):
+                self.assertIn(part, warnings[0])
+
     def test_a_missing_local_lane_refuses_new_and_queued_requests(self) -> None:
         for already_waiting in (False, True):
             with self.subTest(already_waiting=already_waiting), AdmissionFixture() as fixture:

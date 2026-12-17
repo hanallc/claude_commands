@@ -3228,8 +3228,8 @@ def landing_wait_report(directory: Path, since: float) -> str:
     """Summarize completed memory waits for the selected queue arrivals."""
     try:
         members = staff.local_snapshot()
-    except staff.StaffUnreadable:
-        members = staff.StaffSnapshot(())
+    except staff.StaffUnreadable as error:
+        return f"Cannot read the staff file: {error}"
     try:
         merge = land_runs.merge_staff_id(members)
     except target_config.ConfigError as error:

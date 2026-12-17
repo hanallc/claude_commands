@@ -2341,7 +2341,12 @@ def read_memory_config(*, report: bool = True,
                 # A local import keeps land_runs out of the modules that a detached run start loads.
                 from scripts.production import land_runs
 
-                merge = land_runs.merge_unit(registry)
+                try:
+                    merge = land_runs.merge_unit(registry)
+                except target_config.ConfigError as error:
+                    # A bad value stops no build, gate or gate cleanup: the merge unit runs with no exemption.
+                    merge = None
+                    messages.append(f"warning: {error}")
                 exempt_unit = merge.name if merge is not None else ""
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))

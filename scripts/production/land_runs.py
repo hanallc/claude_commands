@@ -122,7 +122,7 @@ def merge_unit(registry: conf.ConfigRead | None = None,
     value = target_config.lane_exempt_staff(registry)
     if not value:
         return None
-    setting = f"{target_config.LANE_EXEMPT_UNIT_KEY}={value!r}"
+    setting = f"{conf.path('build_targets')}: {target_config.LANE_EXEMPT_UNIT_KEY}={value!r}"
     try:
         members = staff.local_snapshot() if members is None else members
     except staff.StaffAbsent:

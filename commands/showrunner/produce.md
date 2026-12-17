@@ -1016,7 +1016,7 @@ Use `cargo-berth sequence` for merge order.
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
    design choices and add-ons are yours (<Throughout/> → Designs and add-ons).
-6. **A block on the user is still yours** (user, 2026-10-03, after trunk sat
+6. **A block on the user is still yours** (user, 2026-10-03, after a showrunner sat
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:

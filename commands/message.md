@@ -26,7 +26,7 @@ Send faults, blocks, and nate's own words at once.
   A name resolves on this machine first, then on the other machine.
   Staff names take precedence over registry names without regard to case.
   Without a staff match, a unique registry name selects a live freestanding Claude session.
-  For Claude recipients, `send.py` tries the running postmaster session first and relays otherwise.
+  For Claude recipients, `send.py` tries the running message service session first and relays otherwise.
 - `send.py` keeps normal messages to producers for one delivery.
   The delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
   The delay starts at the first kept message or nate's last typed input in the producer's tab, whichever is later.

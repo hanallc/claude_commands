@@ -1436,7 +1436,8 @@ def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, att
             item = ImageListRecords().read(saved, item_id)
             if isinstance(item, ListItem):
                 producer = item.producer
-        fallback = producer if producer != recipient else mockups_owner()
+        # With no producer and no page owner set, the answer stays with its recipient for a retry.
+        fallback = (producer if producer != recipient else mockups_owner()) or recipient
         attempt["recipients"].remove(recipient)
         confirmed.discard(recipient)
         _ = waits.pop(recipient, None)

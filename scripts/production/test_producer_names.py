@@ -63,6 +63,16 @@ class ProducerNameTests(unittest.TestCase):
                      "alpha-beta/C9", "--to alphabet"):
             self.assertIsNone(pattern.search(line), line)
 
+    def test_an_address_value_and_a_whole_config_value_are_session_forms(self) -> None:
+        code, config = producer_names.session_pattern(("alpha",)), producer_names.session_pattern(("alpha",), config=True)
+        for line in ('--value "holder=alpha"', "unit=alpha", "showrunner=alpha,"):
+            self.assertIsNotNone(code.search(line), line)
+        for line in ("owner=alpha.name", "unit=alpha(row)", "subunit=alpha", "key=alpha"):
+            self.assertIsNone(code.search(line), line)
+        for line in ("key=alpha", "owner.style = alpha "):
+            self.assertIsNotNone(config.search(line), line)
+        self.assertIsNone(config.search("key=alpha beta"))
+
     def test_the_sessions_scan_reads_a_private_staff_file(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

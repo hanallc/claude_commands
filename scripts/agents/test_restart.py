@@ -2907,7 +2907,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(start.call_count, len(rows) if resuming else 0)
         self.assertEqual(path.with_suffix(".claim").read_text(), f"{os.getpid()}\n")
         recovery = ("Nate runs agents stop --all there." if step in before_stop - {"staff read"} else
-                    restart.UNKNOWN_ERROR_STEP)
+                    "Nate sends this error to the top-level showrunner.")
         self.assert_detached_fault_log(path, command, state, completed, (detail, second_detail or detail), recovery,
                                        contents=contents)
 
@@ -3334,7 +3334,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         self.assertIn(f"Nate frees space on the filesystem that contains {logs}.", step)
                         full.unlink()
                     else:
-                        self.assertIn(restart.UNKNOWN_ERROR_STEP, step)
+                        self.assertIn("Nate sends this error to the top-level showrunner.", step)
                         self.assertNotIn("again", output.getvalue())
                         continue
                     self.assertIn("Then Nate runs agents stop --all again.", step)

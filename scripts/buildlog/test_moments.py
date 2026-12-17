@@ -395,8 +395,8 @@ class MomentTests(unittest.TestCase):
         self.assertEqual(rates.rates["clone_repeats_pct"], 25)
 
     def test_observed_profile_merges_with_fixed_moments_and_cuts_both_windows(self) -> None:
-        first = moments.BuildMoment(START, "first", "all", moments.NoSdlcBaseline())
-        last = moments.BuildMoment(END, "last", "all", moments.NoSdlcBaseline())
+        first = moments.BuildMoment(START, "first", "all", moments.NoQuotedBaseline())
+        last = moments.BuildMoment(END, "last", "all", moments.NoQuotedBaseline())
         profile_at = START + timedelta(days=1)
         with mock.patch.object(moments, "MOMENTS", (first, last)):
             with closing(self.connection(sample(profile_at.isoformat(), power_profile="performance"))) as connection:
@@ -419,7 +419,7 @@ class MomentTests(unittest.TestCase):
 
     def test_hana_scoped_moment_limits_both_rates_and_p50_to_hana(self) -> None:
         at = START + timedelta(days=1)
-        moment = moments.BuildMoment(at, "hana optimization", "hana", moments.NoSdlcBaseline())
+        moment = moments.BuildMoment(at, "hana optimization", "hana", moments.NoQuotedBaseline())
         with mock.patch.object(moments, "MOMENTS", (moment,)):
             lines = self.section(
                 build("hana-before", 3600, repo="hana", step="clippy", duration_s=20),
@@ -486,7 +486,7 @@ class MomentTests(unittest.TestCase):
         self.assertIn("(baseline 73.7)", clones)
 
     def test_sdlc_annotation_marks_only_relative_differences_above_five_percent(self) -> None:
-        baseline = moments.SdlcBaseline((
+        baseline = moments.QuotedBaseline((
             moments.BaselineFigure("nextest", 5 / 7 * 1.04),
             moments.BaselineFigure("clippy", 1.0),
         ))

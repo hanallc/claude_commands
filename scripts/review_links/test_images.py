@@ -42,7 +42,7 @@ from scripts.production import delivery_state, goal, list_exchange, staff, the_l
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, review_items, send_hold
+from scripts.review_links import question_record, review_items, review_submissions, send_hold
 from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -297,6 +297,27 @@ class ChangeImageTests(ImagesFixture):
 
 
 class ImagesTests(ImagesFixture):
+    def routes_for(self, *recipients: staff.StaffId) -> tuple[list[staff.StaffId], list[str]]:
+        """Route an answer for recipients with no staff row; give the routed recipients and the saved recipients."""
+        attempt = cast(image_store.ImageAnswer, cast(object, {"message": "Use a darker border.",
+                                                              "recipients": list(recipients), "confirmed": []}))
+        saved = cast(image_store.ImageAnswers, cast(object, {"attempts": {"answer-key": attempt}}))
+        with patch.object(image_store, "write_answers"):
+            routes = images._image_delivery_routes(  # pyright: ignore[reportPrivateUsage]
+                self.temporary, saved, attempt, "answer-key", recheck_waits=False)
+        return list(routes), list(attempt["recipients"])
+
+    def test_an_answer_with_no_available_recipient_goes_to_the_mockups_page_owner(self) -> None:
+        gone, producer = (staff.StaffId("00000000-0000-4000-8000-0000000000d1"),
+                          staff.StaffId("00000000-0000-4000-8000-0000000000d2"))
+        self.assertEqual(self.routes_for(gone, producer), ([self.mockups_owner_id], [self.mockups_owner_id]))
+
+    def test_an_answer_with_no_route_and_no_page_owner_waits_with_its_recipient(self) -> None:
+        gone = staff.StaffId("00000000-0000-4000-8000-0000000000d1")
+        with (patch.object(images, "mockups_owner", return_value=staff.StaffId("")),
+              patch.object(review_submissions, "page_owner", return_value=review_submissions.PageOwnerUnavailable())):
+            self.assertEqual(self.routes_for(gone), ([], [gone]))
+
     def test_unknown_image_owners_stay_plain(self) -> None:
         record = self.register()
         unknown = record.copy()

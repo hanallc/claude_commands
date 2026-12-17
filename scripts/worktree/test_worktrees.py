@@ -544,7 +544,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 result = self.command(self.repository, arguments + [str(repository), target_branch, str(receipt)] + switches)
                 if repository == other_repo:
                     self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn(", the repository of ", result.stderr)
+                    self.assertIn(f"{other_repo}: expected {self.repository}, the repository of {document}", result.stderr)
                     self.assertFalse(receipt.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)

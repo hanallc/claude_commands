@@ -2,6 +2,7 @@
 
 List 3016 removed the producer names. List 3019 removed the showrunner and unit names; `--sessions` finds those.
 The scan reads the names from the staff file at run time and stores none.
+`--sessions` checks only the forms in session_pattern, so 0 lines does not prove that no session name remains.
 """
 from __future__ import annotations
 
@@ -91,11 +92,12 @@ def tracked_files(root: Path) -> list[PurePosixPath]:
     return [PurePosixPath(name) for name in listed.decode().split("\0") if name]
 
 
-def session_pattern(names: Iterable[str]) -> re.Pattern[str]:
+def session_pattern(names: Iterable[str], *, config: bool = False) -> re.Pattern[str]:
     """Match a name only in a form that names a session; the same word in any other form has another meaning.
 
     The forms, with NAME for a name: a change ID ("NAME/C9"), an address option ("--to NAME", "--owner list=NAME"),
-    a role after the name ("the NAME showrunner") and a dated note ("(NAME, Dec 13)").
+    an address value ("holder=NAME", "unit=NAME"), a role after the name ("the NAME showrunner") and a dated note
+    ("(NAME, Dec 13)"). In config, a line whose whole value is a name ("key=NAME") is a form too.
     A unit type before a role ("the style showrunner") is a kind, not a name.
     """
     words = sorted(set(names), key=len, reverse=True)
@@ -111,7 +113,9 @@ def session_pattern(names: Iterable[str]) -> re.Pattern[str]:
         name + r"/C\d+",
         r"--(?:to|from|production|owner|unit|showrunner)[ =](?:[\w-]+=)?" + name + r"(?![\w-])",
         r"\b[Tt]he " + named + r" (?:showrunner|unit|production|session)\b",
+        r"(?<![\w.-])(?:holder|sender|owner|unit|showrunner|production)=" + name + r"(?![\w.(\[-])",
         r"\(" + name + r", [A-Z][a-z]{2} \d",
+        *([r"^\s*[\w.-]+\s*=\s*" + name + r"\s*$"] if config else []),
     )))
 
 
@@ -128,9 +132,9 @@ def name_hits(root: Path, paths: Iterable[PurePosixPath], pattern: re.Pattern[st
     return hits
 
 
-# Data files copied from live records; their names are record data, not rules.
-RECORD_COPIES = frozenset({"builds_page_real_rows.json", "memory_page_proof.mjs", "queue_fixture.py",
-                           "fake_unit_host.py", "push_catalog.py", "push_texts_reviewed.json"})
+# Data files that hold copies of live records; their names are record data, not rules.
+RECORD_COPIES = frozenset({"builds_page_real_rows.json", "memory_page_proof.mjs", "fake_unit_host.py",
+                           "push_texts_reviewed.json"})
 
 
 def session_names(record: staff.StaffSnapshot) -> frozenset[str]:
@@ -150,11 +154,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--sessions", action="store_true", help="find showrunner and unit names")
     sessions = cast(bool, parser.parse_args(argv).sessions)
     record = staff.snapshot()
-    pattern = session_pattern(session_names(record)) if sessions else name_pattern(producer_names(record))
+    names = session_names(record) if sessions else producer_names(record)
+    pattern = session_pattern(names) if sessions else name_pattern(names)
+    config_pattern = session_pattern(names, config=True) if sessions else pattern
     kind = "a showrunner or unit" if sessions else "a producer"
     paths = [path for path in tracked_files(ROOT) if not sessions or path.name not in RECORD_COPIES]
     code = name_hits(ROOT, code_paths(ROOT, paths), pattern)
-    config = name_hits(ROOT, filter(is_config_path, paths), pattern)
+    config = name_hits(ROOT, filter(is_config_path, paths), config_pattern)
     for heading, hits in (("code", code), ("config", config)):
         print(f"{heading}: {len(hits)} lines name {kind}")
         for hit in hits:
