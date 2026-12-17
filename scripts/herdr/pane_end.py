@@ -120,7 +120,7 @@ def main(arguments: list[str] | None = None) -> int:
     args = parser.parse_args(arguments, namespace=Arguments())
     try:
         outcome = close_ended(args.session, args.pane, args.terminal,
-                              lock_seconds=conf.read("shutdown").number("pane_end_lock_wait_seconds"))
+                              lock_seconds=conf.read("shutdown").number("upkeep_row_wait_seconds"))
     except (herdr_types.HerdrFailure, conf.Unusable, OSError, ValueError, subprocess.SubprocessError,
             staff.StaffRefused, staff.StaffUnreadable) as error:
         line = f"anomaly: pane {args.pane}: ended-process close failed: {' '.join(str(error).split())}"
