@@ -745,7 +745,6 @@ def require_submitted_title(words: str, kind: object) -> None:
         return
     if title := new_item_dialog.submitted_title(words, kind):
         the_list.require_title_limit(title)
-        the_list.require_action_title(title, question=kind == new_item_dialog.SubmissionKind.QUESTION)
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:

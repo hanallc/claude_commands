@@ -1472,7 +1472,7 @@ class TheListTests(unittest.TestCase):
 
     def test_commands_preserve_fields_text_and_history(self) -> None:
         content = "Use the result.\r\n\n\n## Latest status\n\nThis heading stays in the text.\n"
-        result = self.command("add", "--item-type", "Task", "--title", 'The page: "List"', "--owner", RUNNER.id,
+        result = self.command("add", "--item-type", "Task", "--title", 'Show the page: "List"', "--owner", RUNNER.id,
             "--number", "106", "--source", "nate", "--state", "Working", "--unit", "unit-board",
             "--next-check", "2026-11-16T19:00:00+00:00", "--eta", "Nov 16 15:00 EST",
             "--next-step", content, "--latest-status", content, "--evidence", content, "--done-when", content,
@@ -1519,7 +1519,7 @@ class TheListTests(unittest.TestCase):
         self.assertIn('"action": "Marked read"', path.read_text())
         self.assertEqual(item.log[1], list_records.ItemChange(START, list_records.MarkedRead(), "nate"))
         self.assertIn("| # | Owner | Producer | Item | State | Next step | ETA | Update |", self.command("list")[1])
-        self.assertRegex(self.command("list")[1], r'\| 106 \| show \| morty \| The page: "List" \| Working · Needs me;')
+        self.assertRegex(self.command("list")[1], r'\| 106 \| show \| morty \| Show the page: "List" \| Working · Needs me;')
 
     def test_page_read_logs_the_read_time_and_keeps_the_shown_reply_time(self) -> None:
         item = self.add()
@@ -3038,7 +3038,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         the_list.require_action_title("Why is the queue slow?", question=True)
         with self.assertRaisesRegex(list_records.ListError, '"Why" is not one'):
             the_list.require_action_title("Why is the queue slow?", question=False)
-        the_list.require_action_title("fix: the queue guess", question=False)
+        the_list.require_action_title("Bug: Fix the queue guess", question=False)
 
     def test_studio_refuses_a_changed_title_without_an_action_verb(self) -> None:
         item = self.add()
@@ -3113,7 +3113,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((code, error), (0, ""))
         self.assertIn(status, output)
         self.assertIn(step, output)
-        self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--title", "New title",
+        self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--title", "Make the title",
                                       "--add-evidence", "New fact."), (0, "", ""))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual((saved.latest_status, saved.next_step, saved.evidence),
@@ -3402,7 +3402,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", item.id, "--producer", "dwight", "--next-step", "Read the plan.",
                                       "--source", "morty"), (0, "", ""))
         self.assertEqual(self.command("update", "--id", item.id, "--producer", "morty", "--source", "morty"), (0, "", ""))
-        self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id, "--producer", "morty",
+        self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Add the item", "--owner", RUNNER.id, "--producer", "morty",
                                       "--source", "morty"), (0, "L2\n", ""))
         self.assertEqual(self.notices, [])
 
@@ -3510,7 +3510,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
 
     def test_a_task_takes_a_unit_or_a_producer_as_owner(self) -> None:
-        unit = self.command("add", "--item-type", "Task", "--title", "Unit task", "--owner", OWNER.id,
+        unit = self.command("add", "--item-type", "Task", "--title", "Run the unit task", "--owner", OWNER.id,
                             "--producer", "dwight", "--source", "morty")
         self.assertEqual(unit[:2], (0, "L1\n"))
         self.assertEqual(list_records.load(MORTY.id, "L1").owner, OWNER.id)
@@ -3703,7 +3703,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add(changes={"producer": BOB.id})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             for option, value in (("--eta", "No ETA yet"), ("--state", "Working"), ("--next-check", START.isoformat()),
-                                  ("--title", "New title"), ("--done-when", "The plan is public."),
+                                  ("--title", "Make the title"), ("--done-when", "The plan is public."),
                                   ("--unit", "unit-board"), ("--evidence", "An updated result."),
                                   ("--description", "Change the description."),
                                   ("--add-evidence", "An additional result."), ("--owner", RUNNER.id),
@@ -3787,7 +3787,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     saved = list_records.load(MORTY.id, item.id)
                     self.assertEqual(saved.unit, unit.name)
                     self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"unit": unit.name}))
-                    code, number, error = self.command("add", "--title", "New item", "--item-type", "Task",
+                    code, number, error = self.command("add", "--title", "Add the item", "--item-type", "Task",
                                                        "--source", OTHER.name, "--owner", OTHER.id, "--unit", unit.id)
                     self.assertEqual((code, error), (0, ""))
                     self.assertEqual(list_records.load(MORTY.id, number.strip()).unit, unit.name)
@@ -4120,13 +4120,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
             for number, reference in enumerate((BOB.name, BOB.id), 1):
                 with self.subTest(reference=reference):
                     identity = f"L{number}"
-                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Add the item", "--owner", RUNNER.id,
                                                   "--source", "bob", "--producer", reference), (0, f"{identity}\n", ""))
                     item = list_records.load(MORTY.id, identity)
-                    self.assertEqual((item.title, item.owner, item.producer), ("New item", RUNNER.id, BOB.id))
+                    self.assertEqual((item.title, item.owner, item.producer), ("Add the item", RUNNER.id, BOB.id))
                     self.assertEqual(item.requested_by, BOB.id)
         self.assertEqual(self.notices, [
-            (RUNNER.id, f"bob is the producer of item {number}: New item. Send design questions on this item to bob.")
+            (RUNNER.id, f"bob is the producer of item {number}: Add the item. Send design questions on this item to bob.")
             for number in (1, 2)
         ])
 
@@ -4141,7 +4141,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             environment = {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": MORTY.current_session if session else ""}
             with self.subTest(session=session, options=options), patch.dict(os.environ, environment):
                 identity = f"L{number}"
-                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Add the item", "--owner", RUNNER.id,
                                               "--source", "terminal", *options), (0, f"{identity}\n", ""))
                 item = list_records.load(MORTY.id, identity)
                 self.assertEqual(item.requested_by, expected)
@@ -4149,7 +4149,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 assert isinstance(added, list_records.FieldChange)
                 self.assertEqual(added.fields.get("requested_by"), expected)
         with patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}):
-            self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+            self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Add the item", "--owner", RUNNER.id,
                                           "--source", "terminal", "--requested-by", OTHER.name),
                              (1, "", f"the_list: invalid requester {OTHER.name!r}: give nate, a staff ID or a filing session\n"))
 
@@ -4169,7 +4169,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         for number, (caller, options, producer) in enumerate(cases, 1):
             with self.subTest(role=caller.kind), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
                 identity = f"L{number}"
-                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", OWNER.id,
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Add the item", "--owner", OWNER.id,
                                               "--source", caller.name, *options), (0, f"{identity}\n", ""))
                 item = list_records.load(MORTY.id, identity)
                 self.assertEqual((item.requested_by, item.producer), (caller.id, producer))
@@ -4181,7 +4181,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
             for options in (("--producer", OTHER.name), ("--producer", OTHER.id)):
                 with self.subTest(options=options):
-                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Add the item", "--owner", RUNNER.id,
                                                   "--source", "bob", *options),
                                      (1, "", "the_list: To add an item, use --producer bob or your staff ID.\n"))
         self.assertEqual(the_list.records(MORTY.id), [])
@@ -6093,12 +6093,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(typed.item_type, list_records.ItemType.TASK)
         self.assertIs(typed.state, list_records.ItemState.CLOSED)
         self.assertEqual((typed.closed, typed.unread_since), (closed.closed, closed.unread_since))
-        code, _, error = self.command("update", "--id", item.id, "--item-type", "Bug", "--title", "New words",
+        code, _, error = self.command("update", "--id", item.id, "--item-type", "Bug", "--title", "Fix the words",
                                       "--source", "morty")
         self.assertNotEqual(code, 0)
         self.assertIn("reopen the Closed item", error)
         with self.assertRaisesRegex(list_records.ListError, "reopen the Closed item"):
-            _ = the_list.update(MORTY.id, item.id, {"title": "New words"}, source="morty")
+            _ = the_list.update(MORTY.id, item.id, {"title": "Fix the words"}, source="morty")
         self.assertEqual(list_records.load(MORTY.id, item.id), typed)
 
     def test_likely_type_reads_the_title_then_the_commit_lead(self) -> None:
@@ -8120,7 +8120,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             with self.subTest(state=state):
                 if state is list_records.ItemState.NEW:
                     before = {item.id for item in the_list.records(MORTY.id)}
-                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Needs approval",
+                    self.assertEqual(self.command("add", "--item-type", "Task", "--title", "Ask for approval",
                                                   "--owner", RUNNER.id, "--mark", "Paused", "--source", "nate")[0], 0)
                     item, = (item for item in the_list.records(MORTY.id) if item.id not in before)
                     self.assertEqual((item.state, item.marks), (state, {"Paused"}))

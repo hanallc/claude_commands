@@ -904,10 +904,10 @@ def require_title_limit(title: str) -> None:
 
 # List 2761 (nate, 12-12): a title says what the work does, so its first word is an action verb.
 ACTION_VERBS = frozenset({
-    "accept", "add", "align", "allow", "answer", "ask", "assign", "block", "build", "bump", "cache", "change",
+    "accept", "add", "adjust", "align", "allow", "avoid", "answer", "ask", "assign", "block", "build", "bump", "cache", "change",
     "check", "choose", "clean", "clear", "close", "collect", "combine", "confirm", "convert", "copy", "count",
-    "create", "cut", "decide", "delete", "demote", "deploy", "design", "detect", "document", "drop", "enable",
-    "explain", "fetch", "file", "filter", "find", "finish", "fix", "format", "give", "group", "hide", "hold",
+    "create", "cut", "decide", "delete", "deliver", "demote", "deploy", "design", "detect", "document", "drop", "edit", "enable", "enforce", "ensure", "expand", "extend",
+    "explain", "fetch", "file", "filter", "find", "finish", "fix", "format", "free", "give", "group", "guard", "handle", "hide", "hold", "improve", "increase",
     "investigate", "isolate", "keep", "label", "let", "limit", "link", "list", "load", "log", "lower", "make",
     "mark", "measure", "merge", "migrate", "move", "name", "notify", "open", "pause", "pin", "plan", "prevent",
     "promote", "protect", "prove", "publish", "pull", "push", "put", "queue", "raise", "rank", "read", "record",
@@ -918,14 +918,20 @@ ACTION_VERBS = frozenset({
     "track", "trace", "transfer", "tune", "turn", "unify", "update", "upgrade", "use", "verify", "wait", "warn",
     "watch", "write",
 })
-"""The first words that a work title can have. A Question keeps its own words."""
+"""The first words that a work title can have. A Question or an Investigation keeps its own words."""
+
+ASKING_TYPES = frozenset({ItemType.QUESTION, ItemType.INVESTIGATION})
+"""Types whose title can ask, such as "Why is the queue slow"."""
 
 
 def require_action_title(title: str, *, question: bool) -> None:
-    """Refuse a work title that does not start with an action verb (List 2761)."""
+    """Refuse a work title that does not start with an action verb (List 2761). A "Type:" lead word is skipped."""
     if question:
         return
-    first = next(iter(title.split()), "")
+    words = title.split()
+    if words and words[0].endswith(":"):
+        words = words[1:]
+    first = next(iter(words), "")
     if first.strip(".,:;!\"'").casefold() not in ACTION_VERBS:
         raise ListError(f'A title starts with an action verb, such as Fix, Make, Stop, Remove or Add. "{first}" is not one. '
                         + "Say what the work does, not how things are.")
@@ -4222,17 +4228,12 @@ def report_route(owner: staff.StaffId, members: staff.StaffSnapshot, *,
     return ReportRoute(keeper_id, producer, unit)
 
 
-def _require_investigation_title(title: str) -> None:
-    require_title_limit(title)
-    require_action_title(title, question=False)
-
-
 @contextmanager
 def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason: str,
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason, check_title=_require_investigation_title) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 
@@ -7103,8 +7104,9 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
         if "title" in changes and changes["title"] != item.title:
             require_title_limit(changes["title"])
-            require_action_title(changes["title"],
-                                 question=changes.get("item_type", item.item_type) is ItemType.QUESTION)
+            if isinstance(page_edit, PageRequest) and page_edit.action == "edit-title":
+                require_action_title(changes["title"],
+                                     question=changes.get("item_type", item.item_type) in ASKING_TYPES)
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -11013,7 +11015,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
     title = cast(str, args.title)
     require_title_limit(title)
-    require_action_title(title, question=changes.get("item_type", likely_type(title)) is ItemType.QUESTION)
+    require_action_title(title, question=changes.get("item_type", likely_type(title)) in ASKING_TYPES)
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
@@ -11252,7 +11254,7 @@ def main(argv: list[str] | None = None) -> int:
             changes = _cli_changes(args, record, add_evidence)
             if (title := changes.get("title")) is not None and title != (saved := list_records.load(keeper, identity)).title:
                 require_title_limit(title)
-                require_action_title(title, question=changes.get("item_type", saved.item_type) is ItemType.QUESTION)
+                require_action_title(title, question=changes.get("item_type", saved.item_type) in ASKING_TYPES)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
             review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")

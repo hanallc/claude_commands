@@ -21,8 +21,8 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 
 A Bug or Enhancement has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
 For the other types, a title states the work to do. Put results and details in the status.
-A title that the_list.py add or update sets, or that a page saves, starts with an action verb, such as Fix, Make, Stop, Remove or Add.
-The List refuses other first words. `ACTION_VERBS` in `scripts/production/the_list.py` lists the verbs. A Question keeps its own words.
+New item keeps the requester's words. A later title that `the_list.py add` or `update` sets, or a Studio title edit, starts with an action verb, such as Fix, Make, Stop, Remove or Add.
+The List refuses other first words. `ACTION_VERBS` in `scripts/production/the_list.py` lists the verbs. A lead "Type:" word is skipped. A Question or an Investigation keeps its own words.
 Use the first line for the title. The default limit is 200 characters.
 For a Scheduled item, use the instruction as the title.
 
