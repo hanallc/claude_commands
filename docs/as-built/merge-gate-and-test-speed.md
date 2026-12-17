@@ -1605,7 +1605,7 @@ New files can be selected.
 The command applies the patch with `git apply --3way`.
 It sends the selected test modules and changed Python imports to the queue in one `gate.py --tests-only` call.
 The gate runs the tests and imports from the candidate commit.
-Each attempt uses `check_time_limit_seconds` for the queue wait and the gate run together.
+Each attempt uses `check_time_limit_seconds` for the gate run only. The limit starts when the gate starts, so the wait in the build line does not count.
 At the limit, Fast Track sends SIGTERM to the gate and waits up to `GATE_CLEANUP_SECONDS`.
 If the gate stays active, Fast Track sends SIGKILL to its process group.
 The copy stays reserved until gate recovery finishes.
