@@ -64,7 +64,7 @@ class Team:
 
 
 class NoProducer(Enum):
-    """morty, Dec 1: a member with no producer shows in one last column, so that it is not hidden."""
+    """The List producer, Dec 1: a member with no producer shows in one last column, so that it is not hidden."""
 
     COLUMN = "No producer"
 
@@ -86,7 +86,7 @@ def _team_rank(team: Team) -> tuple[int, str]:
 def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Collection[str]) -> tuple[Column, ...]:
     """Place each showrunner under the producer of its own row and under the producer of each shown unit.
 
-    A unit shows when it owns an open item (morty, Dec 1). The columns go in the order of the producer tabs.
+    A unit shows when it owns an open item (the List producer, Dec 1). The columns go in the order of the producer tabs.
     """
     producers = {row.id: row for row in staff.active(members, "producer")
                  if not isinstance(row.retirement, staff.RetiredProducer)}
@@ -117,7 +117,7 @@ def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Colle
         groups = units.get(lead.id, {})
         for key in dict.fromkeys((producer_of(lead.id), *groups)):
             teams.setdefault(key, []).append(Team(person(lead), tuple(sorted(groups.get(key, ()), key=_rank))))
-    # morty, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
+    # The List producer, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
     columns = [Column(person(row), tuple(sorted(teams.get(identity, ()), key=_team_rank)))
                for identity, row in sorted(producers.items(), key=lambda pair: list_page.staff_order(members, pair[0]))]
     if orphans := teams.get(NoProducer.COLUMN):

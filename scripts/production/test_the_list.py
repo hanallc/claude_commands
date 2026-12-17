@@ -1409,7 +1409,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(updated, {})
 
     def test_log_field_changes_shows_the_first_requester_after_legacy_added_omits_it(self) -> None:
-        item = self.add(changes={"requested_by": list_records.RequestedBy.DWIGHT})
+        item = self.add(changes={"requested_by": OTHER.id})
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
         header, marker, _ = path.read_text().partition("## Log\n\n")
         _ = path.write_text(header + marker
@@ -1418,6 +1418,16 @@ class TheListTests(unittest.TestCase):
             + '- 2026-11-16 18:20:00+00:00 Updated requested_by: "nate" — morty\n')
         changes = list(the_list.log_field_changes(list_records.load(MORTY.id, item.id)))
         self.assertEqual(changes[1:], [{"requested_by": list_records.RequestedBy.NATE}, {}])
+
+    def test_an_old_record_that_names_its_producer_requester_reads_as_the_staff_id(self) -> None:
+        item = self.add(changes={"requested_by": OTHER.id})
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
+        text = path.read_text()
+        self.assertIn(OTHER.id, text)
+        _ = path.write_text(text.replace(OTHER.id, OTHER.name))
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(saved.requested_by, OTHER.id)
+        self.assertEqual(next(the_list.log_field_changes(saved))["requested_by"], OTHER.id)
 
     def test_commands_preserve_fields_text_and_history(self) -> None:
         content = "Use the result.\r\n\n\n## Latest status\n\nThis heading stays in the text.\n"
@@ -1429,7 +1439,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(result, (0, "L106\n", ""))
         item = list_records.load(MORTY.id, "L106")
         self.assertEqual((item.number, item.owner, item.unit, item.state, item.requested_by),
-            (106, RUNNER.id, "unit-board", list_records.ItemState.WORKING, list_records.RequestedBy.DWIGHT))
+            (106, RUNNER.id, "unit-board", list_records.ItemState.WORKING, OTHER.id))
         self.assertEqual((item.next_step, item.latest_status, item.evidence, item.done_when), (content,) * 4)
         self.assertEqual((item.opened, item.updated, item.unread_since), (START,) * 3)
         self.assertIs(item.closed, list_records.NoTimestamp.UNSET)
@@ -1443,7 +1453,7 @@ class TheListTests(unittest.TestCase):
             "title": item.title, "owner": RUNNER.id, "producer": MORTY.id, "state": list_records.ItemState.WORKING,
             "eta": item.eta, "next_step": content, "latest_status": content, "unit": "unit-board",
             "next_check": START + timedelta(hours=1), "done_when": content, "evidence": content,
-            "requested_by": list_records.RequestedBy.DWIGHT, "item_type": list_records.ItemType.TASK}))
+            "requested_by": OTHER.id, "item_type": list_records.ItemType.TASK}))
         self.assertEqual(self.command("mark-read", "--id", item.id, "--source", "nate"), (0, "", ""))
         self.assertIs(list_records.load(MORTY.id, item.id).unread_since, list_records.NoTimestamp.UNSET)
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=10)):
@@ -1811,11 +1821,11 @@ else:
                             with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": OTHER.current_session}):
                                 code, _, error = self.command("confirm", "--id", item.id, "--run", run_key)
                             self.assertEqual(code, 1)
-                            self.assertIn("only the owner or morty", error)
+                            self.assertIn("only the owner or the List producer", error)
                         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
                             code, _, error = self.command("confirm", "--id", item.id)
                         self.assertEqual(code, 1)
-                        self.assertIn("only the owner or morty", error)
+                        self.assertIn("only the owner or the List producer", error)
                         if case != "timeout":
                             with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
                                 result = self.command("confirm", "--id", item.id, "--run", run_key)
@@ -4058,7 +4068,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (BOB.current_session, (), BOB.id),
             (BOB.current_session, ("--requested-by", "nate"), list_records.RequestedBy.NATE),
             ("", (), list_records.RequestedBy.NATE),
-            ("", ("--requested-by", "dwight"), list_records.RequestedBy.DWIGHT),
+            ("", ("--requested-by", "dwight"), OTHER.id),
             ("", ("--requested-by", BOB.id), BOB.id),
         )
         for number, (session, options, expected) in enumerate(cases, 1):
@@ -4182,8 +4192,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             for name, *args in commands:
                 with self.subTest(command=name):
                     self.assertEqual(self.command(name, *args, "--source", "dwight"),
-                                     (1, "", f"the_list: only morty can run {name}\n"))
-            self.assertEqual(self.command("type-move", "--write"), (1, "", "the_list: only morty can run type-move\n"))
+                                     (1, "", f"the_list: only the List producer can run {name}\n"))
+            self.assertEqual(self.command("type-move", "--write"), (1, "", "the_list: only the List producer can run type-move\n"))
             self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
                              (1, "", f"the_list: no List folder for keeper {BOB.id}\n"))
@@ -4197,7 +4207,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient or morty can answer.\n"))
+                             (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(the_list.records(MORTY.id), [item])
         legacy = self.legacy_item(BOB, list_records.ItemState.WORKING)
@@ -4207,7 +4217,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient or morty can answer.\n"))
+                             (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
         self.assertEqual(list_records.load(BOB.id, legacy.id), opened)
         self.assertEqual(self.notices, [])
 
@@ -5124,7 +5134,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 "--why", "A config change needs nate.")
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
             refused = self.command(*args)
-        self.assertEqual(refused, (1, "", "the_list: only the item's producer or morty can open an ask\n"))
+        self.assertEqual(refused, (1, "", "the_list: only the item's producer or the List producer can open an ask\n"))
         self.assertEqual(list_records.load(MORTY.id, item.id).asks, ())
         _ = the_list.move_open_producer(MORTY.id, item.id, MORTY.id, BOB.id, source="morty")
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
@@ -5664,7 +5674,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 for refused in refused_producers:
                     with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
                         self.assertEqual(self.command(*args),
-                            (1, "", "the_list: Only the question recipient or morty can answer.\n"))
+                            (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
                 self.assertEqual(list_records.load(keeper, assigned.id), reassigned)
                 morty_item = list_records.load(MORTY.id, assigned.id)
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
@@ -7093,7 +7103,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_update_refuses_a_new_producer_or_owner_in_a_legacy_folder(self) -> None:
         item = self.legacy_item(BOB, list_records.ItemState.WORKING)
-        refusal = (1, "", "the_list: move the item to morty's List before you change its producer or owner\n")
+        refusal = (1, "", "the_list: move the item to the List producer's List before you change its producer or owner\n")
         for options in (("--producer", "dwight"), ("--owner", RUNNER.id)):
             with self.subTest(options=options):
                 self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, *options,
@@ -7112,7 +7122,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             _ = the_list.main(["update", "--help"])
         self.assertEqual(result.exception.code, 0)
         help_text = " ".join(output.getvalue().split())
-        self.assertIn("Producers and Morty must supply --keeper for a legacy item.", help_text)
+        self.assertIn("Producers and the List producer must supply --keeper for a legacy item.", help_text)
         self.assertIn("Owner updates refuse --keeper. They try a unique legacy folder "
                       + "if the item is absent from the configured List folder.", help_text)
 

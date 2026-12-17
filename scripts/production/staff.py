@@ -49,7 +49,7 @@ from scripts.agents.staff_record import (
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
-from scripts.lib import git_files, ssh_text
+from scripts.lib import conf, git_files, ssh_text
 from scripts.production.development_roles import (
     BaseKind, base_kind, document_job_admits, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
@@ -6231,6 +6231,12 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
     return _record_transaction(edit)
 
 
+def list_keeper_id() -> StaffId | None:
+    """The fixed staff id of the List producer: page.list.owner in config/console.conf (List 2946)."""
+    configured = conf.read_or_repository("console").origin("page.list.owner", str)
+    return None if isinstance(configured, conf.UnavailableValue) else StaffId(configured.value)
+
+
 # A rename keeps the old name of these kinds, so a send to the old name can name the new one.
 FORMER_NAME_KINDS = frozenset(("unit", "producer", "showrunner"))
 
@@ -6257,7 +6263,7 @@ def rename(staff_id: StaffId, new_name: str, *,
                 validate_unit_name_for_write(new_name)
             elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
-                if row.name.casefold() == "morty" or row.awaits_legacy_removal:
+                if row.id == list_keeper_id() or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
                 _require_available_current_name(new_name, others)
                 require_available_name(new_name, others)

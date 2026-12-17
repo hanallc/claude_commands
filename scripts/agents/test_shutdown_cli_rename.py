@@ -804,6 +804,7 @@ print(json.dumps(profiles))
         producer = fixture_member("producer", name=self.prefix + "producer")
         taken = fixture_member("showrunner", name=self.prefix + "taken")
         control = fixture_member("producer", name="morty")
+        _ = self.enterContext(mock.patch.object(staff, "list_keeper_id", return_value=control.id))
         key = f"producer.{producer.name}"
         _ = write_registry(self.registry, {"roles": {key: "claude:opus:high", "producer.morty": "claude:opus:low"}})
         before = self.registry.read_bytes()

@@ -5869,7 +5869,7 @@ document.body.append(result);
   recordDetails(row).querySelector('[data-waiting-note]').textContent==='morty will answer.' &&
   recordDetails(row).querySelector('[value="question"]'),'A direct link opens the waiting row with Ask.');
  check(count.textContent.startsWith('1 of 2'),'The linked row counts in All and stays outside Working.');
- for(const savedShow of ['waiting-answer','morty-answering']){
+ for(const savedShow of ['waiting-answer']){
   location.hash=new URLSearchParams({show:savedShow,item:row.dataset.key}).toString();
   await flush();
   check(document.getElementById('filter-show-working').getAttribute('aria-pressed')==='true' && !row.hidden,

@@ -470,12 +470,15 @@ class ProducerLifecycleTests(unittest.TestCase):
         return fixture_member("producer", name=name, doc=staff.LiveDoc("natedev", folder),
                               worktree=staff.PresentWorktree("natedev", folder))
 
+    def list_producer(self) -> staff.StaffRow:
+        """Make the fixture List producer: a producer row that console.conf names."""
+        keeper = self.producer("morty")
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={keeper.id}\n")
+        return keeper
+
     def test_create_refuses_the_staff_row_live_name_and_missing_template(self) -> None:
         taken = fixture_member("showrunner", name="taken")
         before = self.registry.read_bytes()
-        for name in ("morty", "Morty"):
-            self.assertIn("reserved producer name", command("add-producer", name)[2])
-            self.assertFalse(producer_creation.record_path(name).exists())
         self.assertIn("staff row", command("add-producer", taken.name)[2])
         live = roster.RosterEntry("natedev", "claude", "freestanding", "live", "running",
             roster.Messageable("session:live"), "", roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker())
@@ -505,9 +508,9 @@ class ProducerLifecycleTests(unittest.TestCase):
 
     def test_rename_keeps_identity_and_moves_the_doc(self) -> None:
         old = self.producer("dwight")
-        _ = self.producer("morty")
+        _ = self.list_producer()
         taken = fixture_member("showrunner", name="taken")
-        self.assertIn("morty", command("rename", "morty", "new")[2])
+        self.assertIn("keep the List producer", command("rename", "morty", "new")[2])
         self.assertIn("another staff row", command("rename", old.name, taken.name)[2])
         for name in (old.name, "new"):
             with self.subTest(pending_admission=name):
@@ -752,7 +755,7 @@ class ProducerLifecycleTests(unittest.TestCase):
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")
-        _ = self.producer("morty")
+        _ = self.list_producer()
         with patch.object(restart_support, "send_message",
                           return_value=restart_support.MessageKept(kind="kept", reason="in a review")) as send:
             for _ in range(2):
@@ -1019,7 +1022,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertFalse(path.exists(), str(path))
 
     def test_producer_retirement_cleans_up_a_clone_without_a_handoff(self) -> None:
-        source = self.producer("morty")
+        source = self.list_producer()
         assert isinstance(source.worktree, staff.PresentWorktree)
         row = producer_creation.admit_clone("dwight", fixture_runtime_id("producer clone"),
             staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
@@ -1154,7 +1157,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(staff.snapshot().by_id(row.id))
 
     def test_producer_retirement_cleans_up_after_the_handoff(self) -> None:
-        _ = self.producer("morty")
+        _ = self.list_producer()
         row = self.producer("dwight")
         handoff = self.root / "documents/dwight/handoff.md"
         _ = handoff.write_text("No items.\n", encoding="utf-8")

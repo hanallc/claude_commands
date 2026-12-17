@@ -339,7 +339,7 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
                   + "finish --discard drops the work and both branches.")
             return FinishExit.UNCOMMITTED_WORK.value
         case worktrees.NotOnMain(path=kept, reason=reason, pushed=True):
-            print(f"{kept} kept: the branch is on origin and not on main: {reason}. Send this line to bob.")
+            print(f"{kept} kept: the branch is on origin and not on main: {reason}. Send this line to the producer.")
             return FinishExit.PUSHED_NOT_ON_MAIN.value
         case worktrees.NotOnMain(path=kept, reason=reason) | worktrees.Kept(path=kept, reason=reason):
             print(f"{kept} kept: {reason}")

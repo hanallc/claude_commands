@@ -2595,7 +2595,7 @@ function installCardTransport(view){
         members = staff.snapshot()
         source = next(item for item in review_items.read(self.root, members=members) if item.key == proposal)
         selected = [replace(source, id=repair_list_1669.NEW_PROPOSAL),
-                    replace(source, id=repair_list_1669.LINKED_PROPOSAL)]
+                    replace(source, id="fixture-producer/" + repair_list_1669.LINKED_NUMBER)]
         keeper = record_store.list_keeper(conf.read("console"), members)
         assert keeper is not None
         row = the_list.add(keeper.id, "Read the linked proposal", owner=source.owner, source="fixture",
@@ -2607,7 +2607,7 @@ function installCardTransport(view){
             self.assertEqual(repair_list_1669.main([]), 0)
         file.assert_not_called()
         self.assertIn("cargo-liner/P815", output.getvalue())
-        self.assertIn("bob/P814", output.getvalue())
+        self.assertIn("fixture-producer/P814", output.getvalue())
         self.assertIn("L2246", output.getvalue())
         self.assertIs(list_records.load(keeper.id, row.id).report, list_records.NoListReport.ABSENT)
 

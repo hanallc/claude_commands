@@ -2659,6 +2659,16 @@ class LocalReviewTests(unittest.TestCase):
                                           "--user-spec", "User words"]), 0)
         texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
 
+    def test_texts_and_show_without_a_sample_holder_name_the_command_and_review_nothing(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        for arguments in (["texts", "--id", "session.needs_go"], ["show", "session.needs_go"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(review.main(arguments), 2)
+                self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+        reviewed.assert_not_called()
+
     def test_list_and_show_cli_print_the_catalog(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
         listing = push_texts.listing(push_texts.catalog())

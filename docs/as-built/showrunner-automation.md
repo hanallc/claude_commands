@@ -1390,7 +1390,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     A client that shares the foreground with another process has no thread. It prints one line and refuses nothing.
     The worker scanner uses this reader before it joins the current thread to its staff row.
     A missing pane launch record does not make a resolved staff worker unknown.
-    `scripts/message/morty_identity.py` supplies the native ID on the producer staff row named `morty`.
+    `scripts/message/list_keeper_identity.py` supplies the native ID on the List producer's staff row (`staff.list_keeper_id()`).
     `CodexProcessThreads` reads it one time for each report. A process with that ID produces no anomaly.
     `unit_phases.send_anomalies` sends all lines once to the holder of the duty in `unit_anomalies_to`.
     The same text to the same recipient sends once inside `units_anomaly_repeat_minutes`.

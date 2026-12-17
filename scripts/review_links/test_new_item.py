@@ -2080,7 +2080,7 @@ function storedRecipient(id) {
             for number, (caller, relay, requester, label, route) in enumerate((
                     (builds, (), builds.id, "builds", "producer"),
                     (builds, ("--for-nate",), list_records.RequestedBy.NATE, "nate", "producer"),
-                    (dwight, (), list_records.RequestedBy.DWIGHT, "dwight", "producer"),
+                    (dwight, (), dwight.id, "dwight", "producer"),
                     (builds, (), builds.id, "builds", "selected"),
                     (builds, (), list_records.RequestedBy.NATE, "nate", "selected replay"),
                     (builds, (), builds.id, "builds", "selected retry")), 1):

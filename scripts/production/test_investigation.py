@@ -90,10 +90,9 @@ class InvestigationTests(unittest.TestCase):
                          (1, "", f"investigation: I999: no investigation for owner {OWNER.id}\n"))
 
     def test_requester_repair_removes_the_false_mockup_from_both_records(self) -> None:
-        bob = replace(LIST_KEEPER, name="bob")
+        bob = replace(LIST_KEEPER, name="fixture-producer")
         builds = replace(RUNNER, name="builds")
-        morty = replace(OTHER, kind="producer", name="morty")
-        members = staff.StaffSnapshot((bob, builds, morty, OWNER))
+        members = staff.StaffSnapshot((bob, builds, OWNER))
         words = "Check the build result."
         wrong_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
         native = investigation.write_record(bob.id, "Check the build result", wrong_words,
@@ -105,8 +104,9 @@ class InvestigationTests(unittest.TestCase):
         assert isinstance(saved.list_destination, list_destination.ListDestination)
         identity = f"L{saved.list_destination.number}"
         with (patch.object(repair_l2633_requesters, "RECORDS", {identity: ("builds", native.id)}),
+              patch.object(repair_l2633_requesters, "PRODUCER", bob.id),
               patch.object(staff, "snapshot", return_value=members),
-              patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": morty.current_session}),
+              patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": bob.current_session}),
               redirect_stdout(io.StringIO())):
             self.assertEqual(repair_l2633_requesters.main([]), 0)
             self.assertEqual(list_records.load(bob.id, identity).requested_by, list_records.RequestedBy.NATE)
