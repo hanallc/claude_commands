@@ -2514,6 +2514,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_recovery_refusals_keep_the_first_send_result_unknown(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         publish = change_page.publish_question_attempt
 
         def fail_confirmation(path: Path, attempt: delivery_state.QuestionAttempt) -> None:

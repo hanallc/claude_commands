@@ -4410,7 +4410,7 @@ window.fetch=()=>new Promise(resolve=>{
         target = self.add("Check the change form")
         source = self.add("Check the linked item")
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
-        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture(target) as (_, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
@@ -5557,7 +5557,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_answer_sets_the_studio_tab_badge(self) -> None:
-        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, _page, status, _deliveries):
             _ = the_list.mark_read(MORTY.id, item.id, source='nate')
             self.ask_first_linked_change_question()
             pages = (console.ConsolePage('studio', 'Studio', 'clapperboard', 'Studio',
