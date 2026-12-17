@@ -30,7 +30,8 @@ from scripts.message import codex_daemon  # noqa: E402
 from scripts.message import process_table  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.production import staff, session_staff
-from scripts.production.development_roles import TEST_KINDS, TestKind
+from scripts.agents.staff_record import STAFF_KINDS
+from scripts.production.development_roles import TEST_KINDS
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, Refusal as ProductionDocumentRefused
 from scripts.accounts import role_map
 if TYPE_CHECKING:
@@ -63,7 +64,7 @@ from scripts.agents import remote as remote  # noqa: E402
 from scripts.message.sessions import RegistryRead, SessionRecord, messaging_socket_exists  # noqa: E402
 
 Kind = Literal["claude", "codex"]
-Role = Literal["showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"] | TestKind
+Role = staff.Kind | Literal["unit director", "freestanding", "astra-designer", "astra-reviewer"]
 WorkerRole = staff.WorkerRole
 KNOWN_SLOT_ROLES = frozenset(staff.WORKER_ROLES)
 MESSAGEABLE_WORKER_STATUSES = frozenset(("running", "waiting_capacity"))
@@ -299,6 +300,10 @@ class RosterEntry:
     staff_address: str = ""
     test_role: bool = False
 
+    def __post_init__(self) -> None:
+        if self.role == "unit director":
+            object.__setattr__(self, "role", "unit")
+
 
 @dataclass(frozen=True)
 class JobNumber:
@@ -381,6 +386,12 @@ class ShownName:
 
 
 def shown_name(entry: RosterEntry) -> ShownName:
+    if entry.role in ("producer", "session"):
+        address = _address(entry) or native_session_address(entry) or entry.name
+        label = entry.registry_name if entry.kind == "claude" else NoRegistryName()
+        if isinstance(label, NoRegistryName) and entry.name:
+            label = RegistryName(entry.name)
+        return ShownName(NoProduction(), NoUnit(), JobUnassigned(entry.role), address, label)
     if entry.role in TEST_KINDS:
         address = _address(entry) or native_session_address(entry) or entry.name
         return ShownName(NoProduction(), NoUnit(), JobUnassigned("test staff member"), address,
@@ -390,7 +401,7 @@ def shown_name(entry: RosterEntry) -> ShownName:
     if entry.role == "showrunner":
         job = ShownJob("showrunner", Unqualified())
         unit = ""
-    elif entry.role == "unit director":
+    elif entry.role == "unit":
         job = ShownJob("unit_director", Unqualified())
     elif entry.role in ("astra-designer", "astra-reviewer"):
         job = ShownJob("designer" if entry.role == "astra-designer" else "design_reviewer", Unqualified())
@@ -614,8 +625,7 @@ def _decode_entry(value: object) -> RosterEntry:
     if isinstance(attributed, AccountLabel):
         attributed = AccountLabel(note_file.canonical_label(attributed.label))
     role = _snapshot_string(values, "role")
-    if (role not in ("showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer")
-            and role not in TEST_KINDS):
+    if role not in STAFF_KINDS and role not in ("unit director", "freestanding", "astra-designer", "astra-reviewer"):
         raise ValueError(f"unknown snapshot organizational role {role}")
     test_role = values.get("test_role", False)
     if not isinstance(test_role, bool):
@@ -742,7 +752,7 @@ def is_top_level(entry: RosterEntry) -> bool:
     return (
         (entry.kind == "claude" or bool(entry.staff_address))
         and entry.role != "worker"
-        and not (entry.role == "unit director" and isinstance(entry.showrunner, UnderShowrunner))
+        and not (entry.role == "unit" and isinstance(entry.showrunner, UnderShowrunner))
     )
 
 
@@ -835,7 +845,8 @@ def _serialized_entry(entry: RosterEntry) -> SerializedRosterEntry:
     return {
         "machine": entry.machine,
         "kind": entry.kind,
-        "role": entry.role,
+        # style_sync reads the original unit label from CLI JSON.
+        "role": "unit director" if entry.role == "unit" else entry.role,
         "name": entry.name,
         "status": entry.status,
         "address": _address(entry),
@@ -1150,12 +1161,12 @@ def _claude_entries(
             role: Role = "showrunner"
             showrunner = RunsProduction(runner_ids[session_id]["name"])
         elif session_id in production_places:
-            role = "unit director"
+            role = "unit"
             place = production_places[session_id]
             showrunner = place.showrunner
             director = place.director
         elif session_id in marker_directors:
-            role = "unit director"
+            role = "unit"
         elif session_id in workers:
             role = "worker"
             worker = workers[session_id]
@@ -1641,12 +1652,13 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
         if row is None:
             current.append(entry)
             continue
-        if row.kind in TEST_KINDS:
-            entry = replace(entry, role=row.kind, name=row.name, showrunner=NoShowrunner(), director=NoDirector())
+        entry = replace(entry, role=row.kind, name=row.name)
+        if row.kind in TEST_KINDS or row.kind in ("producer", "session"):
+            entry = replace(entry, showrunner=NoShowrunner(), director=NoDirector())
         match staff.resolve_owner(membership, row.id):
             case staff.LegacyOwner():
                 parent = membership.parent_of(row)
-                if (row.kind == "worker" and entry.role == "worker" and parent is not None and parent.kind == "unit"
+                if (row.kind == "worker" and parent is not None and parent.kind == "unit"
                         and isinstance(staff.resolve_owner(membership, parent.id), staff.StaffOwner)):
                     entry = replace(entry, director=UnderDirector(parent.name, parent.name, f"staff:{parent.id}"))
                 current.append(entry)
@@ -1669,14 +1681,14 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
                 director = UnderDirector(parent.name, parent.name, address)
         match row.kind:
             case "showrunner":
-                entry = replace(entry, role="showrunner", showrunner=RunsProduction(row.name))
+                entry = replace(entry, showrunner=RunsProduction(row.name))
             case "unit":
-                entry = replace(entry, role="unit director", director=DirectsUnit(row.name), showrunner=showrunner)
+                entry = replace(entry, director=DirectsUnit(row.name), showrunner=showrunner)
             case "worker":
                 entry = replace(entry, director=director)
             case "producer" | "session" | "test_producer" | "test_showrunner" | "test_unit" | "test_worker":
                 pass
-        current.append(replace(entry, name=row.name, staff_address=f"staff:{owner.staff_id}"))
+        current.append(replace(entry, staff_address=f"staff:{owner.staff_id}"))
     return current
 
 
@@ -1820,7 +1832,7 @@ def _entry_line(entry: RosterEntry, *, you: bool, context: bool) -> str:
         name += " (context)"
     status = "background" if entry.kind == "claude" and entry.status == "shell" else entry.status
     details = [entry.kind, status]
-    if isinstance(shown.job, JobUnassigned) and entry.role not in TEST_KINDS:
+    if isinstance(shown.job, JobUnassigned) and entry.role not in (*TEST_KINDS, "producer", "session"):
         details.append(shown.job.reason)
     unit = _unit(entry)
     if unit:
@@ -1846,7 +1858,7 @@ def _chosen_entries(
                 for entry in entries
                 if _director_address(worker)
                 and entry.machine == worker.machine
-                and entry.role == "unit director"
+                and entry.role == "unit"
                 and native_session_address(entry) == _director_address(worker)
             ),
             None,
@@ -1897,7 +1909,7 @@ def _print_text(
             directors = sorted(
                 (
                     entry for entry in rows
-                    if entry.role == "unit director"
+                    if entry.role == "unit"
                     and _showrunner_address(entry) == native_session_address(runner)
                 ),
                 key=lambda entry: (_unit(entry), entry.name),
@@ -1916,7 +1928,7 @@ def _print_text(
         independent = sorted(
             (
                 entry for entry in rows
-                if entry.role == "unit director" and entry not in printed
+                if entry.role == "unit" and entry not in printed
             ),
             key=lambda entry: (_unit(entry), entry.name),
         )
@@ -1939,12 +1951,12 @@ def _print_text(
             for worker in sorted(workers, key=lambda entry: (_slot_role_for(entry), entry.name)):
                 emit(worker, 2)
         for entry in sorted(
-            (entry for entry in rows if entry.kind == "claude" and entry.role == "freestanding"),
+            (entry for entry in rows if entry.kind == "claude" and entry.role in ("producer", "session", "freestanding")),
             key=lambda entry: entry.name,
         ):
             emit(entry, 1)
         codex = sorted(
-            (entry for entry in rows if entry.kind == "codex" and entry.role == "freestanding"),
+            (entry for entry in rows if entry.kind == "codex" and entry.role in ("producer", "session", "freestanding")),
             key=lambda entry: entry.name,
         )
         if codex:

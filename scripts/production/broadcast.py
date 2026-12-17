@@ -84,7 +84,7 @@ class ProductionTargetOnPeer:
 
 @dataclass(frozen=True)
 class Agents:
-    """Every worker and freestanding session, Claude or Codex."""
+    """Every worker, staff session, and freestanding session."""
 
 
 @dataclass(frozen=True)
@@ -250,9 +250,9 @@ def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions:
         case Showrunners():
             return entry.role == "showrunner"
         case UnitDirectors():
-            return entry.role == "unit director"
+            return entry.role == "unit"
         case UnitsOfProduction(address):
-            if entry.role != "unit director":
+            if entry.role != "unit":
                 return False
             if membership is not None:
                 route, _, identity = address.partition(":")
@@ -266,7 +266,7 @@ def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions:
         case ProductionTargetOnPeer():
             return False
         case Agents():
-            return entry.role in ("worker", "freestanding")
+            return entry.role in ("worker", "session", "freestanding")
         case Workers():
             return entry.role == "worker"
         case WorkersOfUnit(address, native_address=native_address):
@@ -398,7 +398,7 @@ def _worker_stopped(entry: roster.RosterEntry) -> bool:
 
 def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageKind, *, producer: bool = False) -> bool:
     if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
-        if producer or entry.role in ("showrunner", "unit director"):
+        if producer or entry.role in ("showrunner", "unit"):
             return True
         if _held_design_role(entry) or roster.is_closed_worker(entry):
             return False
@@ -447,7 +447,7 @@ def _announcement_group(entry: roster.RosterEntry, producer_name: str) -> Announ
     match entry.role:
         case "showrunner":
             return AnnouncementGroup.SHOWRUNNERS
-        case "unit director":
+        case "unit":
             return AnnouncementGroup.UNIT_DIRECTORS
         case "worker":
             return AnnouncementGroup.WORKERS
@@ -843,7 +843,7 @@ def _retry_delivery_id(deliveries: list[Delivery]) -> str:
 
 
 def _unit_group(target: str, entries: Sequence[roster.RosterEntry]) -> WorkersOfUnit:
-    directors = [(entry, address) for entry in entries if entry.role == "unit director" and not entry.test_role
+    directors = [(entry, address) for entry in entries if entry.role == "unit" and not entry.test_role
                  and (address := roster.hierarchy_address(entry))]
     matches = [(entry, address) for entry, address in directors
                if entry.name == target or address == target or roster.native_session_address(entry) == target
@@ -877,7 +877,7 @@ def _unit_with_partial_roster(
         raise ValueError(f"cannot prove a unique unit for {target}")
     unit = matches[0]
     addresses = (f"session:{unit.current_session}", f"staff:{unit.id}")
-    visible = [entry for entry in entries if entry.role == "unit director" and roster.hierarchy_address(entry) in addresses]
+    visible = [entry for entry in entries if entry.role == "unit" and roster.hierarchy_address(entry) in addresses]
     if visible:
         return _unit_group(roster.hierarchy_address(visible[0]), visible)
     owner = staff.resolve_owner(membership, unit.id)

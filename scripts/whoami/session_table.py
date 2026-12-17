@@ -12,8 +12,8 @@ from typing import Literal, NamedTuple
 
 from scripts.whoami.note_file import canonical_label
 
-SessionRole = Literal["showrunner", "unit", "worker", "freestanding"]
-ROLE_ORDER: tuple[SessionRole, ...] = ("showrunner", "unit", "worker", "freestanding")
+SessionRole = Literal["producer", "showrunner", "unit", "worker", "session", "freestanding"]
+ROLE_ORDER: tuple[SessionRole, ...] = ("producer", "showrunner", "unit", "worker", "session", "freestanding")
 HEADING = "## Live sessions"
 SECTION = re.compile(r"^## (?:Live sessions|Session history)[ \t]*(?:\n|$)", re.MULTILINE)
 NEXT_HEADING = re.compile(r"^#{1,2} ", re.MULTILINE)
@@ -130,18 +130,16 @@ def live_sessions(environment: Mapping[str, str]) -> ReadSessions | SessionsUnre
             machines_read.add(roster.remote.other_machine())
         entries += peer.entries
     rows: dict[str, list[SessionRow]] = {}
-    roles: dict[str, SessionRole] = {"showrunner": "showrunner", "unit director": "unit",
-                                    "worker": "worker", "freestanding": "freestanding"}
     unattributed = 0
     for entry in entries:
         if isinstance(entry.account, roster.AccountUnread):
             unattributed += 1
-        if not isinstance(entry.account, roster.AccountLabel) or entry.role not in roles:
+        if not isinstance(entry.account, roster.AccountLabel) or entry.role not in ROLE_ORDER:
             continue
         session_id = (entry.session.session_id if isinstance(entry.session, roster.ClaudeSession)
                       else entry.thread.thread_id if isinstance(entry.thread, roster.CodexThread) else "—")
         rows.setdefault(canonical_label(entry.account.label), []).append(
-            SessionRow(entry.name, roles[entry.role], entry.machine, _short_folder(entry.cwd), session_id))
+            SessionRow(entry.name, entry.role, entry.machine, _short_folder(entry.cwd), session_id))
     return ReadSessions({label: tuple(items) for label, items in rows.items()}, frozenset(),
                         unattributed, frozenset(machines_read))
 

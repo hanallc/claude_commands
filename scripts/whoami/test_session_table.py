@@ -124,7 +124,7 @@ class SessionTableTests(unittest.TestCase):
         return note
 
     def entry(self, *, machine: str = "mac", label: roster.AccountAttribution = LEGACY_ACCOUNT) -> roster.RosterEntry:
-        return roster.RosterEntry(machine, "claude", "unit director", "director", "working",
+        return roster.RosterEntry(machine, "claude", "unit", "director", "working",
             roster.Messageable("session:peer-id"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("peer-id"), account=label)
 
@@ -239,7 +239,7 @@ class SessionTableTests(unittest.TestCase):
                 self.assertEqual(again.text[again.end:], stale.text[stale.end:])
 
     def test_collection_ignores_activity_status_and_preserves_unattributable_peer_machines(self) -> None:
-        local = roster.RosterEntry("natedev", "claude", "unit director", "director", "working",
+        local = roster.RosterEntry("natedev", "claude", "unit", "director", "working",
             roster.Messageable("session:sid"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("sid"),
             account=roster.AccountLabel("claude1"))
@@ -277,7 +277,7 @@ class SessionTableTests(unittest.TestCase):
 
     def test_unreached_ssh_alias_keeps_the_hostname_in_saved_peer_rows(self) -> None:
         remote = session_table.SessionRow("remote", "unit", "nates-macbook", "~/remote", "mac-id")
-        local = roster.RosterEntry("natedev", "claude", "unit director", "local", "working",
+        local = roster.RosterEntry("natedev", "claude", "unit", "local", "working",
             roster.Messageable("session:local-id"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("local-id"),
             account=roster.AccountLabel("claude1"))
@@ -293,6 +293,14 @@ class SessionTableTests(unittest.TestCase):
             self.assertEqual(result.rows_kept, frozenset())
             self.assertEqual(result.machines_read, frozenset({"natedev"}))
             self.assertEqual([row.session_id for row in result.rows_by_label["claude1"]], ["local-id"])
+
+    def test_collection_preserves_producer_and_session_roles(self) -> None:
+        rows = [replace(self.entry(), role="producer"), replace(self.entry(), role="session")]
+        with (patch.object(roster, "roster", return_value=roster.Roster(rows, [])),
+              patch.object(roster, "peer_snapshot", return_value=roster.Roster([], []))):
+            result = session_table.live_sessions({})
+        assert isinstance(result, session_table.ReadSessions)
+        self.assertEqual([row.role for group in result.rows_by_label.values() for row in group], ["producer", "session"])
 
     def test_collection_maps_codex_threads_and_claude_ids_and_skips_unread_accounts(self) -> None:
         base = roster.RosterEntry("natedev", "codex", "worker", "impl", "working",
