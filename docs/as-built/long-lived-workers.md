@@ -998,7 +998,7 @@ The sender claims the run and records the attempt before transport. A repeat req
 The run record keeps the outcome, destination and delivery time.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
-It checks stdin for the other descendants before Herdr checks the composer for a draft.
+It checks stdin for the other descendants.
 A pipe permits input to Codex.
 If a descendant uses the pane terminal or its stdin is unreadable, Herdr rejects the prompt.
 The holder receives the result with one anomaly line that names the program.

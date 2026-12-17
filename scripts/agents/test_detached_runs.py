@@ -688,12 +688,16 @@ class DetachedRunsTests(unittest.TestCase):
         path = self.record(["true"])
         self.update_record(path, pid=DEAD_PID, started_at=time.time() - 600)
         _ = staff.retire(self.worker_id)
-        with contextlib.redirect_stderr(io.StringIO()) as errors:
+        with patch.object(send, "send", return_value=send.Result("sent", "director")) as push:
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["r1"])
-        record = cast(dict[str, object], json.loads(path.read_text()))
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+        push.assert_called_once()
+        options = cast(send.Options, push.call_args.args[0])
+        self.assertEqual(options.to, str(self.unit.id))
+        self.assertIn("Run ended with no result", options.text or "")
+        record = worker_lifecycle.read_json_object(path)
         self.assertEqual(record["status"], "finished")
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
-        self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+        self.assertEqual(record["delivery"], "sent: director")
         self.assertEqual(self.sent, [])
 
     def test_start_names_the_copy_variable_that_excludes_the_director_run(self) -> None:
@@ -4877,20 +4881,60 @@ class PaneRunDeliveryTests(unittest.TestCase):
             pass_recorder.DispatchDelivery(str(prompt), dispatch, str(reply)))
         return dispatch, reply
 
-    def test_automatic_delivery_skips_held_jobs(self) -> None:
+    def test_old_worker_waits_deliver_once_and_uncertain_input_stays_unchanged(self) -> None:
         row = self.fixture.worker("impl-held", family="codex")
-        for outcome in (detached_runs.PARKED_RESULT_HELD, detached_runs.DRAFT_WORKER_RESULT):
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        waits = (detached_runs.PARKED_RESULT_HELD, detached_runs.DRAFT_WORKER_RESULT,
+                 detached_runs.BUSY_WORKER_RESULT, detached_runs.WORKER_READINESS_PENDING,
+                 detached_runs.LEGACY_WORKER_READINESS_FAILURE)
+        for index, outcome in enumerate(waits):
             with self.subTest(outcome=outcome):
-                record = self.record(row)
-                record.update(status="finished", exit_code=0, delivery=outcome, completion_pending=True)
+                record = self.record(row, f"old-wait-{index}")
+                record.update(status="finished", pid=DEAD_PID, exit_code=0, delivery=outcome, completion_pending=True)
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
-                detached_runs._queue_delivery(path)  # pyright: ignore[reportPrivateUsage]
-                with patch.object(detached_runs, "_attempt_finished_delivery") as attempt:
-                    self.assertEqual(detached_runs.main(["deliver-finished", str(path), "--automatic"]), 0)
-                    attempt.assert_not_called()
-                self.assertEqual(detached_run_record.read_detached_record(path), record)
-                self.assertFalse(detached_runs._delivery_job(path).is_symlink())  # pyright: ignore[reportPrivateUsage]
+                _ = detached_runs.reap_orphans(str(self.run_dir))
+                _ = detached_runs.reap_orphans(str(self.run_dir))
+                self.assertEqual(len(self.inputs), index + 1)
+                self.assertIn(record["run_id"], self.inputs[-1][1])
+        record = self.record(row, "uncertain")
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, delivery=detached_runs.WORKER_INPUT_CHECKPOINT)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        _ = detached_runs.reap_orphans(str(self.run_dir))
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.WORKER_INPUT_CHECKPOINT)
+        self.assertEqual(len(self.inputs), len(waits))
+
+    def test_failed_delivery_process_relays_first_result_and_releases_second(self) -> None:
+        row = self.fixture.worker("impl-failure", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        paths: list[Path] = []
+        for name in ("first", "second"):
+            record = self.record(row, name)
+            record.update(status="finished", exit_code=0, completion_pending=True)
+            path = Path(record["log"]).with_suffix(".json")
+            paths.append(path)
+            write_text_atomic(path, json.dumps(record))
+            detached_runs._queue_delivery(path)  # pyright: ignore[reportPrivateUsage]
+
+        def first_fails(path: Path) -> int:
+            return 1 if path == paths[0] else deliver_in_fixture(path)
+
+        def launch(path: Path) -> SimpleNamespace:
+            status = detached_runs.main(["deliver-finished", str(path), "--automatic"])
+            return SimpleNamespace(poll=lambda: status)
+
+        with ((paths[0].parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(detached_runs, "_wait_for_results", return_value=None),
+              patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch),
+              patch.object(detached_runs, "deliver_in_fresh_process",
+                           side_effect=first_fails)):
+            self.assertEqual(detached_runs.main(["finish-folder", str(paths[0].parent), str(lock.fileno())]), 0)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("Detached run: first", self.notices[0][1])
+        self.assertIn("delivery process exited 1", self.notices[0][1])
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIn("Detached run: second", self.inputs[0][1])
 
     def test_assignment_accepts_a_saved_exit_before_delivery(self) -> None:
         row = self.fixture.worker("impl-finish", family="codex")
@@ -4995,9 +5039,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def test_reap_relays_an_orphan_result_before_a_parked_showrunner_impl_resumes(self) -> None:
         path = self.showrunner_result("impl", parked=True)
-        with patch.object(worker, "restore_parked_worker", return_value=False) as restore:
-            self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
-        restore.assert_not_called()
+        self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
         self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
 
     def test_start_reap_relays_a_showrunner_impl_result(self) -> None:

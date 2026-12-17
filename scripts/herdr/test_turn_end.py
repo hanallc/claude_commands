@@ -583,10 +583,8 @@ class TurnEndTests(unittest.TestCase):
                       finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
                       completion_pending=True)
         atomic_file.write_text_atomic(path, json.dumps(record))
-        with (patch.object(worker, "restore_parked_worker", return_value=False) as restore,
-              patch.object(detached_runs, "_resume_orphan_result") as resume):
+        with patch.object(detached_runs, "_resume_orphan_result") as resume:
             _ = self.case.finish(kind=turn_end.EventKind.RUN_FINISHED)
-        restore.assert_not_called()
         resume.assert_not_called()
         self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
         result = worker_lifecycle.read_json_object(path)

@@ -1600,7 +1600,7 @@ class OrphanReapResult:
                         continue
                     current = _read_record(path)
                     if (pane_wait == CompletionPaneWait.READY_NOW and _waits_for_worker(current)
-                            and current.get("delivery") != ORPHAN_RESULT_PENDING):
+                            and not _legacy_worker_wait(current) and current.get("delivery") != ORPHAN_RESULT_PENDING):
                         if current.get("push_alert_attempted") or staff.local_snapshot().by_id(staff.StaffId(current["staff_id"])):
                             continue
                     restore_park = (staff.StaffId(current["staff_id"]) in restoring
@@ -1808,6 +1808,11 @@ def _replay_completion(path: Path, record: RunRecord, *,
             record = _read_record(path)
             delivery = record.get("delivery", "")
         release_undelivered = _stop_canceled_before_receipt(record)
+        if _legacy_worker_wait(record):
+            delivery = deliver(record, command_result(record), manual=True, pane_wait=pane_wait)
+            if _worker_result_pending(delivery):
+                return CompletionReplay.RETRY
+            record = _read_record(path)
         if _held_worker_result(delivery) and not (release_undelivered or restore_park):
             return CompletionReplay.HANDLED
         if (_result_push_failed(delivery) and not _pane_submission_not_started(delivery)
@@ -2623,8 +2628,6 @@ DRAFT_WORKER_RESULT = DEFERRED_WORKER_RESULT + "a draft is in the input box"
 BUSY_WORKER_RESULT = DEFERRED_WORKER_RESULT + "worker is working"
 WORKER_INPUT_NOT_READY = "worker is not ready for input"
 WORKER_READINESS_PENDING = DEFERRED_WORKER_RESULT + WORKER_INPUT_NOT_READY
-WORKER_INPUT_LOCK_HELD = DEFERRED_WORKER_RESULT + "the worker lock is held"
-WORKER_CLOSED_RESULT = DEFERRED_WORKER_RESULT + "worker pane is closed"
 WORKER_BLOCKED_RESULT = DEFERRED_WORKER_RESULT + "worker is blocked"
 RESULT_RELAY_PENDING = DEFERRED_WORKER_RESULT + "the result needs a relay"
 FAILED_WORKER_SUBMISSION = "submission failed: "
@@ -2824,15 +2827,16 @@ def _needs_stopped_result_completion(record: RunRecord) -> bool:
         delivery == ORPHAN_RESULT_PENDING or (not delivery and record.get("completion_pending") is True))
 
 
-def _result_send_not_started(record: RunRecord, detail: str) -> str:
-    if (record["run_id"].endswith(f"@{record['staff_id']}") or record.get("pane_dispatch_id")
-            or record.get("self_stop")):
-        return WORKER_READINESS_PENDING
+def _result_send_not_started(path: Path, record: RunRecord, detail: str) -> None:
+    """Send the result to the holder only if the process never reached the input checkpoint."""
+    if record.get("delivery") or _cancels_pass(record):
+        return
     with contextlib.suppress(staff.StaffUnreadable):
         member = _run_owner(record, staff.local_snapshot())
-        if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
-            return WORKER_READINESS_PENDING
-    return FAILED_RESULT_PUSH + detail
+        if isinstance(member, RunOwnerUnavailable) or base_kind(member.kind) == "worker":
+            _ = deliver(record, command_result(record), holder_reason=detail)
+            return
+    _ = _save_delivery(path, FAILED_RESULT_PUSH + detail, if_current="")
 
 
 def _unconfirmed_pass_result(record: RunRecord) -> bool:
@@ -2841,7 +2845,18 @@ def _unconfirmed_pass_result(record: RunRecord) -> bool:
             and record.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT))
 
 
+def _legacy_worker_wait(record: RunRecord) -> bool:
+    """Recover results that an earlier version saved before worker input."""
+    delivery = record.get("delivery", "")
+    return (record["status"] == "finished" and result_not_sent(delivery)
+            and delivery not in (ORPHAN_RESULT_PENDING, DEFERRED_WORKER_RESULT + ResultPassOwnership.UNKNOWN.value)
+            and not record.get("blocked_notice_accepted") and not record.get("push_alert_attempted")
+            and not record.get("push_alert_delivery") and not _cancels_pass(record))
+
+
 def _needs_completion(record: RunRecord) -> bool:
+    if _legacy_worker_wait(record):
+        return True
     if _confirmed_orphan_was_superseded(record) or _stop_canceled_before_receipt(record):
         return True
     if _held_worker_result(record.get("delivery", "")):
@@ -4279,7 +4294,7 @@ def _worker_result_route(record: RunRecord, member: staff.StaffRow, membership: 
     return refusal, ""
 
 
-def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False,
+def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False, holder_reason: str = "",
             pane_wait: CompletionPaneWait = CompletionPaneWait.ALLOW) -> str:
     """Send the result once. The run record protects against concurrent delivery."""
     from scripts.message import send, send_budget, session_send
@@ -4292,7 +4307,7 @@ def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False,
             saved = _read_record(path).get("delivery", "")
             if _result_delivery_accepted(saved):
                 return f"already delivered: {record['run_id']}"
-            if saved and not _worker_result_pending(saved):
+            if saved and (holder_reason or not _worker_result_pending(saved)):
                 return saved
             if saved.startswith(UNCONFIRMED_WORKER_RESULT):
                 if _unconfirmed_result_received(record, staff.snapshot(), saved):
@@ -4313,19 +4328,20 @@ def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False,
             member = _run_owner(record, membership)
             text = _worker_result_message(record, result)
             if isinstance(member, RunOwnerUnavailable):
-                if isinstance(result, SupervisorLost) and not record.get("self_stop"):
+                director = _result_director(record, membership)
+                if (not isinstance(director, staff.StaffRow) and isinstance(result, SupervisorLost)
+                        and not record.get("self_stop")):
                     print(f"anomaly: {member.reason}", file=sys.stderr)
                     return _save_delivery(path, "nothing delivered: the supervisor ended before it reported an exit status",
                                           if_current=saved)
-                director = _result_director(record, membership)
                 if isinstance(director, ResultDirectorUnconfirmed):
                     return _save_delivery(path, DEFERRED_WORKER_RESULT + "director unavailable", if_current=saved)
                 if not isinstance(director, staff.StaffRow):
                     return _save_delivery(path, FAILED_RESULT_PUSH + member.reason, if_current=saved, stage_push_alert=True)
                 member = director
                 text = f"Worker {record['worker']}: worker retired\n{text}"
-            reason = instruction = ""
-            if base_kind(member.kind) == "worker":
+            reason, instruction = holder_reason, ""
+            if not reason and base_kind(member.kind) == "worker":
                 reason, instruction = _worker_result_route(record, member, membership)
                 if reason in (COVERED_BY_DONE, OTHER_PASS_DELIVERY, DEFERRED_WORKER_RESULT + ResultPassOwnership.UNKNOWN.value):
                     return _save_delivery(path, reason, if_current=saved)
@@ -4885,7 +4901,7 @@ def deliver_in_fresh_process(record_path: Path) -> int:
         if cast(object, error.filename) == launcher:
             record = _read_record(record_path)
             if not _cancels_pass(record):
-                _ = _save_delivery(record_path, _result_send_not_started(record, str(error)), if_current="")
+                _result_send_not_started(record_path, record, str(error))
         print(f"detached_runs: delivery process did not start: {error}", file=sys.stderr)
         return 1
     if completed.stderr:
@@ -4894,7 +4910,7 @@ def deliver_in_fresh_process(record_path: Path) -> int:
             record = _read_record(record_path)
             detail = completed.stderr.strip().splitlines()
             if detail and not _cancels_pass(record):
-                _ = _save_delivery(record_path, _result_send_not_started(record, detail[-1]), if_current="")
+                _result_send_not_started(record_path, record, detail[-1])
     return completed.returncode
 
 
@@ -5180,7 +5196,10 @@ def _attempt_finished_delivery(path: Path, record: RunRecord) -> int:
         return 0
     if delivery == WORKER_BLOCKED_RESULT and record.get("blocked_notice_accepted"):
         return 0
-    if initial:
+    if _legacy_worker_wait(record):
+        _ = deliver(record, command_result(record), manual=True)
+        record = _read_record(path)
+    elif initial:
         delivery_exit = deliver_in_fresh_process(path)
         if delivery_exit == os.EX_CONFIG:
             return delivery_exit
@@ -5190,7 +5209,7 @@ def _attempt_finished_delivery(path: Path, record: RunRecord) -> int:
         if not _cancels_pass(current) and not current.get("delivery"):
             detail = (f"delivery process exited {delivery_exit}" if delivery_exit
                       else "the delivery process saved no outcome")
-            _ = _save_delivery(path, _result_send_not_started(current, detail), if_current="")
+            _result_send_not_started(path, current, detail)
         record = _read_record(path)
         _count_failed_push(path, record.get("delivery", ""))
     elif _waiter_result_retry_pending(record):
@@ -5243,13 +5262,9 @@ def command_deliver_finished(args: argparse.Namespace) -> int:
                     return status
                 _remove_waiter_pin(record.get("waiter_pin", {}))
             with record_lock(path):
-                current = _read_record_if_present(path)
                 if generation != _queue_stamp(job):
                     return FINISH_RETRY_NOW
-                if current is not None and _waits_for_worker(current):
-                    _waiting_job(path).touch()
-                else:
-                    _waiting_job(path).unlink(missing_ok=True)
+                _waiting_job(path).unlink(missing_ok=True)
                 job.unlink(missing_ok=True)
             return 0
         finally:
@@ -5610,15 +5625,15 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             if slot in deliveries and deliveries[slot][0] == path:
                                 deliveries[path] = deliveries.pop(slot)
                             slot = path
-                        if job.is_symlink() or waiting.exists():
+                        if waiting.exists() and not job.is_symlink() and _legacy_worker_wait(record):
+                            _queue_delivery(path)
+                        if job.is_symlink():
                             candidate = (_finish_order(record), path)
                             if slot not in ready or candidate < ready[slot]:
                                 ready[slot] = candidate
                 except (OSError, ValueError, SystemExit) as error:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
                     active = True
-            # The oldest result keeps its place while it waits for a worker event.
-            ready = {slot: item for slot, item in ready.items() if _delivery_job(item[1]).is_symlink()}
             if not delivery_blocked:
                 for slot, (_, path) in ready.items():
                     if slot in deliveries or path in running:

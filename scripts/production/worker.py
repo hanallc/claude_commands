@@ -3761,48 +3761,6 @@ def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEve
     return _parked_restore_request.get()
 
 
-def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold) -> bool:
-    """Restore the pane for a result without repeating its accepted assignment."""
-    record = staff.snapshot()
-    current = record.by_id(row.id)
-    holder = record.by_id(parent)
-    if (current is None or holder is None or hold.parent != parent or not hold.owns(current)
-            or current.name != hold.name.value or current.current_session != row.current_session):
-        return False
-    herdr.refresh_restore_pane_evidence()
-    selection = worker_panes.SelectedWorkerRows(frozenset({current.id}))
-    observed = worker_panes.observe_parents([holder], record, selection=selection)
-    state = next(iter(observed[parent]), None)
-    if isinstance(state, worker_panes.OpenWorker):
-        return True
-    if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
-        return False
-    row = state.row
-    run = worker_panes.worker_run(row, record=record)
-    policy = worker_panes.parked_launch_policy(row, worker_panes.worker_pass(row, run, record=record))
-    if isinstance(policy, progress_history.ParkedLaunchUnavailable):
-        return False
-    if quota_state.no_worker_mode() and policy.settings.kind == "codex":
-        return False
-    request = current_parked_restore_request()
-    restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
-    account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
-    if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
-        if restore_request is None:
-            print(f"{row.name}: {held.refusal()}", file=sys.stderr)
-        else:
-            restore_request.held_workers[row.id] = held
-        return False
-    if restore_request is None:
-        result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
-    else:
-        result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,
-                                      account=account, codex=restore_request.codex)
-        if isinstance(result, worker_panes.OpenWorker):
-            restore_request.started_panes[row.id] = result.pane
-    return startup_result(WorkerName.parse(row.name), result) == ExitCode.OK
-
-
 def park_waiting_worker(row: staff.StaffRow, hold: worker_panes.WorkerLockHold, park: worker_panes.ParkWaitingPass,
                         delivery: pass_recorder.DispatchDelivery, receipt: DispatchWaitingForRuns
                         ) -> worker_panes.Closed | worker_panes.Kept | worker_panes.UncertainWorker:
