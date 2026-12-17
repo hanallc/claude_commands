@@ -39,7 +39,7 @@ from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
-from scripts.message import codex_daemon, roster, send
+from scripts.message import codex_daemon, review_hold, roster, send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, test_worker, worker, worker_admission
@@ -311,6 +311,29 @@ class TurnEndTests(unittest.TestCase):
             daemon=codex_daemon.CodexDaemon(self.case.fixture.root, self.case.fixture.root / "codex.sock"),
         )
         return roster.Roster([entry], [])
+
+    def test_exhausted_worker_relay_saves_one_notice_and_settles_before_retry(self) -> None:
+        run = self.case.run_dir
+        director = self.case.fixture.parent
+        route = pass_notices.Route("exhausted", director.id, "writer")
+        notice = pass_notices.Notice("The work is complete.", "codex:worker", pass_notices.NoticeKind.RESULT)
+        pass_notices.stage_result(run, route, "done", notice, legacy=pass_notices.LegacyNoticeStamp("", ""))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "send.conf")
+        with (patch.object(send, "STATE", self.case.fixture.root / "message-state"),
+              patch.object(review_hold, "mark_kept") as mark,
+              patch.object(review_hold, "start_kept_delivery") as start,
+              patch.object(send, "send", return_value=send.Result("failed", send.RELAY_FAILED)) as transport):
+            pass_notices.deliver(run, route.instance_id, ("done",))
+            self.assertTrue(pass_notices.is_settled(run, route.instance_id, "done"))
+            pass_notices.retry(run)
+            pass_notices.retry_result(run, route.instance_id, "done")
+            transport.assert_called_once()
+            mark.assert_called_once_with(director.id)
+            start.assert_called_once_with(director.id)
+            entry, = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+            self.assertTrue(entry.get("kept_after_busy"))
+            self.assertEqual(entry["key"], "worker-completion:exhausted:done")
+            self.assertEqual(entry["text"], notice.text)
 
     def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
         self.use_test_parent()

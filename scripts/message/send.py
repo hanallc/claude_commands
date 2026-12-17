@@ -9842,6 +9842,17 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
     return "once_remote" not in state
 
 
+def keep_failed_worker_notice(identity: staff.StaffId, sender: str, body: str, stamp: SenderStamp, key: str) -> Result:
+    """Save the notice before the turn hook settles it."""
+    owner = staff_queue_key(identity)
+    message = Message(owner, sender, body.split("\n", 1)[0], body, key, stamp=stamp)
+    enqueue(message, RELAY_FAILED, now(), recipient=StableRecipient(owner), order=new_queue_order(),
+            kept_after_busy=True)
+    review_hold.mark_kept(identity)
+    review_hold.start_kept_delivery(identity)
+    return Result("kept", f"saved the worker notice in the mailbox for {owner}")
+
+
 def keep_after_busy_lock(message: Message, options: Options, director: staff.StaffRow, membership: staff.StaffSnapshot,
                          started: datetime, error: str, *, keeps: bool) -> Result:
     """Keep the message in the recipient's queue when another delivery holds the lock past the delivery timeout.
@@ -10155,10 +10166,13 @@ def _forget_kept_receipts_locked(receipts: list[str]) -> None:
 
 
 def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
-    """Send a kept message with its original key, or assign a once key if it has none."""
+    """Keep the original key in the queue. A failed relay blocks further sends with that key."""
+    key = entry["key"]
+    if key and key.startswith("worker-completion:") and entry["reason"] == RELAY_FAILED:
+        key = None
     arguments = ["--here", "--to", entry["to"], "--from", entry["from"], "--summary", entry["summary"],
-                 "--text", entry["text"], "--key", entry["key"] or receipt]
-    if entry["key"] is None:
+                 "--text", entry["text"], "--key", key or receipt]
+    if key is None:
         arguments.append("--once-per-key")
     else:
         arguments.extend(("--recipient-key", _saved_mailbox_key(entry)))

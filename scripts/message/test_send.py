@@ -14493,6 +14493,36 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual([item.key for item in self.relayed], [key])
         self.assertEqual(self.kept_entries(member), [])
 
+    def test_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        key = "worker-completion:exhausted:done"
+        body = "The work is complete."
+        owner = send.staff_queue_key(member.id)
+        args = local_options(["--to", f"session:{member.current_session}", "--from", "fixture", "--text", body,
+                              "--key", key, "--recipient-key", owner, "--repeat-minutes", "30"])
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=1\n")
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with (mock.patch.object(send, "_owner_released", return_value=True),
+              mock.patch.object(send, "relay_transcript_received", return_value=False)):
+            self.assertEqual(send.send(args).outcome, "failed")
+            self.assertEqual(send.send(args).detail, send.RELAY_FAILED)
+        self.assertEqual(len(self.relayed), 1)
+        self.relayed.clear()
+        self.outcome = send.Result("sent", "accepted")
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            result = send.keep_failed_worker_notice(member.id, "fixture", body, send.UnavailableSender(), key)
+            self.assertEqual(result.outcome, "kept")
+            self.crash_at_the_removal(member)
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        delivered, = self.relayed
+        self.assertEqual(delivered.text, body)
+        self.assertTrue(delivered.once_per_key)
+        self.assertNotEqual(delivered.key, key)
+        self.assertEqual(self.kept_entries(member), [])
+        self.assertTrue(any(marker.get("relay_failed") for marker in
+                            send.pending_deliveries(send.read_key_states()[key]).values()))
+
     def test_a_keyed_notice_retried_during_a_busy_lock_delivers_one_kept_copy(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
