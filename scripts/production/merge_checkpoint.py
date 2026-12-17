@@ -4849,33 +4849,29 @@ type _LevelResult = tuple[merge_bisect.Run, merge_bisect.GateResult | merge_bise
 type _LevelRun = tuple[merge_bisect.Run, Future[merge_bisect.GateResult | merge_bisect.MergeConflict], Path]
 
 
-def _level_trees() -> Path:
-    return land_runs.state_dir().absolute() / "groups" / "level-trees"
-
-
-def _remove_level_trees(checkout: Path) -> None:
-    """Remove the trees of level runs that a stopped run left."""
-    shutil.rmtree(_level_trees(), ignore_errors=True)
-    _ = git(checkout, "worktree", "prune")
+def _level_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
+    """Give the retained private checkout of one other run of a level, beside the gate checkout."""
+    gate_checkout = batch.production.checkout
+    path = gate_checkout.with_name(f"{gate_checkout.name}-level{slot}")
+    if not path.exists():
+        _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
+            path, batch.production.showrunner.checkout,
+            build_folders.DetachedWorktreeCommit(base, f"checkpoint-gate-level:{os.urandom(16).hex()}"),
+            allow_empty=True))
+    # A level run that stopped can leave a merge or changed files. The checkout holds nothing else.
+    _ = git(path, "merge", "--abort")
+    _ = good(git(path, "reset", "-q", "--hard"), "level checkout")
+    return path
 
 
 def _run_level_tree(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
                     commands: tuple[tuple[str, ...], ...], log: Path) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
-    """Build and test one other run of the level in its own detached tree of the gate checkout."""
-    _level_trees().mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="level-", dir=_level_trees()) as parent:
-        tree = Path(parent) / "tree"
-        added = git(checkout, "worktree", "add", "--detach", str(tree), run.base_commit)
-        if added.returncode != 0:
-            return _group_no_verdict(f"The level tree did not start: {added.stderr.strip()}")
-        try:
-            def authorize(_tip: str, tree_id: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
-                return all(merge_bisect.command_attempts(plan, tree_id, command) < 2 for command in selected)
+    """Build and test one other run of the level in its own private checkout."""
+    def authorize(_tip: str, tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
+        return all(merge_bisect.command_attempts(plan, tree, command) < 2 for command in selected)
 
-            return run_tree(run, scope, tree, merge_tests=commands, log=log, row_commits=plan.row_commits,
-                            authorize=authorize)
-        finally:
-            _ = git(checkout, "worktree", "remove", "--force", str(tree))
+    return run_tree(run, scope, checkout, merge_tests=commands, log=log, row_commits=plan.row_commits,
+                    authorize=authorize)
 
 
 def _start_level(batch: _GroupBatch, group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
@@ -4885,12 +4881,15 @@ def _start_level(batch: _GroupBatch, group: merge_group_record.GroupRecord, plan
     others = merge_bisect.level_runs(plan)[1:]
     if not others:
         return []
-    checkout = batch.production.checkout
-    _remove_level_trees(checkout)
     first = int(merge_bisect.next_run_id(plan).rsplit("/s", 1)[1])
     started: list[_LevelRun] = []
     for offset, run in enumerate(others, 1):
         log = _group_log(group, group.evidence_id(f"{plan.group_id}/s{first + offset}"))
+        try:
+            checkout = _level_checkout(batch, offset, run.base_commit)
+        except (checkpoint_gate.Stop, OSError, ValueError) as error:
+            print(f"The level checkout {offset} did not open: {error}", file=sys.stderr)
+            continue
         future = executor.submit(copy_context().run, _run_level_tree, checkout, plan, run, scope, commands, log)
         started.append((run, future, log))
     return started

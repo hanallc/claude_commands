@@ -157,14 +157,16 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
 
         recovered = self.group()
         self.assertEqual(recovered.group_id, interrupted.group_id)
-        new_gate = self.gates[previous_calls]
-        self.assertEqual((new_gate.commit, new_gate.present), (new_main, frozenset({moved})))
+        self.assertIn((new_main, frozenset({moved})),
+                      [(call.commit, call.present) for call in self.gates[previous_calls:]])
         self.assertNotIn(validation_tip, {call.commit for call in self.gates[previous_calls:]})
         validation_refs = self.git("for-each-ref", "--format=%(objectname)",
                                    f"refs/checkpoint-groups/{recovered.group_id}/validation", cwd=self.gate_checkout)
         self.assertNotIn(validation_tip, validation_refs.splitlines())
-        self.assertEqual(recovered.evidence[-1].purpose, merge_bisect.Purpose.MAIN)
-        self.assertEqual(recovered.evidence[-1].commit, new_main)
+        main_runs = [run for run in recovered.evidence[len(interrupted.evidence):]
+                     if run.purpose is merge_bisect.Purpose.MAIN]
+        # A red main runs twice before the hold. Each run of main uses the new main.
+        self.assertEqual({run.commit for run in main_runs}, {new_main})
         self.assertEqual(self.origin_tip("production"), self.start)
 
     def test_pending_checkpoint_resumes_the_live_group_and_ledger(self) -> None:
@@ -233,16 +235,17 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
 
         with self.gate(stop_between_parts), self.assertRaises(Killed):
             _ = self.batch(*rows)
-        (published,) = first_tip
+        # delta is green on main in the first level and merges first. Both later runs of the level stop.
+        (published,) = set(first_tip)
         one_entry, = self.entries()
-        self.assertEqual(one_entry[0], rows[0].item)
+        self.assertEqual(one_entry[0], rows[2].item)
         interrupted = self.group()
         with self.gate(self._verdict):
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         group = self.group()
         self.assertEqual(group.group_id, interrupted.group_id)
-        self.assertEqual(group.members[0].published_tip, published)
+        self.assertEqual(group.members[-1].published_tip, published)
         self._check_completed(rows)
 
     def test_group_completes_after_the_push_succeeds_and_promotion_fails(self) -> None:
@@ -259,7 +262,7 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.group().group_id, recorded.group_id)
-        self.assertEqual(self.group().members[0].published_tip, published)
+        self.assertEqual(self.group().members[-1].published_tip, published)
         self.assertEqual(sum(call.commit == published for call in self.gates), 1)
         self._check_completed(rows)
 

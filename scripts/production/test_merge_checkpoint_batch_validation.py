@@ -108,7 +108,7 @@ raise SystemExit(merge_checkpoint.main())
             if call.present == frozenset({"alpha"}) and not new_main:
                 new_main.append(self.push_main_change(main_path, "Main test fails.\n"))
             if main_path in call.present:
-                self.assertEqual(call.present, {main_path})
+                # The parts on the new main run together with the new main, and fail as main fails.
                 return self.red(GROUP_MAIN)
             return self.red(GROUP_X) if "beta" in call.present else self.red()
 
@@ -336,9 +336,12 @@ if not changed.exists():
         returned, = group.returns
         self.assertEqual((returned.row.commit, returned.item, returned.failures), (beta.commit, beta.item, (GROUP_X,)))
         self.assertTrue(returned.log and returned.time)
-        first_tip = group.members[0].published_tip
-        second_tip = group.members[-1].published_tip
+        # delta is green on main in the first level, so it merges before alpha.
+        first_tip = group.members[-1].published_tip
+        second_tip = group.members[0].published_tip
         self.assertNotEqual(first_tip, second_tip)
+        first_gate = next(call for call in self.gates if call.commit == first_tip)
+        self.assertEqual((first_gate.main, first_gate.promoted), (self.start, self.start))
         second_gate = next(call for call in self.gates if call.commit == second_tip)
         self.assertEqual((second_gate.main, second_gate.promoted), (first_tip, first_tip))
 

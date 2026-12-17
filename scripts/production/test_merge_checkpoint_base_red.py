@@ -477,15 +477,16 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         self.assertEqual((group.group_id, group.hold), (previous.group_id, previous.hold))
         self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.PENDING)
 
-    def test_main_gate_runs_before_the_first_part(self) -> None:
+    def test_main_and_both_parts_run_at_once_after_the_first_red_run(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         with self.gate(lambda call: self.red(group_tests.GROUP_X) if "beta" in call.present else self.red()):
             _ = self.batch(alpha, beta)
-        initial, main, first, *_ = self.gates
+        initial, *level = self.gates[:4]
         self.assertEqual(initial.present, frozenset({"alpha", "beta"}))
-        self.assertEqual((main.commit, main.present), (self.start, frozenset()))
-        self.assertEqual(first.present, frozenset({"alpha"}))
+        # The three runs of the level start together, so their order in the call list is not fixed.
+        self.assertEqual(sorted((sorted(call.present), call.commit == self.start) for call in level),
+                         [([], True), (["alpha"], False), (["beta"], False)])
         self.assertIs(self.group().evidence[1].purpose, merge_bisect.Purpose.MAIN)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
 
@@ -497,8 +498,11 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
             result = self.batch(alpha, beta)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta"}))
-        self.assertGreaterEqual(len(self.gates), 2)
-        self.assertTrue(all(not call.present for call in self.gates[1:]))
+        # Main runs together with the two parts. Main red holds the group and decides no part.
+        main_calls = [call for call in self.gates[1:] if not call.present]
+        self.assertTrue(main_calls)
+        self.assertTrue(all(call.present in (frozenset({"alpha"}), frozenset({"beta"}))
+                            for call in self.gates[1:] if call.present))
         self.assertEqual(self.origin_tip(), self.start)
         self.assertEqual(self.entries(), set())
         group = self.group()
@@ -536,7 +540,10 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         package_calls = [call for call in self.gates if call.command[-2:] == ("test", "q")]
         self.assertGreaterEqual(len(package_calls), 2, self.last_batch_output)
         self.assertEqual(package_calls[0].present, frozenset({"alpha", "beta"}))
-        self.assertTrue(all(not call.present and call.commit == main for call in package_calls[1:]))
+        # The parts run together with main. Each run of main uses the group scope on main.
+        main_calls = [call for call in package_calls[1:] if not call.present]
+        self.assertTrue(main_calls, self.last_batch_output)
+        self.assertTrue(all(call.commit == main for call in main_calls))
         group = self.group()
         self.assertIn(alpha.path, group.scope)
         self.assertEqual(group.returns, ())
