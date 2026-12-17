@@ -184,8 +184,8 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         failed = next(entry for entry in group.returns if entry.row.commit == delta.commit)
         self.assertIn(f"--- {GROUP_X} exit=1 ---", Path(failed.log).read_text(encoding="utf-8"))
 
-    def test_row_that_fails_without_a_row_in_the_other_half_goes_back(self) -> None:
-        # Plain halving tests the first half without the second half, so alpha fails alone and goes back.
+    def test_row_that_needs_a_row_in_the_other_half_can_merge(self) -> None:
+        # Both halves run at the same time. The green half with beta merges first, so alpha then passes on its tip.
         alpha = self.row("alpha", 1)
         delta = self.row("delta", 2)
         beta = self.row("beta", 3)
@@ -198,10 +198,10 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
 
         with self.gate(gate):
             _ = self.batch(alpha, delta, beta)
-        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, delta=merge_bisect.Outcome.SENT_BACK,
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.SENT_BACK,
                       beta=merge_bisect.Outcome.MERGED)
-        self.assert_group_entries(beta)
-        self.assertTrue(any(call.present == frozenset({"alpha"}) for call in self.gates))
+        self.assert_group_entries(alpha, beta)
+        self.assertTrue(any(call.present == frozenset({"alpha", "beta"}) for call in self.gates))
 
     def test_green_ancestor_merges_and_descendant_returns(self) -> None:
         alpha = self.row("alpha", 1)
