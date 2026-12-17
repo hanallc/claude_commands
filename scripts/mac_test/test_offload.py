@@ -67,7 +67,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import copies
-from scripts.copies.copies_test_support import copies_environment
+from scripts.copies.copies_test_support import activate_fixture_receive, copies_environment
 from scripts.mac_test.offload_test_commands import install_nextest_log_writer
 from scripts.mac_test.offload_test_support import (
     CLAIM_STUB, CommandEvent, OffloadCommandFixture, FILTER, FIXED_FOLDER_HOLDER, FIXTURE_MIRROR_ROOT,
@@ -1684,6 +1684,22 @@ class FixedFolderRouteTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         self.checkout = home / "build/hana/mac"
 
+    def test_mac_coordinator_uses_configured_mirror_root(self) -> None:
+        settings = self.root / "mac_test.conf"
+        config = eligibility.read_config(settings)
+        request = offload.OffloadRequest(self.root, "hana", "call", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture")
+        token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(self.checkout))
+        self.addCleanup(offload.offload_fixed_folder.reset, token)
+
+        for root in ("coordinator-mirrors", "state/other-mirrors"):
+            with self.subTest(root=root):
+                _ = write_config_fixture(settings, f"mirror_root=~/{root}\n")
+                coordinator = offload.request_mirror(config, request, HANA)
+                transfer = offload.request_remote_folder(config, request, HANA)
+                self.assertEqual(coordinator.path, f"{root}/hana")
+                self.assertEqual(transfer.path, str(self.checkout))
+
     def test_fixed_holder_reserves_the_checkout_before_the_legacy_lease(self) -> None:
         names = build_folders.path_change_names((self.checkout,))
         self.assertEqual(len(names), 1)
@@ -2716,6 +2732,8 @@ class OffloadCommandTests(OffloadCommandFixture):
         _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
         home = Path(self.environment["HOME"])
         self.use_build_root(self.root / "build_folders.conf", home / "build")
+        with mock.patch.dict(os.environ, self.environment):
+            _ = activate_fixture_receive(self.root)
         installed = home / ".claude"
         copy_runtime(installed, configuration=False)
         template = Path("config/build_folders.conf")
@@ -2839,6 +2857,7 @@ else:
 
         self.assertEqual(result.returncode, 0, result.stdout)
         checkout = Path((self.stub_directory / "checkout-path").read_text())
+        self.assertEqual((checkout / "source.txt").read_bytes(), (self.repository / "source.txt").read_bytes())
         self.assertEqual((self.state_directory / "fetched/fixed-holder/report/result.txt").read_text(),
                          "fixture result\n")
         self.assertFalse((checkout / "target/debug/deps/old-build").exists(), result.stdout)

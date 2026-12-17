@@ -299,6 +299,7 @@ from pathlib import Path
 from scripts.copies import copies
 with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
     print("run started", flush=True)
+    assert sys.stdin.readline() == "finish\\n"
 """
         launch = shlex.join([sys.executable, "-B", "-c", program, str(mirror)])
         remote = offload.after_mac_floor_group(str(mirror), launch)
@@ -317,6 +318,11 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
                     ready, _, _ = select.select([stdout], [], [], 10)
                     self.assertTrue(ready)
                     self.assertIn("waiting for the Mac floor sweep", stdout.readline())
+                # The next removal cannot pass the waiting run.
+                with sweep.mac_floor_mirror_leases({mirror}) as acquired:
+                    self.assertFalse(acquired)
+                _ = process.stdin.write("finish\n")
+                process.stdin.flush()
                 output, _ = process.communicate(timeout=10)
                 self.assertEqual(process.returncode, 0, output)
                 self.assertEqual(output, "run started\n")

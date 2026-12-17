@@ -547,6 +547,13 @@ def account_publication_state(host: str, roots: Collection[Path] = (), *, test_r
     return account_home / ".local/state/build-publication" / host
 
 
+def receive_activation() -> bytes:
+    """Bind the drain confirmation to the installed mover and the legacy group namespace."""
+    digest = sha256(Path(__file__).read_bytes())
+    digest.update(Path(__file__).with_name("build_folders.py").read_bytes())
+    return f"active legacy-mac drained {digest.hexdigest()}\n".encode("ascii")
+
+
 def publication_digest(parts: Sequence[str]) -> str:
     return sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
 

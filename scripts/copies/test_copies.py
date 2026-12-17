@@ -29,7 +29,7 @@ from scripts.agents import detached_runs
 from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
-from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, activate_fixture_receive
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records as records, execution_identity, first_step, placement, queue_wait
@@ -1402,6 +1402,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
             return 0
 
         with mock.patch.dict(os.environ, {**private_copy_config(root).environment, "TMPDIR": str(root)}):
+            _ = activate_fixture_receive(root)
             try:
                 with (mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
                       mock.patch.object(copies, "run_mirror_receiver", side_effect=transfer)):
@@ -1448,6 +1449,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
               mock.patch.object(copies, "local_mirror_lease", legacy),
               mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
               mock.patch.object(copies, "run_mirror_receiver", return_value=0)):
+            _ = activate_fixture_receive(root)
             self.assertEqual(receiver(mirror, args, ["true"]), 0)
         self.assertEqual(events, ["SHARED", "legacy", "release", "SHARED", "UPGRADE", "legacy", "release"])
 
@@ -3814,7 +3816,8 @@ with patch.object(subprocess, 'run', pause_clone):
             self.assertIn(str(self.source.resolve()), projects)
 
     def test_mirror_receiver_names_the_check_that_refused_it(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         receive = ("mirror-receive", "--path", str(tree), "--owner", "verify",
@@ -3832,7 +3835,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertIn("busy; held by an unreadable holder (mirror process check)", refused.stderr)
 
     def test_mirror_receiver_refusal_names_each_process_and_its_use(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         with subprocess.Popen(["cat"], cwd=tree, stdin=subprocess.PIPE) as child:
@@ -3854,7 +3858,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertNotIn("session reader", refused.stderr)
 
     def test_invalid_mirror_record_still_reports_the_writer(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_RECORD).write_text("[]")
         pid = os.getpid() + 1

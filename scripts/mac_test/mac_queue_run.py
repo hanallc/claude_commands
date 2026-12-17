@@ -265,12 +265,15 @@ def queued_remote_command(placement: MacPlacement, args: Arguments, command: lis
 def run_in_mac_cwd(directory: str, argv: list[str]) -> NoReturn:
     """Hold the shared lease of the resolved mirror through exec."""
     from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
 
     try:
         cwd = Path(directory).expanduser().resolve(strict=True)
         with build_folders.mac_mirror_hold(cwd, build_folders.MacMirrorHold.SHARED) as descriptor:
             if isinstance(descriptor, int):
                 os.set_inheritable(descriptor, True)
+                inherited = tuple(dict.fromkeys((*floor_claims.inherited_mirror_descriptors(), descriptor)))
+                os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, inherited))
             os.chdir(cwd)
             if Path.cwd() != cwd:
                 raise OSError(f"{cwd}: the Mac working directory changed")
