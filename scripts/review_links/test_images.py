@@ -377,6 +377,36 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([*command, "--title", caption]), 0)
         self.assertEqual([record["title"] for record in images.records(self.root)], [caption])
 
+    def test_register_refuses_the_wrong_item_and_the_brief_before_model_review(self) -> None:
+        title = "Item 585 (no control clears top priority): On main shows a dash"
+        with (patch.object(review, "review_question") as reader,
+              patch.object(review, "rewrite_console_text") as rewrite,
+              self.assertRaises(ValueError) as error):
+            _ = images.register(self.shot, title, self.owner_id(), "Change sdlc/C9", list_item="L2929",
+                                review_brief={"changes": "A whole-item change has no merge."})
+        for word in ("Item 585", "On main", "whole-item", "merge", "what Nate does and sees on the screen"):
+            self.assertIn(word, str(error.exception))
+        reader.assert_not_called()
+        rewrite.assert_not_called()
+        self.assertEqual(images.records(self.root), [])
+
+    def test_caption_reader_gets_all_card_lines_together(self) -> None:
+        _, _, item = self.list_item()
+        title = f"List {item.number} shows the newest picture first"
+        after = self.temporary / "after.png"
+        _ = after.write_bytes(PNG)
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(title)) as reader:
+            _ = images.register(self.shot, title, self.owner_id(), "Change sdlc/C9", list_item=item.id,
+                                sequence=((self.shot, "Open the list"), (after, "Select the first picture")),
+                                look_for=("The date above the picture",),
+                                review_brief={"purpose": "Find the latest picture.", "changes": "Dates appear above pictures.",
+                                              "decision": "Approve the date position."})
+        reader.assert_called_once()
+        self.assertEqual(reader.call_args.kwargs["console_kind"], "image caption")
+        self.assertEqual(cast(str, reader.call_args.args[1]).splitlines(), [
+            title, "Look for: The date above the picture", "Name: Open the list", "Name: Select the first picture",
+            "Purpose: Find the latest picture.", "Changes: Dates appear above pictures.", "Decision: Approve the date position."])
+
     def test_caption_reader_gets_each_image_layout(self) -> None:
         caption = "Here is the result."
         after = self.temporary / "after.png"
@@ -1030,12 +1060,12 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([
                 "register", "--image", str(self.shot), "--title", title, "--owner", self.owner_id(),
                 "--phase", "console-images", "--list-item", item.id, "--purpose", " Find the latest review. ",
-                "--changes", "Group <pictures> by phase.", "--decision", "Approve the group names.",
+                "--changes", "Group <pictures> by date.", "--decision", "Approve the group names.",
             ]), 0)
         record, = images.records(self.root)
         self.assertEqual(record.get("review_brief"), {
             "purpose": "Find the latest review.",
-            "changes": "Group <pictures> by phase.",
+            "changes": "Group <pictures> by date.",
             "decision": "Approve the group names.",
         })
         card = images.card(record, "token", staff.snapshot(), 3)
@@ -1045,7 +1075,7 @@ class ImagesTests(ImagesFixture):
             + f'<p class="image-list-item">List {item.number} · {item.title}</p>'
             + '<dl class="image-review-brief">'
             + '<div><dt>What is this for?</dt><dd>Find the latest review.</dd></div>'
-            + '<div><dt>What changes?</dt><dd>Group &lt;pictures&gt; by phase.</dd></div>'
+            + '<div><dt>What changes?</dt><dd>Group &lt;pictures&gt; by date.</dd></div>'
             + '<div><dt>What do you decide?</dt><dd>Approve the group names.</dd></div></dl>',
             before_picture,
         )
@@ -2337,7 +2367,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset())
 
     def test_an_asked_image_leaves_the_page_and_its_answer_returns_as_new(self) -> None:
-        record = self.register('Check <the> gate', look_for=('Check the first row.',))
+        record = self.register('Check <the> table', look_for=('Check the first row.',))
         pages = tuple(page for page in console.read_pages() if page.identity == 'images')
         self.assertEqual(console.news(self.root, pages, 'images'), ())
         self.ask(record)
@@ -2355,7 +2385,7 @@ class ImageQuestionTests(ImagesFixture):
         assert self.owner is not None
         self.assertEqual(self.sent[0][0], 'session:'+self.owner.current_session)
         self.assertIn(f"Images {record['id']}: Ask question", self.sent[0][2])
-        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n"
+        self.assertIn("Check <the> table\nLook for:\n- Check the first row.\n"
                       + f"{change_page.PICTURE_CHANGE_LINE}\nWhich check passed?\n", self.sent[0][2])
         self.assertIn(f"--id {record['id']} --question Q1 --text", self.sent[0][2])
         saved = change_page.image_question_target(folder / image_store.RECORD, stored).saved(questions[0])

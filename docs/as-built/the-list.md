@@ -34,6 +34,8 @@ The shared Console text check allows one model refusal per draft. Use the feedba
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.
+The image caption check covers the title, Look for lines, picture names, and all three review answers together.
+Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.

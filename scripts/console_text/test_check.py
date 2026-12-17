@@ -23,6 +23,18 @@ class ConsoleTextCheckTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
         self.enterContext(unavailable_console_rewrite())
 
+    def test_image_caption_requires_no_work_history(self) -> None:
+        words = ("Item 585", "List 585", "L585", "l2929u", "merge", "On main", "branch", "commit",
+                 "tip", "gate", "phase", "whole-item")
+        failures = check.fast_check(", ".join(words), "image caption", list_item="L2929")
+        self.assertEqual(tuple(failure.quote for failure in failures), words)
+        self.assertTrue(check.fast_check("Item 585", "image caption"))
+        self.assertFalse(check.fast_check("The tips appear when you open the panel.", "image caption"))
+        for label in ("Item 2929", "List 2929", "L2929"):
+            self.assertFalse(check.fast_check(f"{label} shows a dash for delivered changes.",
+                                              "image caption", list_item="L2929"))
+        self.assertFalse(check.fast_check("On main", "reply"))
+
     def test_model_refuses_once_and_a_save_clears_the_refusal(self) -> None:
         key = check.draft_key("test-reply", "4")
         other = check.draft_key("test-reply", "5")
