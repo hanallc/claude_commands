@@ -559,10 +559,15 @@ def _decode_kept_day(value: object) -> Day:
 
 def read_saved_costs(instant: int) -> AwsCosts:
     """Build the cost feed from local records during a report refresh."""
-    return ledger.retry_gate_spending(lambda: _read_saved_costs(instant))
+    try:
+        return ledger.retry_gate_spending(lambda: _read_saved_costs(instant, use_kept_days=True))
+    except ledger.LedgerUnavailable:
+        # Release the failed report before the page reads all days without saving them.
+        pass
+    return _read_saved_costs(instant, use_kept_days=False)
 
 
-def _read_saved_costs(instant: int) -> AwsCosts:
+def _read_saved_costs(instant: int, *, use_kept_days: bool) -> AwsCosts:
     result = empty_costs(instant)
     book = ledger.CostLedger(ssh_target_state_directory("aws"))
     configuration = conf.read(config.account_settings_path())
@@ -571,21 +576,29 @@ def _read_saved_costs(instant: int) -> AwsCosts:
         settings = config.read_settings(configuration)
     except SPEND_READ_ERRORS:
         settings = None
-    inputs = book.report_day_inputs(settings, instant) if settings is not None else None
-    readings = inputs.readings if inputs is not None else book.read_bills()
-    estimate_days = inputs.estimate_days if inputs is not None else ledger.NO_ESTIMATE_DAYS
+    inputs = book.report_day_inputs(settings, instant) if use_kept_days and settings is not None else None
+    if inputs is not None:
+        readings, estimate_days = inputs.readings, inputs.estimate_days
+    else:
+        try:
+            readings = book.read_bills()
+            estimate_days = book.unsettled_bill_days(settings, instant) if settings is not None else ledger.NO_ESTIMATE_DAYS
+        except SPEND_READ_ERRORS:
+            readings, estimate_days = (), ledger.NO_ESTIMATE_DAYS
     try:
         # The account facts only; the bookings come with the priced read below.
         state = book.read_account_evidence()
-    except ledger.LedgerUnavailable:
-        if book.path.exists():
+    except SPEND_READ_ERRORS:
+        if inputs is not None and book.path.exists():
             raise
         state = ledger.LedgerEvidence()
     # Retain only the fields that the runs and read error use.
     try:
         launches = book.report_launch_rows(state.charge_refresh_at)
     except SPEND_READ_ERRORS as error:
-        raise ledger.LedgerUnavailable(f'Builds launch evidence is unavailable: {error}') from error
+        if inputs is not None:
+            raise ledger.LedgerUnavailable(f'Builds launch evidence is unavailable: {error}') from error
+        launches = ()
     result["read_at"] = state.charge_refresh_at or None
     if state.charge_refresh_at and settings is not None:
         result["next_read_at"] = state.charge_refresh_at + settings.cost_explorer_interval_seconds
@@ -609,7 +622,24 @@ def _read_saved_costs(instant: int) -> AwsCosts:
         return day_rows(evidence, days, readings, remaining, settings, names, home, instant,
                         estimate_days=estimate_days, kept_days=skip)
 
-    if inputs is not None and state.inventories:
+    if inputs is None:
+        days: tuple[ledger.DailySpend, ...] = ()
+        priced = False
+        if settings is not None and state.inventories:
+            try:
+                state = book.priced_snapshot(instant)
+                priced = True
+                days = ledger.gate_spend_days(state, settings, readings, instant, estimate_days=estimate_days)
+            except SPEND_READ_ERRORS:
+                pass
+        if not priced:
+            try:
+                state = book.read_snapshot()
+            except SPEND_READ_ERRORS:
+                state = ledger.LedgerEvidence()
+        result["days"] = day_rows(state, days, readings, launches, settings, names, home, instant,
+                                  estimate_days=estimate_days)
+    elif state.inventories:
         kept = book.kept_build_report(inputs, extra=(names, home), launches=launches, decode=_decode_kept_day,
                                       day_of=lambda day: day['day'], render=render)
         if isinstance(kept, ledger.ReportDaysNeedFullRead):
@@ -621,8 +651,7 @@ def _read_saved_costs(instant: int) -> AwsCosts:
         if book.path.exists():
             state = book.read_snapshot()
         result["days"] = render(state, {}, frozenset())
-        if inputs is not None:
-            book.require_current_report_inputs(inputs)
+        book.require_current_report_inputs(inputs)
     result["records_start"] = result["days"][-1]["day"] if result["days"] else None
     result["price_day"] = next((day["day"] for day in result["days"] if day["state"] in ("billed", "final")), None)
     return result

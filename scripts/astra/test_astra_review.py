@@ -151,6 +151,22 @@ class AstraReviewTests(StaffTestCase):
                     fresh.assert_not_called()
                     continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
 
+    def test_designer_refusal_on_a_held_host_names_the_producer_route(self) -> None:
+        _ = write_config_fixture(conf.path("design_roles"), "new_open=true\n")
+        caller = fixture_member("producer", name="designer-refusal-producer")
+        plan = self.root / "plan.md"
+        _ = plan.write_text("# Plan\n")
+        paths = self.root / "paths.txt"
+        _ = paths.write_text("plan.md\n")
+        arguments = ["--role", "designer", "--request-id", "l3032", "--prompt", str(self.document),
+                     "--paths", str(paths), "--cwd", str(self.root)]
+        environment = dict(self.environment, CODEX_THREAD_ID=str(caller.current_session))
+        result = invoke_cli(assign, assign.main, arguments, environment, self.root)
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        self.assertIn("This host uses held design roles.", result.stderr)
+        self.assertIn(staff.ASTRA_REVIEW_HELP, result.stderr)
+        self.assertEqual(self.world.launches, [])
+
     def test_live_review_uses_held_route_when_authority_has_not_cut_over(self) -> None:
         local_config = conf.path("design_roles")
         _ = write_config_fixture(local_config, "new_open=false\n")

@@ -562,7 +562,16 @@ The AST test checks isolated launches in test files and their support files. Eac
 
 **Offload cleanup tests.** `test_offload_cleanup.py` keeps the real sh/zsh cleanup and selector protocols; the results, leftovers and takeover modules cover the command outcomes. `offload_cleanup_test_support.py` copies a private Git and tool seed at the original paths for each case and creates fresh FIFO descriptors. Ordinary calls reuse the existing in-process CLI helper; claim-owner exit, streaming and timeout cases retain real subprocesses and the two-second timeout assertion.
 
-**Gate suite tests.** `test_gate_suites.py` covers discovery, isolation and reporting; the resources, tripwires, reruns, types, signals and admission modules keep each subject independently runnable. `gate_suites_test_support.py` reuses the committed class seed and private copies, launches Python directly for real module jobs, and uses directory events and process descriptors for fixture barriers and cleanup. Admission arithmetic needs no Git fixture. Signal, process-group, memory-growth and timeout contracts retain real children; the controlled timeout clock and memory-growth pacing are unchanged.
+**Gate suite tests.** `test_gate_suites.py` checks discovery, isolation, deadlines and reporting.
+`test_gate_suites_cloud.py` checks cloud selection and pass publication.
+`test_gate_suites_jobs.py` checks whole-machine, named and nested jobs.
+`merge_gate_suites_test_support.py` gives these three modules a shared tool runtime per class.
+The resources, tripwires, reruns, types, signals and admission modules each run independently.
+`gate_suites_test_support.py` reuses the committed class seed and gives each test a private copy.
+It starts Python directly for module jobs and uses directory events and process descriptors for synchronization and cleanup.
+Admission calculations need no Git fixture.
+Signal, process group, memory growth and timeout tests use real children.
+The tests control the timeout clock and the rate of memory growth.
 
 `discover_test_modules` finds every `scripts/**/test_*.py` file outside `__pycache__`, in path order. The first folder under `scripts/` is its suite; a test file directly under `scripts/` is refused. `test_module_name` keeps the path within the suite in timing keys, results and log lines. Retries keep the original job path, so a nested failure reruns the same file. Job kind is independent of suite name: a test suite named `types` still runs unittests, and the type check has its own job kind. Discovery tests check real regression paths and nested retries.
 
@@ -1315,7 +1324,7 @@ The modules in `scripts/production/` cover these subjects:
    The `_checkout`, `_modules`, `_push` and `_recovery` parts check checkpoints, change review and recovery.
 2. `test_gate_ledger.py`: certified passes.
 3. `test_gate_targeted.py`: affected selection.
-4. `test_gate_suites.py`: jobs, resources, reruns and types.
+4. `test_gate_suites.py` and its parts check discovery, cloud selection, jobs, resources, reruns and types.
 5. `test_gate_promotion.py`: local and Mac promotion.
 6. `test_gate_holds.py`: holds and interruptions.
  `gate_test_support.py` caches one repository seed per class and fixture folder set, then restores a private copy at its original path for each test. Cases declare the folders needed for their contract. The fixture writes test modules in those folders; it does not replace discovery or copy the checkout's suite names. CLI calls run in-process except where signals, child ownership or the executable entry point are under test. The gate discovers all parts through `test_*.py`; the affected-module graph follows their shared-helper imports.

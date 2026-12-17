@@ -142,7 +142,8 @@ class ListPageTests(ListPageFixture):
         source = self.add("Check the linked Question")
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
  await openRow(row(2));
@@ -174,7 +175,7 @@ class ListPageTests(ListPageFixture):
         target = self.add("Check the change form")
         source = self.add("Check the linked item")
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
-        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture(target) as (_, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
@@ -184,7 +185,7 @@ class ListPageTests(ListPageFixture):
  if(!card.querySelector('details').open) card.querySelector('summary').click();
  await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
 """)
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(target, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
  const works=()=>card().querySelector('[data-change-verdict="works"]');
@@ -325,7 +326,7 @@ class ListPageTests(ListPageFixture):
  await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
  check(!overlay.querySelector('[data-feedback-form] [value="read"]'),'Mark read starts absent.');
 """)
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(target, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  const overlay=dialog.querySelector('[data-list-item]');
  turn();
@@ -747,9 +748,7 @@ class ListPageTests(ListPageFixture):
             change_review.record_review_log(page.review_list, 'C1', f'closed: {earlier}', page.production,
                                             who=change_review.BACKFILL_CLOSER)
             self.save_linked_change_request(item, status, 'C1', 'question', question)
-        request = status.slots(page, 'C1').question
-        assert isinstance(request, change_page.OpenQuestion)
-        self.assertEqual(request.text, question)
+        self.assertEqual(self.open_work_question(item, 'C1').words, question)
         reopened = next(row for row in change_review.pending(page.review_list) if row['#'] == 'C1')
         self.assertFalse(reopened.get('Verdict'))
         self.assertIn(change_review.BACKFILL_CLOSER, reopened['Review log'])
@@ -901,7 +900,7 @@ class ListPageTests(ListPageFixture):
  }
 """)
             self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.WORKING)
-            self.answer_linked_change(page, status, 'C1', 'The owner filter resets.')
+            self.reply_to_work_question(item, 'C1', 'The owner filter resets.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(1).querySelector('.question-unread'),'the answer');
@@ -925,7 +924,7 @@ class ListPageTests(ListPageFixture):
         _ = the_list.mark_read(MORTY.id, item.id, source='nate')
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
         item = list_records.load(MORTY.id, item.id)
         answer, = list_records.unread_answer_ids(item)
@@ -971,7 +970,7 @@ class ListPageTests(ListPageFixture):
         with (patch.object(change_review, '_commit'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
               self.studio_review_server() as origin):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             closed = the_list.close(MORTY.id, item.id, 'The check is complete.', source='morty')
             self.assertTrue(the_list.has_open_question_to_nate(closed))
@@ -1032,7 +1031,7 @@ class ListPageTests(ListPageFixture):
         item = list_records.load(row.keeper, f'L{row.number}')
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             closed = the_list.close(row.keeper, item.id, 'The width works.', source=OWNER.name,
                                     assigned_to=the_list.ListCloseCaller(OWNER, False))
@@ -1062,11 +1061,11 @@ class ListPageTests(ListPageFixture):
               patch.object(review_actions, 'file_linked_change_reply'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
               self.studio_review_server() as origin):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the dialog stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the dialog stay open?')
             self.answer_linked_change(page, status, 'C1', 'The dialog stays open.')
-            self.save_linked_change_request(item, status, 'C2', 'question', 'Do the labels fit?')
+            self.seed_old_change_ask(page, status, 'C2', 'Do the labels fit?')
             self.answer_linked_change(page, status, 'C2', 'The labels fit.')
             closed = the_list.close(MORTY.id, item.id, 'The width works.', source='morty')
             self.assertIs(closed.question_kind, list_records.NoQuestionItem.ORDINARY)
@@ -1104,7 +1103,7 @@ class ListPageTests(ListPageFixture):
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, '_commit'):
             _ = the_list.mark_read(MORTY.id, item.id, source='nate')
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             before = list_records.load(MORTY.id, item.id)
             answer, = list_records.unread_answer_ids(before)
@@ -1259,7 +1258,7 @@ class ListPageTests(ListPageFixture):
         _, page, status = self.linked_change_records(item)
         words = 'The window stays open.'
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', words)
             before = list_records.load(MORTY.id, item.id)
             self.assertTrue(any(isinstance(reply, list_records.ReturnedAnswerId) and reply.source_key == 'sdlc/C1'
@@ -1306,9 +1305,9 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_answer_uses_the_item_mark_read(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
@@ -1323,7 +1322,7 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_answer_sets_the_studio_tab_badge(self) -> None:
-        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, _page, status, _deliveries):
             _ = the_list.mark_read(MORTY.id, item.id, source='nate')
             self.ask_first_linked_change_question()
             pages = (console.ConsolePage('studio', 'Studio', 'clapperboard', 'Studio',
@@ -1331,7 +1330,7 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(console.news(status.root, pages, 'studio'), ())
             self.assertEqual(console.news(status.root, pages, 'review'), ())
 
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.assertEqual(console.news(status.root, pages, 'review'), ('studio',))
 
             fields = self.rendered_list_read(list_records.load(MORTY.id, item.id), status)
@@ -1550,7 +1549,7 @@ class ListPageTests(ListPageFixture):
  press(5,'question','Does New item also work from the Images page?');
  await ready(()=>change(5).querySelector('[data-change-exchange]'),'the saved question');
 """)
-            self.answer_linked_change(page, status, 'C5', 'Yes. The Images page keeps New item above the dialog.')
+            self.reply_to_work_question(item, 'C5', 'Yes. The Images page keeps the button above the dialog.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(5).querySelector('.question-unread'),'the unread answer');
@@ -1591,14 +1590,17 @@ class ListPageTests(ListPageFixture):
  check(!change(3).querySelector('.change-check-pending'),'Works ends the check.');
  thumb(3,'not works').click();
  await ready(()=>thumb(3,'not works').getAttribute('aria-pressed')==='true','a verdict after the check');
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
  await openChange(5);
  press(5,'question','Does the button remain at the top?');
  await ready(()=>change(5).querySelector('[data-change-exchange]')?.textContent.includes('Does the button remain at the top?'),
              'the second question');
  check(!!change(5).querySelector('summary [data-new-answer]'),'A second question keeps the first answer unread.');
- check(change(5).querySelector('[data-change-exchange]').textContent.includes('The Images page keeps New item'),
+ check(change(5).querySelector('[data-change-exchange]').textContent.includes('The Images page keeps the button'),
        'The first unread answer stays visible.');
- check(document.getElementById('filter-show-answered').dataset.filterCount==='1' && !row(1).hidden,'The item stays under Answers.');
+ check(document.getElementById('filter-show-answered').dataset.filterCount==='0' &&
+       document.getElementById('filter-show-answering').dataset.filterCount==='1',
+       'Only Answering includes the open follow-up.');
  const fetchPage=window.fetch;
  let readRequest;
  window.fetch=(path,options)=>{
@@ -1609,9 +1611,7 @@ class ListPageTests(ListPageFixture):
  };
  try{itemRead().click();}finally{window.fetch=fetchPage;}
  if(!(await readRequest)?.ok) throw new Error('Mark read did not save.');
- await ready(()=>row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
- document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
- await openRow(row(1));
+ await ready(()=>!row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
  await ready(()=>change(1).getClientRects().length,'the open item');
  thumb(1,'not works').click();
  await ready(()=>heading()==='Changes · 0 of 5 closed','changing a Works verdict');

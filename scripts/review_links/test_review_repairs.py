@@ -225,7 +225,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     elif kind == review_items.ReviewType.CHANGE:
                         key = 'page-owner/C1'
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation()
+                        report = case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
@@ -265,7 +265,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     if kind == review_items.ReviewType.QUESTION:
                         key = case.question()
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation()
+                        report = case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()

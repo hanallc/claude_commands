@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import os
 import difflib
-import json
 import re
 import tempfile
 import unittest
 from pathlib import Path
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
-from typing import Self, cast, override
+from typing import Self, override
 from unittest.mock import patch
 
 
@@ -97,8 +96,7 @@ class SessionTableTests(unittest.TestCase):
             session_table.SessionRow("good", "unit", "natedev", "~/project", "sid"),
         ))
 
-    def refresh_note(self, root: Path, local: list[roster.RosterEntry],
-                     peer: roster.Roster | roster.PeerNotReached, *,
+    def refresh_note(self, root: Path, local: list[roster.RosterEntry], *,
                      at: datetime = OBSERVED_AT,
                      reports: tuple[agent_accounts.Report, ...] = ()) -> note_file.Note:
         class ObservationTime(datetime):
@@ -112,50 +110,46 @@ class SessionTableTests(unittest.TestCase):
                                      "XDG_STATE_HOME": str(root / "state")}), \
              private_notes_state(root / "state"), \
              patch.object(roster, "roster", return_value=roster.Roster(local, [])), \
-             patch.object(roster, "peer_snapshot", return_value=peer), \
-             patch.object(roster, "machine_name", return_value="natedev"), \
+             patch.object(roster, "peer_snapshot") as peer, \
              patch.object(agent_notes, "live_reports", return_value=list(reports)), \
              patch.object(accounts, "group_note_labels", return_value={}), \
              patch.object(agent_notes, "datetime", ObservationTime), \
              patch.object(five_hour, "watch", return_value=[]):
             _ = agent_notes.update_alert_pass(selection, root / ".codex")
+        peer.assert_not_called()
         note = note_file.read_note(root / "claude1.md")
         assert isinstance(note, note_file.Note)
         return note
 
-    def entry(self, *, machine: str = "mac", label: roster.AccountAttribution = LEGACY_ACCOUNT) -> roster.RosterEntry:
+    def entry(self, *, machine: str = "natedev", label: roster.AccountAttribution = LEGACY_ACCOUNT) -> roster.RosterEntry:
         return roster.RosterEntry(machine, "claude", "unit director", "director", "working",
             roster.Messageable("session:peer-id"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("peer-id"), account=label)
 
-    def test_peer_legacy_label_lands_in_the_numbered_note(self) -> None:
+    def test_local_legacy_label_lands_in_the_numbered_note(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _ = (root / "claude1.md").write_text("---\nlogin: user@example.invalid\n---\nKeep this body.\n")
-            note = self.refresh_note(root, [], roster.Roster([self.entry()], []))
+            note = self.refresh_note(root, [self.entry()])
             self.assertEqual(note.get("sessions"), "1")
             self.assertNotIn("peer-id", note.text)
             self.assertIn("Keep this body.", note.text)
             self.assertFalse((root / "claude 1.md").exists())
 
-    def test_unchanged_local_and_peer_sessions_change_only_snapshot_ignored_lines(self) -> None:
+    def test_unchanged_local_sessions_change_only_snapshot_ignored_lines(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _ = (root / "claude1.md").write_text("---\nlogin: user@example.invalid\n---\nKeep this body.\n")
             local = replace(self.entry(machine="natedev"), session=roster.ClaudeSession("local-id"))
-            peer = roster.Roster([self.entry()], [])
             reports = (agent_accounts.Report("Claude", email="user@example.invalid",
                        quotas=[agent_accounts.Quota("Weekly", 40, OBSERVED_AT + timedelta(days=2))]),)
-            first = self.refresh_note(root, [local], peer, reports=reports)
-            second = self.refresh_note(root, [local], peer, at=OBSERVED_AT + timedelta(minutes=2), reports=reports)
+            first = self.refresh_note(root, [local], reports=reports)
+            second = self.refresh_note(root, [local], at=OBSERVED_AT + timedelta(minutes=2), reports=reports)
             self.assertEqual(first.get("weekly_usage_checked_at"), second.get("weekly_usage_checked_at"))
             self.assertEqual(snapshot_changes(first.text, second.text), [])
-            self.assertEqual(second.get("sessions"), "2")
             self.assertNotIn("observed-at", second.text)
+            self.assertEqual(second.get("sessions"), "1")
             self.assertNotIn("last seen", second.text)
-            seen = cast(dict[str, str], json.loads((root / ".local/state/agent-notes/sessions_seen.json").read_text()))
-            self.assertEqual({machine: datetime.fromisoformat(at) for machine, at in seen.items()},
-                             {"natedev": OBSERVED_AT + timedelta(minutes=2), "mac": OBSERVED_AT + timedelta(minutes=2)})
 
     def test_session_start_stop_move_and_unattributed_changes_remain_visible_to_snapshot(self) -> None:
         local = self.entry(machine="natedev")
@@ -171,21 +165,21 @@ class SessionTableTests(unittest.TestCase):
                 root = Path(directory)
                 _ = (root / "claude1.md").write_text("---\nlogin: user@example.invalid\n---\n")
                 _ = (root / "claude2.md").write_text("---\nlogin: other@example.invalid\n---\n")
-                before = self.refresh_note(root, before_rows, roster.Roster([], []))
-                after = self.refresh_note(root, after_rows, roster.Roster([], []), at=OBSERVED_AT + timedelta(minutes=2))
+                before = self.refresh_note(root, before_rows)
+                after = self.refresh_note(root, after_rows, at=OBSERVED_AT + timedelta(minutes=2))
                 if any(isinstance(row.account, roster.AccountUnread) for row in after_rows):
                     self.assertEqual(after.get("sessions"), "0")
                 else:
                     self.assertTrue(snapshot_changes(before.text, after.text))
 
-    def test_first_unreachable_refresh_reads_legacy_observation_without_rewriting_comment(self) -> None:
+    def test_local_refresh_reads_legacy_observation_without_rewriting_comment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _ = (root / "claude1.md").write_text(
                 "---\nlogin: user@example.invalid\n---\n## Live sessions\n\n"
                 + "| Session | Role | Machine | Folder | Session id |\n| --- | --- | --- | --- | --- |\n"
                 + "| director | unit | mac | ~/project | peer-id <!-- observed-at: 2026-10-14T12:00:00+00:00 --> |\n")
-            note = self.refresh_note(root, [], roster.PeerNotReached("mac", "asleep"), at=OBSERVED_AT + timedelta(hours=1))
+            note = self.refresh_note(root, [], at=OBSERVED_AT + timedelta(hours=1))
             row = session_table.section_rows(note.text)[0]
             self.assertEqual(datetime.fromisoformat(row.observed_at), OBSERVED_AT)
             self.assertIn("observed-at", note.text)
@@ -206,98 +200,29 @@ class SessionTableTests(unittest.TestCase):
             root = Path(directory)
             _ = (root / "claude1.md").write_text("---\nlogin: user@example.invalid\n---\n")
             unread = self.entry(machine="natedev", label=roster.AccountUnread("identity unreadable"))
-            note = self.refresh_note(root, [unread], roster.Roster([], []))
+            note = self.refresh_note(root, [unread])
             self.assertNotIn("## Live sessions", note.text)
             self.assertNotIn("No live sessions", note.text)
             self.assertEqual(note.get("sessions"), "0")
 
-    def test_kept_peer_rows_are_last_seen_uncounted_and_return_to_live_when_reached(self) -> None:
-        for reason in (roster.PeerNotReached("mac", "asleep"),
-                       roster.Roster([self.entry(label=roster.AccountAttributionUnavailable("old peer"))], [])):
-            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                historical = session_table.SessionRow("director", "unit", "mac", "~/project", "peer-id",
-                    OBSERVED_AT.isoformat())
-                body = session_table.render_section((historical,))
-                _ = (root / "claude1.md").write_text("---\nlogin: user@example.invalid\n---\n" + body)
-                live = self.refresh_note(root, [], roster.Roster([self.entry()], []))
-                self.assertEqual(live.get("sessions"), "1")
-                self.assertIn("## Session history", live.text)
-                stale = self.refresh_note(root, [], reason, at=OBSERVED_AT + timedelta(hours=6))
-                self.assertIn("peer-id", stale.text)
-                rows = session_table.section_rows(stale.text)
-                self.assertEqual(len(rows), 1)
-                self.assertEqual(datetime.fromisoformat(rows[0].last_seen), OBSERVED_AT)
-                self.assertEqual(stale.get("sessions"), "0")
-                later = self.refresh_note(root, [], reason, at=OBSERVED_AT + timedelta(hours=7))
-                self.assertEqual(session_table.section_rows(later.text), rows)
-                self.assertEqual(snapshot_changes(stale.text, later.text), [])
-                again = self.refresh_note(root, [], roster.Roster([self.entry()], []))
-                self.assertEqual(again.get("sessions"), "1")
-                self.assertEqual(session_table.section_rows(again.text), rows)
-                self.assertEqual(again.text.count("peer-id"), 1)
-                self.assertEqual(again.text[again.end:], stale.text[stale.end:])
-
-    def test_collection_ignores_activity_status_and_preserves_unattributable_peer_machines(self) -> None:
-        local = roster.RosterEntry("natedev", "claude", "unit director", "director", "working",
-            roster.Messageable("session:sid"), "/home/nate/project", roster.NoShowrunner(),
-            roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("sid"),
-            account=roster.AccountLabel("claude1"))
-        remote = replace(local, machine="mac", name="remote", account=roster.AccountAttributionUnavailable("peer sent no account"))
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory, "AGENT_NOTES_DIR": directory}), \
-             patch.object(roster, "machine_name", return_value="natedev"):
-            with patch.object(roster, "roster", return_value=roster.Roster([local], [])), \
-                 patch.object(roster, "peer_snapshot", return_value=roster.Roster([remote], [])):
-                first = session_table.live_sessions(os.environ)
-            assert isinstance(first, session_table.ReadSessions)
-            self.assertEqual(first.rows_kept, frozenset())
-            self.assertEqual(first.machines_read, frozenset({"natedev", "mac"}))
-            self.assertEqual(first.rows_by_label, {"claude1": (
-                session_table.SessionRow("director", "unit", "natedev", "~/project", "sid"),)})
-            with patch.object(roster, "roster", return_value=roster.Roster([replace(local, status="idle")], [])), \
-                 patch.object(roster, "peer_snapshot", return_value=roster.PeerNotReached("mac", "asleep")):
-                second = session_table.live_sessions(os.environ)
-            assert isinstance(second, session_table.ReadSessions)
-            self.assertEqual(second.rows_by_label, first.rows_by_label)
-            self.assertEqual(second.rows_kept, frozenset())
-            self.assertEqual(second.machines_read, frozenset({"natedev"}))
-            with patch.object(roster, "roster", side_effect=OSError("registry unreadable")), \
-                 patch.object(roster, "peer_snapshot", return_value=roster.Roster([], [])):
-                unreadable = session_table.live_sessions(os.environ)
-            self.assertEqual(unreadable, session_table.ReadSessions({}, frozenset()))
-
-    def test_empty_rosters_still_record_reached_machines(self) -> None:
-        with patch.object(roster, "machine_name", return_value="local"), \
-             patch.object(roster.remote, "other_machine", return_value="peer"), \
-             patch.object(roster, "roster", return_value=roster.Roster([], [])), \
-             patch.object(roster, "peer_snapshot", return_value=roster.Roster([], [])):
+    def test_collection_uses_only_the_local_roster(self) -> None:
+        local = self.entry()
+        with (patch.object(roster, "roster", return_value=roster.Roster([local], [])) as read,
+              patch.object(roster, "peer_snapshot") as peer):
             result = session_table.live_sessions({})
+        read.assert_called_once_with({}, roster.ThisMachine())
+        peer.assert_not_called()
         assert isinstance(result, session_table.ReadSessions)
-        self.assertEqual(result.machines_read, frozenset({"local", "peer"}))
+        self.assertEqual(result.rows_by_label, {"claude1": (
+            session_table.SessionRow("director", "unit", "natedev", "~/project", "peer-id"),)})
 
-    def test_unreached_ssh_alias_keeps_the_hostname_in_saved_peer_rows(self) -> None:
-        remote = session_table.SessionRow("remote", "unit", "nates-macbook", "~/remote", "mac-id")
-        local = roster.RosterEntry("natedev", "claude", "unit director", "local", "working",
-            roster.Messageable("session:local-id"), "/home/nate/project", roster.NoShowrunner(),
-            roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("local-id"),
-            account=roster.AccountLabel("claude1"))
-        with tempfile.TemporaryDirectory() as directory:
-            notes = Path(directory)
-            _ = (notes / "claude1.md").write_text("---\nlogin: unit@example.invalid\n---\n" + session_table.render_section((remote,)))
-            with patch.dict(os.environ, {"HOME": directory, "AGENT_NOTES_DIR": directory}), \
-                 patch.object(roster, "machine_name", return_value="natedev"), \
-                 patch.object(roster, "roster", return_value=roster.Roster([local], [])), \
-                 patch.object(roster, "peer_snapshot", return_value=roster.PeerNotReached("mac", "asleep")):
-                result = session_table.live_sessions(os.environ)
-            assert isinstance(result, session_table.ReadSessions)
-            self.assertEqual(result.rows_kept, frozenset())
-            self.assertEqual(result.machines_read, frozenset({"natedev"}))
-            self.assertEqual([row.session_id for row in result.rows_by_label["claude1"]], ["local-id"])
+    def test_unreadable_local_roster_returns_no_sessions(self) -> None:
+        with patch.object(roster, "roster", side_effect=OSError("registry unreadable")):
+            self.assertEqual(session_table.live_sessions({}), session_table.ReadSessions({}, frozenset()))
 
     def test_collection_preserves_producer_and_session_roles(self) -> None:
         rows = [replace(self.entry(), role="producer"), replace(self.entry(), role="session")]
-        with (patch.object(roster, "roster", return_value=roster.Roster(rows, [])),
-              patch.object(roster, "peer_snapshot", return_value=roster.Roster([], []))):
+        with patch.object(roster, "roster", return_value=roster.Roster(rows, [])):
             result = session_table.live_sessions({})
         assert isinstance(result, session_table.ReadSessions)
         self.assertEqual([row.role for group in result.rows_by_label.values() for row in group], ["producer", "session"])
@@ -309,8 +234,7 @@ class SessionTableTests(unittest.TestCase):
             account=roster.AccountLabel("codex2"))
         unread = replace(base, name="unread", account=roster.AccountUnread("unknown identity"))
         no_id = replace(base, name="no id", thread=roster.NoCodexThread())
-        with patch.object(roster, "roster", return_value=roster.Roster([base, unread, no_id], [])), \
-             patch.object(roster, "peer_snapshot", return_value=roster.Roster([], [])):
+        with patch.object(roster, "roster", return_value=roster.Roster([base, unread, no_id], [])):
             result = session_table.live_sessions({})
         assert isinstance(result, session_table.ReadSessions)
         self.assertEqual([row.session_id for row in result.rows_by_label["codex2"]], ["thread-1", "—"])

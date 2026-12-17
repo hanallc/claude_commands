@@ -3319,6 +3319,7 @@ class ReviewPageFixture(unittest.TestCase):
 
     def configure_review(self) -> None:
         config = self.fixture.temporary / 'config'
+        _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
             "page.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -4333,7 +4334,7 @@ STEPS
                     if kind == review_items.ReviewType.QUESTION:
                         key = case.question()
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation(wait != 'native')
+                        report = case.investigation(False) if wait == 'native' else case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()

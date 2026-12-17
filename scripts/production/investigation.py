@@ -675,6 +675,16 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
     item = _load(store, identity, path)
     if not isinstance(item.list_destination, ListDestination):
         _require_review_entry(item)
+    elif item.state == InvestigationState.OPEN:
+        from scripts.production import list_exchange
+
+        destination = item.list_destination
+        records = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
+        fields = records.read(f"L{destination.number}").fields
+        conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
+        prefix = list_exchange.work_prefix(investigation_record_key(item))
+        if conversation and any(message.request.startswith(prefix) for message in conversation.messages):
+            raise InvestigationError("This request has a replacement. Use the List reply command.")
     if isinstance(reply, SubmissionReply):
         key = reply.key
         if (item.kind.value != key.kind.value

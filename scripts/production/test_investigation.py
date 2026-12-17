@@ -320,7 +320,7 @@ class InvestigationTests(unittest.TestCase):
                 case = test_review_page.ReviewPageTests('runTest')
                 case.setUp()
                 try:
-                    report = case.investigation(wait == 'question')
+                    report = case.legacy_investigation() if wait == 'question' else case.investigation(False)
                     key = f'investigation/{report.owner}/{report.id}'
                     if wait == 'question':
                         old, _ = review_page.submit(case.root, case.body(key, 'question', 'Check the old case.'), case.status)
@@ -354,7 +354,7 @@ class InvestigationTests(unittest.TestCase):
         case = test_review_page.ReviewPageTests('runTest')
         case.setUp()
         try:
-            report = case.investigation()
+            report = case.legacy_investigation()
             key = f'investigation/{report.owner}/{report.id}'
             delivery, _ = review_page.submit(case.root, case.body(key, 'question', 'Check the Review case.'), case.status)
             assert isinstance(delivery, change_page.MessageDelivery)
