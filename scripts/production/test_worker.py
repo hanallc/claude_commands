@@ -2860,6 +2860,44 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertNotIn(pane, self.fixture.world.locations)
                 self.assertEqual(identities[0], identities[1])
 
+    def test_no_initial_transcript_needs_no_compaction(self) -> None:
+        current = self.opened("compact-new")
+        with patch.object(worker_admission, "transcript_source", side_effect=ValueError("no source transcript found")):
+            plan = worker._compaction_plan(current.row)  # pyright: ignore[reportPrivateUsage]
+            self.assertIs(plan, worker.CompactionNotRequired.SKIP)
+
+    def test_dispatch_checks_the_token_limit_again_after_the_wait(self) -> None:
+        current = self.opened("compact-growth")
+        backend = staff.backend(current.row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(current.row, backend)
+
+        def record_usage(tokens: int) -> None:
+            with source.open("a") as stream:
+                _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": tokens, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+
+        record_usage(43000)
+        self.agent.compact_proof = "absent"
+        wait = self.fixture.world.wait_turn_end
+
+        def finish_turn(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
+            if pane not in self.agent.compacting:
+                record_usage(43001)
+                with source.open("a") as stream:
+                    _ = stream.write('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+            return wait(pane, timeout_ms)
+
+        with (worker_panes.worker_id_lock(current.row.id), redirect_stderr(io.StringIO()) as errors,
+              patch.object(self.fixture.world, "wait_turn_end", side_effect=finish_turn)):
+            result = worker.dispatch_turn(self.fixture.parent.id, replace(current, status=herdr.AgentStatus.WORKING),
+                self.fixture.world, "End your final reply with DONE growth", "growth", run=self.run_dir,
+                instance_id="growth", before_input=lambda _row: worker_panes.CloseAllowed())
+        self.assertEqual(result, worker.ExitCode.REFUSED)
+        self.assertIn("compaction has no transcript proof", errors.getvalue())
+        self.assertEqual(self.agent.submitted, [])
+        self.assertEqual(self.agent.compactions, [(current.pane, 0)])
+
     def test_direct_compaction_keeps_the_requirement_after_the_receipt_check(self) -> None:
         for change in ("missing", "shorter"):
             with self.subTest(change=change):

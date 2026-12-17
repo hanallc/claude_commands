@@ -1075,7 +1075,18 @@ def _compaction_plan(row: staff.StaffRow) -> CompactionRequired | CompactionNotR
     backend = staff.backend(row)
     if not isinstance(backend, staff.CodexBackend):
         return CompactionNotRequired.SKIP
-    source = worker_admission.transcript_source(row, backend)
+    try:
+        source = worker_admission.transcript_source(row, backend)
+        return _transcript_compaction_plan(source, backend)
+    except ValueError as error:
+        if str(error) != "no source transcript found":
+            raise
+        return CompactionNotRequired.SKIP
+    except FileNotFoundError:
+        return CompactionNotRequired.SKIP
+
+
+def _transcript_compaction_plan(source: Path, backend: staff.CodexBackend) -> CompactionRequired | CompactionNotRequired:
     tokens = 0
     with open_transcript(source) as stream, io.TextIOWrapper(stream, encoding="utf-8") as transcript:
         for line in transcript:
@@ -1109,7 +1120,7 @@ def _compaction_proved(row: staff.StaffRow, plan: CompactionRequired) -> bool:
 
 def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWorker,
                              plan: CompactionRequired | CompactionNotRequired) -> None:
-    """Use the original decision even if the token count changes."""
+    """Require proof from the first position that exceeded the token limit."""
     if not isinstance(plan, CompactionRequired) or _compaction_proved(current.row, plan):
         return
     deadline = time.monotonic() + conf.read("direct").number("worker_compact_seconds")
@@ -2264,6 +2275,8 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
     if not input_allowed():
         return ExitCode.BUSY
     try:
+        if plan is CompactionNotRequired.SKIP:
+            plan = _compaction_plan(current.row)
         if callable(defer_compaction) and isinstance(plan, CompactionRequired):
             defer_compaction(plan.offset)
             return DispatchSubmission.SUBMITTED
