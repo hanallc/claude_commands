@@ -432,6 +432,7 @@ def save_message(
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
     unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
+    supersede: frozenset[str] | None = None,
     locked_store: _LockedListStore | None = None,
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
@@ -473,7 +474,11 @@ def save_message(
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
                                         intent, local_id, recipient if opened else None, unavailable_producer)
-        changed = list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
+        if supersede:
+            conversation = replace(conversation, cancelled=conversation.cancelled | supersede)
+        remaining = tuple(q for q in item.questions if q.question_id not in supersede) if supersede else item.questions
+        changed = list_records.project_conversation_questions(
+            replace(item, updated=moment, questions=remaining, conversation=conversation.append(message)))
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,
                                   origin=PageNoticeOrigin.CLI, carries_action_words=True)
@@ -1808,7 +1813,10 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
     path = record_store.folder_identity(saved.parent) / saved.name
     stamps: dict[Path, record_store.FileStamp] = {}
     projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, stamps)
-    if not pending and isinstance(projection, ListProjection):
+    # A display projection has the turn but omits the question that explains the wait.
+    if (not pending and isinstance(projection, ListProjection)
+            and (projection.studio.display.conversation is None
+                 or isinstance(projection.studio.display.conversation.turn, list_exchange.ConversationTurn))):
         revision = stamps[path]
         item = projection.studio.display
         if all(exchange.source_key not in exchange_keys for exchange in item.filed_exchanges):
@@ -1882,7 +1890,7 @@ class SavedHandoffMatch(Enum):
 type HandoffReadErrorHandler = Callable[[Path, Exception, SavedHandoffMatch], None]
 
 
-HANDOFF_INDEX_VERSION = 1
+HANDOFF_INDEX_VERSION = 2
 
 
 def handoff_index_path() -> Path:
@@ -1960,6 +1968,9 @@ def _handoff_row(keeper: staff.StaffId, item: ListItem) -> HandoffIndexRow | Non
     report_keys: list[str] = []
     if isinstance(report := item.report, ListReport):
         report_keys = sorted({report.evidence_key, *([report.submission_scope] if report.submission_scope else [])})
+    if item.conversation is not None and not isinstance(item.conversation.turn, list_exchange.ConversationTurn):
+        report_keys = sorted(set(report_keys).union(key for key in item.reviews
+                                                   if key.startswith(("proposal/", "investigation/", "efficiency/"))))
     if not exchange_keys and not report_keys:
         return None
     return {"keeper": keeper, "id": item.id, "exchange_keys": exchange_keys, "report_keys": report_keys}

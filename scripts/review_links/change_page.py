@@ -2991,7 +2991,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if linked is not None and outcome in ("question", "validate"):
                 if reviewed_fault:
                     change_review.reopen_linked_fault(page.review_list, current, message_page.production)
-                # Phase 4 moves the old Change slots to the List.
+                # TEMPORARY: removed in List 2973 phase 4
                 retain_linked_exchange(status, page, current, slots, message_page.production)
                 current = answer_row(page, row_id)
             if outcome == "question":
@@ -4852,7 +4852,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     return changed
 
 
-# Phase 4 removes the source lookup for old Review reply commands.
+# TEMPORARY: removed in List 2973 phase 4
 def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) -> bool:
     from scripts.review_links import decision_store, efficiency_reviews, review_items, review_submissions
     if key.startswith(review_submissions.KEY_PREFIX):

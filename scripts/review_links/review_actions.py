@@ -1373,7 +1373,7 @@ def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
 
 
 def work_question(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus,
-                  verify_revision: Callable[[], object] | None
+                  verify_revision: Callable[[], object] | None, revision: str
                   ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str] | None:
     destination = item.moved_report
     if isinstance(item.source, review_items.InvestigationSource):
@@ -1388,7 +1388,7 @@ def work_question(item: review_items.ReviewItem, words: str, status: change_page
     if verify_revision is not None:
         _ = verify_revision()
     delivery = list_question_delivery.ask_work(destination.keeper, f"L{destination.number}", item.key,
-                                               item.owner, words, status)
+                                               item.owner, words, status, round_id=revision, replace_wait=True)
     return delivery, "question sent"
 
 
@@ -1397,7 +1397,7 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                          verify_revision: Callable[[], object] | None = None, feedback_revision: str = '',
                          exact_copy: bool = False
                          ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
-    if action == "question" and (saved_question := work_question(item, words, status, verify_revision)) is not None:
+    if action == "question" and (saved_question := work_question(item, words, status, verify_revision, feedback_revision)) is not None:
         return saved_question
     source = item.source
     assert isinstance(source,review_items.InvestigationSource)
@@ -1458,7 +1458,7 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
                     verify_revision: Callable[[], object] | None = None, feedback_revision: str = ''
                     ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
     """Apply Approve, Decline, Send feedback or Ask question to a proposal or an efficiency."""
-    if action == "question" and (saved_question := work_question(item, words, status, verify_revision)) is not None:
+    if action == "question" and (saved_question := work_question(item, words, status, verify_revision, feedback_revision)) is not None:
         return saved_question
     source = item.source
     if action in ('feedback','question') and not words.strip():
