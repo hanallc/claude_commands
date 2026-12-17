@@ -57,10 +57,6 @@ class RunRecord(StopFields):
     delivery: NotRequired[str]
     delivered_at: NotRequired[float]
     ended_pass_result_released: NotRequired[Literal[True]]
-    worker_result_receipt: NotRequired[object]
-    blocked_notice_accepted: NotRequired[Literal[True]]
-    input_box_waits: NotRequired[int]
-    input_box_notice_accepted: NotRequired[Literal[True]]
     turn_failed_notice_accepted: NotRequired[Literal[True]]
     push_retries: NotRequired[int]
     push_alert_attempted: NotRequired[Literal[True]]
@@ -92,7 +88,7 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and not isinstance(raw["pid"], bool)
                     and all(isinstance(arg, str) for arg in cast(list[object], raw["command"]))
                     and all(key not in raw or type(raw[key]) is int
-                            for key in ("command_pid", "command_group", "exit_code", "push_retries", "input_box_waits"))
+                            for key in ("command_pid", "command_group", "exit_code", "push_retries"))
                     and all(key not in raw or isinstance(raw[key], str)
                             for key in ("supervisor_started", "command_started", "tree_key", "finished_at",
                                         "delivery", "ended", "stop_reason", "scope_error", "stop_notice_id"))
@@ -105,7 +101,7 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
                     and all(key not in raw or raw[key] is True
                             for key in ("stop_pass_requested", "self_stop", "orphan_result_superseded",
-                                        "blocked_notice_accepted", "push_alert_attempted", "input_box_notice_accepted",
+                                        "push_alert_attempted",
                                         "turn_failed_notice_accepted",
                                         "slice_cleanup_pending", "slice_leftovers",
                                         "completion_after_slice_cleanup", "ended_pass_result_released"))
