@@ -591,7 +591,7 @@ A full restore reaps once per held run folder.
 A limited restore reaps once per selected worker in each held run folder.
 It preserves excluded workers and workers with unknown pane evidence.
 It prints each reaped run id.
-Restore reopens only workers with active dispatches.
+Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
 It reads each worker's dispatch record and transcript once to select the resume step.
 An accepted dispatch gets a continuation prompt only when the worker is idle.
 Restore holds the dispatch lock across the record read, receipt read, and prompt delivery.
@@ -1175,11 +1175,15 @@ Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
-It waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+It waits for the worker lock for up to `pane_end_lock_wait_seconds` in `config/shutdown.conf`, so a stop, move or restart that starts the next agent in the pane keeps it.
 It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
 Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
 For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
-Restore reopens only workers with active dispatches.
+Each outcome line goes to `pane_end.log` in the launch record folder.
+Herdr upkeep applies the same check to each launched pane that shows no agent, so a missed close is corrected on the next upkeep run.
+A pane with no launch record stays open.
+Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
+When no restart is active, a unit's restore resumes those workers and removes their restart entries.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.
 After restore, the command lists completed passes in open phases, newest first.

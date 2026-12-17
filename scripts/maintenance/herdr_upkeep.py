@@ -43,7 +43,7 @@ def upkeep() -> None:
 def _upkeep_herdr() -> None:
     from scripts.accounts import accounts
     from scripts.agents import shutdown_record, stop_resume
-    from scripts.herdr import pane_reader, detection_rules, herdr
+    from scripts.herdr import herdr_types, pane_end, pane_reader, detection_rules, herdr
     from scripts.production import staff, the_list
 
     if shutdown_record.active():
@@ -60,6 +60,12 @@ def _upkeep_herdr() -> None:
         running = {session["name"] for session in herdr.live_sessions()}
         herdr.save_shared_layout(running)
         _ = detection_rules.refresh(running, herdr.reload_agent_rules)
+        try:
+            for line in pane_end.sweep(herdr.shared_session()):
+                print(f"herdr-upkeep: {line}")
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError,
+                staff.StaffRefused, staff.StaffUnreadable) as error:
+            print(f"herdr-upkeep: pane sweep: {error}", file=sys.stderr)
         try:
             the_list.start_scheduled_job(timedelta(seconds=cadence.interval_seconds))
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:

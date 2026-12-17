@@ -625,7 +625,7 @@ class NightlyPushTests(unittest.TestCase):
 
     def test_assignment_suppresses_each_daily_red_result(self) -> None:
         from scripts.maintenance import herdr_upkeep
-        from scripts.herdr import herdr, detection_rules
+        from scripts.herdr import herdr, detection_rules, pane_end
         from scripts.accounts import accounts
         from scripts.production import the_list
 
@@ -707,6 +707,7 @@ class NightlyPushTests(unittest.TestCase):
                           mock.patch.object(herdr, "live_sessions", return_value=[]),
                           mock.patch.object(herdr, "save_shared_layout"),
                           mock.patch.object(detection_rules, "refresh"),
+                          mock.patch.object(pane_end, "sweep", return_value=[]),
                           mock.patch.object(accounts, "producer_upkeep_members", return_value=[]),
                           mock.patch.object(the_list, "start_scheduled_job")):
                         herdr_upkeep.upkeep()
@@ -858,7 +859,7 @@ class NightlyPushTests(unittest.TestCase):
 
     def test_an_unassigned_red_alerts_the_production_owner_each_window_until_assigned(self) -> None:
         from scripts.accounts import accounts
-        from scripts.herdr import detection_rules, herdr
+        from scripts.herdr import detection_rules, herdr, pane_end
         from scripts.maintenance import herdr_upkeep
         from scripts.production import the_list
 
@@ -877,6 +878,7 @@ class NightlyPushTests(unittest.TestCase):
                           mock.patch.object(herdr, "live_sessions", return_value=[]),
                           mock.patch.object(herdr, "save_shared_layout"),
                           mock.patch.object(detection_rules, "refresh"),
+                          mock.patch.object(pane_end, "sweep", return_value=[]),
                           mock.patch.object(accounts, "producer_upkeep_members", return_value=[]),
                           mock.patch.object(the_list, "start_scheduled_job")):
                         herdr_upkeep.upkeep()

@@ -6421,7 +6421,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 raise
             outcome = RetainedAgentStart(f"{kind} start timed out: {error.timeout:.3f} s", terminal=restart_terminal)
         finally:
-            script_file.unlink(missing_ok=True)
+            # The script removes itself when the shell reads it. A start can fail before the shell reads it (List 3003).
             forget_pane_evidence(name, pane)
     except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
         if isinstance(destination, ForkTab):

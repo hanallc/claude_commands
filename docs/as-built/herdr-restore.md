@@ -161,8 +161,9 @@ Each upkeep run uses this order:
 1. Restore or adopt the shared herdr server.
 2. Save the shared layout.
 3. Refresh the detection rules.
-4. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
-5. Check unassigned nightly and main red results.
+4. Close each launched pane whose agent ended and that nothing keeps, through `pane_end.sweep`.
+5. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
+6. Check unassigned nightly and main red results.
 
 If a Herdr step raises an exception, upkeep still checks those results and the job fails.
 

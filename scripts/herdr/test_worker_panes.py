@@ -40,6 +40,7 @@ from scripts.production.staff_test_support import (
     FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
     fixture_session, fixture_worker,
 )
+from scripts.lib import conf as lib_conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -2919,7 +2920,7 @@ worker.{row.id}=320000
                       patch.object(shutdown_record, "read", return_value=[]),
                       patch.object(worker_panes, "worker_dispatch_state",
                                    return_value=worker_panes.DispatchHoldsWorker("submitted pass awaits completion"))):
-                    outcome = pane_end.close_ended("agents", pane, "")
+                    outcome = pane_end.close_ended("agents", pane, "", lock_seconds=5)
                 if moving:
                     self.assertEqual(outcome, "kept: an account move owns the worker")
                     self.assertIn(pane, self.world.locations)
@@ -2937,11 +2938,45 @@ worker.{row.id}=320000
                       patch.object(self.world, "pane_row", return_value=row, create=True),
                       patch.object(self.world, "pane_activity", return_value=activity, create=True),
                       patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
-                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9"), outcome)
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9", lock_seconds=5), outcome)
                 if outcome == "closed":
                     close.assert_called_once_with("w1:p9", terminal="terminal-9")
                 else:
                     close.assert_not_called()
+
+    def test_the_pane_sweep_checks_each_launched_pane_with_no_agent(self) -> None:
+        rows: list[dict[str, object]] = [
+            {"pane_id": "w1:p1", "agent": None, "terminal_id": "t1"},
+            {"pane_id": "w1:p2", "agent": "codex", "terminal_id": "t2"},
+            {"pane_id": "w1:p3", "agent": None, "terminal_id": "t3"},
+            {"pane_id": "w1:p4", "agent": None, "terminal_id": "t4"},
+        ]
+
+        @final
+        class Client:
+            def listed(self, _kind: str) -> list[dict[str, object]]:
+                return rows
+
+        outcomes = {"w1:p1": "closed", "w1:p4": "kept: a restart resumes the worker"}
+
+        def check(_session: str, pane: str, _terminal: str, *, lock_seconds: float) -> str:
+            self.assertEqual(lock_seconds, lib_conf.read("shutdown").number("upkeep_row_wait_seconds"))
+            return outcomes[pane]
+
+        with (patch.object(herdr, "Herdr", return_value=Client()),
+              patch.object(pane_launch, "read", return_value={"w1:p1": {}, "w1:p2": {}, "w1:p4": {}}),
+              patch.object(pane_end, "close_ended", side_effect=check) as checked):
+            self.assertEqual(pane_end.sweep("agents"), ["pane w1:p1: closed"])
+        self.assertEqual([item.args for item in checked.call_args_list], [("agents", "w1:p1", "t1"), ("agents", "w1:p4", "t4")])
+
+    def test_the_ended_process_check_writes_its_outcome_to_the_log(self) -> None:
+        with TemporaryDirectory() as folder, ExitStack() as stack:
+            _ = stack.enter_context(patch.object(pane_launch, "record_directory", return_value=Path(folder)))
+            _ = stack.enter_context(patch.object(pane_end, "close_ended", return_value="kept: the pane holds no worker"))
+            _ = stack.enter_context(redirect_stdout(io.StringIO()))
+            self.assertEqual(pane_end.main(["--session", "agents", "--pane", "w1:p5"]), 0)
+            line, = (Path(folder) / "pane_end.log").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(line.endswith(" pane w1:p5: kept: the pane holds no worker"), line)
 
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")

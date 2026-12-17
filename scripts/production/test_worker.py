@@ -952,6 +952,20 @@ class WorkerCommandTests(unittest.TestCase):
         close.assert_not_called()
         submit.assert_not_called()
 
+    def test_direct_restore_takes_its_own_restart_entry(self) -> None:
+        from scripts.agents import shutdown_record
+
+        opened = self.opened()
+        row = opened.row
+        shutdown_record.save([str(row.id), "another-row"])
+        report = worker.RestoreReport()
+        with (patch.object(worker_panes, "close") as close, patch.object(worker, "_resume_launcher") as submit):
+            self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report), worker.ExitCode.OK)
+        self.assertEqual(report.restored, {row.id})
+        self.assertEqual(shutdown_record.read(), ["another-row"])
+        close.assert_not_called()
+        submit.assert_not_called()
+
     def test_restart_restore_waits_for_the_name_and_dispatch_locks(self) -> None:
         opened = self.opened()
         row = opened.row

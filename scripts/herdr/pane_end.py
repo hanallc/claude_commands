@@ -2,6 +2,8 @@
 
 The pane shell starts this in the background after the agent command returns.
 An account move or a restart holds the worker lock and starts the next agent in the same pane, so that pane stays.
+Each outcome goes to pane_end.log in the launch record folder.
+Herdr upkeep runs sweep, which applies the same check to each pane with no agent (List 3003).
 """
 from __future__ import annotations
 try:
@@ -14,6 +16,8 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
+from datetime import datetime, timezone
 from typing import final
 
 from scripts.accounts import moves
@@ -38,7 +42,7 @@ def _close_consultation(session: str, pane: str, terminal: str, label: str) -> s
     return "kept: the pane close is unproved"
 
 
-def close_ended(session: str, pane: str, terminal: str) -> str:
+def close_ended(session: str, pane: str, terminal: str, *, lock_seconds: float) -> str:
     """Close the pane of a worker whose process ended. Return the outcome as one line."""
     entry = pane_launch.read(pane_launch.record_directory() / f"{session}.json").get(pane)
     if entry is None:
@@ -54,7 +58,7 @@ def close_ended(session: str, pane: str, terminal: str) -> str:
     if parent is None:
         return "kept: the worker has no parent"
     name = staff.WorkerName.parse(row.name)
-    deadline = time.monotonic() + conf.read("shutdown").number("upkeep_row_wait_seconds")
+    deadline = time.monotonic() + lock_seconds
     with worker_panes.worker_lock(parent.id, name, deadline=deadline) as hold:
         if isinstance(hold, worker_panes.Kept):
             return f"kept: {hold.blocker}"
@@ -79,6 +83,26 @@ def close_ended(session: str, pane: str, terminal: str) -> str:
     return f"kept: {closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason}"
 
 
+def sweep(session: str) -> list[str]:
+    """Close each launched pane that has no agent and that nothing keeps. Return one line for each closed pane."""
+    client = herdr.Herdr(session)
+    entries = pane_launch.read(pane_launch.record_directory() / f"{session}.json")
+    seconds = conf.read("shutdown").number("upkeep_row_wait_seconds")
+    closed: list[str] = []
+    for row in client.listed("pane"):
+        pane = str(row.get("pane_id", ""))
+        if row.get("agent") is not None or pane not in entries:
+            continue
+        if close_ended(session, pane, str(row.get("terminal_id", "")), lock_seconds=seconds) == "closed":
+            closed.append(f"pane {pane}: closed")
+    return closed
+
+
+def _log(line: str) -> None:
+    with (pane_launch.record_directory() / "pane_end.log").open("a", encoding="utf-8") as log:
+        _ = log.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {line}\n")
+
+
 @final
 class Arguments(argparse.Namespace):
     session: str = ""
@@ -95,12 +119,19 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("--terminal", default="")
     args = parser.parse_args(arguments, namespace=Arguments())
     try:
-        outcome = close_ended(args.session, args.pane, args.terminal)
+        outcome = close_ended(args.session, args.pane, args.terminal,
+                              lock_seconds=conf.read("shutdown").number("pane_end_lock_wait_seconds"))
     except (herdr_types.HerdrFailure, conf.Unusable, OSError, ValueError, subprocess.SubprocessError,
             staff.StaffRefused, staff.StaffUnreadable) as error:
-        print(f"anomaly: pane {args.pane}: ended-process close failed: {' '.join(str(error).split())}", file=sys.stderr)
+        line = f"anomaly: pane {args.pane}: ended-process close failed: {' '.join(str(error).split())}"
+        print(line, file=sys.stderr)
+        with suppress(OSError):
+            _log(line)
         return 1
-    print(f"pane {args.pane}: {outcome}")
+    line = f"pane {args.pane}: {outcome}"
+    print(line)
+    with suppress(OSError):
+        _log(line)
     return 0
 
 
