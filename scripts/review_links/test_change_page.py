@@ -2789,15 +2789,19 @@ class ChangePageTests(unittest.TestCase):
     def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
-        for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
-                       send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH)):
-            with self.subTest(outcome=header.outcome):
-                kept = send_result.ConfirmedSendOutcome(header)
+        headers = (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
+                   send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH),
+                   send_result.OutcomeHeader("queued", "recipient absent", "", send_result.HandoffWait.QUEUED))
+        outcomes: tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, ...] = (
+            *(send_result.ConfirmedSendOutcome(header) for header in headers), send_result.UnconfirmedSendOutcome())
+        for kept in outcomes:
+            with self.subTest(outcome=kept):
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
                                                              key="review:fixture", confirm=True)
-                # List 3052: the sender keeps the words, so one try sends one copy and the send stays pending.
+                # List 3052: kept, batched, queued or unknown, the sender has the words: one try sends one copy,
+                # and the send stays pending.
                 self.assertEqual(failures, [change_page.UnconfirmedDelivery(
                     runner.id, "The sender keeps the message for later delivery.", held=True)])
                 self.assertEqual(transport.call_count, 1)
@@ -2836,8 +2840,9 @@ class ChangePageTests(unittest.TestCase):
                   patch.object(unrouted_alert, "message_outcome", return_value=(outcome, ""))):
                 failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0,
                                                          key="review:fixture", confirm=True)
+                # List 3052: a busy key or a lost header gets no second send.
                 self.assertEqual(failures, [change_page.UnconfirmedDelivery(
-                    runner.id, "The sender has not confirmed delivery.")])
+                    runner.id, "The sender keeps the message for later delivery.", held=True)])
                 with patch.object(change_page, "send_to_staff", return_value=None) as alert:
                     self.assertTrue(change_page.alert_delivery_failures(
                         failures, 1, source=self.review_list, row="C1", message="Saved answer",
@@ -2888,7 +2893,7 @@ class ChangePageTests(unittest.TestCase):
               patch.object(send, "STATE", self.temporary / "message"),
               patch("scripts.message.send._send_with_review", side_effect=accept)):
             self.assertEqual(change_page.send_to_staff(member.id, "fixture", "Saved words.", key=original),
-                             change_page.DeliveryUnconfirmed(needs_staff_receipt=True))
+                             change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True))
             self.assertTrue(staff.delivery_recorded(member.id, original))
             second = staff.publish_owner(first, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now().astimezone())
             self.assertEqual(change_page.send_to_staff(member.id, "fixture", "Saved words.", key=original),
