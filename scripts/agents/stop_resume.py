@@ -6299,31 +6299,6 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             _move_resume.reset(move_token)
             _move_failure_reporting.reset(token)
 
-    def stop_and_resume(session: str, attempt: MoveStopAttempt,
-                        reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
-                        policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]
-                        ) -> tuple[StopResult, ResumeResult | MoveTargetNotReached | moves.MoveSuperseded | None]:
-        try:
-            stopped = _stop_move(attempt, move_deadline)
-        except Exception as error:
-            stopped = StopFailed(attempt.target.identity, str(error))
-        with batch.progress_lock:
-            batch.member_step_times.setdefault(session, {}).update(attempt.step_times)
-            if isinstance(stopped, (Stopped, NotRunning)) and not isinstance(attempt.request, MoveRequestNotRecorded):
-                _write_move_progress(batch, session, MemberStopConfirmed())
-        if not isinstance(stopped, (Stopped, NotRunning)):
-            return stopped, None
-        if isinstance(attempt.request, MoveRequestNotRecorded):
-            return StopFailed(attempt.target.identity, "the move request was not recorded"), None
-        retired = monotonic()
-        _retire_prompt(stopped.session_id)
-        attempt.step_times[moves.MoveStep.PROMPT_RETIRE] = monotonic() - retired
-        try:
-            resumed = resume_stopped(stopped.session_id, attempt, reporting, defer_workers=defer_workers, policies=policies)
-        except Exception as error:
-            resumed = ResumeFailed(stopped.session_id, str(error))
-        return stopped, resumed
-
     def finish_stop_failure(session: str, result: StopFailed | SessionNotFound) -> None:
         batch.results[session] = result
         if (attempt := attempts.get(session)) is not None and not isinstance(attempt.request, MoveRequestNotRecorded):
@@ -6336,32 +6311,65 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
     def run_member(session: str, attempt: MoveStopAttempt,
                    reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
                    policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]) -> None:
+        stopped: StopResult | None = None
         try:
-            move_member(session, attempt, reporting, defer_workers, policies)
+            stopped = _stop_move(attempt, move_deadline)
+            move_member(session, attempt, stopped, reporting, defer_workers, policies)
         except Exception as error:
             try:
-                finish_stop_failure(session, StopFailed(attempt.target.identity, str(error)))
+                outcome = batch.results.get(session)
+                if isinstance(outcome, ClaudeUp):
+                    print(f"{session}: could not record the move: {error}", file=sys.stderr)
+                elif isinstance(stopped, (Stopped, NotRunning)):
+                    outcome = ResumePending(stopped.session_id, target, str(error))
+                    batch.results[session] = outcome
+                    if session in units and attempt.launched is None:
+                        recover_unit(session, outcome)
+                else:
+                    finish_stop_failure(session, StopFailed(attempt.target.identity, str(error)))
+                    return
+                _write_move_progress(batch, session, outcome,
+                                     confirmed_stopped=isinstance(stopped, Stopped) and attempt.launched is None,
+                                     resume_command=attempt.resume_command)
             finally:
+                locks[session].lock.close()
                 attempt.claim_renewals.close()
 
-    def move_member(session: str, attempt: MoveStopAttempt,
+    def recover_unit(session: str, outcome: ResumePending) -> None:
+        with batch.progress_lock:
+            batch.recovering.add(session)
+            down.append(outcome)
+
+    def move_member(session: str, attempt: MoveStopAttempt, stopped: StopResult,
                     reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
                     policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]) -> None:
-        stopped, resumed = stop_and_resume(session, attempt, reporting, defer_workers, policies)
         with batch.progress_lock:
             batch.member_step_times.setdefault(session, {}).update(attempt.step_times)
+            if isinstance(stopped, (Stopped, NotRunning)) and not isinstance(attempt.request, MoveRequestNotRecorded):
+                _write_move_progress(batch, session, MemberStopConfirmed())
         if isinstance(stopped, (StopFailed, SessionNotFound)):
             finish_stop_failure(session, stopped)
             return
         identity = stopped.session_id
+        if isinstance(attempt.request, MoveRequestNotRecorded):
+            finish_stop_failure(session, StopFailed(identity, "the move request was not recorded"))
+            return
+        try:
+            retired = monotonic()
+            _retire_prompt(identity)
+            attempt.step_times[moves.MoveStep.PROMPT_RETIRE] = monotonic() - retired
+            resumed = resume_stopped(identity, attempt, reporting, defer_workers=defer_workers, policies=policies)
+        except Exception as error:
+            resumed = ResumeFailed(identity, str(error))
+        with batch.progress_lock:
+            batch.member_step_times.setdefault(session, {}).update(attempt.step_times)
         prompt_refused = isinstance(resumed, PauseMovePromptRefused)
         if isinstance(resumed, (ClaudeUp, MoveTargetNotReached, moves.MoveSuperseded)):
             outcome = resumed
         elif isinstance(resumed, SessionNotFound):
             outcome = ResumePending(identity, target, "session has no tab after stop")
         else:
-            reason = resumed.reason if isinstance(resumed, ResumeFailed) else "the resume returned no result"
-            outcome = ResumePending(identity, target, reason)
+            outcome = ResumePending(identity, target, resumed.reason)
         locked = locks[session]
         if isinstance(outcome, ClaudeUp):
             _complete_recovered_restart(locked, outcome, batch)
@@ -6411,9 +6419,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                         print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
                 _record_resume_message(batch, session, message)
         elif session in units and isinstance(outcome, ResumePending) and not prompt_refused:
-            with batch.progress_lock:
-                batch.recovering.add(session)
-                down.append(outcome)
+            recover_unit(session, outcome)
 
     def start_stops(group: Mapping[str, MoveStopTarget], pool: ThreadPoolExecutor) -> None:
         _record_launches([plan.member.reference for plan in group.values()])

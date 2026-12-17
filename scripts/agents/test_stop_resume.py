@@ -9672,6 +9672,7 @@ class StopResumeTests(unittest.TestCase):
     def test_member_error_does_not_prevent_watchdog_recovery_for_another_unit(self) -> None:
         broken = self.entry["session_id"]
         parent = fixture_member("showrunner", name="linus")
+        _ = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=broken)
         down = fixture_runtime_id("typesafe")
         _ = fixture_member("unit", name="typesafe", parent=parent.id, runtime_id=down)
 
@@ -9687,13 +9688,30 @@ class StopResumeTests(unittest.TestCase):
               patch.object(stop_resume, "_resume_move", return_value=stop_resume.ResumeFailed(down, "launch failed")),
               patch.object(stop_resume, "_early_exit") as recovery):
             results = stop_resume.move_sessions([broken, down], "claude4", why="fixture")
-        self.assertEqual(results, [stop_resume.StopFailed(broken, "prompt retirement failed"),
+        self.assertEqual(results, [stop_resume.ResumePending(broken, "claude4", "prompt retirement failed"),
                                    stop_resume.ResumePending(down, "claude4", "launch failed")])
-        recovery.assert_called_once_with(down, "", "claude4", 0.0, requester="", why="fixture", failure="launch failed")
+        self.assertCountEqual(recovery.call_args_list, [
+            call(broken, "", "claude4", 0.0, requester="", why="fixture", failure="prompt retirement failed"),
+            call(down, "", "claude4", 0.0, requester="", why="fixture", failure="launch failed"),
+        ])
         progress, = moves.read_move_progress(recover=False)
         failed = next(row.state for row in progress.members if row.member.reference == broken)
         assert isinstance(failed, moves.MemberMoveFailed)
         self.assertEqual(failed.reason, "prompt retirement failed")
+        self.assertTrue(failed.stopped)
+
+    def test_move_stays_moved_when_recording_the_outcome_fails(self) -> None:
+        identity = self.entry["session_id"]
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
+        with (patch.object(stop_resume, "_stop", return_value=stop_resume.Stopped(identity, 123)),
+              patch.object(stop_resume, "_resume_move", return_value=up),
+              patch.object(stop_resume, "_record_move_outcome", side_effect=RuntimeError("journal failed")),
+              redirect_stderr(io.StringIO()) as errors):
+            result = stop_resume.move(identity, "claude4", why="fixture")
+        self.assertEqual(result, up)
+        progress, = moves.read_move_progress(recover=False)
+        self.assertIsInstance(progress.members[0].state, moves.MemberMoved)
+        self.assertIn(f"{identity}: could not record the move: journal failed", errors.getvalue())
 
     def test_each_stopped_unit_gets_the_target_or_a_reported_failed_outcome(self) -> None:
         names = ["devtools", "fix-rounds", "style", "verify", "natest", "queue"]
