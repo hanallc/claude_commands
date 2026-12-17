@@ -22,6 +22,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
@@ -116,6 +117,7 @@ class ForYouTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
         return members, unit
 
+    @legacy_question_store()
     def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
         members, unit = self.refusal_members()
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
@@ -154,6 +156,7 @@ class ForYouTests(unittest.TestCase):
         item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
         self.assertIs(item.state, list_records.ItemState.CLOSED)
 
+    @legacy_question_store()
     def test_unfiled_refusal_shows_the_notifier_interval(self) -> None:
         members, unit = self.refusal_members()
         timer = self.root / "notifier/refused-actions/conf"
@@ -166,6 +169,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("This question is not ready to answer yet. It is tried again every 3 minutes.",
                       for_you_page.card(row))
 
+    @legacy_question_store()
     def test_unfiled_refusal_says_retry_is_off_when_the_scan_stops(self) -> None:
         members, unit = self.refusal_members()
         with (patch.object(staff, "snapshot", return_value=members),
@@ -194,6 +198,7 @@ class ForYouTests(unittest.TestCase):
             row, = self.read().open_rows
         self.assertTrue(row.question_href)
 
+    @legacy_question_store()
     def test_unfiled_refusal_shows_a_fault_at_the_configured_scan_count(self) -> None:
         members, unit = self.refusal_members()
         _ = write_config_fixture(self.root / "the_list.conf", "# whole: 1..\nrefusal_repair.failed_scans=2\n")

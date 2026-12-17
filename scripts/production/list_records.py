@@ -18,7 +18,7 @@ from functools import cache
 from heapq import merge
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
-from typing import ClassVar, Literal, NewType, TypedDict, cast
+from typing import ClassVar, Literal, NewType, TypedDict, cast, override
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
@@ -912,6 +912,8 @@ class ListItem:
     retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
+    question_history: str = ""
+    question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
     @property
@@ -1211,6 +1213,26 @@ ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | Que
 
 
 LogContent = str | ListEvent
+
+
+class UnallocatedQuestions(record_store.NumberedRecords):
+    """Use the private Q number until a List keeper can allocate a public number."""
+
+    def __init__(self, owner: staff.StaffId) -> None:
+        super().__init__(owner, "unallocated-list", "L", "List question", ListError)
+
+    @override
+    def path(self, identity: str) -> Path:
+        return super().path(identity).with_name(f"Q{identity[1:]}.md")
+
+
+def question_store(path: Path) -> record_store.NumberedRecords:
+    owner = staff.StaffId(path.parent.parent.name)
+    return UnallocatedQuestions(owner) if path.parent.name == "unallocated-list" else item_store(owner)
+
+
+def load_question_item(path: Path, sources: list[Path] | None = None) -> ListItem:
+    return load_from_store(question_store(path), "L" + path.stem[1:], kept_zone(), sources=sources)
 
 
 def item_store(keeper: staff.StaffId) -> record_store.NumberedRecords:
@@ -2616,6 +2638,8 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     marks=read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
+                    question_history=fields.get("question_history", ""),
+                    question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")))
     return _project_wait_state(project_conversation_questions(item), stored_state)
 

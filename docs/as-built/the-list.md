@@ -177,13 +177,50 @@ The answer stays visible after **Mark read**. The folded Log keeps the history.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
-The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
-A saved reply clears only its own follow-up. The command checks both records for that reply.
-For a conversation with a verified source, the List item stores the ordered messages, origin, and turn.
-List, Studio, and Review save each new Ask before they send it.
-The saved message, turn, request receipt, and send intent share one record update.
-A retry uses the saved intent. The reply identifies the Ask it answers.
-An older reply leaves a newer unanswered Ask waiting.
+The history move uses the same message writer and turn rule.
+It keeps the original read marks and pending send IDs.
+The List item keeps the source evidence in `question_history`.
+The tool saves these records only in `question_history` as evidence.
+
+- Review asks and outstanding history lines
+- Answer receipts, feedback records and picture answer files
+- Delivery metadata and the original Review logs
+
+Each delivery question must match a separate Ask in the conversation.
+The tool checks message IDs and slot IDs first. It compares words for older records without a matching ID.
+Only an Answer or Reply to that Ask can confirm the answer.
+The tool lists unresolved staff replies and conflicting exchange IDs in `failures.json`.
+It skips the entire List item when a linked note fails this check.
+It keeps a superseded original question in the conversation as a closed question.
+A saved reply link proves the order of a single question and answer when the times are missing.
+A record without a verified message order stays in the archive if the writer cannot save the item.
+See the history move instructions in `review-links.md`.
+
+Staff, Studio and refusal cards use the List writer when they create a question.
+The item stores the Q number and the first message together.
+If the system cannot assign a Q number, the refusal command reports the error and stops.
+The refusal stays pending. Retry the command after you correct the error.
+The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
+The same writer records replies there. Review gives no public List receipt while the keeper is absent.
+When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
+A retry keeps public messages and adds missing private messages.
+If two copies disagree on a message, recovery reports the conflict and keeps both copies.
+A registration with an invalid value does not stop recovery of other questions.
+A registration without an `asked_by` field stops recovery of the remaining questions.
+If the private question was withdrawn before publication ends, recovery keeps the open public copy.
+Answer and withdraw check pending questions under the List lock.
+The question queue saves the answer words before delivery.
+Studio reads the pending question and replies from the conversation.
+A reply with an Ask ID selects that Ask, even when another Ask has the same words.
+Without an ID, the staff command checks all replies since the latest active Ask.
+If several Asks have that reply, the command requires the Ask ID.
+If none match, the command selects the latest open follow-up.
+A read mark does not change the reply target. A repeat succeeds without another write.
+A new Ask lets the command accept the same words again.
+For old Q numbers, the command checks the legacy record and files a missing List item when it can verify the link.
+List and Review reuse a saved send intent when the request has a stable ID.
+Without a request ID, Review assigns a new ID and sends the List reply command.
 When the turn is Nate's, the first question's direction selects Questions or Answered.
 When the turn is the owner's, the item shows who is answering.
 Records with an unresolved source binding still use the previous flow.

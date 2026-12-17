@@ -34,7 +34,7 @@ from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
 )
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
+from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_page, review_submissions
 from scripts.console_text import check as console_text
 
 if TYPE_CHECKING:
@@ -49,23 +49,6 @@ MAY_BE_FILED = "The item may be filed. Check the List before a retry."
 
 class AssignmentSender(Protocol):
     def __call__(self, recipient: staff.StaffRow, text: str, *, urgent: bool) -> None: ...
-
-
-def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
-    """File a failed Review save for the List producer and return its List number."""
-    members = staff.snapshot()
-    owner = record_store.list_keeper(conf.read_or_repository("console"), members)
-    if owner is None:
-        raise record_store.SubmissionError("The Bug needs one active List producer.")
-    bug = review_submissions.file_review_save_bug(failure, owner.id, members)
-    origin = bug.submission
-    assert isinstance(origin, new_item_dialog.ReviewSubmission)
-    key = review_items.investigation_record_key(bug)
-    evidence = review_actions.studio_card_place(key)
-    return the_list.add_review_item(owner.id, bug.title, owner=owner.id, producer=owner.id,
-                                    unit="", words=bug.question, evidence=evidence, review_key=key,
-                                    source="nate via Review", reservation=review_submissions.list_filing_reservation(origin),
-                                    item_type=list_records.ItemType.BUG)
 
 
 class ItemType(StrEnum):

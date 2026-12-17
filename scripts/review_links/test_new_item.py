@@ -23,10 +23,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
@@ -2132,30 +2133,6 @@ function storedRecipient(id) {
                     self.assertEqual(source.question, expected)
 
 
-    def test_cli_save_bug_files_evidence_that_opens_the_studio_card(self) -> None:
-        server = test_serve.ReviewLinksServerTests()
-        self.addCleanup(server.doCleanups)
-        server.setUp()
-        _ = server.review_fixture()
-        keeper = server.configure_list_keeper()
-        failure = review_submissions.ReviewSaveFailure(
-            review_page.PAGE_PATH, "page-owner/C1", "The card changed.", "Keep this draft.", uuid4().hex)
-        number = new_item.file_review_save_bug(failure)
-        row = list_records.load(keeper.id, f"L{number}")
-        bug, = investigation.records(keeper.id)
-        key = review_items.investigation_record_key(bug)
-        self.assertEqual(row.reviews, (key,))
-        target = urlsplit(row.evidence)
-        self.assertEqual(target.path, "/console/")
-        query = parse_qs(target.query)
-        self.assertEqual(query, {
-            "page": ["studio"], "at.studio": ["/console/studio/card?" + urlencode({"body": key})],
-        })
-        card = server.request(query["at.studio"][0])
-        self.assertEqual(card.status, 200)
-        self.assertIn(b"Keep this draft.", card.body)
-
-
 class ListFilingRecoveryTests(unittest.TestCase):
     keeper: staff.StaffId = staff.StaffId("")
     producer: staff.StaffId = staff.StaffId("")
@@ -2187,7 +2164,8 @@ class ListFilingRecoveryTests(unittest.TestCase):
                           page="list", request_id="r6-" + uuid4().hex,
                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
         # A legacy List draft could file for a showrunner and route the List row to a producer.
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         route = review_submissions.ListFilingRoute(keeper=self.keeper, owner=owner.id, producer=self.producer,
                                                    unit="", unit_id=self.unit, source="nate via /new_item")
         route_file = review_submissions.image_folder(saved).parent / "list-filing.json"

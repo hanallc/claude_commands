@@ -1,0 +1,707 @@
+"""Test worktrees landed."""
+from __future__ import annotations
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+from typing import cast
+import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
+from uuid import uuid4
+from scripts.agents import remote
+from scripts.lib import build_folders, finished_output, removal_guard, scratch
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import staff
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
+from scripts.worktree.test_worktrees import WorktreeLayoutFixture
+
+
+class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    def test_merged_checkpoint_and_plan_shrink_end_all_recorded_items(self) -> None:
+        for branch in ("checkpoint", "ancestor-with-earlier-target-date", "without-branch-config",
+                       "protected-origin", "protected-origin-ahead", "protected-origin-unknown-commit"):
+            with self.subTest(branch=branch):
+                if branch != "checkpoint":
+                    self.setUp()
+                tree = self.trees / branch
+                self.make(tree, branch)
+                commit_dates: dict[str, str] = {} if branch == "checkpoint" else {
+                    "GIT_COMMITTER_DATE": "2030-01-02T00:00:00+00:00",
+                    "GIT_AUTHOR_DATE": "2030-01-02T00:00:00+00:00"}
+                with patch.dict(self.environment, commit_dates):
+                    _ = self.commit(tree, "code.txt", "checkpoint\n")
+                self.publish(tree, branch)
+                if branch == "checkpoint":
+                    self.land(branch)
+                    _ = self.commit(tree, "docs/plans/phase.md", "# Completed phase\n")
+                    self.publish(tree, branch)
+                else:
+                    _ = self.git(self.merge_tree, "merge", "--ff-only", branch)
+                    with patch.dict(self.environment, {
+                            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00",
+                            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00"}):
+                        _ = self.commit(self.merge_tree, "code.txt", "later target work\n")
+                    self.publish(self.merge_tree, "integration")
+
+                if branch == "without-branch-config":
+                    _ = self.git(self.repository, "config", "--local", "--remove-section", f"branch.{branch}")
+                protected = branch.startswith("protected-origin")
+                if branch in ("protected-origin-ahead", "protected-origin-unknown-commit"):
+                    writer = self.root / "writer"
+                    _ = self.git(self.root, "clone", "--branch", branch, str(self.origin), str(writer))
+                    advance = self.commit(writer, "remote-only.txt", "Only on origin.\n")
+                    self.publish(writer, branch)
+                    if branch == "protected-origin-ahead":
+                        _ = self.git(self.repository, "fetch", "origin", branch)
+                    else:
+                        missing = self.command(self.repository, ["git", "cat-file", "-e", f"{advance}^{{commit}}"])
+                        self.assertNotEqual(missing.returncode, 0)
+                before = self.git(self.origin, "rev-parse", f"refs/heads/{branch}")
+                if protected:
+                    other_checkout = self.root / "other-production"
+                    _ = self.git(self.root, "clone", "--branch", branch, str(self.origin), str(other_checkout))
+                    document = other_checkout / "production.md"
+                    _ = document.write_text("# Other production\n")
+                    with patch.dict(os.environ, self.environment, clear=True):
+                        identity = staff.StaffId(str(uuid4()))
+                        _ = staff.ensure("showrunner", name="other", runtime_id=identity,
+                                         doc=staff.LiveDoc(socket.gethostname().split(".", 1)[0], document))
+                if branch != "protected-origin-unknown-commit":
+                    cleanup = self.cleanup_result(tree)
+                    self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+                    self.assertEqual(cleanup.stdout.splitlines(), ["cleanup: all work is on the target branch"])
+                results = self.finish_landed()
+
+                self.assertEqual(results, [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
+                if branch == "checkpoint":
+                    self.assertEqual((self.merge_tree / "code.txt").read_text(), "checkpoint\n")
+                else:
+                    self.assertEqual((self.merge_tree / "code.txt").read_text(), "later target work\n")
+                self.assertTrue(tree.is_dir())
+                self.assertTrue(self.record_path(tree).is_file())
+                self.assertEqual(self.git(self.origin, "rev-parse", f"refs/heads/{branch}"), before)
+
+    def test_end_landed_reads_the_origin_heads_once_for_all_present_worktrees(self) -> None:
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        for tree in trees:
+            self.make(tree, tree.name)
+            checkpoint = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            _ = self.git(self.merge_tree, "cherry-pick", "-x", checkpoint)
+        self.publish(self.merge_tree, "integration")
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if arguments[:2] == ("ls-remote", "--heads"):
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration")
+
+        self.assertCountEqual([(result.path, result.reason) for result in results if isinstance(result, worktrees.Kept)],
+                              [(tree, "the checkout landed and requires manual review") for tree in trees])
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_end_landed_reads_the_origin_heads_once_for_all_absent_records(self) -> None:
+        # A batch resume scans the absent records once for each row. A network read for each record made a row take minutes.
+        trees = [self.trees / name for name in ("first", "second", "third")]
+        tips: dict[Path, str] = {}
+        for tree in trees:
+            self.make(tree, tree.name)
+            tips[tree] = self.commit(tree, f"{tree.name}.txt", "landed\n")
+            self.publish(tree, tree.name)
+            self.land(tree.name)
+            if tree is trees[0]:
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+            _ = self.git(self.repository, "worktree", "remove", str(tree))
+        reads: list[tuple[str, ...]] = []
+        run_git = worktrees.git
+
+        def counted(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if "ls-remote" in arguments and "--get-url" not in arguments:
+                reads.append(arguments)
+            return run_git(repo, *arguments, check=check, input_text=input_text)
+
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
+            results = worktrees.end_landed(self.repository, "integration", present=False)
+
+        self.assertCountEqual(
+            [(type(result).__name__, result.path) for result in results],
+            [("Ended", trees[0]), ("Kept", trees[1]), ("Kept", trees[2])])
+        self.assertCountEqual(
+            [result.reason for result in results if isinstance(result, worktrees.Kept)],
+            [f"{tree.name}: work has not reached main (local, origin): {tips[tree]}" for tree in trees[1:]])
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_cherry_picked_content_ends_under_a_different_commit_hash(self) -> None:
+        tree, branch = self.trees / "cherry", "cherry"
+        self.make(tree, branch)
+        checkpoint = self.commit(tree, "code.txt", "cherry-picked\n")
+        self.publish(tree, branch)
+        _ = self.git(self.merge_tree, "cherry-pick", "-x", checkpoint)
+        self.publish(self.merge_tree, "integration")
+
+        results = self.finish_landed()
+
+        self.assertEqual(results, [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
+        self.assertEqual((self.merge_tree / "code.txt").read_text(), "cherry-picked\n")
+        self.assertTrue(tree.is_dir())
+        self.assertTrue(self.record_path(tree).is_file())
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        before = self.repository_state()
+        self.assertEqual(self.finish_landed(),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": f"{branch}: work has not reached main (local, origin): {checkpoint}"}])
+        self.assertEqual(self.repository_state(), before)
+
+    def test_allow_existing_reuses_unrecorded_checkouts_without_adoption(self) -> None:
+        self.layout_fixture(source=self.repository)
+        for owner, tree, merge_branch in (
+            ("style", self.trees / "origin/style/worktree", ""),
+            ("restored", self.root / "legacy-checkout", "integration"),
+        ):
+            with self.subTest(owner=owner):
+                branch = f"{owner}-worktree"
+                _ = self.git(self.repository, "worktree", "add", "-b", branch, str(tree), self.base)
+                head = self.commit(tree, "code.txt", f"{owner} work\n")
+                with patch.dict(os.environ, self.environment, clear=True):
+                    layout = worktrees.unit_checkout_output(tree, "origin", owner)
+                    reused = worktrees.create_checkout(
+                        tree, self.merge_tree, build_folders.ExistingWorktreeBranch(branch), layout,
+                        owner=owner, merge_branch=merge_branch, allow_existing=True)
+                    self.assertIsNone(worktree_records.checkout_record(tree))
+                self.assertEqual(reused, tree)
+                self.assertEqual(self.git(tree, "rev-parse", "HEAD"), head)
+                self.assertFalse((tree / "target").is_symlink())
+
+    def test_landed_worktree_lists_its_assigned_output(self) -> None:
+        self.layout_fixture(source=self.repository)
+        tree, branch = self.trees / "origin/demo/probe", "demo-probe"
+        with patch.dict(os.environ, self.environment, clear=True):
+            layout = worktrees.output_record("origin", "demo", "probe")
+            _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                          layout, owner="demo", merge_branch="integration")
+        _ = (layout.output / "artifact").write_text("build output")
+        _ = self.commit(tree, "code.txt", "landed\n")
+        self.publish(tree, branch)
+        self.land(branch)
+        self.assertEqual(self.finish_landed(reviewed=(layout.output, tree)), [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
+        self.assertEqual((layout.output / "artifact").read_text(), "build output")
+        self.assertTrue(tree.is_dir())
+        self.assertTrue(self.record_path(tree).is_file())
+
+    def test_landed_worktree_keeps_an_existing_removal_mark(self) -> None:
+        tree, branch = self.trees / "recorded-output", "recorded-output"
+        self.make(tree, branch)
+        _ = self.commit(tree, "code.txt", "landed\n")
+        self.publish(tree, branch)
+        self.land(branch)
+        mark = scratch.cargo_removal_mark(tree)
+        scratch.atomic_record(mark, [])
+        for _attempt in range(2):
+            self.assertEqual(self.finish_landed(reviewed=(tree,)),
+                             [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
+            self.assertTrue(mark.is_file())
+            self.assertTrue(tree.is_dir())
+
+    def test_end_landed_keeps_a_present_record_and_branch_for_another_merge_branch(self) -> None:
+        tree, branch, path, saved, tip = self.landed_on_main_for_another_merge_branch()
+
+        self.assertEqual(self.finish_landed(), [])
+
+        self.assertEqual(worktree_records.read_record(path), saved)
+        for repository in (self.repository, self.origin):
+            self.assertEqual(self.git(repository, "rev-parse", f"refs/heads/{branch}"), tip)
+        self.assertTrue(tree.is_dir())
+
+    def test_end_landed_ends_an_absent_record_of_another_merge_branch_on_main(self) -> None:
+        # A unit's merge branch can stop running checkpoints; another production's run still ends it.
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree, branch, path, _saved, _tip = self.landed_on_main_for_another_merge_branch()
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+        self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
+
+        self.assert_ended(tree, branch)
+        self.assertFalse(path.exists())
+
+    def test_end_landed_ends_an_absent_record_with_no_work_of_its_own(self) -> None:
+        # The keep for a tree with no commit of its own protects a tree in use. A gone tree has no user.
+        for reason in ("no-commit", "target-merge-only"):
+            with self.subTest(reason=reason):
+                if reason != "no-commit":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / reason
+                self.make(tree, reason)
+                if reason == "target-merge-only":
+                    _ = self.commit(self.merge_tree, "target.txt", "new target work\n")
+                    self.publish(self.merge_tree, "integration")
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                    _ = self.git(tree, "fetch", "origin", "integration")
+                    _ = self.git(tree, "merge", "--no-ff", "origin/integration", "-m", "Merge the target")
+                    self.publish(tree, reason)
+                    self.land(reason)
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+                self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": reason}])
+
+                self.assert_ended(tree, reason)
+
+    def test_finish_removes_a_worktree_on_main_and_its_branches(self) -> None:
+        for name in ("landed", "no-own-commit"):
+            with self.subTest(name=name):
+                if name != "landed":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / name
+                self.make(tree, name)
+                if name == "landed":
+                    _ = self.on_main(tree, name)
+
+                result = self.finish_worktree(tree)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
+                                                + f"branch {name} here and on origin\n")
+                self.assert_ended(tree, name)
+
+    def test_finish_removes_the_assigned_build_output(self) -> None:
+        self.layout_fixture(source=self.repository)
+        tree, branch = self.trees / "origin/fixture-unit/probe", "fixture-unit-probe"
+        with patch.dict(os.environ, self.environment, clear=True):
+            layout = worktrees.output_record("origin", "fixture-unit", "probe")
+            _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                          layout, owner="fixture-unit", merge_branch="integration")
+        _ = (layout.output / "artifact").write_text("build output")
+        _ = self.on_main(tree, branch)
+        build, read_guard = self.root / "build", removal_guard.read
+
+        def fixture_guard(*, names: removal_guard.KnownNames | None = None, allow_missing_root: bool = False,
+                          **_fixed: object) -> removal_guard.RemovalGuard:
+            # The fixture build root replaces /build and the mount table.
+            return read_guard(build_top=build, names=names, allow_missing_root=allow_missing_root,
+                              mount_reader=lambda: (Path("/"), build))
+
+        def no_build_use(_path: Path, _guard: removal_guard.RemovalGuard, *_rest: object, **_options: object) -> str:
+            return ""
+
+        # No build runs in the fixture output; the host process scan is outside this test.
+        with (patch.object(removal_guard, "read", fixture_guard),
+              patch.object(finished_output, "form_folder_use", no_build_use)):
+            result = self.finish_worktree(tree)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(layout.output))
+        self.assertFalse(os.path.lexists(tree))
+        self.assert_ended(tree, branch)
+
+    def test_finish_keeps_a_gate_checkout_and_a_checkout_whose_lock_is_held(self) -> None:
+        for case in ("gate", "locked"):
+            with self.subTest(case=case):
+                if case != "gate":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / case
+                self.make(tree, case)
+                _ = self.on_main(tree, case)
+                with ExitStack() as held:
+                    if case == "gate":
+                        git_dir = Path(self.git(tree, "rev-parse", "--absolute-git-dir"))
+                        _ = (git_dir / worktrees.CHECKPOINT_GATE_OWNER).write_text("owner\n")
+                        reason = finished_worktrees.WorktreeKeepReason.MERGE_GATE.value
+                    else:
+                        lock = held.enter_context((tree.parent / f"{case}.lock").open("a"))
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        reason = finished_worktrees.WorktreeKeepReason.LOCK_HELD.value
+                    before = self.repository_state()
+
+                    result = self.finish_worktree(tree)
+
+                self.assertEqual((result.returncode, result.stdout), (1, f"{tree} kept: {reason}\n"), result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                self.assertTrue(tree.is_dir())
+
+    def test_finish_keeps_a_worktree_that_is_not_finished(self) -> None:
+        for case in ("uncommitted", "pushed", "local", "in-use"):
+            with self.subTest(case=case):
+                if case != "uncommitted":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / case
+                self.make(tree, case)
+                if case in ("uncommitted", "in-use"):
+                    _ = self.on_main(tree, case)
+                tip = self.commit(tree, "work.txt", "work\n") if case in ("pushed", "local") else ""
+                if case == "pushed":
+                    self.publish(tree, case)
+                if case == "uncommitted":
+                    _ = (tree / "notes.txt").write_text("unsaved\n")
+                before = self.repository_state()
+
+                result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
+
+                expected = {
+                    "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. The producer and the showrunner decide; "
+                                       + "finish --discard drops the work and both branches."),
+                    "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
+                                  + f"{case}: work has not reached main (local, origin): {tip}. Send this line to the producer."),
+                    "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
+                    "in-use": (1, f"{tree} kept: a process works in the checkout"),
+                }[case]
+                self.assertEqual((result.returncode, result.stdout), (expected[0], expected[1] + "\n"), result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                self.assertTrue(tree.is_dir())
+
+    def test_finish_ends_a_clean_checkout_on_main_whose_branch_changed_after_make(self) -> None:
+        for discard in (False, True):
+            with self.subTest(discard=discard):
+                if discard:
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / "renamed"
+                self.make(tree, "renamed")
+                recorded = self.git(self.repository, "rev-parse", "refs/heads/renamed").strip()
+                _ = self.git(tree, "switch", "-c", "renamed-real")
+                _ = self.on_main(tree, "renamed-real")
+
+                result = self.finish_worktree(tree, discard=discard)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"{tree}: HEAD is on branch renamed-real, not the recorded branch "
+                                                + "renamed; the record now names renamed-real, and branch renamed stays\n"
+                                                + f"finished {tree}: removed the checkout, its build output and "
+                                                + "branch renamed-real here and on origin\n")
+                self.assert_ended(tree, "renamed-real")
+                self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/renamed").strip(), recorded)
+
+    def test_finish_keeps_a_checkout_whose_changed_branch_is_not_on_main(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-real")
+        tip = self.commit(tree, "work.txt", "work\n")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree)
+
+        self.assertEqual((result.returncode, result.stdout),
+                         (1, f"{tree} kept: HEAD is refs/heads/renamed-real, not the recorded branch renamed: "
+                             + f"renamed-real: work has not reached main (local): {tip}\n"), result.stderr)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue(tree.is_dir())
+
+    def test_finish_discard_drops_the_work_and_both_branches(self) -> None:
+        for case in ("uncommitted", "pushed"):
+            with self.subTest(case=case):
+                if case != "uncommitted":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / case
+                self.make(tree, case)
+                if case == "uncommitted":
+                    _ = self.on_main(tree, case)
+                else:
+                    _ = self.commit(tree, "work.txt", "work\n")
+                    self.publish(tree, case)
+                _ = (tree / "notes.txt").write_text("unsaved\n")
+
+                local = self.git(tree, "rev-parse", "HEAD").strip()
+                origin = self.git(tree, "ls-remote", "origin", f"refs/heads/{case}").split("\t")[0] or "-"
+
+                result = self.finish_worktree(tree, discard=True)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
+                                                + f"branch {case} here and on origin\n")
+                self.assert_ended(tree, case)
+                log = Path(self.environment["WORKTREES_STATE_DIR"]) / worktrees.DISCARD_LOG
+                self.assertRegex(log.read_text(encoding="utf-8"),
+                                 rf"(?m)^\S+ branch={case} local={local} origin={origin}$")
+
+    def test_finish_discard_keeps_a_worktree_in_use(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "in-use"
+        self.make(tree, "in-use")
+        _ = (tree / "notes.txt").write_text("unsaved\n")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, directories=(tree,), discard=True)
+
+        self.assertEqual((result.returncode, result.stdout), (1, f"{tree} kept: a process works in the checkout\n"),
+                         result.stderr)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue((tree / "notes.txt").is_file())
+
+    def test_landed_legacy_worktree_reports_only_its_checkout(self) -> None:
+        # The old Cargo mirror keys are gone, so its output is no longer found or listed.
+        tree, build = self.landed_cargo_worktree()
+        file = build / "debug/deps/libportable-1234567890abcdef.rlib"
+        file.parent.mkdir(parents=True)
+        _ = file.write_text("build output")
+        self.assertEqual(self.finish_landed(reviewed=(tree,)),
+                         [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
+        self.assertEqual(file.read_text(), "build output")
+        self.assertTrue(tree.is_dir())
+        self.assertFalse(scratch.cargo_removal_mark(tree).exists())
+
+    def test_worktree_removal_keeps_unassigned_outputs(self) -> None:
+        tree, default = self.landed_cargo_worktree()
+        override = default.with_name("override")
+        mark = scratch.cargo_removal_mark(tree)
+        outside = self.root / "downloads"
+        for directory in (default, override, outside):
+            directory.mkdir()
+            _ = (directory / "contents").write_text(directory.name)
+        no_peers: list[str] = []
+        scratch.atomic_record(mark, [
+            {"workspace_root": str(tree), "target_directory": str(tree / "target"),
+             "build_directory": str(directory), "other_checkouts": no_peers}
+            for directory in (override, outside)
+        ])
+
+        self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
+        self.assertEqual((default / "contents").read_text(), default.name)
+        self.assertEqual((override / "contents").read_text(), "override")
+        self.assertEqual((outside / "contents").read_text(), "downloads")
+        self.assertTrue(mark.exists())
+        self.assertTrue(tree.is_dir())
+
+    def test_unlanded_commit_is_reported_and_preserves_all_items(self) -> None:
+        for branch in ("unlanded", "origin-ahead", "origin-ahead-missing-locally"):
+            with self.subTest(branch=branch):
+                if branch != "unlanded":
+                    self.setUp()
+                tree = self.trees / branch
+                self.make(tree, branch)
+                checkpoint = self.commit(tree, "code.txt", "unlanded work\n")
+                self.publish(tree, branch)
+                if branch != "unlanded":
+                    self.land(branch)
+                    clone = self.root / branch
+                    _ = self.git(self.root, "clone", "--branch", branch, str(self.origin), str(clone))
+                    checkpoint = self.commit(clone, "origin.txt", "unlanded origin work\n")
+                    self.publish(clone, branch)
+                    if branch == "origin-ahead":
+                        _ = self.git(self.repository, "fetch", "origin", branch)
+                    else:
+                        absent = self.command(self.repository, ["git", "cat-file", "-e", f"{checkpoint}^{{commit}}"])
+                        self.assertNotEqual(absent.returncode, 0)
+                before = self.repository_state()
+
+                results = self.finish_landed()
+
+                self.assertEqual([(row["kind"], row["path"]) for row in results], [("Kept", str(tree))])
+                self.assertIn(checkpoint, results[0]["detail"])
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual((tree / "code.txt").read_text(), "unlanded work\n")
+                cleanup = self.cleanup_result(tree)
+                self.assertEqual(cleanup.returncode, 1, cleanup.stdout + cleanup.stderr)
+                self.assertEqual(self.repository_state(), before)
+                if branch != "unlanded":
+                    self.assertEqual(results[0]["detail"], f"origin has commits that the local branch lacks: {checkpoint}")
+                    self.assertEqual(cleanup.stdout.strip(), results[0]["detail"])
+                else:
+                    self.assertIn(checkpoint, cleanup.stdout)
+
+    def test_cleanup_without_a_record_uses_the_origin_default_branch(self) -> None:
+        for state in ("landed", "unlanded", "missing-default"):
+            with self.subTest(state=state):
+                if state != "landed":
+                    self.setUp()
+                tree, branch = self.trees / "unrecorded", "unrecorded"
+                self.make(tree, branch)
+                checkpoint = self.commit(tree, "code.txt", "unrecorded work\n")
+                self.publish(tree, branch)
+                self.record_path(tree).unlink()
+                if state == "landed":
+                    _ = self.git(self.repository, "push", "origin", f"{branch}:main")
+                elif state == "missing-default":
+                    _ = self.git(self.repository, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+                    _ = self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/missing-default")
+                before = self.repository_state()
+
+                result = self.cleanup_result(tree)
+
+                expected = {"landed": 0, "unlanded": 1, "missing-default": 2}[state]
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                if state == "landed":
+                    self.assertEqual(result.stdout.splitlines(), ["cleanup: all work is on the target branch"])
+                elif state == "unlanded":
+                    self.assertIn(checkpoint, result.stdout)
+                else:
+                    self.assertIn("origin default branch is missing", result.stderr)
+
+    def test_dirty_and_staff_held_trees_preserve_all_items(self) -> None:
+        for reason in ("dirty", "staff-held", "switched", "detached", "no-commit", "target-merge-only"):
+            with self.subTest(reason=reason):
+                tree = self.trees / reason
+                self.make(tree, reason)
+                if reason not in ("no-commit", "target-merge-only"):
+                    _ = self.commit(tree, f"{reason}.txt", "landed work\n")
+                    self.publish(tree, reason)
+                    self.land(reason)
+                if reason == "dirty":
+                    _ = (tree / "code.txt").write_text("uncommitted work\n")
+                elif reason == "staff-held":
+                    staff_file = Path(self.environment["STAFF_FILE"])
+                    record = cast(dict[str, object], json.loads(staff_file.read_text()))
+                    rows = cast(list[dict[str, object]], record["rows"])
+                    holder_id = str(uuid4())
+                    rows.append({"id": holder_id, "current_session": holder_id, "kind": "unit",
+                                 "name": "held-unit", "parent": rows[0]["id"],
+                                 "worktree": {"machine": socket.gethostname().split(".", 1)[0],
+                                              "path": str(tree), "state": "present"}})
+                    _ = staff_file.write_text(json.dumps(record))
+                elif reason == "switched":
+                    _ = self.git(tree, "checkout", "-b", "replacement-branch")
+                    _ = self.commit(tree, f"{reason}-work.txt", "unlanded replacement work\n")
+                elif reason == "detached":
+                    _ = self.git(tree, "checkout", "--detach")
+                    _ = self.commit(tree, f"{reason}-work.txt", "unlanded replacement work\n")
+                elif reason == "target-merge-only":
+                    _ = self.commit(self.merge_tree, "target.txt", "new target work\n")
+                    self.publish(self.merge_tree, "integration")
+                    _ = self.git(tree, "fetch", "origin", "integration")
+                    _ = self.git(tree, "merge", "--no-ff", "origin/integration", "-m", "Merge the target")
+                before = self.repository_state()
+                tip = self.git(tree, "rev-parse", "HEAD")
+
+                results = self.finish_landed()
+
+                selected = next(row for row in results if row["path"] == str(tree))
+                self.assertEqual(selected["kind"], "Kept")
+                self.assertTrue(selected["detail"], results)
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual(self.git(tree, "rev-parse", "HEAD"), tip)
+                if reason == "no-commit":
+                    self.assertEqual(selected["detail"], "no commit of its own")
+                elif reason == "target-merge-only":
+                    self.assertEqual(selected["detail"], "only merges of the target outside it")
+                else:
+                    self.assertEqual((tree / f"{reason}.txt").read_text(), "landed work\n")
+                if reason == "dirty":
+                    self.assertEqual((tree / "code.txt").read_text(), "uncommitted work\n")
+                    cleanup = self.cleanup_result(tree)
+                    self.assertEqual(cleanup.returncode, 1, cleanup.stdout + cleanup.stderr)
+                    self.assertIn("dirty worktree", cleanup.stdout)
+                    self.assertEqual(self.repository_state(), before)
+                elif reason in ("switched", "detached"):
+                    self.assertEqual((tree / f"{reason}-work.txt").read_text(), "unlanded replacement work\n")
+
+    def test_landed_cleanup_waits_for_manual_removal_before_finishing_git_records(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree, branch = self.trees / "partial", "partial"
+        self.make(tree, branch)
+        tip = self.commit(tree, "code.txt", "landed work\n")
+        self.publish(tree, branch)
+        self.land(branch)
+        record = self.record_path(tree).read_bytes()
+        before = self.repository_state()
+        self.assertEqual(self.finish_landed(reviewed=(tree,)),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": "the checkout landed and requires manual review"}])
+        self.assertEqual(self.record_path(tree).read_bytes(), record)
+        self.assertEqual(self.repository_state(), before)
+
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        removed = self.repository_state()
+        self.assertEqual(self.finish_landed(),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": f"{branch}: work has not reached main (local, origin): {tip}"}])
+        self.assertEqual(self.repository_state(), removed)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
+        self.assert_ended(tree, branch)
+
+    def test_absent_worktree_keeps_a_unit_branch_and_plan_only_commits(self) -> None:
+        for case in ("parked unit", "remote unit", "plan-only", "push-only tip", "replacement record", "concurrent make"):
+            with self.subTest(case=case):
+                if case != "parked unit":
+                    self.setUp()
+                tree, branch = self.trees / "work", "work"
+                self.make(tree, branch)
+                tip = self.commit(tree, "code.txt", "landed work\n")
+                self.publish(tree, branch)
+                self.land(branch)
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                if case in ("replacement record", "concurrent make"):
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+                    self.check_worktree_change_before_cleanup(tree, branch, tip, reopen=case == "concurrent make")
+                    continue
+                push_origin: Path | None = None
+                push_tip = ""
+                if case == "parked unit":
+                    with patch.dict(os.environ, self.environment, clear=True):
+                        unit, = staff.snapshot().find(kind="unit")
+                        parked = staff.RemovedWorktree(socket.gethostname().split(".", 1)[0],
+                                                       self.root / "parked-unit", staff.ParkedBranch(branch))
+                        _ = staff.set_worktree(unit.id, parked, expected=unit.worktree)
+                    reason = "fixture-unit uses this unit branch"
+                elif case == "remote unit":
+                    from scripts.production.staff_test_support import private_publication_peer
+
+                    unit_tree = self.root / "remote-unit"
+                    remote_state = self.root / "remote-records"
+                    _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(unit_tree))
+                    _ = self.git(unit_tree, "switch", "-c", "different-branch")
+                    with (patch.dict(os.environ, {**self.environment, "WORKTREES_STATE_DIR": str(remote_state)},
+                                     clear=True), private_publication_peer(self.root)):
+                        unit, = staff.snapshot().find(kind="unit")
+                        _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.other_machine(), unit_tree),
+                                               expected=unit.worktree)
+                        worktrees.write_record(worktrees.new_record(unit_tree, branch, unit_tree, self.base,
+                                                                   unit.name, "integration"))
+                    bin_dir = self.root / "bin"
+                    bin_dir.mkdir()
+                    ssh = bin_dir / "ssh"
+                    _ = ssh.write_text("#!/bin/sh\nexport WORKTREES_STATE_DIR=" + shlex.quote(str(remote_state))
+                                       + '\nexec /bin/sh -c "$4"\n')
+                    ssh.chmod(0o755)
+                    self.environment["PATH"] = str(bin_dir) + os.pathsep + self.environment["PATH"]
+                    reason = "fixture-unit uses this unit branch"
+                elif case == "plan-only":
+                    tip = self.commit(tree, "docs/plans/phase.md", "# Completed phase\n")
+                    self.publish(tree, branch)
+                    reason = f"{branch}: work has not reached main (local, origin): {tip}"
+                else:
+                    push_origin = self.root / "push.git"
+                    _ = self.git(self.root, "init", "--bare", str(push_origin))
+                    writer = self.root / "writer"
+                    _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(writer))
+                    push_tip = self.commit(writer, "push-only.txt", "Work only at the push URL.\n")
+                    _ = self.git(writer, "push", str(push_origin), branch)
+                    _ = self.git(self.origin, "update-ref", "-d", f"refs/heads/{branch}")
+                    _ = self.git(self.repository, "remote", "set-url", "--push", "origin", str(push_origin))
+                    reason = f"{branch}: work has not reached main (push URL): {push_tip}"
+                _ = self.git(self.repository, "worktree", "remove", str(tree))
+                before = self.repository_state()
+                self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree), "detail": reason}])
+                self.assertEqual(self.repository_state(), before)
+                if push_origin is not None:
+                    self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

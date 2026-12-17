@@ -1908,7 +1908,8 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
             or saved.thread != row.current_session):
         return progress_history.ParkedLaunchUnavailable.MISSING
     settings = models_registry.LaunchSettings(saved.family, saved.model, saved.effort, saved.service_tier)
-    return replace(_launch_policy(settings, saved.sandbox, member=row), permission=saved.permission)
+    role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else ""
+    return replace(_launch_policy(settings, saved.sandbox, member=row, role=role), permission=saved.permission)
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
@@ -1927,7 +1928,9 @@ def _launch_policy(settings: models_registry.LaunchSettings, sandbox: str,
                    member: staff.StaffRow | None = None, role: str = "") -> LaunchPolicy:
     permission = "plan" if sandbox == READ_ONLY_SANDBOX else "bypassPermissions"
     if settings.kind == "codex":
-        return LaunchPolicy(settings, sandbox, permission, ())
+        # Every Astra consult reads host processes and locks (List 3004).
+        tools = ToolAccess.HOST_DIAGNOSTICS if role == "astra-reviewer" else ToolAccess.ROLE_DEFAULT
+        return LaunchPolicy(settings, sandbox, permission, (), tools=tools)
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
     window = models_registry.compact_window_arguments(
         "worker", configuration=configuration, member=member, worker_kind=role)
@@ -2005,7 +2008,9 @@ def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str)
         from scripts.astra import host_diagnostics
 
         # The sandbox hides host processes; the MCP server runs outside it and only reads.
-        tools = ("-c", host_diagnostics.codex_config()) if policy.tools is ToolAccess.HOST_DIAGNOSTICS else ()
+        # A held Astra reviewer has DOCUMENT_REVIEW access; it is a consult too.
+        consult = policy.tools in (ToolAccess.HOST_DIAGNOSTICS, ToolAccess.DOCUMENT_REVIEW)
+        tools = ("-c", host_diagnostics.codex_config()) if consult else ()
         return member_launch.codex_command(tools, operation="resume" if identity else "start", identity=identity,
             settings=policy.settings, sandbox=policy.sandbox, trust_folder=directory).arguments
     launch = ["--resume", identity] if identity else []
@@ -2193,9 +2198,13 @@ def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None)
         return False
     if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:
         return False
+    from scripts.astra import host_diagnostics
+
+    # The host diagnostics server only reads, so it keeps the launch read-only.
     other_settings = [setting for setting in _argument_values(arguments, frozenset({"-c", "--config"}))
                       if setting.partition("=")[0].strip() not in
-                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")]
+                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")
+                      and setting != host_diagnostics.codex_config()]
     return not other_settings or (directory is not None and other_settings == [trust_config(directory)])
 
 
