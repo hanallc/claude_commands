@@ -384,17 +384,26 @@ FOLDER_FINISH_LOCK = ".finish-results.lock"
 DELIVERY_JOB_SUFFIX = ".delivery-job"
 
 
-def _private_run_root() -> Path | None:
+@dataclass(frozen=True)
+class PrivateRunRoot:
+    path: Path
+    source: str
+
+
+def _private_run_root() -> PrivateRunRoot | None:
     from scripts.lib import testing_marker
 
-    if root := os.environ.get("DEVTOOLS_TEST_RUN_FOLDER") or os.environ.get("GATE_MODULE_TEMP_DIR"):
-        return Path(root)
+    for variable in ("DEVTOOLS_TEST_RUN_FOLDER", "GATE_MODULE_TEMP_DIR"):
+        if root := os.environ.get(variable):
+            return PrivateRunRoot(Path(root), variable)
     if active := testing_marker.active_test_run_folder():
-        return active
+        return PrivateRunRoot(active, "the active test marker")
     source = Path(__file__).resolve().parents[2]
-    if (os.environ.get("COPIES_COMMAND_LEASE_FDS") or os.environ.get("NUMBERED_COPY_LOCK_FD")
-            or _copy_source(source)):
-        return source
+    for variable in ("COPIES_COMMAND_LEASE_FDS", "NUMBERED_COPY_LOCK_FD"):
+        if os.environ.get(variable):
+            return PrivateRunRoot(source, variable)
+    if _copy_source(source):
+        return PrivateRunRoot(source, "a numbered copy source")
     return None
 
 
@@ -409,14 +418,14 @@ def _run_environment() -> dict[str, str]:
     """Keep the same private queue when a child uses the installed scripts."""
     environment = dict(os.environ)
     if root := _private_run_root():
-        environment["XDG_STATE_HOME"] = str(root / "state")
-        environment["DEVTOOLS_TEST_RUN_FOLDER"] = str(root)
+        environment["XDG_STATE_HOME"] = str(root.path / "state")
+        environment["DEVTOOLS_TEST_RUN_FOLDER"] = str(root.path)
     return environment
 
 
 def _run_state() -> Path:
     if root := _private_run_root():
-        return root / "state"
+        return root.path / "state"
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 
 
@@ -424,9 +433,14 @@ def _finish_queue() -> Path:
     return _run_state() / FINISH_QUEUE_NAME
 
 
-def _local_run_path(path: Path) -> bool:
+def _local_run_path(path: Path, *, report: bool = False) -> bool:
     root = _private_run_root()
-    return root is None or path.resolve().is_relative_to(root.resolve())
+    if root is None or path.resolve().is_relative_to(root.path.resolve()):
+        return True
+    if report:
+        print(f"detached_runs: {path} is outside the private run root {root.path} "
+              + f"(set by {root.source}). Started nothing.", file=sys.stderr)
+    return False
 
 
 def _finish_source_queue(source: Path) -> Path:
@@ -3799,7 +3813,6 @@ def command_start(args: argparse.Namespace) -> int:
     if _uses_unsupported_systemd_run(command):
         print(SCOPE_REFUSAL, file=sys.stderr)
         return 2
-    _retry_failed_slice_stops()
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
@@ -3816,8 +3829,6 @@ def command_start(args: argparse.Namespace) -> int:
         return 2
     target: PaneRunSeat | DirectorCaller | UnregisteredRunSeat
     if isinstance(caller, PaneCaller):
-        if requested_name and requested_name != caller.name:
-            print(f"detached_runs: --to {requested_name} ignored; run belongs to worker {caller.name}", file=sys.stderr)
         session_dir = caller.session_dir
         target = PaneRunSeat(caller.name, caller.staff_id)
     elif isinstance(caller, DirectorCaller) and not requested_name:
@@ -3836,6 +3847,11 @@ def command_start(args: argparse.Namespace) -> int:
     name = target.name
     identity = target.staff_id
     session_dir = str(Path(session_dir).resolve())
+    runs = _runs_dir(session_dir).resolve()
+    if not _local_run_path(runs, report=True):
+        return 2
+    if isinstance(caller, PaneCaller) and requested_name and requested_name != caller.name:
+        print(f"detached_runs: --to {requested_name} ignored; run belongs to worker {caller.name}", file=sys.stderr)
     label = str(getattr(args, "label", "") or "") or " ".join(command)
     kind = cast(DetachedRunKind, args.kind)
     from scripts.build_queue.admission_records import CopyError
@@ -3846,15 +3862,16 @@ def command_start(args: argparse.Namespace) -> int:
         return 2
     done_file = str(getattr(args, "done_message_file", "") or "")
     director_dir = str(getattr(args, "director_dir", "") or "") or session_dir
-    runs = _runs_dir(session_dir).resolve()
-    if not _local_run_path(runs):
-        return 2
+    finish_source = _main_checkout(Path(__file__).resolve().parents[2])
+    if _finish_source_queue(finish_source) == _finish_queue():
+        _move_finish_queue()
+    _ = _wake_finisher()
+    _retry_failed_slice_stops()
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
     tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
     cleanup_log: Path | None = None
-    finish_source = _main_checkout(Path(__file__).resolve().parents[2])
     try:
         with contextlib.ExitStack() as locks:
             if isinstance(target, PaneRunSeat):
@@ -6385,8 +6402,9 @@ def _stop_record(argument: str) -> Path | None:
 
 def command_stop(args: argparse.Namespace) -> int:
     path = _stop_record(str(getattr(args, "record", "")))
-    if path is None or not _local_run_path(path):
+    if path is None or not _local_run_path(path, report=True):
         return 1
+    _ = _wake_finisher()
     try:
         if stop_command(path, str(getattr(args, "reason", ""))):
             print(f"stopped {path.stem}: its result comes from the supervisor")
@@ -6496,14 +6514,9 @@ def main(argv: list[str] | None = None) -> int:
     verb = cast(str, args.verb)
     for field_name in ("folder", "record", "session_dir"):
         target = str(getattr(args, field_name, ""))
-        if target and not (verb == "stop" and "/" not in target) and not _local_run_path(Path(target)):
-            return 2
+        if target and not (verb == "stop" and "/" not in target) and not _local_run_path(Path(target), report=True):
+            return 1 if verb == "stop" else 2
     try:
-        if (verb == "start"
-                and _finish_source_queue(_main_checkout(Path(__file__).resolve().parents[2])) == _finish_queue()):
-            _move_finish_queue()
-        if verb in ("start", "stop"):
-            _ = _wake_finisher()
         return handler(args)
     except conf.Unusable as error:
         print(f"detached_runs: {' '.join(str(error).splitlines())}", file=sys.stderr)
