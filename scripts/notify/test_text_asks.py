@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import MagicMock, patch
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, script_prompts
 from scripts.notify import text_asks
@@ -62,10 +62,10 @@ class TextAskTests(unittest.TestCase):
     def test_keys_after_the_ask_refuse_approval_until_the_mark_ages_out(self) -> None:
         asked_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         self.open_ask(asked_at)
-        with (patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane(self.pane)),
+        with (patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane(self.pane)),
               patch.object(herdr, "check_target", return_value=True),
-              patch.object(herdr.Herdr, "run", return_value="") as transport):
+              patch.object(pane_reader.HerdrReader, "run", return_value="") as transport):
             client = herdr.Herdr("fixture")
             client.send_keys(self.pane, "o", target=self.session)
             client.send_keys(self.pane, "k", "Enter", target=self.session)
@@ -84,10 +84,10 @@ class TextAskTests(unittest.TestCase):
         self.assertIsInstance(result, text_asks.Approved)
 
     def test_recent_keys_before_the_ask_refuse_approval_after_enter(self) -> None:
-        with (patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane(self.pane)),
+        with (patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane(self.pane)),
               patch.object(herdr, "check_target", return_value=True),
-              patch.object(herdr.Herdr, "run", return_value="")):
+              patch.object(pane_reader.HerdrReader, "run", return_value="")):
             client = herdr.Herdr("fixture")
             client.send_keys(self.pane, "y", target=self.session)
             client.send_keys(self.pane, "e", "s", target=self.session)

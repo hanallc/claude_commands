@@ -71,7 +71,7 @@ from scripts.lib.transcripts import TranscriptEntry as TranscriptEntry  # noqa: 
 from scripts.lib.transcripts import blocks_of, claude_helper_transcripts, transcript_entry, transcript_fields  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 
-from scripts.herdr import herdr, worker_panes  # noqa: E402
+from scripts.herdr import pane_reader, herdr, worker_panes  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator
@@ -452,7 +452,7 @@ def process_session(pid: int) -> str:
     if sys.platform == "darwin":
         # The Mac has no /proc; herdr reads the environment from ps.
         try:
-            values = herdr.darwin_process_environment(pid)
+            values = pane_reader.darwin_process_environment(pid)
         except (HerdrFailure, subprocess.SubprocessError, OSError):
             return ""
     else:
@@ -2785,7 +2785,7 @@ def checkpoint_pass(payload: str) -> None:
 
 
 def tick(now: float, *, deadline: float = math.inf) -> int:
-    with herdr.pane_snapshot() as read_panes:
+    with pane_reader.pane_snapshot() as read_panes:
         return _watch_pass(now, deadline=deadline, read_panes=read_panes)
 
 
@@ -2805,7 +2805,7 @@ def checkpoint_tick(now: float, *, deadline: float) -> None:
         checkpoint_diagnostic(str(error))
 
 
-def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[herdr.PaneIdentity]]) -> int:
+def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[pane_reader.PaneIdentity]]) -> int:
     scan_started = time.time()
     deadline = min(deadline, time.monotonic() + 110)
     PROMPT_WARNINGS.clear()
@@ -2876,7 +2876,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                             agent = LiveCodexInspection(name, thread, pid)
                         case unit_lookup.ProvedAbsentUnit(pane=unit_lookup.LabeledSession(
                                 claude=unit_lookup.ClaudeNotRunning() as agent,
-                                empty=herdr.ObservedEmpty()) as unit):
+                                empty=pane_reader.ObservedEmpty()) as unit):
                             pass
                         case _:
                             continue

@@ -6,7 +6,7 @@ import hashlib
 import gzip
 import threading
 import logging
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 import json
 import re
@@ -1964,7 +1964,18 @@ class ReviewSnapshotCache:
                 fresh = self.publish_item(current, key, item, members, stamps=sources.before_read)
                 return fresh.list_inline_body(self.root, key, studio_item), fresh.version
 
-    def save(self, body: str, status: change_page.DeliveryStatus, *,
+    def failure_card_label(self, key: str) -> str:
+        """Use the card title when Review still has it."""
+        with self._condition:
+            current = self._snapshot
+        if isinstance(current, ReviewSnapshot) and key in current.records:
+            item = current.records[key]
+            if item.id and item.id != key:
+                return f'{item.id} · {item.title} ({key})'
+            return f'{key} · {item.title}'
+        return key
+
+    def save(self, body: str, status: change_page.DeliveryStatus, *, request: str = "",
              reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED) -> ReviewSave:
         """Serialize Review writes and publish the saved record before returning."""
         _ = self.get()
@@ -1972,10 +1983,12 @@ class ReviewSnapshotCache:
         key = fields['row'][0]
         with self._save_lock:
             current = self.get()
+            selected: ReviewItem | None = None
             try:
-                selected = studio_action_review(self.root, current, fields)
+                with suppress(review_items.ReviewRecordChanged):
+                    selected = studio_action_review(self.root, current, fields)
                 action = submit_snapshot(self.root, current, fields, status, selected=selected,
-                                         reserve_response_delivery=reserve_response_delivery)
+                                         reserve_response_delivery=reserve_response_delivery, request=request)
             except review_items.ReviewRecordChanged:
                 try:
                     if key in current.records:
@@ -3403,7 +3416,8 @@ def repeats_response_followup(item: ReviewItem, outcome: str, words: str, status
 
 def submit_response(item: ReviewItem, outcome: str, words: str, status: change_page.DeliveryStatus,
                     verify_revision: Callable[[], ReviewItem],
-                    reserve_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED
+                    reserve_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED, *,
+                    request: str = "",
                     ) -> ReviewActionSave:
     source = item.source
     if outcome not in item.actions or not isinstance(source, review_items.QuestionSource):
@@ -3431,6 +3445,12 @@ def submit_response(item: ReviewItem, outcome: str, words: str, status: change_p
         delivery, answer = review_actions.sent_question_action(item, source.record, scope, 'feedback', words, status,
                                                                verify_revision=verify_feedback)
         return ReviewActionSave(delivery, answer, words_saved=True)
+    with status.locked(), update_registration.wrap_question_locks(source.record.owner):
+        _ = verify_revision()
+        saved = review_actions.list_question_action(source.record, 'question', words, status, source.record.owner,
+                                                   request=request, verify_revision=verify_revision)
+    if saved is not None:
+        return ReviewActionSave(saved[0], 'follow-up sent', words_saved=True)
     delivery, _ = review_actions.sent_question_action(item, source.record, scope, 'question', words, status,
                                                       verify_revision=verify_revision)
     return ReviewActionSave(delivery, 'follow-up sent', words_saved=True)
@@ -3509,10 +3529,12 @@ def studio_action_review(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
                     status: change_page.DeliveryStatus, *,
                     reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED,
-                    selected: ReviewItem | None = None) -> ReviewActionSave:
+                    selected: ReviewItem | None = None, request: str = "") -> ReviewActionSave:
     key, token, outcome, words = (fields[field][0] for field in ('row', 'token', 'outcome', 'feedback'))
     if not secrets.compare_digest(token, change_browser.row_token(snapshot.browser, key)):
         raise question_record.AnswerRefused('row or page token does not match this page')
+    if request and (delivered := review_actions.replay_list_question_action(root, key, outcome, words, request, status)) is not None:
+        return ReviewActionSave(delivered, 'question sent' if outcome == 'question' else words, words_saved=True)
     if 'studio_item' in fields:
         return submit_linked_change(root, snapshot.browser, fields, status)
     revision = fields.get('revision', [''])[0]
@@ -3643,8 +3665,20 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 raise question_record.AnswerRefused('enter an answer')
             action = cast(change_page.QuestionOutcome, outcome)
             if isinstance(studio_target, review_actions.StudioQuestionTarget) and outcome in ('answer', 'question'):
-                delivery, answer = review_actions.studio_question_action(
-                    item, source.record, outcome, words, status, route, studio_target, verify_revision=validate_question)
+                delivery, answer = review_actions.save_studio_question_action(
+                    item, source.record, outcome, words, status, route, studio_target, verify_revision=validate_question,
+                    request=request)
+                if isinstance(delivery, (review_actions.ListFeedbackDelivery, change_page.PageQuestionSend,
+                                         change_page.NoMessageDelivery)):
+                    return ReviewActionSave(delivery, 'question sent' if outcome == 'question' else answer,
+                                            words_saved=True)
+            elif outcome in ('answer', 'question') and (saved := review_actions.list_question_action(
+                    source.record, outcome, words, status,
+                    change_browser.question_receiver(route.owner, outcome, route.relay), request=request,
+                    verify_revision=validate_question, answer_notice=change_browser.question_message(
+                        outcome, route.production.name, item.title, route.relay.unit, words, item.key)
+                    if outcome == 'answer' else "")) is not None:
+                return ReviewActionSave(saved[0], 'question sent' if outcome == 'question' else saved[1], words_saved=True)
             elif 'review_submission' in source.record.item:
                 delivery, answer = review_actions.sent_question_action(
                     item, source.record, route.production, action, words, status, verify_revision=validate_question)
@@ -3679,7 +3713,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     if outcome == 'read' and can_acknowledge_answer(item):
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
-        return submit_response(item, outcome, words, status, validate, reserve_response_delivery)
+        return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
     if waiting_change(item) or (item.state == ReviewState.VALIDATING and outcome != 'question'):
         raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
     if outcome == 'later':

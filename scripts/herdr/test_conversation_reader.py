@@ -13,7 +13,7 @@ from typing import cast, override
 from unittest.mock import call, patch
 
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import operation_deadline
@@ -40,21 +40,21 @@ class ConversationReaderTests(StaffTestCase):
         self.identity = fixture_runtime_id("reader-current")
         self.launched = fixture_runtime_id("reader-launch")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.proc), "XDG_CONFIG_HOME": str(self.root / "config")})))
-        _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
+        _ = self.enterContext(patch.object(pane_reader, "_PLATFORM", "linux"))
         _ = self.enterContext(patch.object(sessions, "process_start", return_value="1"))
         _ = self.enterContext(patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()))
         _ = self.enterContext(patch.object(codex_daemon, "read_daemons", return_value=[]))
         self.places = {}
         self.reports = {}
-        def place(pid: int) -> herdr.HerdrPlace | herdr.NotInHerdr:
-            return self.places.get(pid, herdr.NotInHerdr())
+        def place(pid: int) -> herdr.HerdrPlace | pane_reader.NotInHerdr:
+            return self.places.get(pid, pane_reader.NotInHerdr())
 
-        def pane_row(pane: str) -> herdr.PaneIdentity:
+        def pane_row(pane: str) -> pane_reader.PaneIdentity:
             return {"pane_id": pane, "workspace_id": "w1", "session_id": self.reports[pane]}
 
-        _ = self.enterContext(patch.object(herdr, "herdr_place_of", side_effect=place))
-        _ = self.enterContext(patch.object(herdr, "herdr_places", side_effect=lambda: self.places.copy()))
-        _ = self.enterContext(patch.object(herdr.Herdr, "pane_row", side_effect=pane_row))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_place_of", side_effect=place))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_places", side_effect=lambda: self.places.copy()))
+        _ = self.enterContext(patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row))
 
         def pane_result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
             del deadline
@@ -62,7 +62,7 @@ class ConversationReaderTests(StaffTestCase):
             argv = (self.proc / str(pid) / "cmdline").read_bytes().decode().strip("\0").split("\0")
             return {"process_info": {"foreground_processes": [{"pid": pid, "argv": argv}]}}
 
-        _ = self.enterContext(patch.object(herdr.Herdr, "result", side_effect=pane_result))
+        _ = self.enterContext(patch.object(pane_reader.HerdrReader, "result", side_effect=pane_result))
 
         fake_unit_host.process(os.environ, 998060, 1, ["herdr", "server"], {})
         fake_unit_host.process(os.environ, 998061, 998060, ["zsh"], {}, session=998061)
@@ -85,24 +85,24 @@ class ConversationReaderTests(StaffTestCase):
 
     def unreadable_process(self, pid: int) -> None:
         self.codex(pane=False, pid=pid)
-        arguments = herdr._process_arguments  # pyright: ignore[reportPrivateUsage]
+        arguments = pane_reader.process_arguments
 
         def read_arguments(path: Path) -> list[str]:
             if path.name == str(pid):
                 raise PermissionError("argv unreadable")
             return arguments(path)
 
-        _ = self.enterContext(patch.object(herdr, "_process_arguments", side_effect=read_arguments))
+        _ = self.enterContext(patch.object(pane_reader, "process_arguments", side_effect=read_arguments))
 
 
 
 
 
     def test_current_identity_requires_current_evidence(self) -> None:
-        for evidence in (herdr.PaneSessionReport(self.identity), herdr.EnvironmentThread(self.identity)):
+        for evidence in (pane_reader.PaneSessionReport(self.identity), pane_reader.EnvironmentThread(self.identity)):
             with self.subTest(evidence=evidence):
-                self.assertEqual(herdr.NativeAgentProcess(evidence, "1", {}).current_identity, self.identity)
-        launched = herdr.NativeAgentProcess(herdr.LaunchArgument(self.launched), "1", {})
+                self.assertEqual(pane_reader.NativeAgentProcess(evidence, "1", {}).current_identity, self.identity)
+        launched = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(self.launched), "1", {})
         self.assertEqual(launched.identity.id, self.launched)
         with self.assertRaisesRegex(ValueError, "launch argument does not prove"):
             _ = launched.current_identity
@@ -116,8 +116,8 @@ class ConversationReaderTests(StaffTestCase):
         (descriptors / "4").symlink_to(foreign)
         self.assertEqual(herdr.read_conversation(self.identity, "codex"), herdr.LiveConversation("codex", (998071,)))
         self.assertEqual(herdr.read_conversation(self.launched, "codex"), herdr.StoppedConversation())
-        observed = herdr.native_process(998071, "codex")
-        self.assertEqual(observed.identity, herdr.PaneSessionReport(self.identity))
+        observed = pane_reader.native_process(998071, "codex")
+        self.assertEqual(observed.identity, pane_reader.PaneSessionReport(self.identity))
         self.assertEqual(observed.environment["CODEX_THREAD_ID"], self.launched)
 
     def test_codex_resume_argument_is_unknown_outside_a_pane(self) -> None:
@@ -127,7 +127,7 @@ class ConversationReaderTests(StaffTestCase):
         self.assertEqual(observed, herdr.UnknownConversation(
             f"{self.launched} is not proved live or stopped: 1 processes unknown, first: test-tab (Codex thread unknown)",
             shared_codex=True))
-        self.assertEqual(herdr.native_process(998071, "codex").identity, herdr.LaunchArgument(self.launched))
+        self.assertEqual(pane_reader.native_process(998071, "codex").identity, pane_reader.LaunchArgument(self.launched))
 
     def test_live_identity_does_not_name_an_unknown_process_elsewhere(self) -> None:
         self.codex()
@@ -214,7 +214,7 @@ class ConversationReaderTests(StaffTestCase):
 
     def test_pid_update_loop_helper_needs_no_conversation_read(self) -> None:
         self.codex(pane=False, arguments=["codex", "-c", "key=value", "app-server", "daemon", "pid-update-loop"])
-        with patch.object(herdr, "native_process") as native:
+        with patch.object(pane_reader, "native_process") as native:
             self.assertEqual(herdr.codex_conversations(), herdr.CodexConversations({}, ()))
         native.assert_not_called()
 
@@ -234,10 +234,10 @@ class ConversationReaderTests(StaffTestCase):
 
     def test_supplied_snapshot_matches_fresh_live_unknown_and_stopped_reads(self) -> None:
         self.codex()
-        for evidence in (herdr.PaneSessionReport(self.identity), herdr.LaunchArgument(self.launched),
-                         herdr.PaneSessionReport("other-thread")):
+        for evidence in (pane_reader.PaneSessionReport(self.identity), pane_reader.LaunchArgument(self.launched),
+                         pane_reader.PaneSessionReport("other-thread")):
             with (self.subTest(evidence=evidence),
-                  patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(evidence, "1", {})),
+                  patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(evidence, "1", {})),
                   patch.object(herdr, "_process_display_name", return_value="test-tab")):
                 fresh = herdr.read_conversation(self.identity, "codex")
                 snapshot = herdr.codex_conversations()
@@ -245,7 +245,7 @@ class ConversationReaderTests(StaffTestCase):
                     self.assertEqual(herdr.read_conversation(self.identity, "codex", codex=snapshot), fresh)
                     self.assertEqual(herdr.read_conversation(self.identity, codex=snapshot), fresh)
                 scan.assert_not_called()
-                if isinstance(evidence, herdr.LaunchArgument):
+                if isinstance(evidence, pane_reader.LaunchArgument):
                     self.assertIsInstance(fresh, herdr.UnknownConversation)
                 elif evidence.id == self.identity:
                     self.assertEqual(fresh, herdr.LiveConversation("codex", (998071,)))
@@ -331,7 +331,7 @@ class ConversationReaderTests(StaffTestCase):
         for kind in ("claude", "codex"):
             for registry_fails in (False, True):
                 with (self.subTest(kind=kind, registry_fails=registry_fails),
-                      patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+                      patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
                       patch.object(herdr.Herdr, "pane_tab", side_effect=herdr_types.HerdrFailure("tab read failed")),
                       patch.object(sessions, "running_sessions", return_value=[record],
                           side_effect=OSError("registry read failed") if registry_fails else None),

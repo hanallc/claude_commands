@@ -22,7 +22,8 @@ from scripts.review_links import console_paths
 from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import change_review, change_routing, investigation, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
@@ -396,6 +397,22 @@ def studio_question_target(item: review_items.ReviewItem) -> StudioQuestionTarge
     return StudioQuestionTarget(destination.keeper, row.number, row.owner)
 
 
+def save_studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
+                           action: Literal['answer', 'question'], words: str,
+                           status: change_page.DeliveryStatus, route: change_browser.QuestionRoute,
+                           target: StudioQuestionTarget, *, verify_revision: Callable[[], object], request: str = ""
+                           ) -> tuple[change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery, str]:
+    result = list_question_action(record, action, words, status, target.owner, request=request,
+                                  destination=list_destination.ListDestination(target.keeper, target.number),
+                                  verify_revision=verify_revision,
+                                  answer_notice=change_browser.question_message(
+                                      action, route.production.name, item.title, route.relay.unit, words, item.key)
+                                  if action == "answer" else "")
+    if result is not None:
+        return result
+    return studio_question_action(item, record, action, words, status, route, target, verify_revision=verify_revision)
+
+
 def studio_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
                            action: Literal['answer', 'question'], words: str,
                            status: change_page.DeliveryStatus, route: change_browser.QuestionRoute,
@@ -428,6 +445,76 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
                                                 recipient=target.owner)
 
     return save_delivery(page, target.owner, lambda _key: save(), status, opened), words
+
+
+def list_question_action(
+    record: update_registration.QuestionRecord, action: Literal["answer", "question"],
+    words: str, status: change_page.DeliveryStatus, recipient: staff.StaffId, *, request: str,
+    destination: list_destination.ListDestination | None = None, verify_revision: Callable[[], object],
+    answer_notice: str = "",
+) -> tuple[change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
+    from scripts.review_links.answer_sources import conversation_source
+
+    if not request or "permission_refusals" in record.item or "refusal_card" in record.item:
+        return None
+    if destination is None:
+        _ = verify_revision()
+    source = conversation_source(record, staff.snapshot(), destination=destination, create=True)
+    if source is None:
+        return None
+    action_kind = list_exchange.ConversationAction.ASK if action == "question" else list_exchange.ConversationAction.ANSWER
+    target = source.destination
+
+    def check(current: list_records.ListItem) -> None:
+        if destination is not None and current.owner != recipient:
+            raise review_items.ReviewRecordChanged("This item changed. Check it again before saving.")
+        if destination is not None:
+            _ = verify_revision()
+
+    saved = the_list.save_message(target.keeper, f"L{target.number}", sender=list_exchange.Nate.USER,
+                                  action=action_kind, words=words.strip(), request=f"review/{request}",
+                                  reply_to=source.conversation.first if action == "answer" else "",
+                                  recipient=recipient, notify=True, check=check, source=source.exchanges,
+                                  outbound_words=answer_notice)
+    if saved is None:
+        return None
+    return _saved_question_action(target.keeper, saved.item, saved.message, status), words
+
+
+def _saved_question_action(keeper: staff.StaffId, item: list_records.ListItem, message: list_exchange.Message,
+                           status: change_page.DeliveryStatus
+                           ) -> change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery:
+    if message.action is list_exchange.ConversationAction.ASK:
+        return list_question_delivery.claim_saved_question(keeper, item, message, status)
+    intent = message.intent
+    if intent is None:
+        return change_page.NoMessageDelivery()
+    return StudioNoticeDelivery(keeper, item.id, intent.key, status)
+
+
+def replay_list_question_action(root: Path, key: str, action: str, words: str, request: str,
+                                status: change_page.DeliveryStatus
+                                ) -> change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery | None:
+    from scripts.review_links.answer_sources import saved_conversation_item
+
+    if not key.startswith("question/") or action not in ("question", "answer"):
+        return None
+    try:
+        item = review_items.read_reply_target(root, key, staff.snapshot())
+    except review_items.ReviewRecordMissing:
+        return None
+    if not isinstance(source := item.source, review_items.QuestionSource):
+        return None
+    row = saved_conversation_item(source.record)
+    if row is None or row.item.conversation is None:
+        return None
+    prior = next((message for message in row.item.conversation.messages if message.request == f"review/{request}"), None)
+    if prior is None:
+        return None
+    wanted = list_exchange.ConversationAction.ASK if action == "question" else list_exchange.ConversationAction.ANSWER
+    if prior.action is not wanted or prior.words != words.strip():
+        raise question_record.AnswerRefused("This request already has a different action or words.")
+    return _saved_question_action(row.keeper, row.item, prior, status)
 
 
 @dataclass(frozen=True)

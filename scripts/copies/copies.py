@@ -3100,10 +3100,10 @@ def _remote_lease_holder(path: Path) -> str:
         return "holder unavailable"
 
     from scripts.build_hold import owning_session
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     try:
-        environment = herdr.process_environment(pid)
+        environment = pane_reader.process_environment(pid)
     except OSError:
         environment = {}
     owner = owning_session.owning_session(environment)

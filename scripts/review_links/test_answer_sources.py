@@ -38,7 +38,7 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
-from scripts.review_links import list_question_delivery
+from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
@@ -667,6 +667,47 @@ class AnswerSourceTests(unittest.TestCase):
                 self.assertIn("How long?", str(error.exception))
                 self.assertIn(OWNER.name, str(error.exception))
 
+    def test_copy_proof_detects_a_missing_wait_line_and_wrong_counts(self) -> None:
+        record = self.cut_native_question("copy-check", waiting=True)
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        source = answer_sources.conversation_source(record, MEMBERS)
+        assert source is not None
+
+        def check() -> dict[str, str]:
+            return prove_list_conversation.check_row(KEEPER.id, item, source.conversation, MEMBERS)
+
+        self.assertEqual(check()["expected"], "answering")
+        with patch.object(list_page, "question_answering_note", return_value=""), self.assertRaises(AssertionError):
+            _ = check()
+        with patch.object(list_page, "count_list_row", return_value=True), self.assertRaises(AssertionError):
+            _ = check()
+        with (patch.object(list_records, "unread_answer_ids", side_effect=[frozenset(), frozenset({"Q1"})]),
+              self.assertRaises(AssertionError)):
+            _ = check()
+
+    def test_original_command_replies_to_an_imported_followup(self) -> None:
+        record = self.cut_native_question("source-only")
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        record = self.cut_native_question("source-only", waiting=True)
+        source = answer_sources.conversation_source(record, MEMBERS)
+        assert source is not None
+        saved = the_list.save_message(KEEPER.id, item.id, sender=list_exchange.Nate.USER,
+                                      action=list_exchange.ConversationAction.ASK, words="How long?",
+                                      request="second", recipient=OWNER.id, source=source.exchanges)
+        assert saved is not None
+        self.assertEqual(len(saved.item.filed_exchanges), 1)
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(update_registration.ProducerQuestions(OWNER), record.item["text"], "Two minutes.")
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        _, original, second, reply = current.conversation.messages
+        self.assertEqual((reply.reply_to, reply.words), (original.id, "Two minutes."))
+        self.assertNotIn(second.id, current.conversation.replies())
+        self.assertEqual(current.conversation.turn, OWNER.id)
+        self.assertEqual(update_registration.read_question_record(record.path).item, record.item)
+
     def test_command_close_checks_the_pending_studio_followup_on_its_row(self) -> None:
         scope = update_registration.ProducerQuestions(OWNER)
         for close in (update_registration.answer, update_registration.withdraw):
@@ -725,20 +766,24 @@ class AnswerSourceTests(unittest.TestCase):
                 with (patch.object(update_registration, "review_console_reply", return_value=console_text.Settled("Two minutes.")),
                       patch.object(update_registration, "_file_list_exchange"), redirect_stdout(io.StringIO())):
                     update_registration.reply(scope, record.item["text"], "Two minutes.")
-                saved = update_registration.read_question_record(record.path)
-                self.assertNotIn("followup", saved.item)
-                assert "followups" in saved.item and "answered_at" in saved.item
-                self.assertEqual(saved.item["followups"][-1]["reply"], "Two minutes.")
-                self.assertEqual(list_records.load(KEEPER.id, item.id), item)
+                self.assertEqual(update_registration.read_question_record(record.path).item, record.item)
+                saved = list_records.load(KEEPER.id, item.id)
+                assert saved.conversation is not None
+                reply = saved.conversation.messages[-1]
+                self.assertEqual(reply.words, "Two minutes.")
+                self.assertFalse(the_list.has_open_followup(saved))
+                assert isinstance(reply.time, datetime)
 
                 if newer_ask:
+                    self.assertIs(saved.state, list_records.ItemState.CLOSED)
+                    _ = the_list.reopen(KEEPER.id, item.id, source="nate")
                     status = change_page.DeliveryStatus(self.review)
                     _ = list_question_delivery.ask_question(KEEPER.id, item.id,
                         list_records.PageRequest(f"newer-{close.__name__}", "question", "What should we test next?"), status)
                     current = list_records.load(KEEPER.id, item.id)
                     followup, = (question for question in current.questions if question.answer is None)
                     self.assertGreater(datetime.fromisoformat(followup.asked_at),
-                                       datetime.fromisoformat(saved.item["answered_at"]))
+                                       reply.time)
                     with self.assertRaisesRegex(update_registration.RegistrationFailure, "waits for a follow-up answer"):
                         _ = close(scope, record.item["text"])
                     self.assertEqual(update_registration.read_question_record(record.path).status, "open")
@@ -764,11 +809,11 @@ class AnswerSourceTests(unittest.TestCase):
                     update_registration.reply(scope, title, "Two minutes.")
 
                 saved = update_registration.read_question_record(record.path)
-                self.assertNotIn("followup", saved.item)
+                self.assertEqual(saved.item, record.item)
                 waiting = list_records.load(KEEPER.id, item.id)
                 second, = waiting.questions
                 self.assertIsNone(second.answer)
-                first, = (exchange for exchange in waiting.filed_exchanges if exchange.exchange_id == "followup:1")
+                first, = (exchange for exchange in the_list.displayed_exchanges(waiting) if exchange.exchange_id == "followup:1")
                 self.assertIsInstance(first.answer, list_exchange.ExchangeAnswer)
                 assert isinstance(first.answer, list_exchange.ExchangeAnswer) and isinstance(first.answer.time, datetime)
                 self.assertGreater(first.answer.time, datetime.fromisoformat(second.asked_at))

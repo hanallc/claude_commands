@@ -408,7 +408,8 @@ class NoRestoredAssignment(Enum):
     NONE = "no restored assignment"
 
 
-def _restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+def restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+    """Read the handoff for the worker's restored assignment."""
     from scripts.direct import pass_record, recorder_state
 
     try:
@@ -631,7 +632,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (_restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
+        restored = (restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored

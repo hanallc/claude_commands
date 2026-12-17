@@ -33,7 +33,7 @@ from scripts.aws_target.ledger_test_support import install_cost_settings
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import pane_reader, herdr, worker_panes
 from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
@@ -65,7 +65,7 @@ def submit_recovery_fixture(command: list[str], env: dict[str, str], *, capture:
         with (patch.object(worker, "_dispatch_ready", return_value=pane),
               patch.object(worker, "_compact_before_dispatch"),
               patch.object(herdr, "check_target", return_value=True),
-              patch.object(herdr, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
+              patch.object(pane_reader, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
             result = worker.dispatch_turn(owner.id, pane, herdr.Herdr("fixture"), delivery.line,
                                           completion, run=run, instance_id=instance,
                                           before_input=lambda _row: worker_panes.CloseAllowed())
@@ -1825,7 +1825,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             with (ThreadPoolExecutor(max_workers=1) as move_worker,
                   patch.object(progress_history, "restore_assignment", side_effect=during_import),
                   patch.object(herdr, "shared_session", return_value="fixture"),
-                  patch.object(herdr, "herdr_binary", return_value=str(self.root / "bin/herdr")),
+                  patch.object(pane_reader, "herdr_binary", return_value=str(self.root / "bin/herdr")),
                   patch.object(pane_moves, "run_for_worker", return_value=target),
                   patch.object(pane_moves, "_move_locked", side_effect=start_private_move) as move_started,
                   patch.object(pane_moves, "finish_worker_authority_claim", return_value=True),

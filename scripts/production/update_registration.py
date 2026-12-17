@@ -47,7 +47,7 @@ from scripts.production import change_routing, delivery_state, showrunners, sess
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
 from scripts.console_text import check as console_text
-from scripts.production import new_item_answer, production_log, record_store
+from scripts.production import list_exchange, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -1276,6 +1276,7 @@ def find_review_question_in_folder(folder: QuestionFolder,
     return None
 
 
+# TEMPORARY: removed in List 2973 phase 4
 def read_question_record(path: Path, owner: str = "", *, index_only: bool = False) -> QuestionRecord:
     """Read one question at its native path."""
     fields = (record_store.read_question_index_header(path, None)
@@ -1286,14 +1287,17 @@ def read_question_record(path: Path, owner: str = "", *, index_only: bool = Fals
     return records[0]
 
 
+# TEMPORARY: removed in List 2973 phase 4
 def read_review_question(path: Path, owner: str = "") -> QuestionRecord:
     """Read one sent question at its native path."""
+    # TEMPORARY: removed in List 2973 phase 4
     record = read_question_record(path, owner)
     if "review_submission" not in record.item:
         raise OSError(f"Cannot read a saved question at {path}.")
     return record
 
 
+# TEMPORARY: removed in List 2973 phase 4
 def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owner_ids: set[staff.StaffId] | None,
                               sources: list[Path] | None = None, owner: str = "", *, strict: bool = True,
                               allowed_owners: tuple[staff.StaffId, ...] = (), shown_id: str = "",
@@ -1418,6 +1422,7 @@ def close_questions(document: Path, identities: QuestionStaff) -> None:
         with _committed_question_writes() as closed, question_numbers() as numbers, ExitStack() as rollback:
             for record, text in zip(closing, texts, strict=True):
                 _ = rollback.enter_context(record_store.keep_file_on_error(record.path))
+                # TEMPORARY: removed in List 2973 phase 2
                 _write_question_text(record, text, numbers, closed=closed)
 
 
@@ -1481,6 +1486,7 @@ def question_numbers(*, existing_only: bool = False, wait: bool = True) -> Abstr
     return record_store.record_numbers(kind, question_number_at, existing_only=existing_only, wait=False)
 
 
+# TEMPORARY: removed in List 2973 phase 2
 def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
                       allow_unnumbered_reply: bool = False, wait: bool = True) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
@@ -1500,6 +1506,7 @@ def _publish_question(record: QuestionRecord, *, record_history: Callable[[], No
         text = _question_text(saved)
         if record_history is not None:
             record_history()
+        # TEMPORARY: removed in List 2973 phase 2
         _write_question_text(saved, text, numbers, closed=closed)
         if identity:
             record.item["review_id"] = identity
@@ -1552,9 +1559,11 @@ def _file_question(record: QuestionRecord,
                         details = new_item_dialog.read_submission(filed.item.get("review_submission"))
                         proof_id = details.proof_identity(identity)
                         with reply_proofs.publishing(proof_id, reply_proofs.NoteProof(reply=reply_proof)):
+                            # TEMPORARY: removed in List 2973 phase 2
                             record_store.create_record_text(path, text)
                         record_store.prepare_question_encoding(path)
                     except record_store.ReusedReviewRecord:
+                        # TEMPORARY: removed in List 2973 phase 4
                         filed = read_review_question(path, record.owner)
                         if filed.owner != record.owner or not (saved_id := _numbered_question_id(filed)):
                             raise OSError(f"Cannot read a saved question at {path}.") from None
@@ -1566,15 +1575,18 @@ def _file_question(record: QuestionRecord,
             return filed
 
 
+# TEMPORARY: removed in List 2973 phase 2
 def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
                           before_write: Callable[[], None] | None = None) -> None:
     if assign_id and not _numbered_question_id(record):
         with _question_number_lock(record.owner):
+            # TEMPORARY: removed in List 2973 phase 2
             _ = _publish_question(record, record_history=before_write)
         return
     text = _question_text(record)
     if before_write is not None:
         before_write()
+    # TEMPORARY: removed in List 2973 phase 2
     _write_question_text(record, text)
 
 
@@ -1735,6 +1747,7 @@ def _refusal_paths_by_owner(asker: staff.StaffId) -> Iterator[tuple[staff.StaffI
 def _read_refusal_question(path: Path, owner: staff.StaffId) -> QuestionRecord:
     if not stat.S_ISREG(path.stat().st_mode):
         raise OSError(f"{path}: expected a question file")
+    # TEMPORARY: removed in List 2973 phase 4
     return read_question_record(path, owner)
 
 
@@ -1844,6 +1857,7 @@ def save_studio_refusal_end(record: QuestionRecord, moment: datetime, source: st
     item["closed_by"] = source
     closed = replace(current, item=item, status="closed")
     with _committed_question_writes() as commits, record_store.keep_file_on_error(current.path):
+        # TEMPORARY: removed in List 2973 phase 2
         _write_question_text(closed, _question_text(closed), closed=commits)
         yield
 
@@ -2020,6 +2034,7 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
                            permission_refusals=[draft.identity], question=body, refusal_card=card.fields())
     record = QuestionRecord(path, owner, asker.id, item, "open")
     with wrap_question_locks(owner, wait=False):
+        # TEMPORARY: removed in List 2973 phase 2
         _ = _publish_question(record, wait=False)
     console_text.clear_refusal(key)
     return record
@@ -2066,6 +2081,7 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
                 item["review_log"] = review_events.encode(review_events.append(events, event))
                 item["closed_by"] = asker.name
                 closed = replace(record, item=item, status="closed")
+                # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(closed, wait=False)
                 closed_records.append((closed, True))
                 outcome = RefusalQuestionClose.CLOSED
@@ -2103,6 +2119,7 @@ def _committed_question_writes() -> Generator[list[Path]]:
             question_pushes.answer_saved(path)
 
 
+# TEMPORARY: removed in List 2973 phase 2
 def _write_question_text(record: QuestionRecord, text: str | None,
                          numbers: record_store.LockedRecordNumbers | None = None, *,
                          write: Callable[[Path, str], None] | None = None, preview: bool = False,
@@ -2194,6 +2211,7 @@ def write_review_submission(record: QuestionRecord, fields: dict[str, object]) -
 
 def _write_registration(record: QuestionRecord, item: OutstandingItem) -> QuestionRecord:
     text = record.path.read_text(encoding="utf-8", newline="")
+    # TEMPORARY: removed in List 2973 phase 2
     _write_question_text(record, _registration_text(record, item, text), write=write_locked_atomic)
     return replace(record, item=item)
 
@@ -2253,6 +2271,7 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner
         if not isinstance(removal.proof.request, reply_proofs.NoStaffQuestionRequest):
             proofs.append((_staff_question_identity(record), reply_proofs.NoteProof(request=removal.proof.request)))
         return run.apply(path, text, removal, proofs,
+                         # TEMPORARY: removed in List 2973 phase 2
                          lambda changed: _write_question_text(record, changed, write=write_locked_atomic,
                                                               preview=run.dry_run, closed=[]),
                          open_item=record.status == "open")
@@ -2284,6 +2303,7 @@ def record_review_log(source: Path | QuestionRecord, words: str, who: str = "nat
         events = review_events.decode(record.item.get("review_log", ""))
         event = question_review_event(record.item, datetime.now().astimezone(user_zone()), who, words)
         record.item["review_log"] = review_events.encode(review_events.append(events, event))
+        # TEMPORARY: removed in List 2973 phase 2
         _ = _publish_question(record)
     if who == "nate" and words.startswith("answer: "):
         _file_list_exchange(record, staff.snapshot())
@@ -2356,6 +2376,7 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
         def write(record: QuestionRecord, text: str | None) -> None:
             if text is not None:
                 _ = rollback.enter_context(record_store.keep_file_on_error(record.path))
+                # TEMPORARY: removed in List 2973 phase 2
                 _write_question_text(record, text, numbers, closed=closed)
 
         for record, text in plans:
@@ -2532,11 +2553,35 @@ def read_open_fields(path: Path | None, *, production: QuestionScope | None = No
                 return entries
         if sources is not None and isinstance(document, Path):
             sources.append(document)
-        entries.extend(record.item.copy() for record in question_records_for_document(document, identities, sources=sources, statuses=("open",))
-                       if record.status == "open")
+        entries.extend(item for record in question_records_for_document(
+            document, identities, sources=sources, statuses=("open",))
+                       if record.status == "open" and (item := _open_question_view(record, sources)) is not None)
         return entries
     except (RegistrationFailure, InputError) as error:
         raise QuestionStoreUnreadable(str(error)) from error
+
+
+def _open_question_view(record: QuestionRecord, sources: list[Path] | None) -> OutstandingItem | None:
+    read = cast(Callable[[QuestionRecord, list[Path] | None], list_exchange.Conversation | None],
+                import_module("scripts.review_links.answer_sources").saved_question_conversation)
+    conversation = read(record, sources)
+    fields = record.item.copy()
+    if conversation is None:
+        return fields
+    membership = conversation.membership()
+    if membership is list_exchange.ConversationMembership.CLOSED:
+        return None
+    if membership is list_exchange.ConversationMembership.WAITING:
+        replies = conversation.replies()
+        pending = next((message for message in reversed(conversation.messages)
+                        if message.action is list_exchange.ConversationAction.ASK and message.id not in replies
+                        and message.id not in conversation.cancelled and message.recipient == conversation.turn), None)
+        if pending is not None and isinstance(pending.time, datetime):
+            fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(),
+                                  "recipient": staff.StaffId(conversation.turn)}
+    else:
+        _ = fields.pop("followup", None)
+    return fields
 
 
 def read_open_items(path: Path | None, *, production: QuestionScope | None = None,
@@ -3049,6 +3094,7 @@ def select_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         lookup = cast(Callable[[new_item_dialog.ScopedSubmissionKey, staff.StaffSnapshot], AbstractContextManager[Path]],
                       import_module("scripts.review_links.review_submissions").sent_question_path)
         with lookup(scoped, identities.record) as path:
+            # TEMPORARY: removed in List 2973 phase 4
             current = read_review_question(path)
             if current.owner not in {item_path.stem for item_path in paths.values()}:
                 raise RegistrationFailure(action, "This sent Question is outside the selected production.")
@@ -3168,6 +3214,7 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                     current.item["closed_by"] = closed_by
                 save_history = None if history is None else lambda: history(path, current.item, now)
                 saved = replace(current, status="closed") if close else current
+                # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
                 _file_list_exchange(saved, staff.snapshot())
@@ -3356,6 +3403,7 @@ class MissingStaffQuestion(Enum):
     ABSENT = "no staff question with this source key"
 
 
+# TEMPORARY: removed in List 2973 phase 4
 def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot, *,
                               use_default_on_folder_error: bool = False
                               ) -> QuestionRecord | MissingStaffQuestion:
@@ -3442,10 +3490,12 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         saved = replace(current, item=item, status="closed")
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")
+            # TEMPORARY: removed in List 2973 phase 2
             _write_question_text(saved, _registration_text(current, item, text), closed=[])
         else:
             path = outstanding_path_for_owner(current.owner)
             with record_store.keep_file_on_error(path.with_suffix(".history.jsonl")):
+                # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=lambda: record_question_history(
                     path, [item], withdrawal.closed_at, withdrawn=True))
         return saved
@@ -3469,6 +3519,7 @@ def set_waiting_why(record: QuestionRecord, text: str) -> None:
         if current.status != "open" or "followup" not in current.item:
             raise RegistrationFailure("waiting-why", "The item is not Waiting.")
         current.item["waiting_why"] = reason
+        # TEMPORARY: removed in List 2973 phase 2
         write_question_record(current)
 
 
@@ -3511,6 +3562,7 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
         now = datetime.now(scope.zone)
         if action == "mark-important":
             mark_item_important(current.item, now)
+            # TEMPORARY: removed in List 2973 phase 2
             write_question_record(current)
             return
         now = now.astimezone(timezone.utc)
@@ -3534,11 +3586,13 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
             details = new_item_dialog.read_submission(fields)
             wait = details.next_reply_wait(current.item.get("review_id", ""), proof)
             current.item["review_submission"] = {**fields, "reply_wait_revision": wait.reply_wait_revision}
+        # TEMPORARY: removed in List 2973 phase 2
         write_question_record(current)
 
 
 def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str,
                              owner: staff.StaffId) -> tuple[QuestionRecord, bool]:
+    # TEMPORARY: removed in List 2973 phase 4
     current = read_review_question(path, owner)
     details = review_submission(current)
     if current.owner != owner or current.item.get("review_id") != key.item_id or details.request_id != key.request_id:
@@ -3560,6 +3614,17 @@ def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, wo
     return prepare_submission_reply(path, key, words, token, owner=owner)()
 
 
+class _SaveSourceReply(Protocol):
+    def __call__(self, record: QuestionRecord, members: staff.StaffSnapshot, *,
+                 words: str, question_id: str, prompt: str) -> bool | None: ...
+
+
+def _save_list_reply(record: QuestionRecord, members: staff.StaffSnapshot, *,
+                     words: str, question_id: str, prompt: str) -> bool | None:
+    save = cast(_SaveSourceReply, import_module("scripts.review_links.answer_sources").save_source_reply)
+    return save(record, members, words=words, question_id=question_id, prompt=prompt)
+
+
 def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
@@ -3577,7 +3642,14 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                 return False
             if current != selected:
                 raise record_store.SubmissionError("The selected Question changed.")
+            if (followup := current.item.get("followup")) is not None:
+                saved_reply = _save_list_reply(current, staff.snapshot(), words=settled.words,
+                                               question_id=key.request_id, prompt=followup["text"])
+                if saved_reply is not None:
+                    console_text.clear_refusal(review_key)
+                    return saved_reply
             record_followup_reply(current.item, settled.words, current.owner, review_unavailable=settled.unavailable)
+            # TEMPORARY: removed in List 2973 phase 2
             write_question_record(current)
             console_text.clear_refusal(review_key)
             return True
@@ -3590,6 +3662,7 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
                                     delivery_state.AnsweredQuestion]:
     identity = _numbered_question_id(record)
     if identity:
+        # TEMPORARY: removed in List 2973 phase 4
         current = read_question_record(record.path, record.owner)
         if current.owner != record.owner or _numbered_question_id(current) != identity:
             raise RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
@@ -3613,6 +3686,7 @@ def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) 
     """Return True when the newest saved reply is these words or their saved simple form."""
     identity = _numbered_question_id(record)
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         current = read_question_record(record.path, record.owner) if identity else _current_legacy_question(record)
     except (RegistrationFailure, OSError):
         return False
@@ -3646,7 +3720,16 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             current, current_exchange = _native_reply_target(record, text, question_id)
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
+            if not isinstance(exchange, delivery_state.AnsweredQuestion) and (followup := current.item.get("followup")) is not None:
+                identity = question_id or staff_question_exchange_id(current.item)
+                saved_reply = _save_list_reply(current, identities.record, words=settled.words,
+                                               question_id=identity, prompt=followup["text"])
+                if saved_reply is not None:
+                    console_text.clear_refusal(review_key)
+                    report("reply", "ok", f"{scope.name}: {current.item['text']}: the reply is saved")
+                    return
             record_followup_reply(current.item, settled.words, who, review_unavailable=settled.unavailable)
+            # TEMPORARY: removed in List 2973 phase 2
             _ = _publish_question(current, allow_unnumbered_reply=True)
         console_text.clear_refusal(review_key)
         _file_list_exchange(current, identities.record)

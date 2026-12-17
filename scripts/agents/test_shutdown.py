@@ -26,7 +26,7 @@ from scripts.production import list_records
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
 )
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, module_budget, waiting_rows, waits
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
 
-NATIVE_PROCESS = herdr.native_process
+NATIVE_PROCESS = pane_reader.native_process
 
 
 class DirectorGroupRecoveryShellTests(StaffTestCase):
@@ -1191,7 +1191,7 @@ class ProducerCommandsTests(unittest.TestCase):
                     self.assertEqual((status, rejected.getvalue().strip(), case.kill.call_args_list),
                                      (2, "alpha: no session on this machine", []))
                 output = io.StringIO()
-                with patch.object(herdr, "native_process", NATIVE_PROCESS), redirect_stdout(output):
+                with patch.object(pane_reader, "native_process", NATIVE_PROCESS), redirect_stdout(output):
                     status = shutdown.main(["stop", identity if selection == "registry-only" else "alpha"])
                 self.assertEqual(status, 0, output.getvalue())
                 self.assertEqual(case.kill.call_args_list, [call(123, signal.SIGTERM)])
@@ -1225,7 +1225,7 @@ class ProducerCommandsTests(unittest.TestCase):
               patch.object(shutdown, "retirement_remove", return_value=[]) as remove,
               patch.object(copies, "remove_trees") as trees, redirect_stdout(io.StringIO()) as output):
             code = shutdown.retirement_clear_worktree(unit, settings=settings, record=record,
-                pane_workers=[], pane=herdr.NoPane("alpha"), cleanup_token=token)
+                pane_workers=[], pane=pane_reader.NoPane("alpha"), cleanup_token=token)
         self.assertIs(code, shutdown.RetirementResult.COMPLETE, output.getvalue())
         self.assertIn(["build_hold.py", "release", "--holder", member.id], case.calls)
         self.assertFalse(fixed_hold.exists())
@@ -1265,18 +1265,18 @@ class ProducerCommandsTests(unittest.TestCase):
         terminal = "w1:p2-terminal"
         receipt = world.root / "panes/.producer-admission-alpha"
         _ = receipt.write_text(json.dumps({"pane": pane, "terminal": terminal}))
-        native = {456: herdr.NativeAgentProcess(herdr.PaneSessionReport(codex), "start-codex", {}),
-                  457: herdr.NativeAgentProcess(herdr.EnvironmentThread(claude), "start-claude", {})}
+        native = {456: pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(codex), "start-codex", {}),
+                  457: pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(claude), "start-claude", {})}
         observed = {codex: herdr.LiveConversation("codex", (456,)),
                     claude: herdr.LiveConversation("claude", (457,))}
-        def read_native(pid: int, *_args: object) -> herdr.NativeAgentProcess:
+        def read_native(pid: int, *_args: object) -> pane_reader.NativeAgentProcess:
             return native[pid]
 
         read = client.result
         with (codex_foreground_cases(world.root) as cases,
               patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex", "claude"))),
               patch.object(herdr, "read_conversation", side_effect=observed.__getitem__),
-              patch.object(herdr, "native_process", side_effect=read_native),
+              patch.object(pane_reader, "native_process", side_effect=read_native),
               patch.object(stop_resume, "producer_conflicts", return_value=[(claude, "")]),
               patch.object(shutdown, "save_producer_cleanup")):
             for case in cases:
@@ -1342,7 +1342,7 @@ class ProducerCommandsTests(unittest.TestCase):
                     pane_record.save("agents", {})
                     receipt.unlink()
                 output = io.StringIO()
-                with patch.object(herdr, "native_process", NATIVE_PROCESS), redirect_stdout(output):
+                with patch.object(pane_reader, "native_process", NATIVE_PROCESS), redirect_stdout(output):
                     if failure_step:
                         unlink = Path.unlink
 
@@ -1365,7 +1365,7 @@ class ProducerCommandsTests(unittest.TestCase):
                                 _ = failure.enter_context(patch.object(case.client, "close_retained_pane", return_value=False))
                             failed = shutdown.main(["remove-stray", "alpha", identity])
                         self.assertNotEqual(failed, 0)
-                        pending = herdr.json_object(cast(object, json.loads(
+                        pending = pane_reader.json_object(cast(object, json.loads(
                             (receipt.parent / f".producer-cleanup-alpha-{identity}").read_text())), "pending cleanup")
                         self.assertEqual(pending["session"], identity)
                         self.assertEqual(pending["processes"], [{"pid": 123, "started": "generation-1", "kind": "claude"}])

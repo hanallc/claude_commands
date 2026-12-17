@@ -910,6 +910,7 @@ class ListItem:
     retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
+    conversation: list_exchange.Conversation | None = None
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -2388,19 +2389,19 @@ def _forget_decoded_item(path: Path) -> None:
         _decoded_items_bytes -= old.size
 
 
+def _trim_decoded_items(limit: int) -> None:
+    while _decoded_items_bytes > limit:
+        _forget_decoded_item(next(iter(_decoded_items)))
+
+
 def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
     global _decoded_items_bytes
     with _list_cache_lock:
         _forget_decoded_item(path)
         if item.size <= limit:
-            limit_for_others = limit - item.size
-        else:
-            limit_for_others = limit
-        while _decoded_items_bytes > limit_for_others:
-            _forget_decoded_item(next(iter(_decoded_items)))
-        if item.size <= limit:
             _decoded_items[path] = item
             _decoded_items_bytes += item.size
+        _trim_decoded_items(limit)
 
 
 def forget_deleted_items(seen: set[Path]) -> None:
@@ -2449,20 +2450,25 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
             with _list_cache_lock:
                 _forget_decoded_item(path)
         raise
+    limit = _detail_cache_limit() if retain or path in _decoded_items else None
     with _list_cache_lock:
         kept = _decoded_items.get(path)
         if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
             if retain:
                 _decoded_items.move_to_end(path)
+            if limit is not None:
+                _trim_decoded_items(limit)
             return kept.item
         _forget_decoded_item(path)
+        if limit is not None:
+            _trim_decoded_items(limit)
     fields, body = store.parse_text(identity, text)
     allowance = AllowanceRead()
     item = read_item(store, identity, fields, body, allowance=allowance)
     # Settings can change a legacy allowance with no change to the saved text.
-    if retain and zone is not None and not allowance.read:
+    if retain and limit is not None and zone is not None and not allowance.read:
         size = _decoded_size(text, item) + sys.getsizeof(path)
-        _keep_decoded_item(path, _DecodedItem(text, zone, item, size), _detail_cache_limit())
+        _keep_decoded_item(path, _DecodedItem(text, zone, item, size), limit)
     return item
 
 
@@ -2534,6 +2540,10 @@ def item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
     return texts, body
 
 
+def project_conversation_questions(item: ListItem) -> ListItem:
+    return replace(item, questions=list_exchange.project_questions(item.questions, item.conversation))
+
+
 def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
                  exchanges: tuple[list_exchange.FiledExchange, ...],
                  origin: NativeQuestionItem | NoQuestionItem, *,
@@ -2589,8 +2599,9 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     keyless_question_kind=keyless_kind,
                     marks=read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
-                    closed_by=fields.get("closed_by", ""))
-    return _project_wait_state(item, stored_state)
+                    closed_by=fields.get("closed_by", ""),
+                    conversation=list_exchange.decode_conversation(fields.get("conversation", "")))
+    return _project_wait_state(project_conversation_questions(item), stored_state)
 
 
 def _project_wait_state(item: ListItem, state: ItemState | LegacyWaitState) -> ListItem:
@@ -2869,7 +2880,16 @@ def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
     """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
     changes = _unread_question_replies(item) if question else unread_changes(item, include_park_receipts=True)
-    return _reply_times(changes)
+    replies = _reply_times(changes)
+    if item.conversation is not None and isinstance(origin := item.native_question, NativeQuestionItem):
+        prefix = origin.source_key + "/"
+        reads = tuple(read_through(entry) for entry in item.log if isinstance(entry.what, MarkedRead))
+        for message in item.conversation.messages:
+            if (message.request and message.action is list_exchange.ConversationAction.REPLY
+                    and message.reply_to.startswith(prefix) and isinstance(message.time, datetime)
+                    and question_path.answer_is_unread(message.time, reads)):
+                replies[ReturnedAnswerId(origin.source_key, message.reply_to.removeprefix(prefix))] = message.time
+    return replies
 
 
 def _reply_times(changes: Iterable[ItemChange]) -> dict[UnreadAnswerId, datetime]:

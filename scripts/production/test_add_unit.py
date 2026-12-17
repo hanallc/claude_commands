@@ -41,7 +41,7 @@ from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
 from scripts.message import sessions
 from scripts.herdr.herdr import HerdrPlace
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.worktree import worktree_records, worktrees
 
@@ -58,7 +58,7 @@ def setUpModule() -> None:
     def start_command(client: herdr.Herdr, argv: list[str], kind: str, pane: str,
                       timeout: float) -> subprocess.CompletedProcess[str]:
         del client, kind, pane
-        return herdr.run_program(argv, timeout)
+        return pane_reader.run_program(argv, timeout)
 
     # Use the existing fake transport. Herdr tests cover the waiting CLI process.
     _ = unittest.enterModuleContext(patch.object(herdr.Herdr, "start_command", start_command))
@@ -101,8 +101,8 @@ class NativeClaudeUnitTests(StaffTestCase):
         saved = pending.read_bytes()
         with (patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}),
               patch.object(add_unit, "ensure_staff_unit"),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
-              patch.object(herdr.Herdr, "run", return_value="────────\n❯ \n────────"),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
+              patch.object(pane_reader.HerdrReader, "run", return_value="────────\n❯ \n────────"),
               patch.object(herdr.Herdr, "_wait_for_submit", return_value=None),
               patch.object(herdr.Herdr, "_prompt") as typed,
               patch.object(herdr.Herdr, "_send_keys") as keys):

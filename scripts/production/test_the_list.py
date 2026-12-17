@@ -35,7 +35,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, main_publish, operation_deadline
-from scripts.lib.user_zone import shown_time
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records
@@ -229,6 +229,36 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
 
+    def test_conversation_saves_once_and_waits_for_both_replies(self) -> None:
+        item = self.add()
+
+        def ask(request: str) -> the_list.SavedMessage:
+            saved = the_list.save_message(
+                MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                words="What changed?", request=request, recipient=RUNNER.id, notify=True)
+            assert saved is not None
+            return saved
+
+        first = ask("first")
+        repeated = ask("first")
+        self.assertTrue(repeated.repeated)
+        self.assertEqual(first.message, repeated.message)
+        second = ask("second")
+        self.assertNotEqual(first.message.id, second.message.id)
+        for index, question in enumerate((second, first)):
+            result = the_list.save_message(
+                MORTY.id, item.id, sender=RUNNER.id, action=list_exchange.ConversationAction.REPLY,
+                words="The gate passed.", request=f"reply-{index}", reply_to=question.message.id)
+            assert result is not None and result.item.conversation is not None
+            expected = (list_exchange.ConversationMembership.WAITING if index == 0
+                        else list_exchange.ConversationMembership.ANSWERED)
+            self.assertIs(result.item.conversation.membership(), expected)
+        saved = list_records.load(MORTY.id, item.id)
+        assert saved.conversation is not None
+        self.assertEqual(len(saved.conversation.messages), 4)
+        self.assertEqual(saved.conversation.messages[0].intent, first.message.intent)
+        self.assertEqual([question.answer is not None for question in saved.questions], [True, True])
+
     def test_the_detail_cache_evicts_records_by_bytes_and_forgets_deleted_records(self) -> None:
         first, second = self.add("First"), self.add("Later")
         folder = list_records.folder(MORTY.id)
@@ -258,6 +288,32 @@ class TheListTests(unittest.TestCase):
         scan = the_list.list_projections()
         self.assertEqual(len(scan.rows), 1)
         self.assertNotIn(kept[0], cache)
+
+    def test_detail_hit_applies_a_lower_limit_with_one_read(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        kept = list_records.load(MORTY.id, first.id)
+        _ = list_records.load(MORTY.id, second.id)
+        cache = list_records._decoded_items  # pyright: ignore[reportPrivateUsage]
+        path = list_records.folder(MORTY.id) / f"{first.id}.md"
+        with patch.object(list_records, "_detail_cache_limit", return_value=cache[path].size) as limit:
+            self.assertIs(list_records.load(MORTY.id, first.id), kept)
+            limit.assert_called_once_with()
+        self.assertEqual(list(cache), [path])
+
+    def test_projection_hit_applies_a_lower_limit_with_one_read(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        _ = the_list.list_projections()
+        cache = the_list._decoded_projections  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(the_list, "_projection_cache_limit", return_value=1) as limit,
+              patch.object(the_list, "_studio_display_item", side_effect=AssertionError("decoded again"))):
+            row = the_list.read_review_handoff(MORTY.id, second.id, user_zone())
+            limit.assert_called_once_with()
+        self.assertEqual(row.item.number, second.number)
+        self.assertEqual(len(cache), 1)
+        with patch.object(the_list, "_projection_cache_limit", return_value=1) as limit:
+            scan = the_list.list_projections()
+            limit.assert_called_once_with()
+        self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
 
     def test_projection_repair_decodes_only_the_new_projection(self) -> None:
         item = self.add("Old title")
@@ -6546,13 +6602,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         assert isinstance(answer, question_record.Answer)
         self.assertEqual(answer.text, words)
         self.assertEqual(saved.questions, (replace(closed.questions[0], answer=answer),))
-        exchange, = saved.filed_exchanges
-        self.assertIs(exchange.source, list_exchange.Source.LIST)
-        self.assertEqual(exchange.question, closed.questions[0].words)
-        self.assertEqual(exchange.answer, list_exchange.ExchangeAnswer(
-            words, datetime.fromisoformat(answer.answered_at), list_exchange.AnswerRead.UNREAD))
+        assert saved.conversation is not None
+        question, reply = saved.conversation.messages
+        self.assertEqual((question.local_question, question.words), ("Q1", closed.questions[0].words))
+        self.assertEqual((reply.reply_to, reply.words, reply.time),
+                         (question.id, words, datetime.fromisoformat(answer.answered_at)))
+        self.assertEqual(list_records.unread_answer_ids(saved), {"Q1"})
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
-                                 log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
+                                 log=closed.log, questions=closed.questions, conversation=None), closed)
 
         for read, key, keys, unread in (
             (False, "runner/C11", ("runner/C11",), answered_at),

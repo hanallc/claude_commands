@@ -15,14 +15,15 @@ from unittest.mock import patch
 
 from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
 from scripts.agents import remote_control
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader
 from scripts.message import sessions
 from scripts.production import session_pane
 from scripts.whoami import quota_alert
 from scripts.agents import remote
 from scripts.lib import detached
 from scripts.notify.push_texts import RenderedPush
-from scripts.herdr.herdr import HerdrPlace, AgentBlocked
+from scripts.herdr.pane_reader import AgentBlocked
+from scripts.herdr.herdr import HerdrPlace
 
 
 def unchanged(_at: float) -> None:
@@ -410,7 +411,7 @@ class RemoteControlTests(ShutdownTestCase):
             self.assertTrue(ready(), "the child entry point must publish its startup line")
             return 4321
 
-        with (patch.object(sys, "platform", "darwin"), patch.object(herdr, "_PLATFORM", "darwin"),
+        with (patch.object(sys, "platform", "darwin"), patch.object(pane_reader, "_PLATFORM", "darwin"),
               patch.object(detached, "start_detached", side_effect=start),
               patch.object(subprocess, "run", side_effect=AssertionError("service manager used"))):
             for _ in range(2):
@@ -419,7 +420,7 @@ class RemoteControlTests(ShutdownTestCase):
 
     def test_plain_darwin_fixer_does_not_print_a_detached_startup_line(self) -> None:
         environment = {key: value for key, value in os.environ.items() if key != detached.STARTUP_SIGNAL_ENV}
-        with (patch.object(sys, "platform", "darwin"), patch.object(herdr, "_PLATFORM", "darwin"),
+        with (patch.object(sys, "platform", "darwin"), patch.object(pane_reader, "_PLATFORM", "darwin"),
               patch.dict(os.environ, environment, clear=True),
               patch.object(remote_control, "_fix", return_value=remote_control.AlreadyOn()),
               redirect_stderr(io.StringIO()) as error, redirect_stdout(io.StringIO()) as output):
@@ -441,7 +442,7 @@ class RemoteControlTests(ShutdownTestCase):
             _ = log.write_text("child import failed\n")
             raise detached.DetachedStartFailure("child exited with status 1")
 
-        with (patch.object(sys, "platform", "darwin"), patch.object(herdr, "_PLATFORM", "darwin"),
+        with (patch.object(sys, "platform", "darwin"), patch.object(pane_reader, "_PLATFORM", "darwin"),
               patch.object(detached, "start_detached", side_effect=fail),
               patch.object(subprocess, "run", side_effect=AssertionError("service manager used")),
               self.assertRaisesRegex(RuntimeError,
