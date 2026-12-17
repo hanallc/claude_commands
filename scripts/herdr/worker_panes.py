@@ -492,6 +492,7 @@ class ToolAccess(Enum):
     SHOWRUNNER_REVIEW = "permit Claude read tools only"
     BOUND_DESIGN = "permit edits to the bound plan files"
     DOCUMENT_REVIEW = "permit access to review inputs"
+    HOST_DIAGNOSTICS = "add the read-only host diagnostics tools"
 
 
 @dataclass(frozen=True)
@@ -667,7 +668,7 @@ def rename_workers(owner: staff.StaffRow, client: herdr.Herdr) -> None:
 
 
 def agent_inventory(client: herdr.Herdr) -> list[herdr.AgentOccupant]:
-    """Read agent status for worker and freestanding displays."""
+    """Read the status of all agents in the panes."""
     return client.agents()
 
 
@@ -1685,7 +1686,7 @@ def _restored_pass_can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, 
             or pass_recorder.assignment_delivery_state(passed, delivery.completion_id)
             is not pass_recorder.AssignmentDeliveryState.ACCEPTED):
         return False
-    handoff = worker_admission._restored_handoff(directory, worker.row.id)  # pyright: ignore[reportPrivateUsage]
+    handoff = worker_admission.restored_handoff(directory, worker.row.id)
     if not isinstance(handoff, worker_admission.CatchUpHandoff) or str(handoff.context) != recovery.get("catch_up_file"):
         return False
     hashes = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
@@ -1911,9 +1912,9 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
-    """Use the supplied review settings with fixed read-only Codex access."""
+    """Use the supplied review settings with read-only Codex access and the host diagnostics tools."""
     settings = models_registry.LaunchSettings("codex", model, effort, "")
-    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", ())
+    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", (), tools=ToolAccess.HOST_DIAGNOSTICS)
 
 
 def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
@@ -2001,7 +2002,11 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
 
 def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str) -> list[str]:
     if policy.settings.kind == "codex":
-        return member_launch.codex_command(operation="resume" if identity else "start", identity=identity,
+        from scripts.astra import host_diagnostics
+
+        # The sandbox hides host processes; the MCP server runs outside it and only reads.
+        tools = ("-c", host_diagnostics.codex_config()) if policy.tools is ToolAccess.HOST_DIAGNOSTICS else ()
+        return member_launch.codex_command(tools, operation="resume" if identity else "start", identity=identity,
             settings=policy.settings, sandbox=policy.sandbox, trust_folder=directory).arguments
     launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
@@ -2529,10 +2534,9 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, held.blocker)
             record = staff.snapshot()
             existing = worker_admission.find_worker(record, parent, name.value)
-            if (existing is not None and is_test_kind(existing.kind)
-                    and isinstance(existing.job_binding, staff.DocumentJobBinding)):
+            if existing is not None and existing.is_document_worker:
                 return AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-                                        "An ordinary launch does not apply the saved document access rules.")
+                                        "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID.")
             if (isinstance(design_claim, staff.DesignWorkerClaim) and existing is not None
                     and existing.design_claim != design_claim):
                 return AdmissionRefused("the worker belongs to another role")

@@ -523,10 +523,10 @@ def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str
 
 def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, why: str, run: Path, *,
                 operation: str = "") -> SessionMoveOutcome:
-    if development_roles.is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding):
+    if row.is_document_worker:
         active = staff.resolve_document_job(record, row.current_session)
         if not isinstance(active, staff.ActiveDocumentJob) or active.owner.staff_id != row.id:
-            return accounts.SessionMoveRefused(row.id, "the document job owner is unproved")
+            return accounts.SessionMoveRefused(row.id, f"The document job owner is unproved. {staff.DOCUMENT_JOB_STAFF_HELP}")
         try:
             stop_resume.request_document_job_stop(active)
         except (OSError, ValueError) as error:

@@ -313,6 +313,13 @@ class BroadcastTests(unittest.TestCase):
         _ = path.write_text(record.encode(), encoding="utf-8")
         return str(path)
 
+    def test_agents_exclude_producers_and_include_staff_sessions(self) -> None:
+        producer = entry("producer", "session:producer", role="producer")
+        self.assertFalse(broadcast.selects(broadcast.Agents(), producer))
+        self.assertTrue(broadcast.selects(broadcast.Producers(), producer, {"producer"}))
+        self.assertTrue(broadcast.selects(broadcast.AllRoles(), producer))
+        self.assertTrue(broadcast.selects(broadcast.Agents(), entry("staff", "session:staff", role="session")))
+
     def test_producers_reach_both_machines_by_current_staff_session(self) -> None:
         sender, local, peer, offline = (str(uuid4()) for _ in range(4))
         self.rows.extend([
