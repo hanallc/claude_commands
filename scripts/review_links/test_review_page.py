@@ -4211,6 +4211,27 @@ function installCardTransport(view){
             self.root, question_queue=queue))
         self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
 
+    def test_a_completed_question_loads_its_body_only_for_a_link(self) -> None:
+        question = self.question('Can we preserve the old answer?')
+        path = self.question_path(question)
+        record = update_registration.read_question_record(path)
+        update_registration.write_question_record(replace(record, status='closed'))
+        key = review_items.question_record_key(record)
+        queue = review_items.QuestionQueueCache()
+        with patch.object(update_registration, 'read_question_record', wraps=update_registration.read_question_record) as read:
+            snapshot = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+                self.root, question_queue=queue))
+            read.assert_not_called()
+            cold, = (item for item in snapshot.numbered_reviews if item.key == key)
+            self.assertIsInstance(cold.source, review_items.ColdQuestionSource)
+            self.assertEqual(cold.log, ())
+            links = queue.completed_links(snapshot.members, snapshot.zone, frozenset({key}),
+                                          review_items.ReviewSourceStamps())
+            read.assert_called_once()
+        item, = links.candidates
+        self.assertEqual(item.title, 'Can we preserve the old answer?')
+        self.assertTrue(item.log)
+
     def test_linked_done_question_checks_its_copy_and_search_folders(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
         current.path.unlink()

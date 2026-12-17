@@ -59,6 +59,7 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
 
 def scheduled_send_seconds() -> float:
@@ -192,7 +193,8 @@ class TheListTests(unittest.TestCase):
         _ = self.list_config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
         settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
                     "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
-        _ = self.list_config.write_text("".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items()))
+        text_settings = "".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items())
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings)
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
@@ -226,6 +228,58 @@ class TheListTests(unittest.TestCase):
         rows = the_list.display_list_records(include_closed=True, only_items=selected)
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
+
+    def test_the_detail_cache_evicts_records_by_bytes_and_forgets_deleted_records(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        folder = list_records.folder(MORTY.id)
+        path = folder / f"{first.id}.md"
+        kept = list_records.load(MORTY.id, first.id)
+        cache = list_records._decoded_items  # pyright: ignore[reportPrivateUsage]
+        limit = cache[path].size
+        with patch.object(list_records, "_detail_cache_limit", return_value=limit):
+            self.assertEqual(list_records.load(MORTY.id, second.id), second)
+            self.assertNotIn(path, cache)
+            self.assertEqual(again := list_records.load(MORTY.id, first.id), first)
+            self.assertIsNot(again, kept)
+        path.unlink()
+        _ = the_list.list_projections()
+        self.assertNotIn(path, cache)
+
+    def test_projection_cache_uses_its_limit_and_forgets_deleted_records(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        with patch.object(the_list, "_projection_cache_limit", return_value=1):
+            scan = the_list.list_projections()
+        self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
+        cache = the_list._decoded_projections  # pyright: ignore[reportPrivateUsage]
+        folder = list_records.folder(MORTY.id).resolve()
+        kept = [path for path in cache if path.parent == folder]
+        self.assertEqual(len(kept), 1)
+        kept[0].unlink()
+        scan = the_list.list_projections()
+        self.assertEqual(len(scan.rows), 1)
+        self.assertNotIn(kept[0], cache)
+
+    def test_projection_repair_decodes_only_the_new_projection(self) -> None:
+        item = self.add("Old title")
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(path.read_text().replace("Old title", "New title"))
+        with patch.object(the_list, "_studio_display_item",
+                          wraps=the_list._studio_display_item) as decode:  # pyright: ignore[reportPrivateUsage]
+            scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        row, = scan.rows
+        self.assertEqual(row.summary.title, "New title")
+        decode.assert_called_once()
+
+    def test_the_list_reports_each_missing_cache_limit(self) -> None:
+        item = self.add()
+        with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
+            _ = self.list_config.write_text("# whole: 1..\ndetail_cache_bytes=16777216\n")
+            with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: projection_cache_rows='<missing>'"):
+                _ = the_list.list_projections()
+            _ = self.list_config.write_text("# whole: 1..\nprojection_cache_rows=8192\n")
+            with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: detail_cache_bytes='<missing>'"):
+                _ = list_records.load(MORTY.id, item.id)
 
     def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
         """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
@@ -2938,12 +2992,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         for setting in ("", "# whole: 1..\nmax_chars.latest_status=0\n"):
             with self.subTest(setting=setting):
-                _ = self.list_config.write_text(setting)
+                _ = self.list_config.write_text(LIST_CACHE_SETTINGS + setting)
                 self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status", "ok"),
                                  (1, "", f"the_list: --latest-status needs a valid max_chars.latest_status in "
                                          + f"{self.list_config}\n"))
                 self.assertEqual(list_records.load(MORTY.id, item.id), item)
-        _ = self.list_config.write_text("# whole: 1..\nmax_chars.latest_status=2\n")
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + "# whole: 1..\nmax_chars.latest_status=2\n")
         self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status", "ok"),
                          (0, "", ""))
         self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, "ok")

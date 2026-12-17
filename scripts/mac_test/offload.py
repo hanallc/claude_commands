@@ -2492,6 +2492,7 @@ CARGO_BERTH_REFRESH_COMMAND = ("/bin/bash", "-c", _CARGO_BERTH_REFRESH)
 
 def refresh_cargo_berth(controller: ProcessController, socket_path: Path) -> str:
     """Place the install before building cargo-berth from cargo-liner main."""
+    from scripts.build_hold import shared_state_defaults
     from scripts.copies.copies import StandingJob, item_environment, unresolved_job_item
 
     scripts = Path(__file__).resolve().parents[1]
@@ -2500,8 +2501,11 @@ def refresh_cargo_berth(controller: ProcessController, socket_path: Path) -> str
                "--worktree", str(Path.home() / "rust/cargo-liner"), "--cwd", "~/rust/cargo-liner",
                "--", *CARGO_BERTH_REFRESH_COMMAND]
     item = unresolved_job_item(StandingJob.MAINTENANCE, warn=False)
-    environment = {**os.environ, **item_environment(item), "CLAUDE_SESSION_NAME": "cargo-liner",
-                   "ADMISSION_SOCKET": str(socket_path)}
+    environment = {**os.environ, **item_environment(item), "CLAUDE_SESSION_NAME": "cargo-liner"}
+    # The installed scripts refuse ADMISSION_SOCKET (override_guard.py), so the live socket is not named.
+    _ = environment.pop("ADMISSION_SOCKET", None)
+    if socket_path != shared_state_defaults.DEFAULT_ADMISSION_SOCKET:
+        environment["ADMISSION_SOCKET"] = str(socket_path)
     for name in ("BUILDLOG_OWNER_STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
                  "LINT_QUEUE_LEAVE_HOOK", "BUILDLOG_MAC_IDLE_HOOK"):
         _ = environment.pop(name, None)
