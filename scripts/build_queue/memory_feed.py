@@ -110,7 +110,7 @@ if TYPE_CHECKING:
 FUNCTION_IMPORT_MODULES = (
     "scripts.buildlog.record", "scripts.buildlog.holds", "scripts.build_targets.target_config",
     "scripts.production.production_doc", "scripts.build_hold.override_guard",
-    "scripts.production.change_routing", "scripts.mac_test.offload",
+    "scripts.production.change_routing",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
 BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
@@ -127,6 +127,13 @@ def feed_code_paths() -> tuple[str, ...]:
     paths.update((*STARTUP_FILES, "scripts/build_queue/memory_live.html", "scripts/direct/verify.sh",
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
+    # Keep the offload sources in the version check without loading the Mac runner.
+    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/fix_return.py",
+                  "scripts/buildlog/transfer_bytes.py", "scripts/mac_test/abandoned_sessions.py",
+                  "scripts/lib/berth_board.py", "scripts/mac_test/nextest_log.py",
+                  "scripts/mac_test/leftover_alert.py", "scripts/lib/mac_process_executable.py",
+                  "scripts/direct/result_environment.py", "scripts/lib/free_space.py",
+                  "scripts/mac_test/run_token.py", "scripts/lib/sizes.py"))
     paths.update(code_version.loaded_source_paths(source_root))
     return tuple(sorted(paths))
 

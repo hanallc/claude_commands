@@ -23,6 +23,7 @@ from unittest import mock
 import unittest
 
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_state
 from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -1184,7 +1185,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
     def kind_answer(self, kind: str, package: str = "", free_gib: float = 60) -> str:
         return self.kind_output(kind, package, free_gib).splitlines()[0] + "\n"
 
-    def floor_answer(self, after: float, result: offload.CapturedCommandResult) -> tuple[str, str]:
+    def floor_answer(self, after: float, result: command_capture.CapturedCommandResult) -> tuple[str, str]:
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.object(offload, "probe_mac", side_effect=[
                   offload.ProbeSnapshot(59, "fake-mac"), offload.ProbeSnapshot(after, "fake-mac")]),
@@ -1215,7 +1216,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
 
     def test_floor_sweep_failure_keeps_the_disk_route_and_names_the_cause(self) -> None:
         for result, cause in ((offload.CommandOutput(0, "rc=7\n", "disk busy"), "status 7: disk busy"),
-                              (offload.COMMAND_TIMED_OUT, "timed out")):
+                              (command_capture.COMMAND_TIMED_OUT, "timed out")):
             for free_gib, route in ((59, "mac\texcluded\tdisk"), (200, "mac\teligible\t-")):
                 with self.subTest(cause=cause, free_gib=free_gib):
                     output, errors = self.floor_answer(free_gib, result)

@@ -27,6 +27,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, final, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import execution_identity
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_start as process_identity
@@ -5176,8 +5177,8 @@ class DelayedMacLaunchTests(OffloadCommandFixture):
             return floor_command(mirror, command)
 
         def launch(controller: offload.ProcessController, arguments: Sequence[str],
-                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | offload.NoCommandTimeLimit
-                   = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | command_capture.NoCommandTimeLimit
+                   = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             self.assertIsInstance(limit, offload.CleanupAfterVerdict)
             self.assertIsInstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)
             for boot, status, expected in ((new_boot, 75, ""), (original_boot, 0, payload)):

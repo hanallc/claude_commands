@@ -36,6 +36,7 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_state
 from scripts.build_queue.admission_alerts import (
@@ -504,8 +505,8 @@ class SourceAlertJob:
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
-    def __init__(self, launch_gate: offload.CaptureLaunchGate, *, urgent: bool = False) -> None:
-        self.launch_gate: offload.CaptureLaunchGate = launch_gate
+    def __init__(self, launch_gate: command_capture.CaptureLaunchGate, *, urgent: bool = False) -> None:
+        self.launch_gate: command_capture.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
         self.urgent: bool = urgent
 
@@ -1934,7 +1935,7 @@ class HostEvidenceWorker:
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
                  clock: Clock, wake: int, interval: float, *, timeout: float,
-                 launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                 launch_gate: command_capture.CaptureLaunchGate | None = None) -> None:
         self.key: placement.HostEvidenceKey = key
         self.probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = probe
         self.clock: Clock = clock
@@ -3252,8 +3253,6 @@ class AdmissionServer:
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
                  member_producer: Callable[[str], staff.StaffRow | None] | None = None,
                  step_candidates: StepCandidates | None = None, gate_request: GateRequestMaker | None = None) -> None:
-        from scripts.mac_test import offload
-
         state_dir = state_dir.resolve()
         self.writes: ServiceStateWrites = ServiceStateWrites(state_dir)
         self.writes.require()
@@ -3367,7 +3366,7 @@ class AdmissionServer:
         self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
-        self.capture_launch_gate: offload.CaptureLaunchGate = offload.CaptureLaunchGate()
+        self.capture_launch_gate: command_capture.CaptureLaunchGate = command_capture.CaptureLaunchGate()
         self.closing: threading.Event = self.capture_launch_gate.closed
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
@@ -7070,7 +7069,7 @@ class AdmissionServer:
         try:
             with controller.own_captures():
                 probe = offload.probe_mac_host(controller, settings, "mac", (), record_result=False)
-        except offload.CaptureStopped:
+        except command_capture.CaptureStopped:
             result.set_result(None)
         except Exception as error:
             print(f"memory admission: cannot probe the Mac: {error}", file=sys.stderr)
@@ -7151,7 +7150,7 @@ class AdmissionServer:
         try:
             with controller.own_captures():
                 failure = offload.refresh_cargo_berth(controller, self.socket_path)
-        except offload.CaptureStopped:
+        except command_capture.CaptureStopped:
             failure = "the install stopped"
         except Exception as error:
             failure = str(error) or type(error).__name__
@@ -7183,7 +7182,7 @@ class AdmissionServer:
             try:
                 with controller.own_captures():
                     sweep()
-            except offload.CaptureStopped:
+            except command_capture.CaptureStopped:
                 pass
             except (OSError, ValueError) as error:
                 print(f"memory admission: Mac disk recovery failed: {error}", file=sys.stderr)
@@ -7211,7 +7210,7 @@ class AdmissionServer:
             if self.closed or self.clock.monotonic() < self.mac_disk_retry_at.get(host, 0):
                 return MacDiskRecoveryInactive()
             self.mac_disk_shortages[host] = MacDiskShortage(request.disk, time.monotonic_ns())
-            controller = offload.ProcessController(floor_lock_mode=offload.FloorLockMode.RETURN_SHORT,
+            controller = offload.ProcessController(floor_lock_mode=command_capture.FloorLockMode.RETURN_SHORT,
                                                    launch_gate=self.capture_launch_gate)
             thread = threading.Thread(target=recover, args=(request.run, request.disk, controller),
                                       name="mac-disk-recovery", daemon=True)
@@ -7312,7 +7311,7 @@ class AdmissionServer:
         recover = self._begin_mac_backoff_probe(name)
         try:
             if self.closing.is_set():
-                raise offload.CaptureStopped
+                raise command_capture.CaptureStopped
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 if name == "mac" and enabled:
                     self._mark_mac_berth_return("backoff")
@@ -7658,7 +7657,7 @@ class AdmissionServer:
         route = GuestProbeRoute(settings.ssh_hops, settings.guest_user)
         try:
             if self.closing.is_set():
-                raise offload.CaptureStopped
+                raise command_capture.CaptureStopped
             _ = mac_linux.read_guest_main(settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS,
                                          runner=partial(offload.run_probe_ssh, errors="replace"), placement_probe=True)
         except mac_linux.GuestProbeBackoff:
@@ -7689,7 +7688,7 @@ class AdmissionServer:
         from scripts.mac_test import eligibility, offload, claim_state
 
         if self.closing.is_set():
-            raise offload.CaptureStopped
+            raise command_capture.CaptureStopped
         if isinstance(eligibility.read_backoff(time.time(), destination.target), eligibility.ActiveBackoff):
             return execution_identity.ExecutionEvidenceUnavailable("provider retry backoff is active", self.clock.now())
         if platform == "macos":
@@ -7716,7 +7715,7 @@ done
             probe = eligibility.probe_settings(config, _provider_configuration().read("build_targets"))
             options = offload.ssh_options(probe)
             if self.closing.is_set():
-                raise offload.CaptureStopped
+                raise command_capture.CaptureStopped
             result = offload.run_probe_ssh(["ssh", *options, host, "sh -c " + shlex.quote(script)],
                                            probe.probe_timeout_s)
             if result.returncode == 0:

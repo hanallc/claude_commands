@@ -5820,6 +5820,9 @@ const refresh = createPageRefresh(tick);
             _ = target.write_text("fixture\n")
         cases = (
             ("scripts/build_queue/memory_feed.py", True),
+            ("scripts/herdr/pane_reader.py", True),
+            ("scripts/mac_test/command_capture.py", True),
+            ("scripts/mac_test/offload.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
             ("scripts/production/hold_words.py", True),

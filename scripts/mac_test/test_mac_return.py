@@ -17,6 +17,7 @@ from typing import ClassVar, cast
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_protocol as wire, admission_service as service, execution_identity, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
@@ -200,7 +201,7 @@ fi
 
         def disconnect(controller: offload.ProcessController, arguments: Sequence[str],
                        cleanup_limit: offload.CleanupAfterVerdict | offload.CleanupOnly
-                       | offload.NoCommandTimeLimit = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                       | command_capture.NoCommandTimeLimit = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             result = stream(controller, arguments, cleanup_limit)
             paths = claim_state.state_paths("mac")
             with claim_state.locked(paths.lock):
@@ -690,9 +691,9 @@ fi
         restarted = False
 
         def fixture_copy(active: offload.ProcessController, arguments: Sequence[str],
-                         deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT, *,
+                         deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT, *,
                          stdin: int | None = None, environment: Mapping[str, str] | None = None, errors: str = "strict"
-                         ) -> offload.CapturedCommandResult:
+                         ) -> command_capture.CapturedCommandResult:
             if arguments[0] != "rsync":
                 return capture(active, arguments, deadline, stdin=stdin, environment=environment, errors=errors)
             destinations.append(arguments[-1])
