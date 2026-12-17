@@ -1264,7 +1264,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(interrupted.state, delivery_state.QuestionSendState.SENDING)
                     self.assertFalse(status.question_jobs)
                     change_page.recover_review_messages(change_page.DeliveryStatus(recovery_root))
-                self.assertIn("The result lock is unavailable.", errors.getvalue())
+                self.assertEqual(errors.getvalue(), "")
+                self.assertTrue(status.has_deferred_questions())
                 self.assertEqual(transport.call_args_list, [
                     call(morty.id, interrupted.message, interrupted.message_id),
                     call(morty.id, interrupted.message, interrupted.message_id),
@@ -1335,8 +1336,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 with (fault_patch, redirect_stderr(StringIO()) as errors,
                       patch.object(change_page, "send_question", return_value=question_outcome("refused")) as send):
                     change_page.deliver(delivery, status)
-                self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                self.assertIn(str(failure), errors.getvalue())
+                self.assertEqual(errors.getvalue(), "")
                 self.assertTrue(status.has_deferred_questions())
                 self.assertFalse(status.question_jobs)
                 if fault == "read":
