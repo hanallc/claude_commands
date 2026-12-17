@@ -482,8 +482,7 @@ class GateFixtureSeed:
     checkpoint: str
 
 
-# Resolve the tools before a fixture replaces PATH.
-CP = shutil.which("cp") or "cp"
+# Resolve rm before a fixture replaces PATH.
 RM = shutil.which("rm") or "rm"
 
 
@@ -502,20 +501,12 @@ def seal_runtime(snapshot: Path) -> None:
 
 
 def restore_seed(snapshot: Path, root: Path) -> None:
-    """Copy a seed, and hard-link its runtime with one cp call.
-
-    The runtime copy under tools/ has about 2,500 entries, and only tools/bin
-    holds fixture tools that tests rewrite. A linked file has no write bits
-    (seal_runtime), so a write to it fails and cannot change the seed.
-    """
-    copy_fixture_snapshot(snapshot, root, symlinks=False, omit_root=("tools",))
-    _ = subprocess.run([CP, "-al", "--", str(snapshot / "tools"), str(root / "tools")], check=True)
-    remove_tree(root / "tools" / "bin")
-    copy_fixture_snapshot(snapshot / "tools" / "bin", root / "tools" / "bin", symlinks=False)
+    """Copy the private case files and keep the links to the sealed runtime."""
+    copy_fixture_snapshot(snapshot, root)
 
 
 def remove_tree(path: Path) -> None:
-    """Remove a case tree with one rm call; Python removal costs about 0.08 CPU s a case."""
+    """Remove the case tree without following its runtime links."""
     _ = subprocess.run([RM, "-rf", "--", str(path)], check=True)
 
 
@@ -831,12 +822,18 @@ class MergeGateFixture(unittest.TestCase):
     def install_fixture_runner(self) -> None:
         _ = install_test_runner(self.checkout)
 
-    def save_fixture_seed(self, snapshot: Path) -> None:
-        copy_fixture_snapshot(self.fixture_root, snapshot, symlinks=False)
-        seal_runtime(snapshot)
-
     def install_tool_runtime(self) -> None:
-        copy_runtime(self.bin.parent)
+        shared = self.fixture_snapshot / "runtime"
+        if not shared.is_dir():
+            copy_runtime(shared / "tools")
+            seal_runtime(shared)
+        tools = self.bin.parent
+        tools.mkdir()
+        for folder in ("scripts", "config"):
+            (tools / folder).symlink_to(shared / "tools" / folder, target_is_directory=True)
+
+    def save_fixture_seed(self, snapshot: Path) -> None:
+        copy_fixture_snapshot(self.fixture_root, snapshot)
 
     def build_fixture(self, root: Path) -> None:
         self.bind_fixture(root)
