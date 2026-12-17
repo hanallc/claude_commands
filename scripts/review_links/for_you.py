@@ -480,7 +480,9 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     for path in _refusal_question_paths(sources, unavailable):
         try:
             owner = path.parent.parent.name
+            # TEMPORARY: removed in List 2973 phase 4
             question = (update_registration.read_question_record(path, owner, index_only=True)
+                        # TEMPORARY: removed in List 2973 phase 4
                         if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
             unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))

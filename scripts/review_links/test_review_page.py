@@ -9641,6 +9641,61 @@ window.fetch=async(url,options)=>{
         self.assertEqual(self.firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_response_and_list_ask_take_delivery_lock_before_owner(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from scripts.review_links import list_question_delivery
+
+        owner = self.ready_submission_recipient()
+        key = self.file_response(owner.id)
+        item = review_page.build_snapshot(self.root).records[key]
+        assert isinstance(item.source, review_items.QuestionSource)
+        record = item.source.record
+        members = staff.snapshot()
+        answer_sources.file_saved_question(record, members, required=True)
+        source = answer_sources.conversation_source(record, members)
+        assert source is not None
+        keeper = source.destination.keeper
+        identity = f"L{source.destination.number}"
+        barrier = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+        local = threading.local()
+        delivery = self.status.locked
+        owners = update_registration.wrap_question_locks
+
+        @contextmanager
+        def locked() -> Generator[None]:
+            with delivery():
+                local.depth = getattr(local, "depth", 0) + 1
+                try:
+                    yield
+                finally:
+                    local.depth -= 1
+
+        @contextmanager
+        def checked(*ids: staff.StaffId) -> Generator[None]:
+            self.assertGreater(getattr(local, "depth", 0), 0)
+            with owners(*ids):
+                yield
+
+        def review_save() -> None:
+            _ = barrier.wait()
+            _ = review_page.submit_response(item, "question", "Which width?", self.status,
+                                            lambda: item, request="review-width")
+
+        def list_save() -> None:
+            _ = barrier.wait()
+            _ = list_question_delivery.ask_question(keeper, identity,
+                list_records.PageRequest("list-height", "question", "Which height?"), self.status)
+
+        with (patch.object(self.status, "locked", locked),
+              patch.object(update_registration, "wrap_question_locks", checked),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            saves = [pool.submit(review_save), pool.submit(list_save)]
+            for save in saves:
+                save.result(timeout=TEST_HANG_GUARD_SECS)
+        conversation = list_records.load(keeper, identity).conversation
+        assert conversation is not None
+        self.assertCountEqual([message.words for message in conversation.messages[-2:]], ["Which width?", "Which height?"])
+
     def test_pending_followup_counts_and_shows_under_all_and_answers_in_open(self) -> None:
         waiting_change = 'page-owner/C1'
         _ = review_page.submit(self.root, self.body(waiting_change, 'question', 'Which setup did you use?'), self.status)

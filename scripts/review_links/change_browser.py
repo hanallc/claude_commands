@@ -989,6 +989,7 @@ def save_question_record(production: update_registration.QuestionScope, question
         label = 'feedback sent' if outcome == 'feedback' else outcome
         item['review_log'] = review_events.encode(review_events.append(
             events, update_registration.question_review_event(item, now, 'nate', label+': '+words)))
+        # TEMPORARY: removed in List 2973 phase 2
         update_registration.write_question_record(current, assign_id=True, before_write=before_write)
         if current.status == 'closed':
             with review_items.after_store_write(question.key):

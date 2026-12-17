@@ -2334,8 +2334,8 @@ If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
-An item with an open Go or approval ask and an open agent question shows under Needs me and Question.
-All counts that item once.
+For an item with a saved conversation, the saved turn and origin determine the Show filter.
+An open Go or approval can show Needs me in the State column without adding another filter.
 New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 The List shows New answer on each row in Answered.
@@ -2352,8 +2352,8 @@ The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its search and sort values unchanged.
 The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
-An open Go or approval ask puts the item under Needs me until an unread reply puts it under Answered.
-An item with an open ask and an open agent question appears under Needs me and Question.
+For items without a saved conversation, an open Go or approval puts the item under Needs me until an unread reply takes priority.
+Only these items can appear under both Needs me and Question.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
 A closed item with an unread linked reply stays in Answered even if an agent question is open.
 A closed item returns to Closed after Mark read clears its replies.
@@ -3542,6 +3542,14 @@ When the item has no time, the message gives the owner a `the_list.py start` com
 A failed save shows its reason in the queue head and reads the queue again.
 
 #### Question and answer inventory
+
+Review and Studio use the List conversation when they can verify the link to the List item.
+The source Question keeps its registration and original reply address.
+A new Ask sends a reply command that names the List item and its question ID.
+The List item holds the new words and the send intent before the server starts delivery.
+To check older records in a private copy, run
+`scripts/lib/py -m scripts.review_links.prove_list_conversation <List directory>`.
+The command prints each checked item and identifies the items that need their legacy records.
 
 Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
 The command reads staff Questions, sent Question and scoped replies, inline List answers, and picture answers.
