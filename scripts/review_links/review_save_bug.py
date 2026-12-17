@@ -152,7 +152,7 @@ def _safe_reason(reason: str) -> str:
         return "Delivery failed."
     if reason.startswith("Could not read the Git history in "):
         return "Git history is unavailable."
-    if reason.startswith("[Errno "):
+    if reason.startswith("[Errno ") or (reason.startswith("Could not load ") and ": [Errno " in reason):
         return "The source could not be read."
     start = min((i for c in "[{" if (i := reason.find(c)) >= 0), default=len(reason))
     if start < len(reason):
@@ -235,6 +235,8 @@ def _deliver(key: str, now: datetime | None) -> None:
                 current = state["faults"].get(key)
                 if current is None:
                     return
+                if current["generation"] != fault["generation"]:
+                    continue
                 if fault["pending"]:
                     current["status"] = status
                     if delivered:

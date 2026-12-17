@@ -10829,8 +10829,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         attempt, reason = secrets.token_hex(16), 'The connection dropped.'
         with patch.object(review_save_bug, '_send', return_value=review_save_bug.UNSENT):
             status, result = self.review_save_report(form, attempt, reason, retry_alert=False)
-        self.assertEqual((status, result['outcome'], result['reason']), (200, 'missing', reason))
-        self.assertIs(result["alert_pending"], True)
+        self.assertEqual((status, result), (200, {'outcome': 'missing', 'reason': reason,
+            'save_fault': 'Save failed at 7:30 AM. ' + review_save_bug.UNSENT, 'alert_pending': True}))
         self.assertEqual(self.save_alerts, [])
         with patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.root)):
             self.server.recover_alerts(True)
