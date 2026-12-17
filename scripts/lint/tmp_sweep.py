@@ -1946,10 +1946,17 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
 def prune_dataclass_code(root: str, now: float, days: int, result: Sweep, *,
                          plan: removal_guard.RemovalList | removal_guard.ListMode = removal_guard.ListMode.PRINT_ONLY) -> int:
     """List expired dataclass code entries."""
-    if build_folders.archive_path(Path(root).resolve(), copy_record.build_root()):
-        return 0
     if not dataclass_code_usable(root, os.getuid()):
         return 0
+    archive = build_folders.archive_root()
+    cache = Path(root).resolve()
+    if build_folders.archive_path(cache, archive.parent, archive):
+        return 0
+    # Only a matching component can name the archive under a different build root.
+    if any(part.casefold() == archive.name.casefold() for part in cache.parts):
+        settings = conf.read_or_repository("build_folders", missing_keys_from_repository=True)
+        if build_folders.archive_path(cache, build_folders.build_root(settings=settings).resolve(), archive):
+            return 0
     count = 0
     for tag in listing(root):
         if not tag.is_dir(follow_symlinks=False) or not re.fullmatch(r"cpython-[0-9]+[a-z]*", tag.name):
