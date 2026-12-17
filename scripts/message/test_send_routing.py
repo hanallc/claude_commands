@@ -913,7 +913,10 @@ class SendTests(SendFixture):
                     stop_in_child(lambda: send.send(options), send, "relay" if confirmed else "read_relay",
                                   when="after" if confirmed else "before")
                     result = send.send(options)
-                self.assertEqual(result.outcome, "skipped" if confirmed else "pending")
+                self.assertEqual(result.outcome, "skipped" if confirmed else "kept")
+                if not confirmed:
+                    self.assertIn("Continue where you stopped.", send.pending("session:recipient"))
+                self.assertEqual(send.pending("session:recipient"), "")
                 self.assertEqual(delivered.read_text(encoding="utf-8").splitlines(), ["Continue where you stopped."])
 
     def test_pause_relay_accepts_only_the_transcript_from_its_saved_relay(self) -> None:

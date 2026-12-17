@@ -1958,8 +1958,10 @@ with open(sys.argv[1], "a") as lock:
                         return
                     if fault == "exit-after-final-write-marker":
                         stop_in_child(lambda: send.send(options), send, "mark_direct_relay_write")
-                        self.assertEqual(send.send(options).outcome, "pending")
-                        self.assertEqual(send.read_queue(queue), [])
+                        self.assertEqual(send.send(options).outcome, "kept")
+                        self.assertEqual(send.send(options).outcome, "skipped")
+                        entry, = send.read_queue(queue)
+                        self.assertEqual(entry["text"], f"Notice for {fault}")
                         self.assertEqual(accepted, [])
                         return
                     stop_in_child(lambda: send.send(options), socket.socket, "sendall", argument=1,

@@ -1959,24 +1959,24 @@ class SendTests(SendFixture):
             self.assertIn("hello", send.pending(address))
             self.assertEqual(send.pending(address), "")
 
-    def test_legacy_review_key_keeps_one_unconfirmed_relay_across_sender_processes(self) -> None:
-        # Reproduce a claim from before the queue handoff.
-        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
+    def test_unconfirmed_repeat_keeps_the_message_for_the_recipient(self) -> None:
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
-        args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
-                "--key", "review:one", "--recipient-key", "stable-recipient", "--repeat-minutes", "60"]
-        with redirect_stdout(io.StringIO()) as first:
-            self.assertEqual(send.main([*args, "--review-delivery"]), 5)
-        self.assertEqual(first.getvalue(), "PENDING: The proxy forwarded the message.\n")
-        with redirect_stdout(io.StringIO()) as repeat:
-            self.assertEqual(send.main([*args, "--review-delivery"]), 5)
-        self.assertIn("PENDING: postmaster delivery is unconfirmed", repeat.getvalue())
-        with mock.patch.object(send, "_owner_released", return_value=True):
-            with redirect_stdout(io.StringIO()) as ordinary:
-                self.assertEqual(send.main(args), 3)
-            self.assertIn("FAILED: postmaster delivery is unconfirmed", ordinary.getvalue())
-        self.assertEqual(len(self.relayed), 1)
+        _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=4\n")
+        for review in ((), ("--review-delivery",)):
+            key = "review:one" if review else "notice:one"
+            args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
+                    "--key", key, "--recipient-key", "stable-recipient", "--repeat-minutes", "60", *review]
+            # Reproduce a claim from before the queue handoff.
+            with mock.patch.object(send, "_can_keep_transport", return_value=False), redirect_stdout(io.StringIO()):
+                self.assertEqual(send.main(args), 5 if review else 3)
+            with mock.patch.object(send, "_owner_released", return_value=True), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(send.main(args), 0)
+            self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+            self.assertNotIn("do not resend", output.getvalue())
+            self.assertIn("body", send.pending("session:recipient"))
+            self.assertEqual(send.pending("session:recipient"), "")
+        self.assertEqual(len(self.relayed), 2)
 
     def test_exhausted_direct_relay_keeps_the_message_for_the_recipient(self) -> None:
         self.session("recipient", "Recipient")
@@ -2012,10 +2012,13 @@ class SendTests(SendFixture):
         self.postmaster_mod(clock, texts, receipt_delay=0, outcome="abandoned")
         args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
                 "--key", "review:postmaster", "--recipient-key", "stable-recipient", "--review-delivery"]
-        for _ in range(2):
-            with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(send.main(args), 5)
-            self.assertIn("PENDING: postmaster delivery is unconfirmed", output.getvalue())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(send.main(args), 5)
+        self.assertIn("PENDING: postmaster delivery is unconfirmed", output.getvalue())
+        with redirect_stdout(io.StringIO()) as repeat:
+            self.assertEqual(send.main(args), 0)
+        self.assertTrue(repeat.getvalue().startswith("KEPT: "), repeat.getvalue())
+        self.assertIn("body", send.pending("session:recipient"))
         self.assertEqual(len(texts), 1)
         self.assertEqual(self.relayed, [])
 
@@ -2172,7 +2175,10 @@ class SendTests(SendFixture):
                             queued, = send.read_queue(send.queue_for("session:recipient"))
                             self.assertEqual((queued.get("stable_recipient"), queued["key"]),
                                              ("session:recipient", "overlap-relay-queue"))
-                self.assertEqual(outcomes, ["failed"] if transport == "relay-owner-died"
+                if transport == "relay-owner-died":
+                    self.assertIn("body", send.pending("session:recipient"))
+                    self.assertEqual(send.pending("session:recipient"), "")
+                self.assertEqual(outcomes, ["kept"] if transport == "relay-owner-died"
                                  else ["pending", "failed", "skipped"] if transport == "relay-retry-failed"
                                  else ["pending", "skipped"] if transport in ("relay-completed", "relay-queue", "relay-logical", "relay-address") else ["pending"])
                 self.assertEqual(len(texts), 0 if transport == "relay-absent" else 2 if transport == "relay-retry-failed" else 1)
@@ -2327,8 +2333,9 @@ class SendTests(SendFixture):
                         shutil.rmtree(self.root / "postmaster" / folder, ignore_errors=True)
                     with (mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner")),
                           redirect_stdout(io.StringIO()) as output):
-                        self.assertEqual(send.main(options), 3)
-                    self.assertIn("the message may already have arrived", output.getvalue())
+                        self.assertEqual(send.main(options), 0)
+                    self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+                    self.assertIn("body", send.pending("session:recipient"))
                 self.assertEqual(len(texts), 0 if mode == "accepted" else 1)
                 if mode == "accepted":
                     self.assertEqual(len(self.relayed), 1)
@@ -3771,6 +3778,34 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         with mock.patch.object(review_hold, "start_kept_delivery"):
             self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertEqual([(item.key, item.text) for item in self.relayed], [(key, "Update the style.")] * 2)
+        self.assertEqual(self.kept_entries(member), [])
+
+    def test_unconfirmed_worker_completion_retries_before_the_limit(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        key = "worker-completion:archive:done"
+        body = "The archive is complete."
+        args = local_options(["--to", f"session:{member.current_session}", "--from", "impl3", "--text", body,
+                              "--key", key, "--recipient-key", send.staff_queue_key(member.id), "--repeat-minutes", "30"])
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=3\n")
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with mock.patch.object(send, "_can_keep_transport", return_value=False):
+            self.assertEqual(send.send(args).outcome, "failed")
+        with (mock.patch.object(send, "_owner_released", return_value=True),
+              mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(review_hold, "request_kept_delivery") as request):
+            result = send.send(args)
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertNotIn("do not resend", result.detail)
+            request.assert_called_once_with(member.id)
+        entry, = self.kept_entries(member)
+        self.assertEqual((entry["key"], entry["text"]), (key, body))
+        self.assertEqual(self.log()[-1]["outcome"], "kept")
+        self.outcome = send.Result("sent", "accepted")
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual([item.text for item in self.relayed], [body, body])
         self.assertEqual(self.kept_entries(member), [])
 
     def test_legacy_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:

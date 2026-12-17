@@ -282,7 +282,10 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertFalse(staff.delivery_recorded(row.id, uncertain_id))
         fire_log = (self.state_dir / name / "fire.log").read_text()
         self.assertTrue(staff.delivery_recorded(row.id, following_id), fire_log)
-        self.assertEqual(fire_log.count(f"delivery {uncertain_id!r} is uncertain"), 1)
+        self.assertEqual(fire_log.count("KEPT: fixture lost the queue reply"), 1, fire_log)
+        queued, = (state / "message/queue").glob("*.jsonl")
+        entry = cast(dict[str, object], json.loads(queued.read_text()))
+        self.assertEqual((entry["to"], entry["key"]), (f"staff:{row.id}", uncertain_id))
         delivered = [cast(tuple[str, str], json.loads(line))
                      for line in (state / "deliveries.jsonl").read_text().splitlines()]
         self.assertEqual([thread for thread, _text in delivered],
