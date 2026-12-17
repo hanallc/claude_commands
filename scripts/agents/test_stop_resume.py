@@ -13137,6 +13137,25 @@ finally:
         self.assertFalse(moves.latest_request_path("alpha").exists())
         self.assertEqual(self.moved, [])
 
+    def test_an_automatic_move_checks_the_holder_at_the_same_limit_as_a_hand_move(self) -> None:
+        _ = self.hold_row()
+        limit = conf.read("shutdown").number("move.stuck_seconds")
+
+        def expire(deadline: float) -> bool:
+            self.assertEqual(deadline, 10 + limit)
+            return False
+
+        with (patch.object(stop_resume, "monotonic", return_value=10),
+              patch.object(stop_resume, "_await_row_operation", side_effect=expire) as pause,
+              patch.object(stop_resume, "_hung_row_holder", return_value=None) as prove):
+            waiting, = stop_resume.move_sessions(["alpha"], "claude3", why="next move", cause="auto")
+        pause.assert_called_once()
+        prove.assert_called_once()
+        self.assertIsInstance(waiting, moves.MoveWaitingForRow)
+        progress, = moves.read_move_progress()
+        self.assertFalse(progress.active)
+        self.assertIsInstance(progress.members[0].state, moves.MemberMoveFailed)
+
     def test_an_automatic_move_takes_a_busy_row_after_the_free_rows(self) -> None:
         with patch.object(sys, "argv", ["scripts/maintenance/herdr_upkeep.py", "--work"]):
             holder = self.hold_row()

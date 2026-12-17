@@ -433,7 +433,12 @@ A user command takes a row that another operation holds:
 
 Automatic moves also keep rows that another job locks. They start the free members first.
 The scheduled move checks the remaining rows while the free members start. Each free row keeps its original batch.
-The automatic move does not stop the job that holds a row. A hand claim still has priority.
+A hand claim still has priority. Both kinds of move check the holder at the same time limit.
+After the wait, the scheduled move reads the panes and session registry again.
+A free member publishes its result and releases its row before the batch ends.
+The watchdog can recover a stopped unit while another member waits.
+The move sends pending alerts for completed members during the wait. It skips those alerts at the end.
+The batch ends when all members have results.
 
 A user claim is live while the process that wrote it lives, or while that process cannot be read.
 A command that cannot read its own process start after two reads records no start.
@@ -449,10 +454,10 @@ An automatic move cannot replace a live hand move claim or pass a live hand move
 The restart record check keeps the move out of the gap between the stop and the start of a restart.
 The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
 While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
-A hand move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+Each move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
-A detached automatic move takes no deadline.
+A detached automatic move starts its own timer when it first records a held row.
 The child takes transferred hand move claims before it confirms readiness.
 The parent cleans up untaken hand move claims if the handoff fails.
 A local scheduled group move hands off the batch before it takes member locks or claims.
