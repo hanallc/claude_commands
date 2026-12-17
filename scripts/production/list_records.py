@@ -29,7 +29,6 @@ from scripts.production import delivery_state, record_store, repeat_rule, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
-from scripts.production.development_roles import base_kind
 
 
 class ListError(ValueError):
@@ -148,7 +147,6 @@ class NoRepairRevision(Enum):
 
 class RequestedBy(StrEnum):
     NATE = "nate"
-
 
 
 SessionRequester = NewType("SessionRequester", str)
@@ -1662,20 +1660,7 @@ def read_requester(value: str) -> ListRequester:
         session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
         if new_item_dialog.valid_filing_session(session):
             return SessionRequester(value)
-    if (named := _named_requester(value)) is not None:
-        return named
     raise ListError("invalid requester")
-
-
-def _named_requester(name: str) -> staff.StaffId | None:
-    """An old record names a producer as its requester; read it as that producer's staff id (List 3016)."""
-    try:
-        record = staff.snapshot()
-    except (staff.StaffUnreadable, staff.StaffAbsent):
-        return None
-    found = [row.id for row in record.all_rows
-             if base_kind(row.kind) == "producer" and name in row.current_and_former_names]
-    return found[0] if len(found) == 1 else None
 
 
 def _validate_unit(value: str) -> None:

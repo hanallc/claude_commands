@@ -14,7 +14,7 @@ NAMES = ("bob", "brain", "dwight", "i1716-pilot-producer", "morty", "simone")
 
 class ProducerNameTests(unittest.TestCase):
     def test_no_code_names_a_producer(self) -> None:
-        paths = [path for path in producer_names.tracked_files(producer_names.ROOT) if producer_names.is_code_path(path)]
+        paths = producer_names.code_paths(producer_names.ROOT, producer_names.tracked_files(producer_names.ROOT))
         self.assertGreater(len(paths), 100)
         self.assertEqual([str(hit) for hit in producer_names.name_hits(producer_names.ROOT, paths, NAMES)], [])
 
@@ -34,6 +34,19 @@ class ProducerNameTests(unittest.TestCase):
             self.assertFalse(producer_names.is_code_path(PurePosixPath(path)), path)
         self.assertTrue(producer_names.is_code_path(PurePosixPath("scripts/production/the_list.py")))
         self.assertTrue(producer_names.is_config_path(PurePosixPath("config/console.conf")))
+
+    def test_a_doc_that_a_command_names_is_code(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            files = {"commands/unit/direct.md": "Read `~/.claude/docs/direct/phase_end.md`.\n",
+                     "docs/direct/phase_end.md": "Then read docs/direct/next.md.\n", "docs/direct/next.md": "x\n",
+                     "docs/as-built/staff.md": "x\n"}
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                _ = (root / name).write_text(text, encoding="utf-8")
+            paths = [PurePosixPath(name) for name in files]
+            self.assertEqual([str(path) for path in producer_names.code_paths(root, paths)],
+                             ["commands/unit/direct.md", "docs/direct/phase_end.md", "docs/direct/next.md"])
 
     def test_hits_name_the_file_and_line(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

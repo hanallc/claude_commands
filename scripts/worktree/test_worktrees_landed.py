@@ -360,11 +360,13 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. The producer and the showrunner decide; "
                                        + "finish --discard drops the work and both branches."),
                     "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
-                                  + f"{case}: work has not reached main (local, origin): {tip}. Send this line to the producer."),
+                                  + f"{case}: work has not reached main (local, origin): {tip}. Send this line to the showrunner: "),
                     "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
                     "in-use": (1, f"{tree} kept: a process works in the checkout"),
                 }[case]
-                self.assertEqual((result.returncode, result.stdout), (expected[0], expected[1] + "\n"), result.stderr)
+                # The fixture staff record holds no kept-branches duty, so the line names the showrunner and the cause.
+                shown = result.stdout[:len(expected[1])] if case == "pushed" else result.stdout.removesuffix("\n")
+                self.assertEqual((result.returncode, shown), expected, result.stderr)
                 self.assertEqual(self.repository_state(), before)
                 self.assertTrue(tree.is_dir())
 
@@ -702,6 +704,15 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 if push_origin is not None:
                     self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
 
+
+
+class KeptBranchReceiverTests(unittest.TestCase):
+    def test_the_line_names_the_holder_of_the_kept_branches_duty(self) -> None:
+        holder = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000b1"), "producer", "ada", staff.StaffRoot(),
+                                current_session=staff.StaffId("00000000-0000-4000-8000-0000000000b2"),
+                                duties=(staff.Duty.KEPT_BRANCHES,))
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))):
+            self.assertEqual(finished_worktrees.kept_branch_receiver(), "Send this line to ada through the showrunner.")
 
 if __name__ == "__main__":
     _ = unittest.main()

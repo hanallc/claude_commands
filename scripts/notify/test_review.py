@@ -2669,6 +2669,23 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
         reviewed.assert_not_called()
 
+    def test_a_typed_approval_needs_no_sample_holder(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved = folder / "push_texts_reviewed.json"
+        _ = saved.write_text("{}\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.object(push_texts, "REVIEWED_FILE", saved)))
+        entry, = (entry for entry in push_texts.catalog() if entry.id == "session.needs_go")
+        typed = text_asks.Approved("session.needs_go", push_texts.fingerprint(entry), "yes", "session-1", "pane-1", "2026-12-17",
+                                 "typed")
+        _ = cast(object, self.enterContext(mock.patch.object(text_asks, "approval_for", return_value=typed)))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(review.texts(["session.needs_go"], True), 0, errors.getvalue())
+        reviewed.assert_not_called()
+        self.assertIn("session.needs_go", saved.read_text(encoding="utf-8"))
+
     def test_list_and_show_cli_print_the_catalog(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
         listing = push_texts.listing(push_texts.catalog())

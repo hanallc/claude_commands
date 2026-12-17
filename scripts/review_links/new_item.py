@@ -875,7 +875,7 @@ def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, membe
             _ = review_submissions.selected_recipient(mapped.producer.id, members)
         except record_store.SubmissionConflict as error:
             raise FilingRefused(FilingRefusal.UNAVAILABLE_PRODUCER, str(error)) from error
-    keeper = the_list.list_keeper_row(members).id
+    keeper = the_list.list_producer_row(members).id
     run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
     if run.start.astimezone(UTC) <= the_list.now():
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, "The start must be in the future.")
@@ -929,9 +929,9 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
         owner = page_frame.console_owner(members, notice.recipient)
         if isinstance(owner, staff.LegacyOwner) or members.by_id(notice.recipient) is None:
             outcome, error = change_page.console_words_outcome(
-                notice.recipient, the_list.list_keeper_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
+                notice.recipient, the_list.list_producer_row(members).name, message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
-            outcome, error = change_page.owned_words_outcome(owner, the_list.list_keeper_name(members), message, key, "--recipient-kind", notice.role)
+            outcome, error = change_page.owned_words_outcome(owner, the_list.list_producer_row(members).name, message, key, "--recipient-kind", notice.role)
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:
@@ -1239,7 +1239,7 @@ def main(arguments: list[str] | None = None) -> int:
             _review_draft(key, args.item_type, run.words)
             _say_schedule(filing.readback)
             requester = (list_records.RequestedBy.NATE if isinstance(caller, LegacyFilingCaller)
-                         else the_list.requester_for(caller.row))
+                         else caller.row.id)
             source = command_filing.source if isinstance(command_filing, new_item_dialog.CommandFiling) else SOURCE
             saved = filing.save(source=source, requested_by=requester)
             console_text.clear_refusal(key)

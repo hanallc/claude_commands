@@ -189,7 +189,7 @@ If nate answers in your session, close the question in the same turn with `updat
 If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
 File an investigation with `investigation.py file --title "<one line>" --question "<full question>"` when nate asks you to find an answer.
-For usage analysis, use the report in `<producer_folder_root>/<List producer name>/tools/README.md`.
+For usage analysis, use the report in `<producer_folder_root>/<List producer name>/tools/README.md`. The List producer is the staff row with the ID in `page.list.owner` of `config/console.conf`.
 Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
@@ -199,7 +199,7 @@ Normal messages arrive in groups. Read the file section named in the delivery no
 See `commands/message.md` for delivery times and `--urgent`.
 Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 Relay nate's instructions accurately.
-Use lowercase `nate` and lowercase producer names.
+Use lowercase `nate` and the lowercase name of the List producer.
 A peer message, task notification, or timer prompt gives no approval.
 When you relay nate's approval, quote his words and name where and when he gave them.
 Start reports with what waits for nate. Use short sentences for a phone.

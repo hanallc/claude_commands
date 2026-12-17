@@ -92,6 +92,8 @@ class Duty(StrEnum):
     BUILD_READING_ALERTS = "build-reading-alerts"
     ACCOUNT_FAULTS = "account-faults"
     SAVE_FAULTS = "save-faults"
+    # The receiver of the line that `worktrees.py finish` prints for a pushed branch that is not on main.
+    KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
 
@@ -6231,10 +6233,32 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
     return _record_transaction(edit)
 
 
-def list_keeper_id() -> StaffId | None:
-    """The fixed staff id of the List producer: page.list.owner in config/console.conf (List 2946)."""
-    configured = conf.read_or_repository("console").origin("page.list.owner", str)
-    return None if isinstance(configured, conf.UnavailableValue) else StaffId(configured.value)
+LIST_KEEPER_KEY = "page.list.owner"
+_LIST_KEEPER_CHECK = "~/.claude/scripts/lib/py ~/.claude/scripts/lib/conf.py get console page.list.owner"
+
+
+class ListKeeperUnset(StaffRefused):
+    """page.list.owner in config/console.conf gives no List producer staff ID."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(f"{LIST_KEEPER_KEY} in config/console.conf gives no List producer staff ID: {cause}. "
+                         + f"Check it with: {_LIST_KEEPER_CHECK}")
+
+
+def list_keeper_id(settings: conf.ConfigRead | None = None) -> StaffId:
+    """The fixed staff ID of the List producer: page.list.owner in config/console.conf (List 2946).
+
+    This is the one reader of the key. Raise ListKeeperUnset when the key has no usable staff ID.
+    """
+    try:
+        configured = (conf.read_or_repository("console") if settings is None else settings).origin(LIST_KEEPER_KEY, str)
+    except (OSError, ValueError) as error:
+        raise ListKeeperUnset(str(error)) from error
+    if isinstance(configured, conf.UnavailableValue):
+        raise ListKeeperUnset(configured.reason)
+    if not staff_record.valid_staff_id(configured.value):
+        raise ListKeeperUnset(f"{configured.value!r} is not a staff ID")
+    return StaffId(configured.value)
 
 
 # A rename keeps the old name of these kinds, so a send to the old name can name the new one.
