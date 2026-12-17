@@ -728,7 +728,7 @@ def _launcher_command(pid: int) -> list[str]:
     """Read the nearest live launcher ancestor and preserve argument boundaries."""
     visited: set[int] = set()
     try:
-        darwin = {process.pid: process for process in pane_reader.darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}  # pyright: ignore[reportPrivateUsage]
+        darwin = {process.pid: process for process in pane_reader.darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}
         while pid > 1 and pid not in visited and len(visited) < 64 and _pid_alive(pid):
             visited.add(pid)
             if sys.platform == "linux":

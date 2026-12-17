@@ -40,7 +40,7 @@ One staff snapshot selects each staff recipient.
 Unit names also accept the form from copies.unit_owner. Ambiguous staff names stop delivery.
 Use a staff name or staff:<id> to reach the current staff conversation.
 An explicit session or registered socket address keeps its native conversation.
-A name without a staff row matches a live freestanding Claude session's registry name.
+A name without a staff row matches the registry name of a Claude producer, session, or freestanding agent.
 An unmatched name is refused without a relay or queue.
 Explicit non-staff addresses keep their transport and queue behavior.
 Worker addresses use native IDs from the local or peer roster for staff lookup.
@@ -4938,7 +4938,7 @@ def _registry_name_matches(to: str, entries: list[roster.RosterEntry]) -> list[r
     if to.startswith(("session:", "worker:", "codex:", "uds:")):
         return []
     return [entry for entry in entries
-            if entry.kind == "claude" and entry.role == "freestanding"
+            if entry.kind == "claude" and entry.role in ("producer", "session", "freestanding")
             and isinstance(entry.registry_name, roster.RegistryName)
             and entry.registry_name.value.casefold() == to.casefold()]
 

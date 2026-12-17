@@ -1,7 +1,7 @@
 """Exercise durable design identity with local stores and private pane fixtures."""
 from __future__ import annotations
 
-from scripts.production import staff, worker_admission
+from scripts.production import development_roles, staff, worker_admission
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, fixture_unit_location, fixture_session, fixture_worker,
     showrunner_relationship, unit_membership,
@@ -93,6 +93,8 @@ class DesignRoleConfigTests(unittest.TestCase):
                         self.assertRaisesRegex(design_roles.RoleRefused, "new_open.*no usable committed value") as caught:
                     _ = design_roles.open_role("fixture", "design.md", "designer", "design")
                 self.assertIsInstance(caught.exception.__cause__, conf.Unusable)
+                with conf.diagnostics(report=False):
+                    self.assertFalse(development_roles.live_document_jobs_enabled())
 
     def test_legacy_or_missing_new_open_recovers_a_committed_refusal(self) -> None:
         _ = write_config_fixture(self.config, "new_open=false\n")
@@ -104,6 +106,14 @@ class DesignRoleConfigTests(unittest.TestCase):
                         self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
                     _ = design_roles.open_role("fixture", "design.md", "designer", "design")
                 self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
+
+    def test_live_document_jobs_follow_a_recovered_committed_false(self) -> None:
+        _ = write_config_fixture(self.config, "new_open=false\n")
+        commit_config_fixture(self.config)
+        _ = self.config.write_text("host=natedev\nnew_open=yes\n", encoding="utf-8")
+        with conf.diagnostics(report=False) as warnings:
+            self.assertTrue(development_roles.live_document_jobs_enabled())
+        self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
 
 
 @final

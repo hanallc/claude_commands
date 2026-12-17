@@ -225,6 +225,7 @@ class Identity:
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
+    run_kind: placement.RunKind = field(default_factory=lambda: placement.STANDARD_RUN, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -519,6 +520,7 @@ class QueueMoved:
     line: records.QueueMoveLine
     old_place: int
     new_place: int
+    notice: str = ""
 
 
 @dataclass(frozen=True)
@@ -1008,6 +1010,10 @@ def _write_wire_record(value: object) -> object:
         del record["gate_targets"]
     if "item" in record and record["item"] is None:
         del record["item"]
+    if record.get("kind") == "Identity" and record.get("run_kind") == {"kind": "StandardRun"}:
+        del record["run_kind"]
+    if record.get("kind") == "QueueMoved" and record.get("notice") == "":
+        del record["notice"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:
