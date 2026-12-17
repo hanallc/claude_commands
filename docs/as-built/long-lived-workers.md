@@ -1099,6 +1099,8 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
+`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
+`worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.
