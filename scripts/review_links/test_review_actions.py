@@ -318,7 +318,9 @@ class WaitingActionTests(unittest.TestCase):
         for report_kind in investigation.InvestigationKind:
             record = investigation.write_record(owner, f'Check the {report_kind}', 'What caused this?',
                                         waiting_why=fixtures.WHY, kind=report_kind)
-            _ = investigation.answer(owner, record.id, 'The cause is known.')
+            # Keep the answer on Review to exercise its own Waiting reason.
+            with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+                _ = investigation.answer(owner, record.id, 'The cause is known.')
         for kind in review_items.REVIEW_TYPES:
             with self.subTest(kind=kind):
                 item = next(item for item in review_items.read(self.fixture.root) if item.type == kind)

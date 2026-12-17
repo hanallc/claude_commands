@@ -14193,7 +14193,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         key = sent["key"]
         item, = the_list.records(keeper.id)
         self.assertEqual((item.number, item.reviews), (sent["list_number"], (key,)))
-        with capture_sender("send_to_staff"):
+        # Recreate a Review reply command issued before List questions used the shared writer.
+        with capture_sender("send_to_staff"), patch.object(review_actions, "work_question", return_value=None):
             delivery, _ = review_page.submit(case.root, case.body(key, "question", "Which checks stay?"), case.status)
             assert isinstance(delivery, change_page.MessageDelivery)
             change_page.deliver(delivery, case.status)

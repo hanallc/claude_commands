@@ -1070,6 +1070,7 @@ class ReviewPageTests(unittest.TestCase):
 
     def configure_review(self) -> None:
         config = self.fixture.temporary / 'config'
+        _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
             "page.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -11170,7 +11171,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_ask_question_and_one_owner_answer_command_for_each_type(self) -> None:
         decisions = self.decisions()
         question = self.question()
-        ready = self.investigation()
+        ready = self.legacy_investigation()
         keys = (question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}',*decisions)
         for key in keys:
             with self.subTest(key=key):
@@ -11291,7 +11292,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     if kind == review_items.ReviewType.QUESTION:
                         key = case.question()
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation(wait != 'native')
+                        report = case.investigation(False) if wait == 'native' else case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
