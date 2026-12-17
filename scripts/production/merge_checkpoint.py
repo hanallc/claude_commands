@@ -6049,6 +6049,7 @@ def _notify_publish_owners(shared: MergeRequest, tip: str,
             # Reserve the send before delivery. A stop can leave delivery uncertain.
             receipt = production_checkpoint_step_record(production, tip, f"owner-notice-{key}")
             if create_text_atomic(receipt, message + "\n"):
+                # Urgent: a normal send was kept 15 min (22:20 to 22:35 +07, Dec 17), which breaks the 5-minute rule of List 3064.
                 send_showrunner_message(owner, production.name, message, failure, urgent=True)
         except (checkpoint_gate.Stop, Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
             print(f"{failure}: {error}", flush=True)
