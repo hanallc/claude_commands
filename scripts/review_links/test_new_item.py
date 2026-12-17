@@ -1947,6 +1947,46 @@ class NewItemServerTests(unittest.TestCase):
         self.assertIsInstance(restarted.failed_delivery(page, row), change_page.NoFailedDelivery)
         self.assertEqual(restarted.slots(page, row).intents(), ())
 
+    def test_a_held_new_item_notice_goes_one_time_until_its_receipt(self) -> None:
+        # List 3052 (I508): the sender kept the notice, and each try and each restart sent a new copy.
+        case = test_review_submissions.ReviewSubmissionTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
+        request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
+        with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
+            saved = review_submissions.submit(request)
+        status = change_page.DeliveryStatus(case.root / "review")
+        row = saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX
+        assignee = staff.StaffId("assignee-fixture")
+        message = f"New bug {saved.id}. You are the assignee."
+        record: change_page.StoredReviewMessage = {
+            "source": str(saved.path), "row": row, "saved": True, "owner": assignee,
+            "message": message, "submission_request": row,
+        }
+        page = change_page.ReviewMessagePage(saved.path, saved.path.parent, (row,), "", record)
+        intent = change_page.DeliveryIntent(uuid4().hex, "verdict", recipients=(assignee,))
+        with status.locked():
+            status.write_slots(page, row, status.slots(page, row).updated("verdict", intent))
+        delivery = change_page.MessageDelivery(page, row, intent.recipients, message, intent.attempt, (assignee,))
+        held = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
+        with (mock.patch.object(change_page, "send_to_staff", return_value=held) as send,
+              mock.patch.object(staff, "delivery_recorded", return_value=False),
+              redirect_stderr(io.StringIO())):
+            change_page.deliver(delivery, status)
+            self.assertEqual(send.call_count, 1)
+            for _ in range(2):
+                change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            self.assertEqual(send.call_count, 1)
+        with (mock.patch.object(change_page, "send_to_staff", return_value=held) as send,
+              mock.patch.object(staff, "delivery_recorded", return_value=True),
+              redirect_stderr(io.StringIO())):
+            change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            send.assert_not_called()
+        restarted = change_page.DeliveryStatus(status.root)
+        self.assertIsInstance(restarted.failed_delivery(page, row), change_page.NoFailedDelivery)
+        self.assertEqual(restarted.slots(page, row).intents(), ())
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_review_recovers_two_report_drafts_after_reload(self) -> None:
         probe = test_new_item_dialog.TWO_LIST_DRAFTS_PROBE.replace(
