@@ -1071,16 +1071,11 @@ def _compaction_finished(record: rollouts.RolloutRecordJson) -> bool:
             or (event == "item_completed" and rollouts.is_compaction(record)))
 
 
-def _compaction_plan(row: staff.StaffRow, *, require_transcript: bool = False) -> CompactionRequired | CompactionNotRequired:
+def _compaction_plan(row: staff.StaffRow) -> CompactionRequired | CompactionNotRequired:
     backend = staff.backend(row)
     if not isinstance(backend, staff.CodexBackend):
         return CompactionNotRequired.SKIP
-    try:
-        source = worker_admission.transcript_source(row, backend)
-    except ValueError:
-        if require_transcript:
-            raise
-        return CompactionNotRequired.SKIP
+    source = worker_admission.transcript_source(row, backend)
     tokens = 0
     with open_transcript(source) as stream, io.TextIOWrapper(stream, encoding="utf-8") as transcript:
         for line in transcript:
@@ -1097,11 +1092,25 @@ def _compaction_plan(row: staff.StaffRow, *, require_transcript: bool = False) -
             else CompactionNotRequired.SKIP)
 
 
-def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWorker, *,
-                             require_transcript: bool) -> None:
-    """Compact a large Codex conversation between assignments."""
-    plan = _compaction_plan(current.row, require_transcript=require_transcript)
-    if not isinstance(plan, CompactionRequired):
+def _compaction_proved(row: staff.StaffRow, plan: CompactionRequired) -> bool:
+    source = worker_admission.transcript_source(row, plan.backend)
+    with open_transcript(source) as stream:
+        if stream.seek(0, os.SEEK_END) < plan.offset:
+            raise ValueError("the transcript is shorter than at the compaction check")
+        _ = stream.seek(plan.offset)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break
+            record = rollouts.decode_rollout(line.decode("utf-8"))
+            if record is not None and _compaction_finished(record):
+                return True
+    return False
+
+
+def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWorker,
+                             plan: CompactionRequired | CompactionNotRequired) -> None:
+    """Use the original decision even if the token count changes."""
+    if not isinstance(plan, CompactionRequired) or _compaction_proved(current.row, plan):
         return
     deadline = time.monotonic() + conf.read("direct").number("worker_compact_seconds")
     try:
@@ -1112,15 +1121,8 @@ def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWork
         if error.code != "timeout":
             raise
         timed_out = True
-    source = worker_admission.transcript_source(current.row, plan.backend)
-    with open_transcript(source) as stream:
-        _ = stream.seek(plan.offset)
-        for line in stream:
-            if not line.endswith(b"\n"):
-                break
-            record = rollouts.decode_rollout(line.decode("utf-8"))
-            if record is not None and _compaction_finished(record):
-                return
+    if _compaction_proved(current.row, plan):
+        return
     if timed_out:
         raise herdr_types.HerdrFailure("compaction did not finish before the compaction bound", "timeout")
     raise herdr_types.HerdrFailure("compaction has no transcript proof", "not_submitted")
@@ -1476,7 +1478,6 @@ COMPACTION_STARTED_TEXT = "compaction runs detached; the prompt follows"
 
 class AttachedCompaction(Enum):
     RUN = "run compaction in this process"
-    DEFERRED = "the launcher requested compaction"
 
 
 def _accept_dispatch(parent: StaffId, row: staff.StaffRow, run: Path, instance: str, completion_id: str) -> None:
@@ -1562,15 +1563,20 @@ def _spawn_compaction(command: list[str], lock: file_lock.ExclusiveLock, log: Pa
                 threading.Thread(target=child.wait, daemon=True).start()
 
 
-def finish_dispatch_command(parent: StaffId, identity: StaffId, run: Path, instance: str, completion_id: str) -> list[str]:
+def finish_dispatch_command(parent: StaffId, identity: StaffId, run: Path, instance: str, completion_id: str,
+                            compact_offset: int | None = None) -> list[str]:
     """Retry one recorded delivery."""
-    return [sys.executable, str(Path(__file__).resolve()), "finish-dispatch", "--parent", str(parent),
-            "--worker-id", str(identity), "--session-dir", str(run.resolve()), "--dispatch-id", instance,
-            "--completion-id", completion_id]
+    command = [sys.executable, str(Path(__file__).resolve()), "finish-dispatch", "--parent", str(parent),
+               "--worker-id", str(identity), "--session-dir", str(run.resolve()), "--dispatch-id", instance,
+               "--completion-id", completion_id]
+    if compact_offset is not None:
+        command.extend(("--compact-offset", str(compact_offset)))
+    return command
 
 
-def _detach_dispatch(parent: StaffId, identity: StaffId, run: Path, slot: str, instance: str, completion_id: str) -> None:
-    command = finish_dispatch_command(parent, identity, run, instance, completion_id)
+def _detach_dispatch(parent: StaffId, identity: StaffId, run: Path, slot: str, instance: str,
+                     completion_id: str, offset: int) -> None:
+    command = finish_dispatch_command(parent, identity, run, instance, completion_id, offset)
     log = run / f"compact-{instance}.log"
     lock = file_lock.take_exclusive(_compaction_lock(run, completion_id))
     if lock is file_lock.LockResult.BUSY:
@@ -2105,9 +2111,9 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 CompletionArtifacts(holder, session_dir).write(Path(completion_actions.status_file), "running\n")
         deferred = False
 
-        def defer_compaction() -> None:
+        def defer_compaction(offset: int) -> None:
             nonlocal deferred
-            _detach_dispatch(parent, started.row.id, session_dir, slot, instance, saved.completion_id)
+            _detach_dispatch(parent, started.row.id, session_dir, slot, instance, saved.completion_id, offset)
             deferred = True
             print(f"{started.row.name}: {COMPACTION_STARTED_TEXT}")
 
@@ -2193,7 +2199,8 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
                    line: str, dispatch_id: str, *, run: Path, instance_id: str,
                    before_input: Callable[[staff.StaffRow], worker_panes.CloseAllowed | worker_panes.DispatchHoldsWorker],
                    on_submission: Callable[[], object] = lambda: None,
-                   defer_compaction: Callable[[], None] | AttachedCompaction = AttachedCompaction.RUN,
+                   defer_compaction: Callable[[int], None] | AttachedCompaction = AttachedCompaction.RUN,
+                   compact_offset: int | None = None,
                    ) -> DispatchSubmission | ExitCode:
     """Submit the saved prompt after the bounded idle checks."""
     record = staff.snapshot()
@@ -2225,6 +2232,18 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
     if isinstance(evidence, staff.PendingDelivery) and evidence.proof == "accepted":
         _ = staff.confirm_delivery(staff.DeliveryReservation(started.row.id, dispatch_id, evidence))
         return DispatchSubmission.SUBMITTED
+    try:
+        if compact_offset is None:
+            plan = _compaction_plan(started.row)
+        else:
+            backend = staff.backend(started.row)
+            if not isinstance(backend, staff.CodexBackend):
+                raise ValueError("the Codex transcript backend is unavailable")
+            plan = CompactionRequired(backend, compact_offset)
+            _ = _compaction_proved(started.row, plan)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"{started.row.name}: compaction failed: {' '.join(str(error).splitlines())}; no prompt sent", file=sys.stderr)
+        return ExitCode.REFUSED
     read_receipt = partial(dispatch_receipt, line=line, dispatch_id=dispatch_id, run=run)
     current = _dispatch_ready(parent, started, client, read_receipt=read_receipt)
     if not isinstance(current, worker_panes.OpenWorker):
@@ -2245,10 +2264,10 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
     if not input_allowed():
         return ExitCode.BUSY
     try:
-        if callable(defer_compaction) and isinstance(_compaction_plan(current.row), CompactionRequired):
-            defer_compaction()
+        if callable(defer_compaction) and isinstance(plan, CompactionRequired):
+            defer_compaction(plan.offset)
             return DispatchSubmission.SUBMITTED
-        _compact_before_dispatch(client, current, require_transcript=defer_compaction is AttachedCompaction.DEFERRED)
+        _compact_before_dispatch(client, current, plan)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         reason = " ".join(str(error).splitlines())
         try:
@@ -2388,7 +2407,7 @@ class CompactionLockAtUse(Enum):
 
 def finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: str, completion_id: str, *,
                     lock: file_lock.ExclusiveLock | CompactionLockAtUse = CompactionLockAtUse.ACQUIRE,
-                    started_fd: int = -1) -> int:
+                    started_fd: int = -1, compact_offset: int | None = None) -> int:
     """Hold the compaction lock until the detached dispatch ends."""
     if started_fd >= 0:
         try:
@@ -2401,12 +2420,12 @@ def finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: str
         if isinstance(lock, file_lock.ExclusiveLock):
             _ = completion_lock.callback(lock.close)
             os.set_inheritable(lock.descriptor, False)
-        return _finish_dispatch(parent, identity, run, instance, completion_id, lock, completion_lock, notices)
+        return _finish_dispatch(parent, identity, run, instance, completion_id, lock, completion_lock, notices, compact_offset)
 
 
 def _finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: str, completion_id: str,
                      lock: file_lock.ExclusiveLock | CompactionLockAtUse, completion_lock: ExitStack,
-                     notices: ExitStack) -> int:
+                     notices: ExitStack, compact_offset: int | None) -> int:
     path = run / f"compact-{instance}_dispatch_error.txt"
     diagnostics = io.StringIO()
     result: DispatchSubmission | ExitCode = ExitCode.UNCERTAIN
@@ -2428,7 +2447,8 @@ def _finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: st
             return ExitCode.OK
         print(detail, file=sys.stderr)
         _ = notices.callback(_dispatch_failure_step, identity, "notice",
-            partial(_dispatch_notice, parent, identity, run, instance, passed, "busy", detail))
+            partial(_dispatch_notice, parent, identity, run, instance, {**passed, "compact_offset": compact_offset},
+                    "busy", detail))
         return ExitCode.BUSY
 
     confirmation_error: Exception | SystemExit | None = None
@@ -2496,7 +2516,7 @@ def _finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: st
                                        retry=RetryingAssignment(run.resolve(), instance, delivery))
                 result = dispatch_turn(parent, current, _client(), delivery.line, completion_id, run=run,
                                        instance_id=instance, before_input=before_input,
-                                       defer_compaction=AttachedCompaction.DEFERRED,
+                                       compact_offset=compact_offset,
                                        on_submission=prompt_input_possible)
                 if result is DispatchSubmission.SUBMITTED:
                     prompt_input_possible()
@@ -4781,6 +4801,7 @@ class Arguments(argparse.Namespace):
     completion_id: str = ""
     lock_fd: int = -1
     started_fd: int = -1
+    compact_offset: int | None = None
     worker_id: str = ""
     fix_cause: str = ""
     fix_pass: int = 0
@@ -4835,6 +4856,7 @@ def main(arguments: list[str] | None = None) -> int:
     finishing = commands.add_parser("finish-dispatch", help=argparse.SUPPRESS)
     for flag in ("parent", "worker-id", "session-dir", "dispatch-id", "completion-id"):
         _ = finishing.add_argument("--" + flag, required=True)
+    _ = finishing.add_argument("--compact-offset", type=int)
     _ = finishing.add_argument("--lock-fd", type=int, default=-1)
     _ = finishing.add_argument("--started-fd", type=int, default=-1)
     args = parser.parse_args(arguments, namespace=Arguments())
@@ -4865,7 +4887,8 @@ def main(arguments: list[str] | None = None) -> int:
         if args.command == "finish-dispatch":
             return finish_dispatch(StaffId(args.parent), StaffId(args.worker_id), Path(args.session_dir),
                                    args.dispatch_id, args.completion_id, lock=file_lock.ExclusiveLock(args.lock_fd)
-                                   if args.lock_fd >= 0 else CompactionLockAtUse.ACQUIRE, started_fd=args.started_fd)
+                                   if args.lock_fd >= 0 else CompactionLockAtUse.ACQUIRE, started_fd=args.started_fd,
+                                   compact_offset=args.compact_offset)
         if args.command == "list" and args.all_parents:
             record = staff.local_snapshot()
             return _print_workers(list_all_workers(record, selection=args.selection, as_json=args.json), args.json, record)
