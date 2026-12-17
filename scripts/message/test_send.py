@@ -12441,12 +12441,19 @@ with open(sys.argv[1], "a") as lock:
         entry = self.claude_row("recipient", "morty")
         started = send.now()
         options = local_options(["--to", "session:recipient", "--key", "notice", "--repeat-minutes", "30", "--text", "Notice"])
-        with (mock.patch.object(send, "now", return_value=started),
+        named = options._replace(selection=send.RosterLookup("morty"))
+        expires = started + timedelta(minutes=30)
+        with (mock.patch.object(send, "now", return_value=started) as clock,
               mock.patch.object(roster, "roster", return_value=roster.Roster([entry], []))):
             self.assertEqual(send.send(options).outcome, "sent")
-            self.assertEqual(send.send(options._replace(selection=send.RosterLookup("morty"))).outcome, "sent")
+            clock.return_value = expires - timedelta(seconds=1)
+            self.assertEqual(send.send(named).outcome, "skipped")
             self.assertEqual(send.send(options).outcome, "skipped")
-        self.assertEqual(self.claims("notice"), {"staff:recipient": started.isoformat(), "session:recipient": started.isoformat()})
+            self.assertEqual(self.claims("notice"), {"session:recipient": started.isoformat()})
+            self.assertEqual(len(self.relayed), 1)
+            clock.return_value = expires
+            self.assertEqual(send.send(named).outcome, "sent")
+        self.assertEqual(self.claims("notice"), {"staff:recipient": expires.isoformat(), "session:recipient": started.isoformat()})
         self.assertEqual(len(self.relayed), 2)
 
     def test_failed_alias_claim_keeps_an_older_successful_logical_claim(self) -> None:
