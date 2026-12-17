@@ -102,7 +102,7 @@ message text as one JSON line in STATE/log.jsonl:
   FAILED: why    not delivered and not kept: a Codex recipient,   exit 3
                  the user, or ssh to HOST
   REPLACED: why  a newer version replaced this push; not sent     exit 0
-  KEPT: why      saved during silence or for a message group      exit 0
+  KEPT: why      saved for later delivery                         exit 0
   REFUSED: why   rejected before delivery; not kept              exit 2
   HELD: not sent, failed review; revise and resend, no fallback     exit 4
         The detail gives the template for an auto-mode refusal or paid credit use.
@@ -132,6 +132,7 @@ import hashlib
 import json
 import math
 import os
+import errno
 import re
 import selectors
 import shlex
@@ -1098,6 +1099,14 @@ class RecordedDeliveryAcceptance(Result):
     """This keyed send has durable acceptance; later bookkeeping must not repeat it."""
 
 
+class RecordedQueuedHandoff(RecordedDeliveryAcceptance, QueuedHandoff):
+    """The queue has the message and the key records the handoff."""
+
+
+class RelayTransportFailure(Result):
+    """The relay could not complete the transport."""
+
+
 class RecipientNotReached(Result):
     """The send attempt transmitted no message bytes to the recipient."""
 
@@ -1543,6 +1552,8 @@ def queue_for(to: str, *, membership: staff.StaffSnapshot | None = None) -> Path
     """Use a staff ID for names and a native key for explicit addresses."""
     if to.startswith("session:") and len(to) > len("session:"):
         return queue_path(f"session-{to.removeprefix('session:')}")
+    if to.startswith("codex:") and len(to) > len("codex:"):
+        return queue_path(to)
     if to.startswith("uds:"):
         session = sessions.addressed(to, sessions.live_sessions())
         if session is None:
@@ -3553,7 +3564,7 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             if message.review_batch:
                 _ = state.pop("batch_submission", None)
             return True
-        if result.outcome not in ("sent", "queued"):
+        if result.outcome not in ("sent", "queued", "kept"):
             return False
         later = state["last"].get(recipient.value)
         newer = later is not None and datetime.fromisoformat(later) > at
@@ -4040,6 +4051,15 @@ def _fixed_staff_relay_plan(message: Message, selection: FixedStaffLookup) -> Re
     return RelayAttempt(replace(plan.message, claude_attempt=replace(attempt, staff_requirement=selection)))
 
 
+def _can_keep_transport(options: Options, message: Message, pause: PauseDelivery) -> bool:
+    """Only a new send needs a queue row. A release already owns its copy."""
+    acceptance = message.acceptance
+    if isinstance(acceptance, StaffTransportAcceptance):
+        acceptance = acceptance.previous
+    return (options.kept_entry is None and pause is PauseDelivery.ORDINARY and not options.director_release
+            and not message.review_batch and not isinstance(acceptance, MovePromptAcceptance))
+
+
 def relay_socket(message: Message, timeout: float, *,
                  selection: RecipientSelection | NoFixedStaffLookup = NO_FIXED_STAFF_LOOKUP,
                  review_session: str = "", pinned_generation: bool = False) -> tuple[Message, Result]:
@@ -4361,9 +4381,10 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 sender_staff_id = entry.get("sender_staff_id")
                 with relay_from_staff(sender_staff_id if sender_staff_id else NoStaffSender()):
                     _, result = relay_socket(plan.message, delivery_timeout())
-                if isinstance(result, UncertainRelayDelivery):
-                    lines.append(f"UNCONFIRMED: socket queue {path}: {result.detail}; the next drain archives it")
-                    code = EXIT["failed"]
+                if isinstance(result, (UncertainRelayDelivery, RelayTransportFailure)):
+                    # A result lets the receiver collect the existing row after this attempt.
+                    log(message, QueuedHandoff("kept", result.detail), started)
+                    lines.append(f"KEPT: socket queue {path}: {result.detail}")
                     continue
                 log(message, result, started)
                 if result.outcome != "sent":
@@ -5553,6 +5574,9 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     tool_detail = describe(answer) if observed.tool_output is RelayToolOutput.INCLUDE else ""
     # A failed reply after a batch write leaves delivery unconfirmed.
     if success is False and approved_forward and (review_delivery or staff_delivery) and not review_batch:
+        # SendMessage also reports socket errors with success=false.
+        if describe(answer).startswith("Failed to send to uds:") or _transient_socket_error(describe(answer)):
+            return _unaccepted_relay(forward, tool_detail or "SendMessage transport error")
         detail = tool_detail or "SendMessage rejected the message"
         return CheckedRelayRejection("failed", detail) if staff_delivery else Result("failed", detail)
     if result.get("is_error") is True or success is not True:
@@ -5569,6 +5593,20 @@ def read_relay(observed: RelayTransportResponse, text: str, *, summary: str | No
     if len(sends) > 1:
         detail += f"; forwarded 1 of {len(sends)} SendMessage calls"
     return CheckedRelayAcceptance(tool_id, detail)
+
+
+def _transient_socket_error(reason: str) -> bool:
+    """Read the socket error when a transport returns only its text."""
+    if reason.lower().startswith(("timed out", "connection reset by peer", "broken pipe", "socket is busy")):
+        return True
+    return any(reason.startswith(f"[Errno {number}]") for number in (
+        errno.EAGAIN, errno.EBUSY, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE, errno.ETIMEDOUT))
+
+
+def _relay_transport_failure(forward: RelayForward, reason: str) -> Result:
+    if isinstance(forward, (RelayRequestNotForwarded, RelayPrefixOnly)):
+        return RelayTransportFailure("failed", reason)
+    return _unaccepted_relay(forward, reason)
 
 
 def _unaccepted_relay(forward: RelayForward, reason: str, *, queue_if_unsent: bool = False) -> Result:
@@ -6250,7 +6288,7 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                     try:
                         forwarding = executor.submit(copy_context().run, forward)
                     except RuntimeError as error:
-                        return _unaccepted_relay(write.state, f"cannot start the relay proxy thread: {error}")
+                        return _relay_transport_failure(write.state, f"cannot start the relay proxy thread: {error}")
                     try:
                         result = run([*command, "--settings", settings], relay_prompt(target), timeout, env, Path.home())
                     finally:
@@ -6266,7 +6304,7 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                         if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
                             raise
-                        return _unaccepted_relay(write.state, f"cannot forward through the checked socket: {error}")
+                        return _relay_transport_failure(write.state, f"cannot forward through the checked socket: {error}")
         if isinstance(forwarded, unit_lookup.SocketUnavailable):
             return forwarded
         return RelayTransportResponse(*result, target.to, forwarded)
@@ -6275,7 +6313,7 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
             raise
-        return _unaccepted_relay(write.state, f"cannot relay through the checked socket: {error}")
+        return _relay_transport_failure(write.state, f"cannot relay through the checked socket: {error}")
     finally:
         if isinstance(write.state, (RelayRequestNotForwarded, RelayPrefixOnly)):
             _save_transport_proof(message.acceptance, "rejected")
@@ -6418,6 +6456,8 @@ def relay(message: Message, timeout: float) -> Result:
     if isinstance(observed, unit_lookup.ClaudeSocketAbsent):
         return ConfirmedSocketMiss("queued", observed.reason)
     if isinstance(observed, unit_lookup.SocketUnavailable):
+        if _transient_socket_error(observed.reason.removeprefix("cannot check the messaging socket: ")):
+            return RelayTransportFailure("failed", observed.reason)
         return RecipientNotReached("failed", observed.reason)
     if isinstance(observed, Result):
         return observed
@@ -6459,7 +6499,7 @@ def relay(message: Message, timeout: float) -> Result:
         if isinstance(observed.forward, RelayRequestForwarded) and not isinstance(result, UncertainRelayDelivery):
             return (result._replace(detail="the relay did not confirm delivery")
                     if mac_token_relay and not mac_announcement else result)
-        return _unaccepted_relay(observed.forward, f"relay timed out after {timeout:g} s")
+        return _relay_transport_failure(observed.forward, f"relay timed out after {timeout:g} s")
     if mac_announcement:
         if login is mac_fallback_token.RelayLogin.FAILED and isinstance(observed.forward, RelayRequestNotForwarded):
             return result._replace(detail="Mac relay login failed")
@@ -6619,10 +6659,14 @@ def deliver_codex(
     never_submitted = isinstance(acceptance, StaffTransportAcceptance) and not acceptance.started
     if isinstance(queued, codex_daemon.QueueTimedOut):
         if never_submitted:
-            return RecipientNotReached("failed", f"timed out before queue submission after {queued.seconds:g} s")
+            return RelayTransportFailure("failed", f"timed out before queue submission after {queued.seconds:g} s")
         if message.once_per_key:
             return UncertainRelayDelivery("failed", f"timed out after {queued.seconds:g} s")
-        return Result("failed", f"timed out after {queued.seconds:g} s")
+        if isinstance(acceptance, MovePromptAcceptance):
+            return Result("failed", f"timed out after {queued.seconds:g} s")
+        return RelayTransportFailure("failed", f"timed out after {queued.seconds:g} s")
+    if _transient_socket_error(queued.reason):
+        return RelayTransportFailure("failed", queued.reason)
     if never_submitted:
         return RecipientNotReached("failed", queued.reason)
     return Result("failed", queued.reason)
@@ -11331,6 +11375,14 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             result = deliver_codex(message, route, options.timeout, selection=options.selection,
                                    review_recipient=stable.value,
                                    delivery_id=options.delivery_id if isinstance(owner, staff.StaffOwner) else "")
+            if (isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
+                    and _can_keep_transport(options, message, pause_delivery)):
+                address = f"codex:{route.thread_id}"
+                message.acceptance.start()
+                enqueue(replace(message, to=address, review_queue_recipient=stable.value), result.detail, started,
+                        recipient=StableRecipient(address), order=order, membership=membership)
+                _save_transport_proof(message.acceptance, "accepted")
+                result = QueuedHandoff("kept", result.detail)
         elif isinstance(route, QueuedStaffRecipient):
             if pause_delivery is not PauseDelivery.ORDINARY:
                 return RecipientNotReached("failed", f"no live director answers to {route.name} ({route.session_id})")
@@ -11364,16 +11416,23 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     attempt = delivery_message.claude_attempt
                     assert isinstance(attempt, ClaudeDeliveryAttempt) and isinstance(attempt.recipient, StaffClaudeRecipient)
                     return delivery_message, relayed_result._replace(receiver=attempt.recipient.current.address)
-                if relayed_result.outcome != "queued":
+                if (isinstance(relayed_result, (UncertainRelayDelivery, RelayTransportFailure))
+                        and _can_keep_transport(options, relay_message, pause_delivery)):
+                    relayed_result = QueuedHandoff("kept", relayed_result.detail)
+                elif relayed_result.outcome != "queued":
                     return delivery_message, relayed_result
                 failure = RecipientNotReached if isinstance(relayed_result, RecipientNotReached) else Result
-                if fixed or options.kept_entry is not None or pause_delivery is not PauseDelivery.ORDINARY:
+                if (fixed and relayed_result.outcome != "kept" or options.kept_entry is not None
+                        or pause_delivery is not PauseDelivery.ORDINARY):
                     return delivery_message, failure("failed", relayed_result.detail)
                 attempt = delivery_message.claude_attempt
                 assert isinstance(attempt, ClaudeDeliveryAttempt)
                 if options.director_release:
                     return delivery_message, relayed_result._replace(outcome="failed")
                 queue_recipient = attempt.recipient
+                if (isinstance(queue_recipient, RelayProcessRecipient) and relayed_result.outcome == "kept"
+                        and isinstance(queue_recipient.reply_to, ConversationRecipient)):
+                    queue_recipient = queue_recipient.reply_to
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return delivery_message, failure("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
@@ -11406,6 +11465,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     return Result("failed", completed.reason)
                 if not completed:
                     claim_result = RepeatPending("a later send took the key")
+                elif postmaster_identity.key is not None and isinstance(relayed, QueuedHandoff):
+                    return RecordedQueuedHandoff(*relayed)
                 elif postmaster_identity.key is not None and relayed.outcome in ("sent", "queued"):
                     return RecordedDeliveryAcceptance(*relayed)
                 return relayed

@@ -1924,7 +1924,28 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.log()[-1]["via"], "postmaster")
 
-    def test_review_key_keeps_one_unconfirmed_relay_across_sender_processes(self) -> None:
+    def test_socket_timeout_keeps_the_approved_message_until_release(self) -> None:
+        self.session("recipient", "Recipient")
+        error = "Failed to send to uds:/tmp/delivery.sock: Timed out sending to /tmp/delivery.sock"
+        events = stream(INIT, call(STAND_IN), answer(json.dumps({"success": False, "message": error})))
+        response = send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET,
+                                               send.RelayRequestForwarded("t1", "hello"))
+        for staff_delivery in (False, True):
+            result = send.read_relay(response, "hello", staff_delivery=staff_delivery)
+            assert isinstance(result, send.UncertainRelayDelivery)
+            self.outcome = result
+            address = "session:recipient"
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(send.main(["--here", "--to", address, "--from", "Sender", "--text", "hello"]), 0)
+            self.assertEqual(output.getvalue(), f"KEPT: {error}; delivery unconfirmed\n")
+            entry, = send.read_queue(send.queue_for(address))
+            self.assertEqual(entry["text"], "hello")
+            self.assertIn("hello", send.pending(address))
+            self.assertEqual(send.pending(address), "")
+
+    def test_legacy_review_key_keeps_one_unconfirmed_relay_across_sender_processes(self) -> None:
+        # Reproduce a claim from before the queue handoff.
+        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
@@ -1941,7 +1962,9 @@ class SendTests(SendFixture):
             self.assertIn("FAILED: postmaster delivery is unconfirmed", ordinary.getvalue())
         self.assertEqual(len(self.relayed), 1)
 
-    def test_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
+    def test_legacy_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
+        # Reproduce a claim from before the queue handoff.
+        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=2\n")
@@ -3685,7 +3708,9 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual([item.key for item in self.relayed], [key])
         self.assertEqual(self.kept_entries(member), [])
 
-    def test_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
+    def test_legacy_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
+        # Reproduce a claim from before the queue handoff.
+        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         key = "worker-completion:exhausted:done"

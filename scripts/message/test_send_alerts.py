@@ -1503,7 +1503,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout())
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
 
-    def test_codex_queue_failure_and_timeout_are_failed_and_never_kept(self) -> None:
+    def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
         failures = (
             (codex_daemon.QueueFailed("thread is closed"), "thread is closed"),
             (codex_daemon.QueueTimedOut(0.5), "timed out after 0.5 s"),
@@ -1521,9 +1521,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 result = send.send(options._replace(acceptance=acceptance))
                 self.assertEqual(type(result), send.Result)
                 self.assertTrue(acceptance.may_have_started)
-            self.assertEqual(code, 3)
-            self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
-        self.assertEqual(send.pending("codex:thread-one"), "")
+            if isinstance(queue_result, codex_daemon.QueueTimedOut):
+                self.assertEqual(code, 0)
+                self.assertEqual(output.getvalue(), f"KEPT: {detail}\n")
+                self.assertIn("hello", send.pending("codex:thread-one"))
+            else:
+                self.assertEqual(code, 3)
+                self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
+            self.assertEqual(send.pending("codex:thread-one"), "")
 
     def test_account_move_does_not_queue_a_second_copy_after_codex_rejects_the_request(self) -> None:
         from scripts.agents import stop_resume
@@ -1689,7 +1694,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual(queue.call_args.args[:2], (self.daemon_owner(), thread))
 
-    def test_keyed_review_can_retry_when_the_deadline_precedes_the_queue_write(self) -> None:
+    def test_keyed_review_waits_in_the_queue_when_the_deadline_precedes_the_write(self) -> None:
         written: list[dict[str, object]] = []
 
         def daemon(connection: socket.socket) -> None:
@@ -1724,15 +1729,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             first = io.StringIO()
             with (mock.patch("scripts.message.codex_daemon._DaemonClient.call", autospec=True, side_effect=expire),
                   redirect_stdout(first)):
-                self.assertEqual(send.main(args), 3)
-            self.assertTrue(first.getvalue().startswith("FAILED: timed out after "))
+                self.assertEqual(send.main(args), 0)
+            self.assertTrue(first.getvalue().startswith("KEPT: timed out after "))
             self.assertEqual(written, [])
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(send.main(args), 0)
                 self.assertEqual(send.main(args), 0)
-        self.assertEqual(len(written), 1)
+        self.assertEqual(written, [])
+        self.assertIn("hello", send.pending("codex:thread-one"))
 
-    def test_keyed_review_reuses_the_daemon_message_id_after_a_queue_timeout(self) -> None:
+    def test_keyed_review_keeps_the_message_after_a_lost_daemon_reply(self) -> None:
         requests: list[dict[str, object]] = []
         accepted: set[str] = set()
 
@@ -1763,14 +1769,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(roster, "roster", return_value=self.recipient_roster([row], []))):
             first = io.StringIO()
             with redirect_stdout(first):
-                self.assertEqual(send.main(args), 5)
-            self.assertIn("PENDING: Codex queue acceptance is unconfirmed", first.getvalue())
+                self.assertEqual(send.main(args), 0)
+            self.assertIn("KEPT: Codex queue acceptance is unconfirmed", first.getvalue())
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(send.main(args), 0)
                 self.assertEqual(send.main(args), 0)
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(len(requests), 1)
         self.assertEqual(len(accepted), 1)
+        self.assertIn("hello", send.pending("codex:thread-one"))
 
     def test_local_roster_is_read_once_for_every_roster_address_and_bare_name(self) -> None:
         self.staff_member("thread-one", "thread-one")
