@@ -171,7 +171,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_explicit_account_environment_omits_every_prepared_removal(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
-        flags = ("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        flags = ("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                  "--cwd", str(prior), "--account", "claude2")
         self.prepare_herdr_launch(*flags)
         prepared = accounts.PreparedAccount({"ACCOUNT_TEST_VARIABLE": "selected", "CLAUDE_CODE_OAUTH_TOKEN": "remove-me"},
@@ -191,7 +191,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         errors = io.StringIO()
         with (patch.dict(os.environ, self.env), redirect_stderr(errors),
               patch.object(accounts, "prepared_account", return_value=accounts.AccountRefused("account logged out")) as prepared):
-            code = add_unit.main(["--production", self.production_name, "alpha", "--plan", "docs/plans/given.md",
+            code = add_unit.main(["--production", self.production_name, "alpha", "docs/plans/given.md",
                                   "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3"])
         self.assertEqual(code, 2)
         self.assertIn("account logged out", errors.getvalue())
@@ -201,7 +201,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_attach_refuses_unclear_source_account_before_stopping(self) -> None:
         prior, trace = self.prepare_attach()
         with patch.object(inventory, "listing", return_value=[]):
-            result = self.cli("alpha", "--permanent", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+            result = self.cli("alpha", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertIn("source account is unclear", result.stderr)
         self.assertEqual(trace, [])
@@ -220,7 +220,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = transcript.write_text('\n'.join([json.dumps({"type": "assistant", "message": {"model": "opus"}}),
             json.dumps({"type": "user", "message": {"model": "ignored"}}),
             json.dumps({"type": "assistant", "message": {"model": "<synthetic>"}}), "{partial"]))
-        result = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        result = self.successful("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertIn("herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
         self.assertEqual(self.agent_arguments()[:4], ["--model", "sonnet", "--effort", "high"])
@@ -231,7 +231,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         prior = self.root / "prior-session"
         prior.mkdir()
         self.persist_herdr_unit("alpha", prior)
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        _ = self.successful("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(self.agent_arguments()[:2], ["--model", "sonnet"])
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
 
@@ -242,7 +242,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.env["NOTIFIER_SESSIONS_DIR"] = str(home / ".claude/sessions")
         self.env["CLAUDE_CONFIG_DIR"] = str(self.root / "caller account")
         directory = self.prepare_unit_account("claude3")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
         self.assertNotIn("CLAUDE_TEST_SECRET", self.pane_environment())
@@ -250,7 +250,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_selected_account_launch_never_reads_shutdown_holds(self) -> None:
         self.env["CLAUDE_CONFIG_DIR"] = str(self.root / "caller account")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
 
     def test_better_candidate_after_readiness_keeps_the_stored_group_account(self) -> None:
@@ -271,7 +271,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
             patch.object(add_unit, "ensure_worktree", side_effect=change_role_after_worktree),
         ):
             result = add_unit.main([
-                "--production", self.production_name, "alpha", "--plan", "docs/plans/given.md",
+                "--production", self.production_name, "alpha", "docs/plans/given.md",
             ])
 
         self.assertEqual(result, 0)
@@ -286,7 +286,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
             )
 
     def test_new_claude2_unit_passes_its_numbered_account_variables(self) -> None:
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(Path(self.env["HOME"]) / ".claude"))
 
@@ -305,7 +305,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
         self.use_test_production()
         name = f"launch-{unit_type}"
-        _ = self.successful(name, "--unit-type", unit_type, "--standby", "--code-mode")
+        _ = self.successful(name, "--unit-type", unit_type, "--code-mode")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(test_home))
         with patch.dict(os.environ, self.env):
             row = staff.initial_snapshot().by_current_session(self.env["FAKE_CLAUDE_SESSION_ID"])
@@ -316,7 +316,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.write_agent_config()
         _ = write_registry(self.agent_config, {"compact_windows": {"unit": "250k"}}, update=True)
         directory = self.prepare_unit_account("claude3")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
         arguments = self.agent_arguments()
         self.assertEqual(arguments.count("--autocompact"), 1)
@@ -328,7 +328,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         prior = self.root / "prior-session"
         prior.mkdir()
         with patch.object(add_unit, "unit_profile_snapshot", side_effect=AssertionError("live move read a test profile")):
-            _ = self.successful("alpha", "--plan", "docs/plans/given.md",
+            _ = self.successful("alpha", "docs/plans/given.md",
                 "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
         self.assert_director_flags("sonnet", "high")
@@ -339,7 +339,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.persist_unit_account(directory, session="alpha", model="opus")
         prior = self.root / "prior-session"
         prior.mkdir()
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md",
+        _ = self.successful("alpha", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
@@ -349,7 +349,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = write_registry(self.agent_config, {"compact_windows": {"unit": "250k"}}, update=True)
         prior = self.root / "prior-session"
         prior.mkdir()
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+        _ = self.successful("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
                             "--cwd", str(prior), "--autocompact", "200k")
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume"):arguments.index("--resume") + 4],
@@ -388,7 +388,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
                               (("--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--autocompact", "big"),
                                "token count such as 200k")):
             with self.subTest(flags=flags):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", *flags)
+                result = self.cli("alpha", "docs/plans/given.md", *flags)
                 self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
                 self.assertIn(reason, result.stderr)
         self.assertEqual(self.repository_state(), before)
@@ -403,11 +403,11 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.persist_unit_account(old, session="alpha")
         prior = self.root / "prior-session"
         prior.mkdir()
-        self.prepare_herdr_launch("alpha", "--plan", "docs/plans/given.md",
+        self.prepare_herdr_launch("alpha", "docs/plans/given.md",
                                   "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         with (patch.dict(os.environ, self.env),
               patch.object(accounts, "prepared_account", wraps=accounts.prepared_account) as prepared):
-            code = add_unit.main(["--production", self.production_name, "alpha", "--plan", "docs/plans/given.md",
+            code = add_unit.main(["--production", self.production_name, "alpha", "docs/plans/given.md",
                 "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior)])
         self.assertEqual(code, 0)
         prepared.assert_any_call("claude1", resume=True)
@@ -419,7 +419,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         directory = self.prepare_unit_account("claude1")
         prior = self.root / "prior-session"
         prior.mkdir()
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md",
+        _ = self.successful("alpha", "docs/plans/given.md",
             "--resume", "9c4ae85d-eb74-56be-a309-c9d336878d2b", "--cwd", str(prior))
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
 
@@ -429,7 +429,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         directory.mkdir()
         _ = self.prepare_unit_account("claude1")
         before = self.repository_state()
-        result = self.cli("alpha", "--plan", "docs/plans/given.md",
+        result = self.cli("alpha", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.checkout), "--config-dir", str(directory))
         self.assertEqual(result.returncode, 2)
         self.assertIn("claude1", result.stderr)
@@ -442,7 +442,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         prior = self.root / "prior-session"
         prior.mkdir()
         before = self.repository_state()
-        result = self.cli("alpha", "--plan", "docs/plans/given.md",
+        result = self.cli("alpha", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--config-dir", str(directory))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(result.stderr.splitlines()), 1)
@@ -456,7 +456,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         directory = self.prepare_unit_account("claude3")
         prior = self.root / "prior-session"
         prior.mkdir()
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md",
+        _ = self.successful("alpha", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3", "--model", "opus")
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
@@ -467,7 +467,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = self.prepare_unit_account("claude2")
         _ = self.prepare_unit_account("claude1")
         before = self.repository_state()
-        result = self.cli("alpha", "--plan", "docs/plans/given.md",
+        result = self.cli("alpha", "docs/plans/given.md",
             "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.checkout), "--account", "claude2")
         self.assertEqual(result.returncode, 2)
         self.assertIn("claude1", result.stderr)
@@ -480,8 +480,8 @@ class AddUnitAccountsTests(AddUnitTestCase):
             checked_groups_file(accounts.groups_file()).unlink()
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        for mode in (("--plan", "docs/plans/given.md"), ("--standby",),
-                     ("--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.checkout))):
+        for mode in (("docs/plans/given.md",), (),
+                     ("docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.checkout))):
             with self.subTest(mode=mode):
                 result = self.cli("alpha", *mode)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -494,7 +494,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         directory = self.select_unit_account("claude3")
         directory.mkdir()
         before = self.repository_state()
-        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2)
         self.assertIn("claude3", result.stderr)
         self.assertEqual(self.repository_state(), before)
@@ -507,7 +507,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.env["CLAUDE_CONFIG_DIR"] = str(caller)
         path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3"}))
-        for name, mode in (("alpha", ("--plan", "docs/plans/given.md")), ("beta", ("--standby",))):
+        for name, mode in (("alpha", ("docs/plans/given.md",)), ("beta", ())):
             with self.subTest(mode=mode):
                 _ = self.successful(name, *mode)
                 self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
@@ -516,7 +516,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         """F004: matching --account selects no alternative account."""
         _ = write_registry(self.agent_config, {'roles': {'unit.alpha': 'codex:gpt-test:medium', 'unit': 'claude:sonnet:high'}})
         directory = self.prepare_unit_account("claude1")
-        flags = ["alpha", "--plan", "docs/plans/given.md", "--account", "claude1"]
+        flags = ["alpha", "docs/plans/given.md", "--account", "claude1"]
         arguments = ["--production", self.production_name, *flags, "--profile", "codex:gpt-test:medium"]
         before = self.agent_config.read_bytes()
         with patch.object(add_unit, "unit_profile_snapshot", side_effect=AssertionError("live launch read a test profile")):
@@ -537,19 +537,19 @@ class AddUnitAccountsTests(AddUnitTestCase):
         directory = self.prepare_unit_account("claude1")
         path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude1"}))
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
 
     def test_sonnet_director_row_changes_launch_model_and_effort(self) -> None:
         self.write_agent_config(director="sonnet:xhigh")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
         self.assert_director_flags("sonnet", "xhigh")
 
     def test_director_row_without_effort_refuses_the_launch(self) -> None:
         self.write_agent_config(director="opus")
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr.strip(), "add_unit: ERROR: expected <family>:<model>:<effort>")
         self.assert_no_launch_change(document, head)
@@ -558,7 +558,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.write_agent_config(family="codex")
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr.strip().splitlines(), [
@@ -603,7 +603,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 repository = self.repository_state()
                 staff_before = self.staff.staff_file.read_bytes()
                 launches = self.herdr_calls()
-                refused = pilot_cli(self, pilot.name, "--standby", "--account", label)
+                refused = pilot_cli(self, pilot.name, "--account", label)
                 self.assertNotEqual(refused.returncode, 0, refused.stdout)
                 self.assertIn(problem, refused.stderr)
                 self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}, before)
@@ -618,7 +618,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 self.assertFalse(production.log.exists())
 
         self.production_name = "build-followups"
-        _ = self.successful("fixture-claude-control", "--standby")
+        _ = self.successful("fixture-claude-control")
         self.assert_director_flags("opus", "high")
         self.assertEqual(Path(self.pane_environment()["CLAUDE_CONFIG_DIR"]), pilot.account_home.with_name(".claude2"))
 
@@ -699,7 +699,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         def arguments(_pid: int) -> list[str]:
             return native_arguments
 
-        command = (name, "--standby", "--unit-type", unit_type)
+        command = (name, "--unit-type", unit_type)
         with patch.dict(os.environ, self.env):
             production = read_production(self.production_name)
         intent_file = add_unit.unit_intent_path(production, name)
@@ -774,7 +774,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.write_agent_config(claude_set=False)
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr.strip().splitlines(), [
