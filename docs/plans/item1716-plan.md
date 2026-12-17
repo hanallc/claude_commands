@@ -288,7 +288,6 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 6. Remove completed profile operation receipts from the `staff.json-profiles` folder and the demotion journals they link. Keep open receipts. Test that recovery still finds an open receipt after the cleanup.
 7. Reject a `set_model` write on the Mac whose base revision is earlier than a rename publication. Test a rename and a Mac `set_model` edit on the same row, and require one row.
 8. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 5’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
-9. Refuse to start while the role configuration publication lists any host in `pending_hosts`. Today the 6b publication lists the Mac. Test the refusal with a pending host and the start with none.
 
 **Files:**
 

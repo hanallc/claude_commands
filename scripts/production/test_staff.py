@@ -38,7 +38,7 @@ from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
-from scripts.herdr import herdr, launch_records, worker_panes
+from scripts.herdr import pane_reader, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -134,7 +134,7 @@ class StaffKindTests(StaffTestCase):
 
         process = staff.UnitProcess(199101, 123, local_probe=alive)
         with (mock.patch.object(os, "fsync", side_effect=sync),
-              mock.patch.object(herdr.Herdr, "result", side_effect=AssertionError("staff queried Herdr")),
+              mock.patch.object(pane_reader.HerdrReader, "result", side_effect=AssertionError("staff queried Herdr")),
               self.assertRaisesRegex(staff.StaffRefused, "generation changed")):
             _ = staff.ensure("test_unit", name="process-test", parent=staff.ReportsTo(runner.id),
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
@@ -284,13 +284,13 @@ class StaffKindTests(StaffTestCase):
                 admitted = staff.ensure("showrunner", name=member.name)
                 self.assertEqual((admitted.id, admitted.kind), (member.id, member.kind))
 
-    def test_profile_rename_recovery_uses_the_stored_kind_in_a_legacy_registry(self) -> None:
+    def test_profile_rename_recovery_checks_both_stored_kinds(self) -> None:
         live = staff.rename(fixture_member("showrunner", name="fixture-live").id, "i1716-fixture-live")
         test = fixture_member("test_showrunner", name="fixture-test")
-        with (mock.patch.object(staff, "_approved_registry_profiles", return_value=False),
-              mock.patch.object(staff, "_profile_receipts", return_value=[]) as receipts):
+        with mock.patch.object(staff, "_profile_receipts", return_value=[]) as receipts:
             self.assertIsNone(staff.pending_profile_rename(live.name, "i1716-destination"))
-            receipts.assert_not_called()
+            receipts.assert_called_once_with()
+            receipts.reset_mock()
             self.assertIsNone(staff.pending_profile_rename(test.name, "fixture-destination"))
             receipts.assert_called_once_with()
 
@@ -301,7 +301,7 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
         registry = session_records.sessions_dir() / f"{pid}.json"
         with (mock.patch.object(session_records, "process_start", return_value="fixture-start"),
               mock.patch.object(Path, "exists", autospec=True, return_value=False) as exists,
-              mock.patch("scripts.herdr.herdr.process_environment") as process_environment):
+              mock.patch("scripts.herdr.pane_reader.process_environment") as process_environment):
             self.assertEqual(staff.runtime_id(pid), "")
         exists.assert_called_once_with(registry)
         process_environment.assert_not_called()
@@ -2354,11 +2354,10 @@ class StaffTests(StaffCommandTestCase):
         owner = models_registry.resolve_profile_owner("unit", unit.id, staff.snapshot())
         named = "unit.models.model"
         compact = "unit.models.compact_window"
-        registry = write_registry(self.root / "promotion-models.conf", {"roles": {
-            owner.key: "codex:astra:xhigh",
-            named: "claude:opus:high",
-            compact: "120k",
-        }})
+        registry = write_registry(self.root / "promotion-models.conf", {
+            "roles": {owner.key.removesuffix(".model"): "codex:astra:xhigh", "unit.models": "claude:opus:high"},
+            "compact_windows": {"unit.models": "120k"},
+        })
         document = staff.LiveDoc("natedev", self.root / "child-production.md")
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
             promoted = staff.promote_unit(unit.id, name=unit.name, parent=parent.id, doc=document)
@@ -3747,7 +3746,8 @@ class StaffTests(StaffCommandTestCase):
         bare = f"unit.{live.name}.model"
         source = f"unit.{test.name}.model"
         registry = write_registry(self.root / "rename-models.conf", {"roles": {
-            bare: "claude:haiku:high", source: "claude:opus:high",
+            bare.removesuffix(".model"): "claude:haiku:high",
+            source.removesuffix(".model"): "claude:opus:high",
         }})
         target = live.name
         target_key = f"unit.{test_parent.name}/{target}.model"
@@ -3772,7 +3772,7 @@ class StaffTests(StaffCommandTestCase):
         new_parent = "fixture-destination-parent"
         source, destination = f"{parent.name}/{child.name}", f"{new_parent}/{child.name}"
         old_key, new_key = f"unit.{source}.model", f"unit.{destination}.model"
-        registry = write_registry(self.root / "destination-models.conf", {"roles": {old_key: "claude:opus:high"}})
+        registry = write_registry(self.root / "destination-models.conf", {"roles": {old_key.removesuffix(".model"): "claude:opus:high"}})
         record_stage = staff.record_profile_stage
 
         def interrupt(operation: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:

@@ -55,6 +55,8 @@ GUIDE = Path.home() / "rust/nate_style/message"
 LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.home() / ".claude")
           / "scripts/ux_style/load-ux-style.sh")
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
+MESSAGE_REVIEW_MODEL = "opus"
+MESSAGE_REVIEW_EFFORT = "medium"
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
 CONSOLE_REWRITE_PROMPT = """# Rewrite a Console draft
@@ -906,7 +908,7 @@ def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
             return fields["agent"], fields["effort"]
     except (OSError, subprocess.SubprocessError):
         pass
-    return "opus", "medium"
+    return MESSAGE_REVIEW_MODEL, MESSAGE_REVIEW_EFFORT
 
 
 def zone_line() -> str:
@@ -1636,7 +1638,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
     started = time.monotonic()
     console = isinstance(context, QuestionReview) and bool(context.console_kind)
     part_prompt = ""
-    account, model = "not selected", "opus"
+    account, model = "not selected", MESSAGE_REVIEW_MODEL
     timeout = timeout_seconds
     binary: ResolvedReviewerBinary | MissingReviewerBinary | ReviewerNotResolved = ReviewerNotResolved()
 

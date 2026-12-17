@@ -4663,7 +4663,8 @@ window.fetch=()=>new Promise(resolve=>{
         target = self.add('Keep the New item window usable')
         source = self.add('Check the linked item')
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
-        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+        delivered = threading.Event()
+        with self.studio_linked_changes_fixture(target, delivery_finished=delivered) as (_, page, status, _deliveries):
             self.check_studio_linked_changes(r"""
  await openRow(row(2));
  await openLinked(2);
@@ -4679,6 +4680,7 @@ window.fetch=()=>new Promise(resolve=>{
  words.setSelectionRange(5,15);
  words.dispatchEvent(new Event('input',{bubbles:true}));
 """)
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), 'The validation request did not finish delivery.')
             validation = status.slots(page, 'C1').validation
             assert isinstance(validation, change_page.ValidationRequested)
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
@@ -5805,7 +5807,16 @@ window.fetch=()=>new Promise(resolve=>{
  check(change(5).querySelector('[data-change-exchange]').textContent.includes('The Images page keeps New item'),
        'The first unread answer stays visible.');
  check(document.getElementById('filter-show-answered').dataset.filterCount==='1' && !row(1).hidden,'The item stays under Answers.');
- itemRead().click();
+ const fetchPage=window.fetch;
+ let readRequest;
+ window.fetch=(path,options)=>{
+  const response=fetchPage(path,options);
+  if(options?.method==='POST' && options.body instanceof URLSearchParams && options.body.get('action')==='read')
+   readRequest=response;
+  return response;
+ };
+ try{itemRead().click();}finally{window.fetch=fetchPage;}
+ if(!(await readRequest)?.ok) throw new Error('Mark read did not save.');
  await ready(()=>row(1).hidden && !change(5).querySelector('summary [data-new-answer]'),'the item Mark read');
  document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
  await openRow(row(1));
@@ -6333,7 +6344,7 @@ window.fetch=()=>new Promise(resolve=>{
         identity = f"L{row.number}"
         path = list_records.folder(row.keeper) / f"{identity}.md"
         working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
-        _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.latest_status=200\n")
         status = change_page.DeliveryStatus(self.root / "reviews")
         news = console.NewsRequest(status.root)
         updates = (
@@ -8949,6 +8960,15 @@ document.body.append(result);
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
         self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
 
+    def test_studio_cache_query_preserves_first_values_and_sorts_keys(self) -> None:
+        self.assertEqual(
+            list_page.studio_cache_query("show=parked&key=b&key=a&key=b&show=open&delivery=one"),
+            list_page.studio_cache_query("key=a&show=parked&key=b&delivery=two"),
+        )
+        self.assertNotEqual(list_page.studio_cache_query("show=open&show=parked"),
+                            list_page.studio_cache_query("show=parked&show=open"))
+        self.assertEqual(list_page.studio_cache_query("q=&q=old"), "q=&q=old")
+
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
                    " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
@@ -9671,6 +9691,12 @@ document.body.append(result);
             _ = seen.write_text("{")
             self.assertEqual(list_page.delivered_seen(root), frozenset())
             self.assertEqual(seen.read_text(), "{")
+
+    def test_delivered_seen_skips_unrelated_files_on_the_first_scan(self) -> None:
+        delivery = self.add("Current delivery", the_list.ItemState.DELIVERED)
+        _ = (the_list.folder(MORTY.id) / "Lnotes.md").write_text("Notes")
+        key = list_page.ListRecord(MORTY.id, delivery).delivery_key
+        self.assertEqual(list_page.delivered_seen(self.root / "reviews"), frozenset({key}))
 
     def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
         root = self.root / "reviews"
@@ -10703,8 +10729,13 @@ window.fetch=(url,options)=>{
         self.assertEqual(moved.producer, MORTY.id)
         log = self.render_card_fixture(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
         self.assertIn("Feedback for dwight", without_role_colors(log.split("</ol>", 1)[0]))
-        with patch.object(change_page, "send_to_staff") as send:
+        quiet = self.add("No pending feedback")
+        with (patch.object(change_page, "send_to_staff") as send,
+              patch.object(the_list, "_load", wraps=the_list._load) as read):  # pyright: ignore[reportPrivateUsage]
             list_page.recover_pending(self.root / "reviews")
+        read_ids = {call.args[1] for call in read.call_args_list}
+        self.assertIn(item.id, read_ids)
+        self.assertNotIn(quiet.id, read_ids)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(send.call_args.args[0], DWIGHT.id)
 
@@ -11710,7 +11741,7 @@ window.fetch=async(_path,options={})=>{
                     _ = the_list.add(MORTY.id, f"Move the series for item {number}", owner=OWNER.id, source="nate",
                                      changes={"state": list_records.ItemState.SCHEDULED, "schedule": series})
                 evaluate(r"""
-(async () => {
+window.scheduleChecks=(async function*(){
  window.refreshSchedules=()=>new Promise(resolve=>{
   const list=document.querySelector('[data-list]');
   const observer=new MutationObserver(()=>{
@@ -11839,6 +11870,7 @@ window.fetch=async(_path,options={})=>{
    }
   }
   await waitForSave(form,form.querySelector('[value=park]'));
+  yield;
  }
  for(const [number,action,scope,options] of [
   [1,'park','this',{date:'2026-12-01T14:00:00.000Z'}],
@@ -11938,9 +11970,15 @@ window.fetch=async(_path,options={})=>{
    check(words(current).value==='','Unpark clears the saved instruction from the next editor.');
    current.querySelector('[data-later-toggle]').click();
   }
+  yield;
  }
 })();
 """)
+                # Give each schedule case its own browser command deadline.
+                advance_schedule = "scheduleChecks.next().then(step=>step.done)"
+                while (finished := self.studio_evaluate(advance_schedule)) is False:
+                    pass
+                self.assertIs(finished, True)
                 evaluate(r"""
 (async () => {
  for(const [number,edited] of [[14,false],[15,true]]){
@@ -13671,7 +13709,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                           owner=OWNER.id, members=staff.snapshot())
         question = list_records.load(row.keeper, f"L{row.number}")
         with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
-            _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+            _ = write_config_fixture(conf.path("the_list"), "max_chars.latest_status=200\n")
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The layout fits."]), 0)
             stale_status = self.rendered_list_read(question, status)
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The labels fit."]), 0)

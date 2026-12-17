@@ -19,6 +19,7 @@ from time import monotonic
 import unittest
 from unittest import mock
 from collections.abc import Sequence
+from scripts.mac_test import command_capture
 from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.mac_test import offload, mac_test, claim_state
@@ -188,7 +189,7 @@ elif "--no-run" not in sys.argv:
                         failures.append(error)
 
                 def release(arguments: Sequence[str],
-                            deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                            deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     del deadline
                     parsed = mac_test.parser().parse_args(arguments[2:], namespace=mac_test.CliArguments())
                     with redirect_stdout(io.StringIO()):

@@ -16,6 +16,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.copies import copies
 from scripts.lib import conf
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
@@ -116,7 +117,7 @@ class MirrorScriptTests(unittest.TestCase):
         controller = offload.ProcessController()
         captured: list[str] = []
 
-        def capture(arguments: Sequence[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: Sequence[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             captured.append(arguments[-1])
             return offload.CommandOutput(0, "free_gib=120\nhost=fixture-mac\nrc=0\n", "")
 

@@ -1293,12 +1293,6 @@ class SnapshotReviewRecords(NamedTuple):
     list_publication: ListReviewPublicationInputs
 
 
-def moved_question(item: ReviewItem) -> bool:
-    source = item.source
-    return isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)) and any(
-        review_items.list_move_event(event) for event in review_events.decode(source.record.item.get('review_log', '')))
-
-
 def numbered_review_key(key: str) -> bool:
     return key.startswith(('question/', 'investigation/'))
 
@@ -1322,7 +1316,7 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources,
                                                  prepared_ledgers=efficiency_ledgers)
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
-    cards = review_items.ordered([item for item in items if item.state in active or moved_question(item)], sources, zone)
+    cards = review_items.ordered([item for item in items if item.state in active or review_items.question_moved(item)], sources, zone)
     for item in reports:
         if (item.state == ReviewState.DONE
                 and isinstance(source := item.source, review_items.InvestigationSource)
@@ -1461,9 +1455,10 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     for key, item in links.items():
         card = records.get(review_key(key))
         if card is not None and card.source is item.source:
-            published[key] = replace(item, exchange_handoff=card.exchange_handoff, moved_report=card.moved_report)
+            projected = replace(item, exchange_handoff=card.exchange_handoff, moved_report=card.moved_report)
+            published[key] = card if projected == card else projected
         else:
-            pending[key] = item
+            pending[key] = review_items.read_cold_question(item, members, zone)
     items = answer_sources.apply_review_handoffs(
         list(pending.values()), zone, sources=inputs, members=members, index=handoff_index)
     root_path = state_root()

@@ -51,7 +51,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.production.production_doc import Refusal, read_production
 from scripts.accounts import accounts
 from scripts.whoami.note_file import NumberedAccountLabel, note_name, parse_account_label
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.fake_herdr import CommandResponse, pane_list
 from scripts.production.add_unit_fake_foreground import FAKE_CLAUDE_PID as FAKE_CLAUDE_PID, fixture_foreground as fixture_foreground
 from scripts.production.fake_unit_host import confirm_tab_close, process as write_process, private_process_registry
@@ -61,7 +61,7 @@ from scripts.agents.test_support import registry_confirmation, ShutdownTestCase
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
 SCRIPT = Path(__file__).with_name("add_unit.py")
-REAL_HERDR_RUN_PROGRAM = herdr.run_program
+REAL_HERDR_RUN_PROGRAM = pane_reader.run_program
 REAL_KILL = os.kill
 ATTACH_SOURCE_PID = 991004
 MARKED_HERDR_PLACE = HerdrPlace("marked-herdr", "w7:p1")
@@ -129,8 +129,8 @@ def fixture_claude_ready(responses: dict[str, CommandResponse | list[CommandResp
     pane_reply = responses[f"{prefix} pane list"]
     assert not isinstance(pane_reply, list)
     report = pane_list(pane_reply["stdout"], ["--session", session], [])
-    panes = herdr.json_object(herdr.decode_object(report, "fixture panes")["result"], "fixture panes")
-    rows = [herdr.json_object(item, "fixture pane") for item in herdr.json_items(panes["panes"], "fixture panes")]
+    panes = pane_reader.json_object(pane_reader.decode_object(report, "fixture panes")["result"], "fixture panes")
+    rows = [pane_reader.json_object(item, "fixture pane") for item in pane_reader.json_items(panes["panes"], "fixture panes")]
     row = next(row for row in rows if row["pane_id"] == pane)
     row["agent_session"] = {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": identity}
     responses[f"{prefix} pane list"] = CommandResponse(code=0, stdout=json.dumps({"result": panes}))
@@ -139,8 +139,8 @@ def fixture_claude_ready(responses: dict[str, CommandResponse | list[CommandResp
     if key not in responses:
         responses[key] = CommandResponse(code=0, stdout=json.dumps({"result": {"agent": ready}}))
     elif isinstance(reply := responses[key], dict) and reply["code"] == 0:
-        report = herdr.json_object(herdr.decode_object(reply["stdout"], "fixture agent")["result"], "fixture agent")
-        agent = herdr.json_object(report["agent"], "fixture agent")
+        report = pane_reader.json_object(pane_reader.decode_object(reply["stdout"], "fixture agent")["result"], "fixture agent")
+        agent = pane_reader.json_object(report["agent"], "fixture agent")
         responses[key] = {**reply, "stdout": json.dumps({"result": {**report, "agent": {**ready, **agent}}})}
 
 
@@ -516,9 +516,9 @@ def submit_command(argv):
             with patch.object(subprocess, "run", execute):
                 return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
 
-        _ = self.enterContext(patch.object(herdr, "run_program", run_herdr))
+        _ = self.enterContext(patch.object(pane_reader, "run_program", run_herdr))
         if self.fixture_only_processes:
-            _ = self.enterContext(patch.object(herdr, "session_socket_request", side_effect=self.socket_reply))
+            _ = self.enterContext(patch.object(pane_reader, "session_socket_request", side_effect=self.socket_reply))
         real_popen = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
         def spawn(argv: list[str], **options: object) -> subprocess.Popen[str] | CompletedAgentCLI:
@@ -555,7 +555,7 @@ def submit_command(argv):
         if reply is None:
             raise HerdrFailure("no fixture pane process information")
         assert not isinstance(reply, list)
-        return herdr.json_object(herdr.decode_object(reply["stdout"], "fixture response")["result"], "fixture result")
+        return pane_reader.json_object(pane_reader.decode_object(reply["stdout"], "fixture response")["result"], "fixture result")
 
     def quota_reading(self, login: str, left: float, reset_days: float) -> None:
         with patch.dict(os.environ, self.env):
@@ -605,13 +605,13 @@ def submit_command(argv):
 
     def write_agent_config(self, *, family: str = "claude", director: str = "opus:xhigh",
                            claude_set: bool = True) -> None:
-        overrides: dict[str, dict[str, str | None]] = {
-            "assignments": {"production": family},
-            "production.claude": {"director": director} if claude_set else {"director": None, "showrunner": None},
-        }
-        if family == "codex":
-            overrides["production.codex"] = {"director": "gpt-test:high"}
-        _ = write_registry(self.agent_config, overrides)
+        claude = f"claude:{director}" if claude_set else ""
+        unit = ", ".join(profile for profile in ("codex:gpt-test:high" if family == "codex" else "", claude)
+                         if profile)
+        roles = {"unit": unit or None}
+        if not claude_set:
+            roles["showrunner"] = None
+        _ = write_registry(self.agent_config, {"roles": roles})
 
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"

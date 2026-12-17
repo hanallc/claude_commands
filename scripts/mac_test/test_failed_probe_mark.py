@@ -19,6 +19,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -105,7 +106,7 @@ class FailedProbeTests(OffloadCommandFixture):
 
     def test_two_mac_eligibility_reads_share_the_failure_backoff(self) -> None:
         target = target_config.configured_ssh_target("mac")
-        for failure in (offload.COMMAND_COULD_NOT_START, offload.COMMAND_TIMED_OUT,
+        for failure in (command_capture.COMMAND_COULD_NOT_START, command_capture.COMMAND_TIMED_OUT,
                         offload.CommandOutput(255, "", "private connection refused")):
             with self.subTest(failure=type(failure).__name__):
                 eligibility.backoff_path("mac").unlink(missing_ok=True)
@@ -126,7 +127,7 @@ class FailedProbeTests(OffloadCommandFixture):
     def test_probe_logs_only_failure_and_recovery_transitions(self) -> None:
         config = eligibility.read_config(self.config_path)
         errors = io.StringIO()
-        with mock.patch.object(offload.ProcessController, "capture", return_value=offload.COMMAND_COULD_NOT_START) as capture, \
+        with mock.patch.object(offload.ProcessController, "capture", return_value=command_capture.COMMAND_COULD_NOT_START) as capture, \
              redirect_stderr(errors):
             for _ in range(3):
                 self.assertIsInstance(offload.probe_mac(offload.ProcessController(), config, self.identity),

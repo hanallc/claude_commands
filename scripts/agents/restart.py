@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cas
 from importlib import import_module
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
@@ -135,7 +135,7 @@ class ProfileSwitchPane:
         try:
             terminal = client.command_terminal(self.pane)
         except herdr_types.HerdrFailure as error:
-            if isinstance(client.pane_row(self.pane), herdr.NoPane):
+            if isinstance(client.pane_row(self.pane), pane_reader.NoPane):
                 raise herdr_types.HerdrFailure(f"{self.pane}: the saved pane is missing", "pane_not_found") from error
             raise
         if terminal != self.terminal:
@@ -379,7 +379,7 @@ def verify_unstarted_profile_pane(client: herdr.Herdr, pane: str, terminal: str)
     if not pane:
         return
     row = client.pane_row(pane)
-    if isinstance(row, herdr.NoPane):
+    if isinstance(row, pane_reader.NoPane):
         return
     if row["session_id"] is not None or not herdr.check_target(
             "", action="close", place=herdr.HerdrPlace(client.session, pane), terminal=terminal, pane_info=row, client=client):
@@ -403,12 +403,12 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
                              owner_kind: staff.Kind | None = None) -> None:
     """Check the current model and effort of the verified pane."""
     terminal = terminal or client.command_terminal(pane)
-    process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+    process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
     if process.current_identity != identity:
         raise herdr_types.HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
     if settings.kind == "claude":
         home = process_account_home(process.environment, "CLAUDE_CONFIG_DIR", "claude")
-        model = claude_account_model(settings.model, home, herdr.PROGRAM_TIMEOUT_SECONDS)
+        model = claude_account_model(settings.model, home, pane_reader.PROGRAM_TIMEOUT_SECONDS)
         wanted = session_footer.claude_model_key(model)
         visible = (claude_pane_profile(client, pane, terminal, identity),)
     else:
@@ -477,7 +477,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         if launch.settings.kind == "codex":
             options = iter(native.arguments[1:])
             proved = any(option == "-c" and value == marker for option, value in
-                         (herdr.codex_option(arg, options) for arg in options))
+                         (pane_reader.codex_option(arg, options) for arg in options))
         else:
             proved = identity == start.marker and ("--session-id", start.marker) in zip(native.arguments, native.arguments[1:])
         if not proved:
@@ -2090,7 +2090,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             opening = opening.for_backend(kind)
         expectation = None
         if base_kind(row.kind) == "producer":
-            if configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind):
+            if configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration):
                 profile = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
                     row, row.current_session, Path(folder), selected_home, profile, configuration)
@@ -2455,7 +2455,7 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
                 observed = herdr.read_conversation(str(row.current_session), codex=codex)
             if isinstance(observed, herdr.LiveConversation):
                 if (isinstance(account, AllRestartAccounts)
-                        or any(account_matches(observed.kind, herdr.process_environment(pid), account)
+                        or any(account_matches(observed.kind, pane_reader.process_environment(pid), account)
                                for pid in observed.pids)
                         or not observed.pids and observed.kind == "codex"
                         and isinstance(account, accounts.CodexWorkersAccount)
@@ -2511,17 +2511,17 @@ def _codex_conversations(client: herdr.Herdr) -> PaneConversations:
                 _discovery_anomaly(f"Could not check the Herdr panes. {_error_reason(error)}")
         return PaneConversations(herdr.codex_conversations(), names)
     try:
-        tabs = {herdr.json_text(tab.get("tab_id"), "tab id"):
-                herdr.json_text(tab.get("label") or "", "tab label") for tab in client.listed("tab")}
+        tabs = {pane_reader.json_text(tab.get("tab_id"), "tab id"):
+                pane_reader.json_text(tab.get("label") or "", "tab label") for tab in client.listed("tab")}
     except (OSError, ValueError, herdr_types.HerdrFailure):
         tabs = {}
     for pane in panes:
         display = "Herdr pane"
         try:
-            pane_id = herdr.json_text(pane.get("pane_id"), "pane id")
+            pane_id = pane_reader.json_text(pane.get("pane_id"), "pane id")
             display = f"Herdr pane {pane_id}"
             tab_name = tabs.get(str(pane.get("tab_id", "")), "")
-            label = herdr.json_text(pane.get("label") or "", "pane label")
+            label = pane_reader.json_text(pane.get("label") or "", "pane label")
             display = f"{tab_name} {label} ({pane_id})".strip()
             if checking_reboot is not None:
                 info = client.result("pane", "process-info", "--pane", pane_id).get("process_info")
@@ -2533,11 +2533,11 @@ def _codex_conversations(client: herdr.Herdr) -> PaneConversations:
                         live[owner.identity] = ()
                         resolved_tabs.add(f"{tab_name} (Codex thread unknown)")
                 continue
-            if identity := herdr.pane_session(pane):
+            if identity := pane_reader.pane_session(pane):
                 names[identity] = display
             if pane.get("agent") != "codex":
                 continue
-            info = herdr.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"),
+            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"),
                                      "native pane processes")
             identity = herdr.pane_native_process(info, "codex", pane).current_identity
             live[identity] = ()
@@ -2697,10 +2697,10 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
     unknown: list[str] = []
     for pid in pids:
         try:
-            place = herdr.herdr_place_of(pid)
+            place = pane_reader.herdr_place_of(pid)
             if isinstance(place, herdr.HerdrPlace):
                 herdr.forget_pane_evidence(place.session, place.pane)
-            process = herdr.native_process(pid, kind)
+            process = pane_reader.native_process(pid, kind)
             if process.current_identity != identity:
                 raise ValueError(f"pid {pid}: current conversation differs; original generation is unknown")
             state = sessions.process_liveness(pid, process.started)
@@ -2709,10 +2709,10 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
             elif isinstance(state, sessions.SessionLivenessUnknown):
                 raise OSError(state.reason)
             else:
-                place = herdr.herdr_place_of(pid)
+                place = pane_reader.herdr_place_of(pid)
                 if isinstance(place, herdr.HerdrPlace):
                     herdr.forget_pane_evidence(place.session, place.pane)
-                current = herdr.native_process(pid, kind)
+                current = pane_reader.native_process(pid, kind)
                 if current.started != process.started and current.current_identity != identity:
                     continue
                 raise ValueError(f"pid {pid}: generation changed without proof that the target exited")
@@ -2840,7 +2840,7 @@ def _restart_one(reference: str, why: str) -> str:
         if not isinstance(live, herdr.LiveConversation) or len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]
-        place = herdr.herdr_place_of(pid)
+        place = pane_reader.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace):
             raise OSError("The process has no proved Herdr pane")
         client = herdr.Herdr(place.session)
@@ -3548,7 +3548,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             return
         server_checked = True
         try:
-            server = herdr.restore_server(client.session, int(herdr.PROGRAM_TIMEOUT_SECONDS * 1000),
+            server = herdr.restore_server(client.session, int(pane_reader.PROGRAM_TIMEOUT_SECONDS * 1000),
                                           session_kind=herdr.security_session())
             if isinstance(server, herdr.WindowServerCreated):
                 focused = first

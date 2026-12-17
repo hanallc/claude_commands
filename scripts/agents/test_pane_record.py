@@ -26,7 +26,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases, native_process_commands
 from scripts.message import sessions
 from scripts.message import sessions as runtime_sessions
@@ -149,16 +149,16 @@ class PaneRecordTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             listener.bind(str(path))
             listener.listen(1)
-            listener.settimeout(herdr.PROGRAM_TIMEOUT_SECONDS)
+            listener.settimeout(pane_reader.PROGRAM_TIMEOUT_SECONDS)
 
             def serve(proof: ClaudeForegroundSocket) -> None:
                 connection = listener.accept()[0]
                 with connection, connection.makefile("r", encoding="utf-8") as source:
-                    connection.settimeout(herdr.PROGRAM_TIMEOUT_SECONDS)
-                    request = herdr.decode_object(source.readline(), "fixture socket request")
-                    method = herdr.json_text(request.get("method"), "fixture socket method")
-                    params = herdr.json_object(request.get("params"), "fixture socket parameters")
-                    pane_id = herdr.json_text(params.get("pane_id"), "fixture socket pane")
+                    connection.settimeout(pane_reader.PROGRAM_TIMEOUT_SECONDS)
+                    request = pane_reader.decode_object(source.readline(), "fixture socket request")
+                    method = pane_reader.json_text(request.get("method"), "fixture socket method")
+                    params = pane_reader.json_object(request.get("params"), "fixture socket parameters")
+                    pane_id = pane_reader.json_text(params.get("pane_id"), "fixture socket pane")
                     result = proof.request(session, method, pane_id=pane_id)
                     connection.sendall((json.dumps({"id": request.get("id"), "result": result}) + "\n").encode())
 
@@ -326,7 +326,7 @@ class PaneRecordTests(unittest.TestCase):
                                 return_value="fixture-start"),
               mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
               mock.patch.object(herdr, "Herdr", return_value=client),
-              mock.patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2C:p1")),
+              mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2C:p1")),
               mock.patch.object(client, "pane_tab", return_value=("producers", 1, {"name": reference})),
               redirect_stdout(output)):
             if kind == "codex" and rows:
@@ -358,10 +358,10 @@ class PaneRecordTests(unittest.TestCase):
     def test_seed_records_only_the_proved_pane_owner(self) -> None:
         codex = fixture_runtime_id("seed-codex")
         client = FakeClient([{"pane_id": "w1:p1", "workspace_id": "w1", "label": None, "session_id": codex}])
-        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(codex), "fixture-start", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(codex), "fixture-start", {})
         with (codex_foreground_cases(self.root) as cases,
               mock.patch.object(herdr, "Herdr", return_value=client),
-              mock.patch.object(herdr, "native_process", return_value=native),
+              mock.patch.object(pane_reader, "native_process", return_value=native),
               redirect_stdout(io.StringIO())):
             for case in cases:
                 client.process_info = case.info

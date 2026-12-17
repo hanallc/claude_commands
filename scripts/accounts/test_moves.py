@@ -31,7 +31,7 @@ from uuid import uuid4
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
-from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import file_lock, machines, models_registry, operation_deadline, process_start as process_probe, unit_runs
@@ -1921,11 +1921,11 @@ class DocumentJobMoveTests(StaffTestCase):
             self.assertEqual(pane_moves.move_worker(live, record, "claude2", "account change", self.root), ordinary)
             move.assert_called_once_with(live, record, "claude2", "account change", self.root)
         self.assertIsInstance(astra_work.read_document_job(folder).outcome, astra_work.JobStillRunning)
-        pane: herdr.PaneIdentity = {"pane_id": launch.pane, "workspace_id": "w1", "terminal_id": launch.terminal,
+        pane: pane_reader.PaneIdentity = {"pane_id": launch.pane, "workspace_id": "w1", "terminal_id": launch.terminal,
                                     "session_id": native}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
-              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
               patch.object(herdr.Herdr, "quit_agent") as quit_agent,
               patch.object(herdr.Herdr, "close_terminal_pane", return_value=True),
@@ -2690,12 +2690,12 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {
             "worker.implement": "codex:sol:high", "worker.test": "codex:sol:high",
             "worker.fix": "codex:sol:high", "worker.review": "codex:sol:high",
-        }}, replace_sections=("assignments",), update=True)
+        }}, update=True)
         initial = registry.read_text()
         _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         scopes: tuple[tuple[str, staff.WorkerRole, str], ...] = (
-            ("workers", "impl", "implement"), ("impl", "impl", "implement"), ("test", "test", "test"),
-            ("fix", "fix", "fix"), ("review", "review", "review"),
+            ("workers", "impl", "worker"), ("impl", "impl", "worker.implement"), ("test", "test", "worker.test"),
+            ("fix", "fix", "worker.fix"), ("review", "review", "worker.review"),
         )
         for scope, role, key in scopes:
             with self.subTest(scope=scope):
@@ -2722,8 +2722,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 passed_rows = cast(list[staff.StaffRow], update.call_args.args[0])
                 self.assertEqual([row.id for row in passed_rows], [worker.id])
                 saved = models_registry.parse_registry(registry.read_text())
-                saved_key = "worker" if scope == "workers" else f"worker.{key}"
-                self.assertEqual(saved["roles"][saved_key], "codex:sol:medium")
+                self.assertEqual(saved["roles"][key], "codex:sol:medium")
 
     def test_live_set_model_keeps_the_account_usage_errors(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -2762,7 +2761,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             "producer": "claude:fable:high", "showrunner": "claude:opus:high", "unit": "claude:opus:xhigh",
             "worker": "codex:sol:high", "worker.implement": f"{family}:{model}:high",
             "designer": "codex:astra:xhigh", "design_reviewer": "codex:astra:xhigh",
-        }}, replace_sections=("assignments",), update=True)
+        }}, update=True)
 
     def test_a_paused_worker_saves_the_profile_for_its_next_authorized_start(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -3246,10 +3245,10 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             if account_unproved:
                 raise herdr_types.HerdrFailure("Fixture destination process evidence is unavailable.")
             if kind == "codex":
-                process = replace(process, identity=herdr.PaneSessionReport(identity))
+                process = replace(process, identity=pane_reader.PaneSessionReport(identity))
             return herdr.ForegroundLaunch(process, pid, str(world.launch_directories[0]), arguments)
 
-        def live_process(selected: str, kind: staff.NativeFamily, timeout: float) -> herdr.NativeAgentProcess:
+        def live_process(selected: str, kind: staff.NativeFamily, timeout: float) -> pane_reader.NativeAgentProcess:
             self.assertGreater(timeout, 0)
             return foreground(selected, kind).process
 
@@ -3562,9 +3561,9 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             del now, options
             return accounts.MoveTargetReady(accounts.NamedAccount(target, home / ("." + target)))
 
-        def native_process(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(pid, 812)
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), process_generation, {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), process_generation, {})
 
         with ExitStack() as scope:
             _ = scope.enter_context(patch.object(inventory, "listing", side_effect=listing))
@@ -3573,7 +3572,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             _ = scope.enter_context(patch.object(stop_resume, "_read_move_source", side_effect=read_source))
             _ = scope.enter_context(patch.object(stop_resume, "_same_process", side_effect=still_running))
             _ = scope.enter_context(patch.object(herdr, "read_conversation", side_effect=conversation))
-            _ = scope.enter_context(patch.object(herdr, "native_process", side_effect=native_process))
+            _ = scope.enter_context(patch.object(pane_reader, "native_process", side_effect=native_process))
             _ = scope.enter_context(patch.object(herdr, "check_native_target", return_value=True))
             _ = scope.enter_context(patch.object(stop_resume, "_signal_process", side_effect=send_signal))
             if continuations is None:
@@ -3641,8 +3640,9 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         config = Path(os.environ["CONF_DIR"])
         _ = cast(object, scope.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})))
         _ = write_registry(config / "models.conf")
+        _ = scope.enter_context(patch.object(staff, "pending_profile_owner", return_value=()))
         settings = models_registry.LaunchSettings(family, "gpt-test" if family == "codex" else "opus", "high", "")
-        _ = scope.enter_context(patch.object(models_registry, "launch_settings", return_value=settings))
+        _ = scope.enter_context(patch.object(models_registry, "_resolve_settings", return_value=settings))
         _ = scope.enter_context(patch.object(models_registry, "producer_launch_settings", return_value=settings))
         _ = scope.enter_context(patch.object(pane_launch, "native_kind", return_value=family))
         if family == "codex":
@@ -3790,7 +3790,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         set_test_account("claude4")
         settings = models_registry.LaunchSettings("claude", "opus", "high", "")
         with (self.native_attempts(fixture.home, owner, source="claude6") as attempts,
-              patch.object(models_registry, "worker_launch_settings", return_value=settings)):
+              patch.object(models_registry, "_resolve_settings", return_value=settings)):
             result = accounts.move(identity, "claude4")
         self.assertIsInstance(result, accounts.MoveStarted, result)
         self.assertEqual(attempts, ["claude4"])
@@ -4460,9 +4460,9 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         def conversation(identity: str, kind: Literal["claude", "codex"]) -> herdr.LiveConversation:
             return herdr.LiveConversation(kind, (pids[identity],))
 
-        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "claude")
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(native_ids[pid]), "fixture", {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(native_ids[pid]), "fixture", {})
 
         def send_signal(pid: int, number: int) -> None:
             self.assertEqual(number, signal.SIGTERM)
@@ -4491,7 +4491,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
               patch.object(stop_resume, "_resume_move", side_effect=resume),
               patch.object(stop_resume, "_early_exit"),
               patch.object(herdr, "read_conversation", side_effect=conversation),
-              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(pane_reader, "native_process", side_effect=native_process),
               patch.object(herdr, "check_native_target", return_value=True)):
             outcomes = stop_resume.move_sessions([str(identity) for identity in selected], destination,
                                                 why="Fixture group move.", cause="auto",
@@ -4582,7 +4582,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             del args, kwargs
             return herdr.StoppedConversation() if stopped else herdr.LiveConversation(family, (812,))
 
-        native = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture", {})
         listed = inventory.ListedSession(identity, 812, "fixture", owner.name, "top-level",
                                          home / ("." + source), "fixture", "fixture", "")
         with (patch.object(inventory, "listing", return_value=[listed]),
@@ -4591,7 +4591,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
               patch.object(stop_resume, "_read_move_source", side_effect=read_source),
               patch.object(stop_resume, "_same_process", side_effect=still_running),
               patch.object(herdr, "read_conversation", side_effect=conversation),
-              patch.object(herdr, "native_process", return_value=native),
+              patch.object(pane_reader, "native_process", return_value=native),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_signal_process", side_effect=send_signal),
               patch.object(stop_resume, "_resume_move", side_effect=resume),

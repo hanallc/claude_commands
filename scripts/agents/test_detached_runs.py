@@ -60,7 +60,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.script_envelope import script_prompt
-from scripts.herdr import herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, pass_notices, turn_end, worker_panes
 from scripts.herdr.worker_panes import worker_run
 from scripts.herdr import test_worker_panes as pane_support
 from scripts.message import roster, send, send_later, sessions
@@ -5784,7 +5784,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
 
     def test_definite_transport_refusal_cannot_confirm_unrelated_input(self) -> None:
-        for refusal in (herdr.HerdrCommandNotStarted, herdr.AgentBlocked):
+        for refusal in (pane_reader.HerdrCommandNotStarted, pane_reader.AgentBlocked):
             with self.subTest(refusal=refusal.__name__):
                 case = PaneRunDeliveryTests("runTest")
                 case.setUp()
@@ -7577,7 +7577,7 @@ import runpy
 import socket
 import sys
 sys.path.insert(0, {str(root)!r})
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import send
 
 def exchange(verb, *arguments):
@@ -7593,8 +7593,8 @@ def exchange(verb, *arguments):
 
 def native(self, pane, kind, timeout, **options):
     identity, started, environment = exchange('native', pane, kind)
-    session = herdr.PaneSessionReport(identity) if kind == 'codex' else herdr.EnvironmentThread(identity)
-    return herdr.NativeAgentProcess(session, started, environment)
+    session = pane_reader.PaneSessionReport(identity) if kind == 'codex' else pane_reader.EnvironmentThread(identity)
+    return pane_reader.NativeAgentProcess(session, started, environment)
 
 def send_notice(options, **kwargs):
     exchange('notify', options.to, send.body_text(options))
@@ -7608,7 +7608,7 @@ herdr.Herdr.result = lambda self, *args, **kw: exchange('result', *args)
 herdr.Herdr.scan_row_panes = lambda self, *args, **kw: herdr.RowPaneScan(exchange('scan'), [])
 herdr.Herdr.native_pane_process = native
 herdr.Herdr.socket_request = forbidden_transport
-herdr.run_program = forbidden_transport
+pane_reader.run_program = forbidden_transport
 herdr.check_target = lambda target, *, place, **kw: target == exchange('native', place.pane, 'codex')[0]
 send._send = send_notice
 sys.argv[0] = {str(script)!r}
@@ -8858,7 +8858,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             if arguments[:3] == ("agent", "prompt", pane):
                 attempts += 1
                 if attempts == 1:
-                    raise herdr.HerdrCommandNotStarted("fixture refused the prompt")
+                    raise pane_reader.HerdrCommandNotStarted("fixture refused the prompt")
             return server(*arguments, deadline=deadline)
 
         def before_retry(_delay: float) -> None:
@@ -9675,7 +9675,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 attempts += 1
                 if attempts == 1:
                     error = FileNotFoundError(2, "prompt command unavailable", self.fixture.world.binary)
-                    raise herdr.HerdrCommandNotStarted(str(error)) from error
+                    raise pane_reader.HerdrCommandNotStarted(str(error)) from error
                 saved = worker_lifecycle.read_json_object(path)
                 self.assertEqual(saved.get("delivery"), "unconfirmed: the prompt may have sent input")
             return run(*arguments, deadline=deadline)
@@ -9711,7 +9711,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 saved = worker_lifecycle.read_json_object(path)
                 self.assertEqual(saved.get("delivery"), "unconfirmed: the prompt may have sent input")
                 with (worker_lifecycle.operation_deadline(deadline=0.0),
-                      patch.object(herdr, "run_program", side_effect=AssertionError("the prompt started"))):
+                      patch.object(pane_reader, "run_program", side_effect=AssertionError("the prompt started"))):
                     return herdr_run(*arguments, deadline=deadline)
             return run(*arguments, deadline=deadline)
 
@@ -9907,7 +9907,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 raise OSError("fixture readiness is unavailable")
             return read_readiness(target)
 
-        def pane_row(target: str) -> herdr.PaneIdentity | herdr.NoPane:
+        def pane_row(target: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
             if attempts == 3:
                 raise OSError("fixture prompt target is unavailable")
             return read_pane_row(target)
@@ -10038,7 +10038,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
 
         def refuse_prompt(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:3] == ("agent", "prompt", pane):
-                raise herdr.HerdrCommandNotStarted("fixture could not start the prompt")
+                raise pane_reader.HerdrCommandNotStarted("fixture could not start the prompt")
             return server(*arguments, deadline=deadline)
 
         def wait_for_idle(target: str, _timeout_ms: int) -> herdr.ObservedAgentState:
@@ -10106,7 +10106,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             if arguments[:3] == ("agent", "prompt", pane):
                 prompts += 1
                 if step == "failed submit":
-                    raise herdr.HerdrCommandNotStarted("fixture could not start the prompt")
+                    raise pane_reader.HerdrCommandNotStarted("fixture could not start the prompt")
             return server(*arguments, deadline=deadline)
 
         def before_retry(_seconds: float) -> None:
@@ -10478,7 +10478,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             result = server(*arguments, deadline=deadline)
             if arguments[:3] == ("agent", "prompt", pane):
                 if through_herdr:
-                    with patch.object(herdr, "run_program", side_effect=error):
+                    with patch.object(pane_reader, "run_program", side_effect=error):
                         return herdr_run(*arguments, deadline=deadline)
                 raise error
             return result
@@ -10518,7 +10518,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"already delivered: {record['run_id']}")
 
     def test_supervisor_counts_definite_submit_failures(self) -> None:
-        for failure in (herdr.HerdrCommandNotStarted, herdr.HerdrLaunchRefused, herdr.AgentBlocked):
+        for failure in (pane_reader.HerdrCommandNotStarted, pane_reader.HerdrLaunchRefused, pane_reader.AgentBlocked):
             with self.subTest(failure=failure.__name__):
                 case = PaneRunDeliveryTests("runTest")
                 case.setUp()

@@ -98,6 +98,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
     if (not writing and schema.__module__ == "scripts.build_queue.admission_wire"
             and schema.__name__ == "MachinePermission" and "machines" in record):
         record = old_machine_permission(record)
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and record.get("older") == []):
+        # A permission with no run in line at its grant keeps the state format from before L2602 part b.
+        del record["older"]
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if writing and record.get("aws_only") == NO_PIN_RECORD:

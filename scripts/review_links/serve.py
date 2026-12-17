@@ -2557,12 +2557,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if self.headers.get(send_hold.REPLAY_HEADER) == "1":
                 proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
                 with server.send_holds.replay_handler(proof) as accepted:
-                    if accepted:
-                        self._write_post(self.image_post)
-                    else:
+                    if not accepted:
                         self.send_error(409, "The hold is no longer active.")
+                        return
+                    saved = self._write_post(self.image_post)
             else:
-                self._write_post(self.image_post)
+                saved = self._write_post(self.image_post)
+            if saved is not None and saved.claim is not None:
+                self._write_post(lambda: self.deliver_image_answer(saved))
             return
         if route.path == investigations_page.PAGE_PATH:
             self._write_post(self.investigation_post)
@@ -2612,11 +2614,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self._write_post(partial(self._change_post, page))
 
-    def _write_post(self, action: Callable[[], None]) -> None:
+    def _write_post[Result](self, action: Callable[[], Result]) -> Result:
         server = cast(ReviewLinksServer, self.server)
         try:
             with reply_tokens.serving(server.store_folder):
-                action()
+                return action()
         finally:
             server.clear_staff_snapshot()
 
@@ -3848,7 +3850,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
                 and isinstance(page.previous, studio_cache.PreviousStudioRender)
                 and self.headers.get("If-None-Match") == page.previous.etag
-                and isinstance(delta := page.delta, studio_cache.StudioDelta)):
+                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page),
+                               studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         content = self.studio_picture_deletes(page.body)
@@ -5453,15 +5456,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.json_response(200, {"state": "read"})
 
-    def image_post(self) -> None:
-        """Answer the browser before the shared sender delivers an image question."""
+    def image_post(self) -> images.SavedImageAnswer | None:
+        """Reply with the saved answer before starting delivery."""
         server = cast(ReviewLinksServer, self.server)
         root = server.root
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty image request")
-            delivery = images.submit(root, self.rfile.read(length).decode("utf-8"), server.delivery_status)
+            delivery = images.submit(root, self.rfile.read(length).decode("utf-8"), server.delivery_status,
+                                     save_only=True)
         except question_record.AnswerRefused as error:
             self.browser_failure(400, str(error), error)
             return
@@ -5478,8 +5482,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "Could not save the picture change. Try again.", error)
             return
+        if isinstance(delivery, images.SavedImageAnswer):
+            result: dict[str, object] = {"state": "done"}
+            if delivery.keep_picture:
+                result["keep_picture"] = True
+            try:
+                self.json_response(200, result)
+            except BaseException:
+                delivery.release()
+                raise
+            return delivery
         if isinstance(delivery, images.ImageAnswerSent):
-            result: dict[str, object] = {"state": "pending" if delivery.pending else "done"}
+            result = {"state": "pending" if delivery.pending else "done"}
             if delivery.pending:
                 result["reason"] = images.ANSWER_PENDING
             if delivery.draft_confirmed:
@@ -5503,6 +5517,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {"state": "done"})
         finally:
             change_page.deliver(delivery, server.delivery_status)
+
+    def deliver_image_answer(self, saved: images.SavedImageAnswer) -> None:
+        try:
+            images.deliver_saved_answer(saved)
+        except (images.SavedAnswerAwaitingDelivery, OSError, ValueError, RuntimeError) as error:
+            print(f"review-links image {saved.identity}: {error}", file=sys.stderr)
 
     def news_post(self) -> None:
         """Record the page the console shows, and name the other pages that hold new items."""
@@ -6141,7 +6161,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._capture_workers: set[threading.Thread] = set()
         self._capture_workers_lock: threading.Lock = threading.Lock()
         self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
-        self.next_list_projection_check: float = time.monotonic() + 5
         self.bound_address: str = address[0]
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
@@ -6184,7 +6203,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
-            warm_inputs=self.studio_watch_inputs,
+            warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
         self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")
@@ -6227,6 +6246,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 _ = self.image_answer_maintenance.refresh(images.images_root(self.root))
             except (OSError, ValueError) as error:
                 print(f"review-links Mockups feedback: {error}", file=sys.stderr)
+        self.next_list_projection_check: float = time.monotonic() + 5
         if mode is ServerMode.LIST_FIXTURE:
             return
         self.expire_review_attempts(settings)

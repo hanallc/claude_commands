@@ -26,7 +26,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import inventory, pane_record, shutdown, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import conf, machines
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -680,7 +680,7 @@ class StopMoveTests(unittest.TestCase):
         mac = self.home / "mac"
         pid = PIDS[identity]
         source = stop_resume.LiveMoveSource(stop_resume.ClaudeUp(identity, "w1:p1", SOURCE), pid, "fixture")
-        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+        process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture", {})
         saved: list[moves.LatestMoveRequest] = []
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
 
@@ -701,7 +701,7 @@ class StopMoveTests(unittest.TestCase):
               patch.object(stop_resume, "_read_move_source", return_value=source),
               patch.object(stop_resume, "_same_process", return_value=True),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (pid,))),
-              patch.object(herdr, "native_process", return_value=process),
+              patch.object(pane_reader, "native_process", return_value=process),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_signal_process", side_effect=exit_after_signal),
               patch.object(stop_resume, "_resume_move") as resume,
@@ -805,10 +805,10 @@ class StopMoveTests(unittest.TestCase):
                 self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS), "The test did not release the unsignalled member.")
             return herdr.LiveConversation("claude", (PIDS[identity],))
 
-        def process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "claude")
             identity = next(identity for identity, member_pid in PIDS.items() if member_pid == pid)
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture", {})
 
         def process_live(pid: int, start: str) -> bool:
             self.assertEqual(start, "fixture")
@@ -852,7 +852,7 @@ class StopMoveTests(unittest.TestCase):
         with (patch.object(accounts, "group_move_members", return_value=members),
               patch.object(stop_resume, "_read_move_source", new=source),
               patch.object(herdr, "read_conversation", new=conversation),
-              patch.object(herdr, "native_process", new=process),
+              patch.object(pane_reader, "native_process", new=process),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_same_process", new=process_live),
               patch.object(stop_resume, "_signal_process", new=send_signal),

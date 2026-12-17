@@ -20,7 +20,7 @@ from unittest.mock import patch
 from scripts.production import session_pane
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import review_hold, send
 from scripts.message.relay_identity import relay_session_name
 from scripts.message.test_review_hold import use_local_timer
@@ -490,12 +490,12 @@ class ConversationPauseTests(ConversationPauseFixture):
         relay = "From the user (via the showrunner): go on"
         with patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.pause_root),
                                      "HERDR_BIN": shutil.which("true") or "/bin/true"}), \
-                patch.object(herdr.Herdr, "panes", return_value=[{
+                patch.object(pane_reader.HerdrReader, "panes", return_value=[{
                     "pane_id": pane, "workspace_id": "w1", "session_id": SESSION}]), \
-                patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                     "shell_pid": 998041, "foreground_process_group_id": 998042,
                     "foreground_processes": [{"pid": 998042, "argv": ["claude"]}]}}), \
-                patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(SESSION), "fixture-start", {})), \
+                patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(SESSION), "fixture-start", {})), \
                 patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")):
             conversation_pause.record_scheduled_prompts(
                 SESSION, (conversation_pause.ScheduledTaskPrompt("resume", resume, False),))

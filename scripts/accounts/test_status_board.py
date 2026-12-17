@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -23,7 +22,7 @@ from scripts.accounts import account_colors
 from scripts.accounts import accounts, next_moves, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import pane_record, remote
-from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import conf, models_registry, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_table, session_records, sessions
@@ -79,12 +78,12 @@ def shown_footers(footers: dict[str, tuple[bool, tuple[str, ...]]]) -> Generator
         assert codex == shown_by_codex, pane
         return footer
 
-    def panes() -> list[herdr.PaneIdentity]:
-        return [herdr.PaneIdentity(pane_id=f"pane-{session}", label=None, terminal_id="", workspace_id="w1",
+    def panes() -> list[pane_reader.PaneIdentity]:
+        return [pane_reader.PaneIdentity(pane_id=f"pane-{session}", label=None, terminal_id="", workspace_id="w1",
                                    session_id=session) for session in footers]
 
-    with (patch.object(herdr, "herdr_binary", return_value="herdr"),
-          patch.object(herdr.Herdr, "panes", side_effect=panes), patch.object(herdr.Herdr, "footer", side_effect=read)):
+    with (patch.object(pane_reader, "herdr_binary", return_value="herdr"),
+          patch.object(pane_reader.HerdrReader, "panes", side_effect=panes), patch.object(herdr.Herdr, "footer", side_effect=read)):
         yield
 
 
@@ -319,13 +318,12 @@ class StatusBoardTests(unittest.TestCase):
         commands = {pid: process_table.Process(pid, 1, "codex", "/bin/codex --no-daemon")
                     for pid in codex_threads}
         unreadable_pid = 990015
-        repo = Path(accounts.__file__).resolve().parents[2]
+        # A second copy of the module under test, so its patches leave the first copy unchanged (List 2984).
         previous = ModuleType("scripts.accounts.main_accounts_fixture")
         previous.__file__ = accounts.__file__
-        source = subprocess.check_output(["git", "show", "origin/main:scripts/accounts/accounts.py"],
-                                         cwd=repo, timeout=5)
+        source = Path(accounts.__file__).read_bytes()
         _ = cast(object, self.enterContext(patch.dict(sys.modules, {previous.__name__: previous})))
-        exec(compile(source, "origin/main:scripts/accounts/accounts.py", "exec"), previous.__dict__)
+        exec(compile(source, accounts.__file__, "exec"), previous.__dict__)
         read_main = cast(Callable[..., accounts.LocalRoleSessions], getattr(previous, "_read_local_role_sessions"))
 
         def codex_account(pid: int) -> account.ProcessCodexHome:
@@ -357,10 +355,10 @@ class StatusBoardTests(unittest.TestCase):
                     raise PermissionError("fixture process arguments denied")
                 return commands[pid].arguments.split()
 
-            def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+            def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
                 if unreadable == "identity" and pid == unreadable_pid:
                     raise ValueError("fixture native identity is unavailable")
-                return herdr.NativeAgentProcess(herdr.EnvironmentThread(codex_threads[pid]), "fixture-start", {})
+                return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(codex_threads[pid]), "fixture-start", {})
 
             with (scratch_account_home(root, {"AGENT_NOTES_DIR": str(notes)}, clear=True),
                   patch.object(staff, "local_snapshot", return_value=membership) as staff_snapshot,
@@ -380,9 +378,9 @@ class StatusBoardTests(unittest.TestCase):
                   patch.object(process_table, "snapshot", return_value=commands),
                   patch.object(pane_record, "process_arguments", side_effect=arguments),
                   patch.object(process_start, "process_start", return_value=process_start.Started("fixture-start")),
-                  patch.object(herdr, "native_process", side_effect=native),
-                  patch.object(herdr, "codex_launch_identity",
-                               return_value=herdr.CodexLaunchIdentityUnknown("fixture native identity is unavailable")),
+                  patch.object(pane_reader, "native_process", side_effect=native),
+                  patch.object(pane_reader, "codex_launch_identity",
+                               return_value=pane_reader.CodexLaunchIdentityUnknown("fixture native identity is unavailable")),
                   patch.object(account, "process_codex_home", side_effect=codex_account),
                   shown_footers(footers)):
                 groups = accounts.GroupAccounts(units="claude1", showrunners="claude1")
@@ -513,7 +511,7 @@ class StatusBoardTests(unittest.TestCase):
         with (shown_footers({"fixture": (False, ("  fixture | Opus 5.5 high",))}),
               patch.object(herdr.Herdr, "footer", side_effect=herdr_types.HerdrFailure("no answer"))):
             self.assertEqual(accounts.SessionModelReader().claude("fixture"), unknown)
-        with patch.object(herdr.Herdr, "panes", side_effect=herdr_types.HerdrFailure("no answer")):
+        with patch.object(pane_reader.HerdrReader, "panes", side_effect=herdr_types.HerdrFailure("no answer")):
             self.assertEqual(accounts.SessionModelReader().claude("fixture"), unknown)
 
     def test_model_board_does_not_use_a_host_override_as_a_model_color(self) -> None:
