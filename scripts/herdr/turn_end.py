@@ -22,6 +22,7 @@ from contextlib import AbstractContextManager, ExitStack, redirect_stderr
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
+from functools import cache
 from pathlib import Path
 from typing import Callable, Literal, TypeGuard, cast
 
@@ -30,6 +31,7 @@ from scripts.agents import detached_runs, remote, shutdown_record, worker_lifecy
 from scripts.direct import pass_record as pass_recorder
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr_types
+from scripts.lib.script_envelope import script_prompt
 from scripts.lib import atomic_file, conf, scratch, unit_runs
 from scripts.herdr import pane_reader, herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
@@ -2027,6 +2029,34 @@ def _handle_locked(event: WorkerEvent,
                                source_event_id=event.source_event_id, turn_cursor=turn_cursor)
 
 
+def _open_codex_passes(record: staff.StaffSnapshot, lines: list[str], *, manual: bool, quota: bool,
+                       read: Callable[[Path], dict[str, object]],
+                       ) -> Generator[tuple[staff.StaffRow, staff.StaffRow, Path, staff.CodexBackend, dict[str, object]]]:
+    rows = [row for row in record.rows if (base_kind(row.kind) == "worker" if quota else row.kind == "worker")
+            and (not manual or is_test_kind(row.kind))]
+    links = progress_history.recorded_dispatch_runs(row.id for row in rows)
+
+    @cache
+    def passes(run: Path) -> dict[staff.StaffId, dict[str, object]]:
+        return worker_panes.worker_passes(run, record, read=read)
+
+    for row in rows:
+        parent = record.parent_of(row)
+        recorded = links.get(row.id)
+        if parent is None or recorded is None:
+            continue
+        backend = record.backends.get(row.id)
+        if not isinstance(backend, staff.CodexBackend):
+            continue
+        try:
+            passed = passes(recorded.directory).get(row.id)
+        except (OSError, ValueError, staff.StaffUnreadable) as error:
+            lines.append(f"anomaly: {row.name}: cannot read the worker pass: {' '.join(str(error).splitlines())}")
+            continue
+        if passed and passed.get("status") in ("active", "refused"):
+            yield row, parent, recorded.directory, backend, passed
+
+
 def report_quota_refusals() -> list[str]:
     """Report a pane Codex worker's quota refusal once per pass; Codex runs no Stop hook for that turn."""
     from scripts.accounts import refusal_watch
@@ -2035,19 +2065,13 @@ def report_quota_refusals() -> list[str]:
     record = staff.local_snapshot()
     lines: list[str] = []
     manual = bool(quota_alert.quota_test_role())
-    for row in record.rows:
-        if manual and not is_test_kind(row.kind):
+    read = cache(worker_panes.run_state)
+    codex = refusal_watch.CodexTranscripts()
+    for row, parent, run, backend, passed in _open_codex_passes(record, lines, manual=manual, quota=True, read=read):
+        active = progress_history.active_dispatch(row.id, run, record=record, read=read)
+        if not isinstance(active, progress_history.ActiveDispatch) or passed.get("quota_refusal"):
             continue
-        parent = record.parent_of(row)
-        recorded = progress_history.recorded_dispatch_run(row.id)
-        if base_kind(row.kind) != "worker" or parent is None or not isinstance(recorded, progress_history.RecordedDispatchRun):
-            continue
-        active = progress_history.active_dispatch(row.id, recorded.directory)
-        backend = staff.backend(row)
-        if (not isinstance(active, progress_history.ActiveDispatch) or not isinstance(backend, staff.CodexBackend)
-                or worker_panes.worker_pass(row, recorded.directory).get("quota_refusal")):
-            continue
-        refusal = refusal_watch.transcript_refusal(str(row.current_session), config_dir=backend.codex_home)
+        refusal = refusal_watch.transcript_refusal(str(row.current_session), config_dir=backend.codex_home, codex=codex)
         if not isinstance(refusal, refusal_watch.TranscriptRefusal):
             continue
         try:
@@ -2056,10 +2080,30 @@ def report_quota_refusals() -> list[str]:
                                         window=refusal.window, refused_at=refusal.refused_at, stopped=stopped)
             lines.extend(result.lines)
             if not manual or isinstance(result, quota_alert.RefusalRecordedAndRouted):
-                progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
+                progress_history.record_quota_refusal(run, active.instance_id, refusal.entry_id)
         except (OSError, ValueError) as error:
             lines.append(f"anomaly: {row.name}: quota refusal not reported: {' '.join(str(error).splitlines())}")
     return lines
+
+
+def _possible_missing_reply(source: Path, line: str, chunk_bytes: int) -> bool:
+    """Read backwards to the last reply or the dispatch. Verify possible empty turns with the full receipt."""
+    from scripts.accounts import refusal_watch
+
+    prompts = (line.strip(), script_prompt(line).strip())
+    ended = False
+    for fields in refusal_watch.entries_newest_first(source, chunk_bytes):
+        if fields.get("isMeta") is True:
+            continue
+        entry = worker_admission.transcript_entry(fields, set())
+        if entry.startswith("assistant:\n"):
+            return not entry.removeprefix("assistant:\n").strip()
+        if entry.startswith("user:\n"):
+            if ended or entry.removeprefix("user:\n").strip() in prompts:
+                return ended
+        elif worker_panes.transcript_turn_boundary(fields):
+            ended = True
+    return ended
 
 
 def report_ended_turns() -> list[str]:
@@ -2068,21 +2112,23 @@ def report_ended_turns() -> list[str]:
     Codex runs no Stop hook for a turn that ends with an error, so no completion notice follows.
     The Stop hook already reports a turn that left reply text with no DONE.
     """
+    from scripts.accounts import refusal_watch
+
+    codex = refusal_watch.CodexTranscripts()
+    chunk_bytes = conf.read("accounts").whole("transcript_chunk_bytes")
     record = staff.local_snapshot()
     lines: list[str] = []
-    for row in record.rows:
-        parent = record.parent_of(row)
-        recorded = progress_history.recorded_dispatch_run(row.id)
-        if (row.kind != "worker" or parent is None or not isinstance(staff.backend(row), staff.CodexBackend)
-                or not isinstance(recorded, progress_history.RecordedDispatchRun)):
-            continue
+    for row, parent, run, backend, passed in _open_codex_passes(
+            record, lines, manual=False, quota=False, read=worker_panes.run_state):
         try:
-            passed = worker_panes.worker_pass(row, recorded.directory, record=record)
             instance = pass_recorder.string(passed.get("instance_id"))
             delivery = pass_recorder.dispatch_delivery(passed)
-            if passed.get("status") not in ("active", "refused") or not instance or not delivery.line:
+            if not instance or not delivery.line:
                 continue
-            receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=recorded.directory,
+            sources = codex.paths(backend.codex_home, row.current_session)
+            if not sources or not _possible_missing_reply(sources[0], delivery.line, chunk_bytes):
+                continue
+            receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=run,
                                               require_transcript=True)
             if (not isinstance(receipt, worker.DispatchSubmitted) or receipt.reply.strip()
                     or not isinstance(receipt.turn, worker.TranscriptTurn)):
