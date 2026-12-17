@@ -27,21 +27,20 @@ from pathlib import Path
 from typing import cast
 
 
+from scripts.alerts import switch
 from scripts.usage import collect, outcomes, usage_report, weights
 from scripts.usage.agents_log import state_dir
 from scripts.usage.usage_report import UnitWorktree
 from scripts.production import session_staff, showrunners, staff
 from scripts.agents import remote
 from scripts.message import send_budget, session_send
+from scripts.lib import conf
 from scripts.lib.codex_models_cache import ModelsCacheUnreadable, read_models_cache
 
 
 WINDOW = timedelta(hours=2)
-WAIT_SHARE_LIMIT = 0.10
 # At the measured median of 2.1M weighted tokens per folder per 2 hours and about 19K weighted per
-# request, 1M is about 50 requests. Below it a folder is mostly idle and a handful of polls sets the
-# share; at 10% the waste at the minimum is at least 100K weighted tokens, about five requests, more
-# than the showrunner turn the alert costs.
+# request, 1M is about 50 requests. Below that minimum, a few waiting requests can dominate the share.
 MINIMUM_WEIGHTED = 1_000_000
 # Codex uses each model's compaction limit. Five consecutive requests above that limit trigger an alert.
 # The usage ledger cannot distinguish historical launch settings from pane settings.
@@ -50,6 +49,8 @@ WORKER_ROLES = frozenset({"impl", "test", "fix", "review", "worker"})
 ALERT_INTERVAL = timedelta(hours=6)
 WORST_THREADS = 3
 SENDER = "usage-waste-watch"
+# The Waste watch row on the Alerts page (scripts/alerts/registry.py).
+WASTE_ALERT = 39
 
 
 def state_file() -> Path:
@@ -208,7 +209,7 @@ ShowrunnerLookup = ShowrunnersFound | ShowrunnerLookupFailed
 
 
 def registered_showrunners(*, resolver: session_staff.RowResolver | None = None) -> ShowrunnerLookup:
-    """Every registered showrunner with its production doc's units, as the production tooling finds them."""
+    """Read registered showrunners and their unit rows from staff."""
     from scripts.message import unit_labels
 
     try:
@@ -262,8 +263,9 @@ class UnitUsage:
     def wait_weighted(self) -> float:
         return sum(thread.wait_weighted for thread in self.worker_threads)
 
-    def wait_alert(self) -> bool:
-        return self.weighted >= MINIMUM_WEIGHTED and self.wait_weighted > WAIT_SHARE_LIMIT * self.weighted
+    def wait_alert(self, max_wait_share: float) -> bool:
+        weighted = self.weighted
+        return weighted >= MINIMUM_WEIGHTED and self.wait_weighted > max_wait_share * weighted
 
     def context_threads(self) -> list[ThreadUsage]:
         return [thread for thread in self.threads if thread.context_flagged()]
@@ -273,11 +275,11 @@ def thousands(value: float) -> str:
     return f"{value:,.0f}"
 
 
-def alert_text(usage: UnitUsage, start: datetime) -> str:
+def alert_text(usage: UnitUsage, start: datetime, *, wait_alert: bool) -> str:
     since = start.astimezone(timezone.utc).isoformat(timespec="seconds")
     flagged = usage.context_threads()
     lines: list[str] = []
-    if usage.wait_alert():
+    if wait_alert:
         share = usage.wait_weighted / usage.weighted
         lines.append(f"Message from {SENDER}: {usage.unit} spent {share:.0%} of its weighted usage in the last "
                      + "2 hours on requests that only waited")
@@ -354,10 +356,16 @@ class NotSent:
 
 
 def send(address: str, text: str) -> Delivered | NotSent:
-    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered."""
+    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered.
+
+    A switched-off alert counts as delivered.
+    """
+    if not switch.allowed(WASTE_ALERT):
+        return Delivered()
     try:
         result = subprocess.run(session_send.send_argv("--to", address, "--from", SENDER, "--text", text,
-                                 send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT)),
+                                 send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT),
+                                 urgent=False),
                                 capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     except (OSError, subprocess.TimeoutExpired) as error:
         return NotSent(f"send.py failed: {' '.join(str(error).split())}")
@@ -371,7 +379,8 @@ def default_store(db: Path) -> bool:
     return db.absolute() == collect.store_path().absolute()
 
 
-def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_run: bool | None = None) -> None:
+def watch(db: Path, production_docs: outcomes.ProductionScope, *,
+          now: datetime | None = None, dry_run: bool | None = None) -> None:
     """Alert each unit over a threshold in the last 2 hours, at most once per unit per 6 hours.
 
     `dry_run` None sends only for the default store; dry runs print, write no state and ignore the 6 hours.
@@ -382,10 +391,21 @@ def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_r
     with closing(usage_report.open_read_store(db)) as store:
         usage_report.check_store_version(store)
         threads = thread_usage(store, start, moment)
-    # A unit alerts on waiting only above 10% of at least 1M, so less waiting in total cannot alert.
-    if (sum(thread.wait_weighted for thread in threads if thread.codex_worker())
-            <= WAIT_SHARE_LIMIT * MINIMUM_WEIGHTED
-            and not any(thread.context_flagged() for thread in threads)):
+    max_wait_share: float | conf.Unusable
+    try:
+        max_wait_share = conf.read("waste_watch").number("alert.max_wait_share")
+    except conf.Unusable as error:
+        # Finish context delivery before returning the config error.
+        max_wait_share = error
+    # A unit needs more waiting usage than the configured share of the minimum.
+    has_enough_waiting_usage = (
+        not isinstance(max_wait_share, conf.Unusable)
+        and sum(thread.wait_weighted for thread in threads if thread.codex_worker())
+        > max_wait_share * MINIMUM_WEIGHTED
+    )
+    if not has_enough_waiting_usage and not any(thread.context_flagged() for thread in threads):
+        if isinstance(max_wait_share, conf.Unusable):
+            raise max_wait_share
         return
     resolver = session_staff.RowResolver(staff.snapshot())
     lookup = registered_showrunners(resolver=resolver)
@@ -400,11 +420,12 @@ def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_r
     alerts = read_state(path)
     changed = False
     for usage in sorted(units.values(), key=lambda usage: usage.unit):
-        if not usage.wait_alert() and not usage.context_threads():
+        wait_alert = not isinstance(max_wait_share, conf.Unusable) and usage.wait_alert(max_wait_share)
+        if not wait_alert and not usage.context_threads():
             continue
         if not printing and alerted_recently(alerts, usage.unit, moment):
             continue
-        text = alert_text(usage, start)
+        text = alert_text(usage, start, wait_alert=wait_alert)
         listing = [runner for runner in runners if any(row.unit == usage.unit for row in runner.units)]
         # A running showrunner that lists the unit wins over one that is not running.
         runner = next((runner for runner in listing if runner.address), listing[0] if listing else None)
@@ -430,7 +451,14 @@ def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_r
         alerts[usage.unit] = moment.isoformat()
         changed = True
     if changed:
-        write_state(path, alerts)
+        try:
+            write_state(path, alerts)
+        except OSError:
+            if isinstance(max_wait_share, conf.Unusable):
+                print("waste_watch: " + " ".join(str(max_wait_share).split()), file=sys.stderr)
+            raise
+    if isinstance(max_wait_share, conf.Unusable):
+        raise max_wait_share
 
 
 class WatchArguments(argparse.Namespace):
@@ -464,7 +492,7 @@ def main(argv: Sequence[str] = ()) -> int:
     production_docs = args.production_docs or outcomes.default_sources().production_docs
     try:
         watch(db, production_docs, now=now, dry_run=True if args.dry_run else None)
-    except (OSError, sqlite3.Error, usage_report.StoreVersionMismatch) as error:
+    except (OSError, sqlite3.Error, usage_report.StoreVersionMismatch, conf.Unusable) as error:
         print("waste_watch: " + " ".join(str(error).split()), file=sys.stderr)
         return 1
     return 0

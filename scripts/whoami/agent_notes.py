@@ -42,6 +42,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
+from scripts.whoami import github_unlock
 from scripts.whoami import mac_fallback_token
 from scripts.whoami import note_file
 from scripts.whoami import session_table
@@ -50,15 +51,18 @@ from scripts.whoami.note_file import FIELD, Note, reset_time
 from scripts.accounts import next_moves, refusals, role_map
 from scripts.accounts.role_map import role_map_command
 from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount, codex_account
-from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, CodexHomeSource, EASTERN, Report, UsageReadOutcome,
+from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsage, ClaudeProviderCreditUse,
+                            CodexHomeSource, EASTERN, Quota, Report, UsageReadOutcome,
                             ScheduledUsageReads, UnscheduledUsageReads, UNSCHEDULED_USAGE_READS,
                             claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
-                         codex_alert_pass, RefusedAt, RefusalTimeUnknown,
+                         codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
                          StoppedWorker, StoppedWorkerUnknown)
-from scripts.whoami.run_out import READINGS_LOG
+from scripts.whoami.run_out import (READINGS_LOG, ClaudeCreditSpend, NoClaudeCreditSpend,
+                                    claude_credit_spend, decode_claude_spend, publish_page_history)
 from scripts.whoami import usage_store
+from scripts.lib import conf, file_lock
 from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_directory
 from scripts.maintenance.settings import InvalidPartSchedule, Part, part_cadence, positive, usage_only_intervals
 from scripts.lib.user_zone import user_zone
@@ -112,8 +116,11 @@ def write_sessions_seen(seen: dict[str, str]) -> None:
 class StoredReading(TypedDict):
     account: str
     at: str
-    remaining: float
+    remaining: NotRequired[float]
+    fable_remaining: NotRequired[float]
+    fable_reset: NotRequired[str]
     credits: NotRequired[float]
+    claude_spend: NotRequired[ClaudeCreditSpend]
 
 
 @dataclass(frozen=True)
@@ -125,25 +132,6 @@ class QuotaUpdates:
 
 
 NO_REMOVED_FIELDS: frozenset[str] = frozenset()
-
-
-def rename_legacy_notes(directory: Path) -> list[str]:
-    messages: list[str] = []
-    for old in sorted(directory.glob("*.md")):
-        parsed = note_file.parse_account_label(old.stem)
-        if not isinstance(parsed, note_file.NumberedAccountLabel) or old.stem != f"{parsed.tool} {parsed.number}":
-            continue
-        new = directory / note_file.note_name(parsed.label)
-        try:
-            os.link(old, new)
-            os.unlink(old)
-        except FileExistsError:
-            messages.append(f"agents: {old.name} and {new.name} both exist; reading {new.name}")
-        except OSError as error:
-            messages.append(f"agents: could not rename {old.name}: {error}")
-        else:
-            messages.append(f"agents: renamed {old.name} to {new.name}")
-    return messages
 
 
 def local_reset(value: datetime) -> str:
@@ -228,8 +216,13 @@ def still_ahead(value: str | None) -> bool:
 
 
 def append_readings(readings: list[StoredReading], checked_at: datetime) -> None:
-    """Keep the recent readings and replace the log in one write."""
+    """Publish the log and its page snapshot under one writer lock."""
     READINGS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(READINGS_LOG.with_suffix(".lock")):
+        _write_readings(readings, checked_at)
+
+
+def _write_readings(readings: list[StoredReading], checked_at: datetime) -> None:
     cutoff = checked_at.astimezone(timezone.utc) - timedelta(days=8)
     kept: list[StoredReading] = []
     try:
@@ -242,25 +235,28 @@ def append_readings(readings: list[StoredReading], checked_at: datetime) -> None
                     values = cast(dict[str, object], cast(object, entry))
                     account = values.get("account")
                     at_text = values.get("at")
-                    remaining = values.get("remaining")
-                    if (
-                        not isinstance(account, str)
-                        or not isinstance(at_text, str)
-                        or isinstance(remaining, bool)
-                        or not isinstance(remaining, (int, float))
-                    ):
+                    if not isinstance(account, str) or not isinstance(at_text, str):
                         continue
                     at = datetime.fromisoformat(at_text)
                     if at.tzinfo is not None and at.astimezone(timezone.utc) >= cutoff:
-                        record: StoredReading = {
-                            "account": account,
-                            "at": at_text,
-                            "remaining": float(remaining),
-                        }
+                        record = StoredReading(account=account, at=at_text)
+                        remaining = values.get("remaining")
+                        if not isinstance(remaining, bool) and isinstance(remaining, (int, float)):
+                            record["remaining"] = float(remaining)
+                        fable_remaining = values.get("fable_remaining")
+                        if (not isinstance(fable_remaining, bool) and isinstance(fable_remaining, (int, float))
+                                and 0 <= fable_remaining <= 100):
+                            record["fable_remaining"] = float(fable_remaining)
+                            if isinstance(fable_reset := values.get("fable_reset"), str):
+                                record["fable_reset"] = fable_reset
                         credits = values.get("credits")
                         if not isinstance(credits, bool) and isinstance(credits, (int, float)):
                             record["credits"] = float(credits)
-                        kept.append(record)
+                        spend = decode_claude_spend(values.get("claude_spend"))
+                        if not isinstance(spend, NoClaudeCreditSpend):
+                            record["claude_spend"] = spend
+                        if "remaining" in record or "fable_remaining" in record or "claude_spend" in record:
+                            kept.append(record)
                 except (ValueError, TypeError, KeyError):
                     continue
     except FileNotFoundError:
@@ -273,6 +269,8 @@ def append_readings(readings: list[StoredReading], checked_at: datetime) -> None
             for entry in kept:
                 _ = output.write(json.dumps(entry, separators=(",", ":")) + "\n")
         os.replace(temporary, READINGS_LOG)
+        publish_page_history(READINGS_LOG, READINGS_LOG.stat(), kept, checked_at,
+                             account_config=conf.read("accounts"))
     finally:
         if temporary is not None and os.path.exists(temporary):
             os.unlink(temporary)
@@ -290,6 +288,7 @@ def apply(
     reset = account.weekly_reset
     fresh = reset if reset is not None and reset > checked_at else None
     remaining = account.weekly_remaining if fresh is not None else None
+    fable = account.weekly_fable
     matched = False
     readings: list[StoredReading] = []
     for note in notes:
@@ -316,22 +315,26 @@ def apply(
             if fresh is not None:
                 updates["resets"] = local_reset(fresh)
             if remaining is not None:
-                updates["weekly_usage_checked_at"] = checked_at.isoformat(timespec="seconds")
-        elif note.get("weekly_remaining_usage") is None or not still_ahead(note.get("resets")):
+                updates["weekly_usage_checked_at"] = checked_at.isoformat()
+            if note.tool == "claude" and fresh is not None and remaining is not None:
+                updates["weekly_usage_resets_at"] = fresh.astimezone(timezone.utc).isoformat()
+            elif note.tool == "claude" and note.get("weekly_usage_resets_at") not in (None, "null"):
+                updates["weekly_usage_resets_at"] = "null"
+        elif note.get("weekly_remaining_usage") is None or not still_ahead(
+                note.get("weekly_usage_resets_at") or note.get("resets")):
             updates["weekly_remaining_usage"] = "null"
         if note.get("weekly_usage_checked_at") is None and "weekly_usage_checked_at" not in updates:
             updates["weekly_usage_checked_at"] = "null"
         by_label[note.label] = updates
         preview = note.lines()
-        if _rewrite(preview, dict(updates)):
+        changed = _rewrite(preview, dict(updates))
+        if changed:
             messages.append(f"{note.path.name}: " + ", ".join(f"{k}={v}" for k, v in updates.items()))
-            if matching and remaining is not None:
-                reading: StoredReading = {
-                    "account": note.label,
-                    "at": checked_at.astimezone(timezone.utc).isoformat(timespec="seconds"),
-                    "remaining": remaining,
-                }
-                if account.tool.lower() == "codex" and (balance := updates.get("credit_balance", note.get("credit_balance"))) is not None:
+        if matching:
+            reading = StoredReading(account=note.label, at=checked_at.astimezone(timezone.utc).isoformat(timespec="seconds"))
+            if changed and remaining is not None:
+                reading["remaining"] = remaining
+                if note.tool == "codex" and (balance := account.credit_balance) is not None:
                     try:
                         credits = float(balance)
                     except ValueError:
@@ -339,7 +342,20 @@ def apply(
                     else:
                         if math.isfinite(credits) and credits >= 0:
                             reading["credits"] = credits
+            if (note.tool == "claude" and isinstance(fable, Quota)
+                    and (fable.resets_at is None or fable.resets_at > checked_at)
+                    and (fable_remaining := fable.remaining_percent) is not None):
+                reading["fable_remaining"] = fable_remaining
+                if fable.resets_at is not None:
+                    reading["fable_reset"] = fable.resets_at.isoformat()
+            if "remaining" in reading or "fable_remaining" in reading:
                 readings.append(reading)
+        claude_credits = account.claude_credits
+        if (matching and note.tool == "claude" and isinstance(claude_credits, ClaudeCreditUsage)
+                and claude_credits.provider_use is ClaudeProviderCreditUse.ENABLED):
+            spend = claude_credit_spend(claude_credits.limit_usd, claude_credits.spent_usd)
+            if not isinstance(spend, NoClaudeCreditSpend):
+                readings.append(StoredReading(account=note.label, at=checked_at.isoformat(), claude_spend=spend))
     if account.email and not matched:
         messages.append(f"{account.tool}: no note has login {account.email}")
     if account.problem or account.quota_problem:
@@ -356,8 +372,11 @@ def apply(
 def update(*, include_warnings: bool = True) -> list[str]:
     from scripts.accounts import accounts
 
+    messages = _publish_github_unlock()
     workers_home = resolve_workers_home()
-    return list(update_alert_pass(accounts.claude_account_selection(), workers_home, include_warnings=include_warnings).messages)
+    messages.extend(update_alert_pass(accounts.claude_account_selection(), workers_home,
+                                     include_warnings=include_warnings).messages)
+    return messages
 
 
 def update_for_selection(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome) -> list[str]:
@@ -409,6 +428,16 @@ def _publish_mac_token() -> list[str]:
     return []
 
 
+def _publish_github_unlock() -> list[str]:
+    try:
+        result = github_unlock.publish()
+    except (OSError, ValueError):
+        return ["GitHub unlock: could not publish status"]
+    if isinstance(result, github_unlock.PeerReadFailed):
+        return [f"GitHub unlock: could not read status from {result.machine}"]
+    return []
+
+
 def timer_usage_signature(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome) -> str:
     """Invalidate reuse when a login, directory, or account selection changes."""
     identities = sorted((str(home), codex_email_on_disk(home)) for home in codex_homes(workers_home))
@@ -441,15 +470,7 @@ def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers
                     return True
             except ValueError:
                 pass
-    # A fallback can restore workers as soon as its reset passes.
-    from scripts.whoami import quota_alert
-    try:
-        saved = cast(object, json.loads(quota_alert.STATE.read_text(encoding="utf-8")))
-        return isinstance(saved, dict) and bool(cast(dict[str, object], saved).get("switch"))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError):
-        return True
+    return False
 
 
 def claude_note_logins(notes: Iterable[AgentNote]) -> dict[str, str]:
@@ -464,8 +485,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     from scripts.accounts import accounts
 
     accounts.sweep_claude_temp_files(datetime.now(timezone.utc))
-    messages = rename_legacy_notes(note_file.notes_dir())
-    messages.extend(_publish_mac_token())
+    messages = _publish_mac_token()
     if isinstance(workers_home, NoWorkersHome):
         messages.append(workers_home.reason)
     notes = note_file.read_notes()
@@ -547,7 +567,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     if readings:
         try:
             append_readings(readings, checked_at)
-        except (OSError, UnicodeError) as error:
+        except (OSError, UnicodeError, conf.Unusable, OverflowError) as error:
             messages.append(f"readings log: {error}")
     if include_warnings:
         messages += watch_usage(reports, selection, workers_home, codex_readings)
@@ -592,10 +612,10 @@ def positive_poll_seconds(value: str) -> float:
 
 
 def usage_only(*, poll_seconds: float = 0) -> None:
-    """Read each due account, start renewal without waiting for a probe, then complete local group members."""
+    """Read due accounts, start renewal, and complete local group moves."""
     from scripts.accounts import accounts, refusal_watch
 
-    for line in _publish_mac_token():
+    for line in _publish_mac_token() + _publish_github_unlock():
         print(line)
 
     intervals = usage_only_intervals()
@@ -608,7 +628,8 @@ def usage_only(*, poll_seconds: float = 0) -> None:
         with role_map.stored_role_map():
             selection = accounts.claude_account_selection(usage_only=True)
             workers_home = resolve_workers_home()
-            logins = claude_note_logins(note_file.read_notes())
+            notes = note_file.read_notes()
+            logins = claude_note_logins(notes)
             with usage_store.read_cadence(claude_interval):
                 refreshed = refresh_usage(selection, workers_home, logins,
                     schedule=ScheduledUsageReads(history, claude_interval, codex_interval))
@@ -626,7 +647,7 @@ def usage_only(*, poll_seconds: float = 0) -> None:
 
 
 def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> None:
-    """Complete this machine's off-target group members at the cadence of natedev's refusal pass."""
+    """Complete local moves from the host's plan at the refusal pass interval."""
     try:
         with locked_history(schedule_directory("group-completion")) as history:
             if isinstance(history, ScheduleBusy):
@@ -642,8 +663,10 @@ def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> 
                     print(f"group completion: {cadence.reason}", file=sys.stderr)
                     return
                 from scripts.accounts import refusal_watch
+                from scripts.accounts import accounts
                 from scripts.agents import stop_resume
 
+                accounts.recover_local_group_batches()
                 max_age = timedelta(seconds=COMPLETION_PLAN_INTERVALS * cadence.interval_seconds)
                 # Moves continue in their own process, as they do from the notes timer.
                 with stop_resume.detached_moves():
@@ -710,7 +733,8 @@ def main() -> None:
                   refusals.KnownWindow("five_hour") if parsed.window == "five_hour" else refusals.UnknownWindow())
         stopped = (StoppedWorker(*parsed.stopped) if parsed.stopped is not None
                    else StoppedWorkerUnknown())
-        for line in blocked(list(note_file.read_notes()), identity, window=window, refused_at=refused_at, stopped=stopped):
+        result = blocked(list(note_file.read_notes()), identity, window=window, refused_at=refused_at, stopped=stopped)
+        for line in result.lines:
             print(line)
         return
     if sys.argv[1:2] == ["usage-only"]:
@@ -733,12 +757,18 @@ def main() -> None:
     with refusal_watch.session_observation(), herdr.process_snapshot():
         selection = accounts.claude_account_selection()
         workers_home = resolve_workers_home()
-        updated = update_alert_pass(selection, workers_home, force_usage=bool(sys.argv[1:]))
+        manual = bool(quota_test_role())
+        if manual and sys.argv[1:]:
+            updated = update_alert_pass(selection, workers_home, force_usage=True, include_warnings=False)
+        else:
+            updated = update_alert_pass(selection, workers_home, force_usage=bool(sys.argv[1:]))
         for line in updated.messages:
             print(line)
         notes: list[AgentNote] = list(note_file.read_notes())
-        for line in (refresh(notes, current_session(), selection=selection, codex_readings=updated.codex_readings) if sys.argv[1:]
-                     else alert(notes, selection=selection, codex_readings=updated.codex_readings)):
+        lines = (refresh(notes, None if manual else current_session(), selection=selection,
+                         codex_readings=updated.codex_readings) if sys.argv[1:]
+                 else alert(notes, selection=selection, codex_readings=updated.codex_readings))
+        for line in lines:
             print(line)
         try:
             mark_tier(codex_pacer.tick(notes))
@@ -746,7 +776,7 @@ def main() -> None:
             # The pacer must never cost the notes or the alerts; launches fall back to
             # default once its decision is ten minutes old.
             print(f"codex pacer did not run: {error!r}")
-        if not sys.argv[1:]:
+        if not sys.argv[1:] and not manual:
             try:
                 from scripts.accounts import refusal_watch
                 def refresh_refusal_usage() -> None:

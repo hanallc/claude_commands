@@ -19,12 +19,13 @@ from scripts.copies import copies
 from scripts.lib import build_folders, process_group
 from scripts.lib.descendants import adopt_descendants
 from scripts.production.production_doc import Refusal
-from scripts.style import style_plan, style_sync
+from scripts.style import lint_dir
+from scripts.style.worker_group import StyleWorkerGroup, child_process_ids, stop_adopted_children, worker_group
 
 
 @dataclass(frozen=True)
 class LintRequest:
-    caller: style_sync.OwnerRecord
+    caller: lint_dir.OwnerRecord
     folder_parent: Path
     source: Path
     tip: str
@@ -44,23 +45,23 @@ def stop_verifier_group(group: int, stop_seconds: float) -> None:
 def run_verifier(request: LintRequest, directory: Path, checkout: Path) -> tuple[int, str]:
     adopted = adopt_descendants()
     with TemporaryFile(mode="w+t", dir=directory) as output, subprocess.Popen(
-            style_sync.verifier_command(directory, request.caller.owner, verify=request.verify),
+            lint_dir.verifier_command(directory, request.caller.owner, verify=request.verify),
             cwd=checkout, env={**os.environ, "UNIT_DETACHED_RUN": "1"},
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
             process_group=0, pass_fds=copies.COMMAND_LOCKS.get()) as child:
         # Keep the group leader unreaped until the group has stopped.
         _ = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-        if not adopted or style_plan.child_process_ids() - {child.pid}:
+        if not adopted or child_process_ids() - {child.pid}:
             stop_verifier_group(child.pid, request.stop_seconds)
-        (directory / style_sync.VERIFIER_FILE).unlink(missing_ok=True)
+        (directory / lint_dir.VERIFIER_FILE).unlink(missing_ok=True)
         status = child.wait()
         if adopted:
-            style_plan.stop_adopted_children()
+            stop_adopted_children()
         _ = output.seek(0)
         return status, output.read()
 
 
-def stop_lint_worker(worker: style_plan.StyleWorkerGroup, directory: Path, stop_seconds: float) -> None:
+def stop_lint_worker(worker: StyleWorkerGroup, directory: Path, stop_seconds: float) -> None:
     stop_at = time.monotonic() + stop_seconds
     worker.send(signal.SIGTERM)
     if not select.select([worker.ended], [], [], stop_seconds)[0]:
@@ -68,7 +69,7 @@ def stop_lint_worker(worker: style_plan.StyleWorkerGroup, directory: Path, stop_
         _ = os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
     # The worker can no longer clear the record or reap the verifier.
     try:
-        verifier_group = int((directory / style_sync.VERIFIER_FILE).read_text())
+        verifier_group = int((directory / lint_dir.VERIFIER_FILE).read_text())
     except FileNotFoundError:
         pass
     else:
@@ -78,21 +79,21 @@ def stop_lint_worker(worker: style_plan.StyleWorkerGroup, directory: Path, stop_
         _ = select.select([], [], [], remaining)
 
 
-def lint_in_slot(request: LintRequest, directory: Path, protocol: TextIO) -> style_sync.LintCompleted:
+def lint_in_slot(request: LintRequest, directory: Path, protocol: TextIO) -> lint_dir.LintCompleted:
     token = copies.COMMAND_LOCKS.set(request.inherited_locks)
     try:
         with copies.standing(request.slot_owner, request.source, copies.CommittedSource(request.tip),
                              step="lint") as checkout:
             target = checkout / "target"
-            retained_identity = style_sync.target_identity(target)
+            retained_identity = lint_dir.target_identity(target)
             (directory / "checkout").symlink_to(checkout, target_is_directory=True)
             print("ready", file=protocol, flush=True)
             if not sys.stdin.readline():
                 raise Refusal("lint caller ended before verification")
             status, output = run_verifier(request, directory, checkout)
-            rewritten = bool(style_sync.git(checkout, "status", "--porcelain", "--", ".", ":(exclude)target"))
+            rewritten = bool(lint_dir.git(checkout, "status", "--porcelain", "--", ".", ":(exclude)target"))
             try:
-                rewritten |= style_sync.target_identity(target) != retained_identity
+                rewritten |= lint_dir.target_identity(target) != retained_identity
             except (OSError, Refusal):
                 rewritten = True
             return {"status": status, "output": output,
@@ -103,7 +104,7 @@ def lint_in_slot(request: LintRequest, directory: Path, protocol: TextIO) -> sty
 
 def keep(request: LintRequest, protocol: TextIO) -> None:
     with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder(
-            style_sync.lint_prefix(), build_folders.ExplicitBuildParent(request.folder_parent))) as directory, \
+            lint_dir.lint_prefix(), build_folders.ExplicitBuildParent(request.folder_parent))) as directory, \
             TemporaryFile(mode="w+t", dir=directory) as reply:
         caller_fd = sys.stdin.fileno()
         monitor = select.poll()
@@ -114,7 +115,7 @@ def keep(request: LintRequest, protocol: TextIO) -> None:
 
         def work() -> None:
             _ = os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-            result: style_sync.LintCompleted | style_sync.LintPreparationFailed
+            result: lint_dir.LintCompleted | lint_dir.LintPreparationFailed
             try:
                 result = lint_in_slot(request, directory, protocol)
             except Exception as error:
@@ -122,7 +123,7 @@ def keep(request: LintRequest, protocol: TextIO) -> None:
             json.dump(result, reply)
             reply.flush()
 
-        with style_plan.worker_group(work) as worker:
+        with worker_group(work) as worker:
             monitor.register(worker.ended, select.POLLIN)
             if any(fd == caller_fd for fd, _ in monitor.poll()):
                 stop_lint_worker(worker, directory, request.stop_seconds)
@@ -133,7 +134,7 @@ def keep(request: LintRequest, protocol: TextIO) -> None:
 
 def main(argv: list[str]) -> int:
     caller, repo, parent, source, tip, slot_owner, verify, stop_seconds, *locks = argv
-    request = LintRequest(style_sync.OwnerRecord(int(caller), Path(repo)), Path(parent), Path(source),
+    request = LintRequest(lint_dir.OwnerRecord(int(caller), Path(repo)), Path(parent), Path(source),
                           tip, slot_owner, Path(verify), float(stop_seconds), tuple(map(int, locks)))
     with suppress(BrokenPipeError), os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as protocol:
         keep(request, protocol)

@@ -36,7 +36,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, Exchang
 class ProtocolTests(unittest.TestCase):
     def test_placement_status_round_trips_without_launch_permission(self) -> None:
         from scripts.build_queue import admission_wire as status_wire
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -62,7 +62,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_placement_status_report_parses_across_service_and_client_versions(self) -> None:
         from scripts.build_queue import admission_wire as status_wire
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -90,7 +90,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(wire.parse_reply(json.dumps(envelope), status_request), older_service)
 
     def test_older_placement_messages_keep_absence_and_authority_as_named_states(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             current = placement_request(fixture)
@@ -141,6 +141,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_client_startup_imports_only_the_wire_without_record_readers(self) -> None:
         identity = wire.Identity("session", "caller", "test-modules", "/fixture", job=StepJob("test-modules", modules=3))
+        with_item = replace(identity, item=records.ItemRecord("L2467", "SUBMITTED"))
         for operation in ("import", "release reply", "recorded job"):
             with self.subTest(operation=operation):
                 source = "import json, sys; from scripts.build_queue import admission_client; "
@@ -154,8 +155,10 @@ class ProtocolTests(unittest.TestCase):
                     source += (
                         "wire = admission_client.wire; "
                         "identity = wire.parse_record(sys.argv[1], wire.Identity); "
-                        "assert identity.job.modules == 3; ")
-                    arguments.append(wire.encode_record(identity))
+                        "assert identity.job.modules == 3 and identity.item is None; "
+                        "with_item = wire.parse_record(sys.argv[2], wire.Identity); "
+                        "assert with_item.item == wire.ItemRecord('L2467', 'SUBMITTED'); ")
+                    arguments.extend((wire.encode_record(identity), wire.encode_record(with_item)))
                 source += "print(json.dumps(sorted(sys.modules)))"
                 result = subprocess.run([sys.executable, "-c", source, *arguments],
                     cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
@@ -200,8 +203,17 @@ class ProtocolTests(unittest.TestCase):
             assert isinstance(parsed, wire.AdmitRequest)
             self.assertEqual(parsed.session, wire.SessionNotSent())
 
+    def test_the_memory_stop_retry_mark_survives_the_request_wire(self) -> None:
+        with AdmissionFixture() as fixture:
+            first = fixture.request()
+            retry = replace(first, memory_kill_retry=True)
+            self.assertEqual(wire.parse_request(wire.encode_request(retry)), retry)
+            sent = cast(dict[str, dict[str, object]], json.loads(wire.encode_request(first)))
+            self.assertNotIn("memory_kill_retry", sent["data"])
+            self.assertEqual(wire.parse_request(wire.encode_request(first)), first)
+
     def test_placement_exchanges_preserve_identity_without_replaying_authority(self) -> None:
-        from scripts.build_queue.test_placement import placement_request, coordinator_holder
+        from scripts.build_queue.placement_test_support import placement_request, coordinator_holder
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -238,6 +250,9 @@ class ProtocolTests(unittest.TestCase):
                 (placement.AttemptOutcomeUnavailable("unreachable"),
                     execution_identity.ExecutionEvidenceUnavailable("unreachable", fixture.clock.now()),
                     placement.DispatchPathPending("start child has no result")),
+                (placement.AttemptLost(placement.MacOutage.MAC_STATUS_MISSING, NOW),
+                    execution_identity.ExecutionEvidenceUnavailable("unreachable", NOW),
+                    placement.DispatchPathSettled()),
             ):
                 requests.append(wire.ExecutionReport("typed-outcome", assignment, claim, evidence, outcome, path))
             for message in requests:
@@ -315,6 +330,8 @@ class ProtocolTests(unittest.TestCase):
                     expected = json.dumps({"v": wire.VERSION, "type": name,
                         "data": codec.snapshot_value(reply)}, separators=(",", ":"),
                         ensure_ascii=False, allow_nan=False) + "\n"
+                    # Keep the reply shape when the step has no gate targets or List item.
+                    expected = expected.replace(',"gate_targets":null', "").replace(',"item":null', "")
                     self.assertEqual(wire.encode_reply(reply), expected)
                     self.assertEqual(wire.parse_reply(expected), reply)
             self.assertIsInstance(grant, wire.Admitted)
@@ -396,7 +413,7 @@ class ProtocolTests(unittest.TestCase):
             assert isinstance(parsed, wire.ViewReply)
             room = parsed.reading.explanation.room
             assert isinstance(room, records.MemoryRoom)
-            self.assertEqual((room.room, room.kept, room.used, room.cap),
+            self.assertEqual((room.room, room.kept, room.used, room.build_cap_bytes(0)),
                              (3 * GIB, 4 * GIB, 2 * GIB, 9 * GIB))
             self.assertEqual(parsed.reading.view.running[0].measured, running.measured)
             self.assertIsInstance(parsed.reading.explanation.host, records.HostAvailable)
@@ -591,7 +608,7 @@ printf '%s\\n' "$BUILDLOG_ADMISSION_CODE_VERSION"
             _ = wire.parse_request(json.dumps(envelope))
 
     def test_verify_metadata_is_optional_and_older_decoders_ignore_it(self) -> None:
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             old = fixture.request(step="build")

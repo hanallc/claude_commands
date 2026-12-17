@@ -1,21 +1,26 @@
 """Targeted tests select affected modules through the shared real runner."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import ClassVar, cast, override
+import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_records
-from scripts.copies import copies
+from scripts.copies import caller_env
 from scripts.production import gate
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production.affected_modules import NoCertifiedBase
+from scripts.lib.user_zone import user_zone
+from scripts.production.affected_modules import AffectedSelection, CertifiedBase, NoCertifiedBase, RecordsFresh
 from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.test_times.gate_record_test_support import gate_run
@@ -25,10 +30,15 @@ class TargetedTestTests(MergeGateFixture):
     suite_mode: ClassVar[gate.SuiteMode] = gate.SuiteMode.TARGETED
 
     @override
+    def install_tool_runtime(self) -> None:
+        # These cases use the checkout runner and the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
+
+    @override
     def setUp(self) -> None:
         super().setUp()
         self.environment["BUILDLOG_PREPARED_COPY"] = str(self.checkout)
-        _ = self.enterContext(mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True))
+        _ = self.enterContext(mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True))
         _ = self.enterContext(mock.patch.object(gate, "checked_gate_target", return_value="natedev"))
         # The fixture's main branch has no full gate pass.
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
@@ -64,8 +74,8 @@ import sys
 original_exit = argparse.ArgumentParser.exit
 
 def checked_exit(parser, status=0, message=None):
-    from scripts.production import gate, merge_gate
-    print("gate module identity:", gate is merge_gate is sys.modules["__main__"])
+    from scripts.production import gate
+    print("gate module identity:", gate is sys.modules["__main__"])
     original_exit(parser, status, message)
 
 argparse.ArgumentParser.exit = checked_exit
@@ -80,7 +90,7 @@ argparse.ArgumentParser.exit = checked_exit
             self.assertIn("--affected", result.stdout)
 
     def test_a_targeted_run_with_no_session_names_the_worktree_owner(self) -> None:
-        # targeted_test under systemd, or with no session, still names who started its queue requests.
+        # An affected gate with no session names the owner of its queue requests.
         observed: list[dict[str, str]] = []
 
         def suites(_repo: Path, *_arguments: object, **_keywords: object) -> gate.GateRun:
@@ -139,7 +149,11 @@ argparse.ArgumentParser.exit = checked_exit
             starts = [(row["suite"], row["module"]) for row in self.module_events() if row["event"] == "start"]
             self.assertEqual(starts, [("hooks", "test_first.py")])
             self.assertIn(f"affected: 1 of {self.module_count} modules (base {base[:12]}, ", result.stdout)
-            self.assertIn("), 1 changed files\nhooks/test_first.py\n", result.stdout)
+            seconds = r"[0-9]+\.[0-9] s"
+            self.assertRegex(result.stdout, rf"\), 1 changed files, selected in {seconds} "
+                             + rf"\(cache \d+ hits, (\d+) misses; read {seconds}, extract \1 files {seconds}, "
+                             + rf"graph {seconds}, other {seconds}; lock taken(?:, published)?\)\n"
+                             + r"read records: newest full run [^\n]+, \d+ h old; limit \d+ h\nhooks/test_first\.py\n")
             self.assertIn("message: skipped (not affected)", result.stdout)
             self.assertNotIn("tests reused from", result.stdout)
         self.assertEqual([record["kind"] for record in self.pass_records()], ["full", "affected", "affected"])
@@ -250,14 +264,35 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertEqual(record["dirty_paths"], ["scripts/hooks/affected_subject.py"])
         self.assertEqual(record["dirty_path_count"], 1)
 
-    def test_unrelated_change_can_pass_with_zero_selected_modules(self) -> None:
+    def test_unrelated_change_with_zero_selected_modules_says_no_test_ran_and_writes_no_pass(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        passes = self.pass_records()
         self.write(self.checkout / "subject.txt", "unrelated document\n")
         _ = self.commit(self.checkout, "documentation changed")
         self.clear_gate_events()
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"affected: 0 of {self.module_count} modules", result.stdout)
+        last = result.stdout.strip().splitlines()[-1]
+        self.assertTrue(last.startswith(f"NO TESTS: no test ran. 0 of {self.module_count} modules are affected"), last)
+        self.assertTrue(last.endswith("This is not a pass."), last)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(self.pass_records()[-1]["kind"], "affected")
+        self.assertEqual(self.pass_records(), passes)
+
+    def test_a_run_with_no_test_ends_no_tests_in_its_record(self) -> None:
+        self.assertEqual(gate.gate_run_end(0, tests_ran=False), "no-tests")
+        self.assertEqual(gate.gate_run_end(1, tests_ran=False), "red")
+        self.assertEqual(gate.gate_run_end(0), "normal")
+
+
+class SelectionReportTests(unittest.TestCase):
+    def test_the_selection_report_names_the_read_record_age(self) -> None:
+        newest = datetime.now(UTC) - timedelta(hours=5, minutes=10)
+        selection = AffectedSelection(CertifiedBase("a" * 40, "2026-12-01T00:00:00+00:00"), ("x.py",), (),
+                                      records=RecordsFresh(newest, 48))
+        output = StringIO()
+        with redirect_stdout(output):
+            gate.report_selection(selection, 3)
+        when = newest.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+        self.assertIn(f"read records: newest full run {when}, 5 h old; limit 48 h\n", output.getvalue())

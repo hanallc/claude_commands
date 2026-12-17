@@ -1,11 +1,11 @@
-"""Store bounded Hana nextest memory traces and project the chart data."""
+"""Store bounded memory traces and project the Hana nextest chart data."""
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 import errno
+from functools import cache
 import hashlib
 import json
 from math import floor
@@ -20,7 +20,9 @@ from uuid import uuid4
 
 from scripts.build_queue import admission_records as records, progress_profile as progress
 from scripts.build_queue.admission_records import RequestedTestWidth, UnspecifiedTestWidth
-from scripts.build_queue.admission_wire import CLEANUP_STATUS_MAX as _MAX_INTEGER, CLEANUP_STATUS_MIN
+from scripts.build_queue.admission_wire import (
+    CLEANUP_STATUS_MAX as _MAX_INTEGER, CLEANUP_STATUS_MIN, ProcessTreeTraceSampling, ScopeTraceSampling, TraceSampling,
+)
 from scripts.build_queue.progress_profile import CompilingCrateUnavailable as CompilingCrateUnavailable
 from scripts.buildlog import record as buildlog_record
 from scripts.lib import conf, test_phase
@@ -38,10 +40,8 @@ _POLICY_SETTINGS = {
     "final_replay_bytes": ("seal.replay_bytes", 1, 1048576),
     "scope_loss_grace_seconds": ("seal.scope_loss_grace_seconds", 1, 60),
     "seal_retry_count": ("seal.retry_count", 0, 10),
-    "max_pending_commands": ("worker.max_pending_commands", 2, 4096),
     "shutdown_timeout_seconds": ("worker.shutdown_timeout_seconds", 1, 60),
 }
-
 
 @dataclass(frozen=True)
 class MemoryTracePolicy:
@@ -52,7 +52,6 @@ class MemoryTracePolicy:
     points_per_phase: int
     feed_bytes_per_refresh: int
     final_replay_bytes: int
-    max_pending_commands: int
     scope_loss_grace_seconds: int = _POLICY_SETTINGS["scope_loss_grace_seconds"][1]
     seal_retry_count: int = _POLICY_SETTINGS["seal_retry_count"][1]
     shutdown_timeout_seconds: int = _POLICY_SETTINGS["shutdown_timeout_seconds"][1]
@@ -109,6 +108,14 @@ class HanaTraceShape:
             raise ValueError("trace shape needs a host, repository, and nextest arguments")
 
 
+@dataclass(frozen=True)
+class GeneralTraceShape:
+    host: str
+    repository_identity: str
+    step: str
+    argv: tuple[str, ...]
+
+
 # Keep the argument order and all selection and execution flags in the key.
 _VALUE_FLAGS = frozenset({
     "--bin", "--cargo-profile", "--example", "--features", "--filterset", "--package",
@@ -116,8 +123,11 @@ _VALUE_FLAGS = frozenset({
 })
 
 
-def shape_key(shape: HanaTraceShape) -> str:
+def shape_key(shape: HanaTraceShape | GeneralTraceShape) -> str:
     """Hash the command and normalize the spelling of known value flags."""
+    if isinstance(shape, GeneralTraceShape):
+        return hashlib.sha256(_json_line(("general", shape.host, shape.repository_identity,
+                                         shape.step, shape.argv))).hexdigest()
     arguments = shape.nextest_argv
     normalized: list[str] = []
     index = 0
@@ -163,13 +173,16 @@ class TraceHeader:
     scope_started_at_ms: int
     sample_interval_ms: int
     compile_reserve_bytes: int
+    general: GeneralTraceShape | None = None
 
     def __post_init__(self) -> None:
         _ = _name(self.reservation_id, _RESERVATION_NAME)
         _ = _name(self.shape_key, _SHAPE_NAME)
         _ = _integer(self.scope_started_at_ms)
         _ = _integer(self.sample_interval_ms, minimum=1)
-        _ = _integer(self.compile_reserve_bytes, minimum=1)
+        _ = _integer(self.compile_reserve_bytes, minimum=1 if self.general is None else 0)
+        if self.general is not None and self.shape_key != shape_key(self.general):
+            raise ValueError("trace shape key differs from the general shape")
 
     @property
     def max_gap_ms(self) -> int:
@@ -254,7 +267,7 @@ class ExitStatusUnavailable:
 
 @dataclass(frozen=True)
 class WholeRun:
-    """The recorder observed a nextest completion and both phases have coverage."""
+    """The recorder has samples for the full run."""
 
 
 class TraceLimit(StrEnum):
@@ -268,6 +281,7 @@ class IncompleteReason(StrEnum):
     RESTART = "restart"
     MISSING_COMPILE = "missing_compile"
     MISSING_TEST = "missing_test"
+    MISSING_SAMPLES = "missing_samples"
     SAMPLE_GAP = "sample_gap"
     NEXTTEST_STATUS = "nextest_status"
     RECORDING_ERROR = "recording_error"
@@ -307,6 +321,8 @@ class _TraceCheckUnavailable(ValueError):
 def encode_record(record: TraceRecord) -> bytes:
     """Encode one complete record as a compact JSONL row."""
     match record:
+        case TraceHeader(reservation_id, key, started, interval, reserve, GeneralTraceShape(host, repo, step, argv)):
+            return _json_line(("h", _VERSION, reservation_id, key, started, interval, reserve, [host, repo, step, argv]))
         case TraceHeader(reservation_id, key, started, interval, reserve):
             return _json_line(("h", _VERSION, reservation_id, key, started, interval, reserve))
         case CompileSample(elapsed, used, progress, crate):
@@ -340,6 +356,18 @@ def decode_record(line: bytes) -> TraceRecord:
             raise _TraceCheckUnavailable("unsupported trace version")
         case ["h", _, str(reservation_id), str(key), int(started), int(interval), int(reserve)]:
             return TraceHeader(reservation_id, key, started, interval, reserve)
+        case ["h", _, str(reservation_id), str(key), int(started), int(interval), int(reserve), general]:
+            if not isinstance(general, list):
+                raise ValueError("invalid general trace shape")
+            match cast(list[object], general):
+                case [str(host), str(repo), str(step), argv] if isinstance(argv, list):
+                    arguments = tuple(cast(list[object], argv))
+                    if all(isinstance(arg, str) for arg in arguments):
+                        return TraceHeader(reservation_id, key, started, interval, reserve,
+                                           GeneralTraceShape(host, repo, step, cast(tuple[str, ...], arguments)))
+                case _:
+                    pass
+            raise ValueError("invalid general trace shape")
         case ["c", int(elapsed), int(used), done, total, crate] if crate is None or isinstance(crate, str):
             if done is None and total is None:
                 progress = CargoProgressUnavailable()
@@ -422,7 +450,14 @@ class _RecordingOrder:
             return replace(end, coverage=IncompleteRun(state))
         if isinstance(end.coverage, IncompleteRun):
             return end
-        if end.exit_status not in (0, 100):
+        if header.general is not None:
+            if not self.compile_count:
+                reason = IncompleteReason.MISSING_SAMPLES
+            elif self.has_gap or end.elapsed_ms - self.last_sample_ms > header.max_gap_ms:
+                reason = IncompleteReason.SAMPLE_GAP
+            else:
+                return end
+        elif end.exit_status not in (0, 100):
             reason = IncompleteReason.NEXTTEST_STATUS
         elif not self.compile_count:
             reason = IncompleteReason.MISSING_COMPILE
@@ -725,6 +760,37 @@ class TraceStore:
             return TraceUnavailable("trace belongs to another reservation")
         return trace
 
+    def peaks_for(self, identifiers: set[str]) -> dict[str, int]:
+        """Read sample peaks for the requested reservations."""
+        peaks: dict[str, int] = {}
+        remaining = {identifier for identifier in identifiers if _RESERVATION_NAME.fullmatch(identifier)}
+
+        def record(trace: MemoryTrace) -> bool:
+            peak = max((sample.program_bytes for sample in (*trace.compile_samples, *trace.test_samples)), default=None)
+            if peak is None:
+                return False
+            peaks[trace.header.reservation_id] = peak
+            return True
+
+        if not remaining:
+            return peaks
+        for folder in _directory_entries(self.root / "finished"):
+            if not _SHAPE_NAME.fullmatch(folder.name):
+                continue
+            for candidate in _finished_files(_directory_entries(folder)):
+                if candidate.reservation_id not in remaining:
+                    continue
+                trace = self._read_finished(candidate, folder.name)
+                if trace is not None and record(trace):
+                    remaining.remove(candidate.reservation_id)
+                    if not remaining:
+                        return peaks
+        for identifier in remaining:
+            trace = self.read_live(identifier)
+            if isinstance(trace, MemoryTrace):
+                _ = record(trace)
+        return peaks
+
     def recover_abandoned(self) -> None:
         """Save an incomplete copy of each readable trace from a previous worker."""
         for path in _trace_paths(_directory_entries(self.root / "live")):
@@ -892,10 +958,11 @@ def project_trace(trace: MemoryTrace, policy: MemoryTracePolicy) -> ProgramMemor
 @dataclass(frozen=True)
 class TraceGrant:
     reservation_id: str
-    shape: HanaTraceShape
+    shape: HanaTraceShape | GeneralTraceShape
     row: records.Reservation
     wall: float
     monotonic: float
+    trace_sampling: TraceSampling = ScopeTraceSampling()
 
 
 @dataclass(frozen=True)
@@ -905,9 +972,6 @@ class TraceRelease:
     monotonic: float
     status: int | ExitStatusUnavailable
     test_reserve: int | TestReserveUnavailable = TestReserveUnavailable()
-
-
-type TraceCommand = TraceGrant | TraceRelease | Mapping[str, int]
 
 
 class TraceClock(Protocol):
@@ -940,11 +1004,11 @@ class _ScopeGeneration:
 
 @dataclass
 class _BoundTrace:
-    scope: _ScopeGeneration
+    scope: _ScopeGeneration | None
     started_monotonic: float
     started_wall: float
     writer: TraceWriter
-    log: progress.CaptureReader
+    log: progress.CaptureReader | None
     log_path: Path
     sampling: bool = True
     saw_completion: bool = False
@@ -955,9 +1019,11 @@ class _BoundTrace:
 
     def close(self) -> None:
         try:
-            self.log.close_trace_log()
+            if self.log is not None:
+                self.log.close_trace_log()
         finally:
-            os.close(self.scope.descriptor)
+            if self.scope is not None:
+                os.close(self.scope.descriptor)
 
 
 @dataclass
@@ -987,12 +1053,13 @@ class TraceCapture:
     """Own the traces, sampling deadlines, and files on the trace thread."""
 
     def __init__(self, store: TraceStore, capture_root: Path, boot_id: str, clock: TraceClock, *,
-                 process_start: Callable[[int], str | None] = records.process_start_time) -> None:
+                 process_start: Callable[[int], str | None] = records.process_start_time, proc: Path = gate.PROC) -> None:
         self.store = store
         self.capture_root = capture_root
         self.boot_id = boot_id
         self.clock = clock
         self.process_start = process_start
+        self.proc = proc
         self._reservations: dict[str, _TraceReservation] = {}
         self._pending_seals: dict[str, _PendingSeal] = {}
 
@@ -1004,22 +1071,17 @@ class TraceCapture:
     def recover(self) -> None:
         self.store.recover_abandoned()
 
-    def process(self, command: TraceCommand) -> None:
-        if isinstance(command, TraceGrant):
-            if command.reservation_id not in self._pending_seals:
-                _ = self._reservations.setdefault(command.reservation_id, _TraceReservation(command, command.monotonic))
-        elif isinstance(command, TraceRelease):
-            self._release(command)
-        else:
-            self._record_reserves(command)
+    def start(self, grant: TraceGrant) -> None:
+        if grant.reservation_id not in self._pending_seals:
+            _ = self._reservations.setdefault(grant.reservation_id, _TraceReservation(grant, grant.monotonic))
 
-    def _release(self, release: TraceRelease) -> None:
+    def release(self, release: TraceRelease) -> None:
         reservation = self._reservations.get(release.reservation_id)
         if reservation is None:
             return
         try:
             if isinstance(release.test_reserve, int):
-                self._record_reserves({release.reservation_id: release.test_reserve})
+                self.record_reserves({release.reservation_id: release.test_reserve})
             loss = reservation.scope_loss
             if loss is not None and release.monotonic >= reservation.due:
                 release = loss
@@ -1029,7 +1091,7 @@ class TraceCapture:
         finally:
             self._forget(release.reservation_id)
 
-    def _record_reserves(self, reserves: Mapping[str, int]) -> None:
+    def record_reserves(self, reserves: Mapping[str, int]) -> None:
         for identifier, reserve in reserves.items():
             reservation = self._reservations.get(identifier)
             if reservation is None or isinstance(reservation.test_reserve, int):
@@ -1061,23 +1123,37 @@ class TraceCapture:
             if not scope.matches(None) or not self._scope_populated(scope):
                 os.close(descriptor)
                 return None
-            grant = reservation.grant
             wall, monotonic = self.clock.now(), self.clock.monotonic()
             started = min(published, wall)
-            started_monotonic = max(grant.monotonic, monotonic - (wall - started))
-            header = TraceHeader(grant.reservation_id, shape_key(grant.shape), round(started * _MS_PER_SECOND),
-                                 self.store.policy.sample_interval_ms, grant.row["need"])
-            log = progress.CaptureReader(self.capture_root, track_trace=True, scope_started_at=started)
-            log_path = progress.progress_path(reservation.sidecar, "log")
-            writer = self.store.start(header)
-            log.bind_trace_log(log_path)
-            return _BoundTrace(scope, started_monotonic, started, writer, log, log_path)
+            started_monotonic = max(reservation.grant.monotonic, monotonic - (wall - started))
+            return self._begin(reservation, scope, started, started_monotonic)
         except BaseException:
             os.close(descriptor)
             raise
 
+    def _begin(self, reservation: _TraceReservation, scope: _ScopeGeneration | None,
+               started: float, started_monotonic: float) -> _BoundTrace:
+        grant = reservation.grant
+        general = grant.shape if isinstance(grant.shape, GeneralTraceShape) else None
+        header = TraceHeader(grant.reservation_id, shape_key(grant.shape), round(started * _MS_PER_SECOND),
+                             self.store.policy.sample_interval_ms, grant.row["need"], general)
+        log = (progress.CaptureReader(self.capture_root, track_trace=True, scope_started_at=started)
+               if general is None else None)
+        log_path = progress.progress_path(reservation.sidecar, "log")
+        writer = self.store.start(header)
+        if log is not None:
+            log.bind_trace_log(log_path)
+        return _BoundTrace(scope, started_monotonic, started, writer, log, log_path)
+
     def sample_due(self, release_time: Callable[[str], float],
                    claim_expiry: Callable[[TraceRelease], TraceRelease | None]) -> None:
+        @cache
+        def processes() -> dict[int, gate.ProcessIdentity] | Exception:
+            try:
+                return gate.process_table(self.proc)
+            except Exception as error:
+                return error
+
         now = self.clock.monotonic()
         for identifier, seal in tuple(self._pending_seals.items()):
             if seal.due <= now:
@@ -1087,10 +1163,16 @@ class TraceCapture:
                 continue
             if reservation.scope_loss is not None:
                 if (release := claim_expiry(reservation.scope_loss)) is not None:
-                    self._release(release)
+                    self.release(release)
                 continue
             try:
-                self._sample_scope(reservation, release_time)
+                if isinstance(reservation.grant.trace_sampling, ProcessTreeTraceSampling):
+                    table = processes()
+                    if isinstance(table, Exception):
+                        raise table.with_traceback(None)
+                    self._sample_tree(reservation, table, release_time)
+                else:
+                    self._sample_scope(reservation, release_time)
             except Exception as error:
                 if reservation.capture is None:
                     _report(error, action=f"bind {identifier}")
@@ -1100,23 +1182,41 @@ class TraceCapture:
                 if reservation.scope_loss is None:
                     reservation.due = self.clock.monotonic() + self.store.policy.sample_seconds
 
+    def _sample_tree(self, reservation: _TraceReservation, processes: dict[int, gate.ProcessIdentity],
+                     release_time: Callable[[str], float]) -> None:
+        grant = reservation.grant
+        row = grant.row
+        memory = gate.tree_memory(row["pid"], row["start_time"], processes, self.proc)
+        if isinstance(memory, records.GoneMemory):
+            self._scope_lost(reservation)
+            return
+        sampled_at = self.clock.monotonic()
+        capture = reservation.capture
+        if capture is None:
+            capture = reservation.capture = self._begin(reservation, None, grant.wall, grant.monotonic)
+        if capture.sampling:
+            self._append_memory(capture, memory, sampled_at, release_time(grant.reservation_id), progress.NoTraceCapture())
+
     def _sample_scope(self, reservation: _TraceReservation, release_time: Callable[[str], float]) -> None:
         if reservation.capture is None:
             reservation.capture = self._bind(reservation)
-        elif not reservation.capture.scope.matches(reservation.sidecar):
-            self._scope_lost(reservation)
-            return
+        else:
+            scope = reservation.capture.scope
+            assert scope is not None
+            if not scope.matches(reservation.sidecar):
+                self._scope_lost(reservation)
+                return
         capture = reservation.capture
         if capture is None or not capture.sampling:
             return
         writer = capture.writer
-        log = self._read_log(capture)
+        log = self._read_log(capture) if capture.log is not None else progress.NoTraceCapture()
         capture.saw_completion |= isinstance(log, progress.TraceCaptureReading) and log.frames.test_completed
 
         def cutoff() -> float:
             return release_time(reservation.grant.reservation_id)
 
-        if (start := self._test_started(reservation, capture, log, cutoff)) is not None:
+        if capture.log is not None and (start := self._test_started(reservation, capture, log, cutoff)) is not None:
             if isinstance(writer.append(start), TraceLimit):
                 capture.sampling = False
                 return
@@ -1128,9 +1228,14 @@ class TraceCapture:
         if reading is None:
             return
         memory, sampled_at = reading
+        self._append_memory(capture, memory, sampled_at, cutoff(), log)
+
+    def _append_memory(self, capture: _BoundTrace, memory: records.MeasuredMemory, sampled_at: float, cutoff: float,
+                       log: progress.TraceCaptureReading | progress.NoTraceCapture) -> None:
+        writer = capture.writer
         elapsed_ms = capture.elapsed_ms(sampled_at)
         if (not isinstance(memory.anonymous, records.AnonymousRunUse)
-                or elapsed_ms <= writer.last_sample_ms or sampled_at > cutoff()):
+                or elapsed_ms <= writer.last_sample_ms or sampled_at > cutoff):
             return
         sample = (TestSample(elapsed_ms, memory.anonymous.bytes) if isinstance(writer.test_start, TestStarted)
                   else self._compile_sample(elapsed_ms, memory.anonymous.bytes, log))
@@ -1139,10 +1244,14 @@ class TraceCapture:
     def _read_scope(self, reservation: _TraceReservation, capture: _BoundTrace
                     ) -> tuple[records.MeasuredMemory, float] | None:
         scope = capture.scope
+        assert scope is not None
         reading = None
         try:
             if self._scope_populated(scope):
                 memory = gate.slice_working_set(scope.open_directory)
+                # The step row also counts the compilers that sccache runs for the scope; the chart shows the same use.
+                compilers = gate.scope_compiler_use(scope.directory, self.proc)
+                memory = replace(memory, anonymous=gate.sum_swap_backed_use((memory.anonymous, compilers)))
                 sampled_at = self.clock.monotonic()
                 if self._scope_populated(scope):
                     reading = memory, sampled_at
@@ -1160,6 +1269,7 @@ class TraceCapture:
         return bool(members.read_text().strip())
 
     def _read_log(self, capture: _BoundTrace) -> progress.TraceCaptureReading | progress.NoTraceCapture:
+        assert capture.log is not None and capture.scope is not None
         reading = capture.log.trace_log(capture.log_path)
         if isinstance(reading, progress.TraceCaptureReading) or not self.boot_id:
             return reading
@@ -1242,7 +1352,7 @@ class TraceCapture:
         if capture is None:
             return
         test_start = None
-        if not capture.failed:
+        if not capture.failed and capture.log is not None:
             try:
                 budget = self.store.policy.final_replay_bytes
                 log = capture.log.trace_tail(final=True, replay_bytes=budget)
@@ -1264,7 +1374,7 @@ class TraceCapture:
             reason = IncompleteReason.RECORDING_ERROR
         elif isinstance(release.status, ExitStatusUnavailable):
             reason = IncompleteReason.SCOPE_LOST
-        elif not capture.saw_completion:
+        elif capture.log is not None and not capture.saw_completion:
             reason = IncompleteReason.NO_NEXTTEST_COMPLETION
         coverage = WholeRun() if reason is None else IncompleteRun(reason)
         end = TraceEnd(ended_ms, elapsed_ms, release.status, coverage)
@@ -1321,18 +1431,30 @@ class TraceCapture:
         self._pending_seals.clear()
 
 
+@dataclass(frozen=True)
+class _TraceRow:
+    """One running step in the trace table. A row with an end waits for the trace thread to read it."""
+    grant: TraceGrant
+    test_reserve: int | TestReserveUnavailable = TestReserveUnavailable()
+    end: TraceRelease | None = None
+
+
 @final
 class TraceWorker:
-    """Run trace work on a separate thread."""
+    """Read the trace table of running steps on a separate thread.
+
+    Admission writes a row at grant, test reserve, and release, and wakes the thread.
+    The lock covers only a dict write or a copy. Only the trace thread deletes an ended row,
+    after its last read. A scope-loss expiry also deletes its row under the lock.
+    """
 
     def __init__(self, capture: TraceCapture) -> None:
         self.capture = capture
         self._ready = Condition()
-        self._commands: deque[TraceGrant | TraceRelease] = deque()
+        self._rows: dict[str, _TraceRow] = {}
+        self._changed = False
         self._shutdown_at: float | None = None
-        self._queue_full = False
-        self._tracked: dict[str, int | TestReserveUnavailable] = {}
-        self._reserves_ready = False
+        self._started: set[str] = set()
         self.thread = Thread(target=self._run, name="admission-memory-traces", daemon=True)
         try:
             self.thread.start()
@@ -1340,51 +1462,65 @@ class TraceWorker:
             self._shutdown_at = 0
             _report(error)
 
-    def submit(self, command: TraceGrant | Mapping[str, int]) -> None:
+    def _write(self, identifier: str, row: _TraceRow) -> None:
+        self._rows[identifier] = row
+        self._changed = True
+        self._ready.notify()
+
+    def start(self, grant: TraceGrant) -> None:
         with self._ready:
-            if self._shutdown_at is not None:
-                return
-            if not isinstance(command, TraceGrant):
-                for identifier, reserve in command.items():
-                    if isinstance(self._tracked.get(identifier), TestReserveUnavailable):
-                        self._tracked[identifier] = reserve
-                        self._reserves_ready = True
-                if self._reserves_ready:
-                    self._ready.notify()
-                return
-            if command.reservation_id in self._tracked:
-                return
-            # Each grant needs a command slot and a slot for its release.
-            if len(self._commands) + len(self._tracked) + 2 > self.capture.store.policy.max_pending_commands:
-                self._queue_full = True
-            else:
-                self._tracked[command.reservation_id] = TestReserveUnavailable()
-                self._commands.append(command)
-            self._ready.notify()
+            if self._shutdown_at is None and grant.reservation_id not in self._rows:
+                self._write(grant.reservation_id, _TraceRow(grant))
+
+    def record_reserves(self, reserves: Mapping[str, int]) -> None:
+        with self._ready:
+            for identifier, reserve in reserves.items():
+                row = self._rows.get(identifier)
+                if row is not None and row.end is None and isinstance(row.test_reserve, TestReserveUnavailable):
+                    self._write(identifier, replace(row, test_reserve=reserve))
 
     def release(self, identifier: str, wall: float, status: int | ExitStatusUnavailable) -> None:
         with self._ready:
-            if self._shutdown_at is None and identifier in self._tracked:
-                now = self.capture.clock.monotonic()
-                self._commands.append(TraceRelease(identifier, wall, now, status, self._tracked.pop(identifier)))
-                self._ready.notify()
+            row = self._rows.get(identifier)
+            if self._shutdown_at is None and row is not None and row.end is None:
+                end = TraceRelease(identifier, wall, self.capture.clock.monotonic(), status, row.test_reserve)
+                self._write(identifier, replace(row, end=end))
 
     def _release_time(self, identifier: str) -> float:
         with self._ready:
-            return next((command.monotonic for command in self._commands
-                         if isinstance(command, TraceRelease) and command.reservation_id == identifier), float("inf"))
+            row = self._rows.get(identifier)
+            return float("inf") if row is None or row.end is None else row.end.monotonic
 
     def _claim_expiry(self, release: TraceRelease) -> TraceRelease | None:
+        identifier = release.reservation_id
         with self._ready:
-            identifier = release.reservation_id
-            if identifier in self._tracked:
-                return replace(release, test_reserve=self._tracked.pop(identifier))
-        return None
+            row = self._rows.get(identifier)
+            if row is None or row.end is not None:
+                return None
+            del self._rows[identifier]
+        self._started.discard(identifier)
+        return replace(release, test_reserve=row.test_reserve)
+
+    def _read(self, rows: Mapping[str, _TraceRow]) -> None:
+        for identifier, row in rows.items():
+            if identifier not in self._started:
+                self._started.add(identifier)
+                self.capture.start(row.grant)
+        reserves = {identifier: row.test_reserve for identifier, row in rows.items() if isinstance(row.test_reserve, int)}
+        if reserves:
+            self.capture.record_reserves(reserves)
+        for identifier, row in rows.items():
+            if row.end is not None:
+                self.capture.release(row.end)
+                self._started.discard(identifier)
+                with self._ready:
+                    if self._rows.get(identifier) is row:
+                        del self._rows[identifier]
 
     def _step(self) -> bool:
         deadline = self.capture.deadline
         with self._ready:
-            while not (self._commands or self._queue_full or self._reserves_ready or self._shutdown_at is not None):
+            while not (self._changed or self._shutdown_at is not None):
                 delay = deadline - self.capture.clock.monotonic()
                 if delay <= 0:
                     break
@@ -1392,21 +1528,12 @@ class TraceWorker:
             shutdown_at = self._shutdown_at
             if shutdown_at is not None and monotonic() >= shutdown_at:
                 return False
-            command: TraceCommand | None = None
-            if self._commands:
-                command = self._commands.popleft()
-            elif self._reserves_ready:
-                command = {identifier: reserve for identifier, reserve in self._tracked.items() if isinstance(reserve, int)}
-                self._reserves_ready = False
-            full, self._queue_full = self._queue_full, False
-        if full:
-            _report("command queue is full")
-        if command is not None:
-            self.capture.process(command)
-        elif shutdown_at is None:
-            self.capture.sample_due(self._release_time, self._claim_expiry)
-        else:
+            rows = dict(self._rows) if self._changed else {}
+            self._changed = False
+        self._read(rows)
+        if shutdown_at is not None:
             return False
+        self.capture.sample_due(self._release_time, self._claim_expiry)
         return True
 
     def _run(self) -> None:
@@ -1422,8 +1549,8 @@ class TraceWorker:
         finally:
             with self._ready:
                 shutdown_at, self._shutdown_at = self._shutdown_at, 0
-                self._commands.clear()
-                self._tracked.clear()
+                self._rows.clear()
+            self._started.clear()
             self.capture.close(seal_until=shutdown_at or 0)
 
     def close(self) -> None:

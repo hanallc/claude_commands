@@ -9,6 +9,7 @@ import sys
 import json
 from pathlib import Path
 from typing import cast, final
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, VERIFY as VERIFY
 import os
@@ -19,6 +20,7 @@ from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders
 from scripts.lib.build_folders_test_support import tool_folders
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from unittest import mock
@@ -27,7 +29,7 @@ from unittest import mock
 @final
 class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
     def test_a_stopped_call_leaves_no_step_or_copy_running(self) -> None:
-        process, copy = self.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
+        process, copy, _ = self.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
         cargo = wait_for_pid(self.runner_state / "cargo-compiling", processes=(process,))
         # The step runs in its own process group, so a kill of verify's group alone misses it.
         self.assertNotEqual(os.getpgid(cargo), process.pid)
@@ -57,6 +59,8 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             real_git = shutil.which("git")
             assert real_git is not None
             shutil.rmtree(fixture.root / ".git")
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                     "lanes.mac.origin=1\nlanes.natedev.origin=99\n")
             git = fixture.bin_directory / "git"
             git.unlink()
             git.symlink_to(real_git)
@@ -82,7 +86,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             self.check_natedev_copy_result(fixture, with_slot=True)
 
     def check_natedev_copy_result(self, fixture: VerifyMacOffloadFixture, *, with_slot: bool = False) -> None:
-        process, copy = fixture.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
+        process, copy, _ = fixture.start_copy_call(copy={"TEST_COPY_WAIT": "1"})
         release = fixture.runner_state / "cargo-release"
         if with_slot:
             cargo = wait_for_pid(fixture.runner_state / "cargo-compiling", processes=(process,))
@@ -92,8 +96,9 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             watcher = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
             self.assertIn(watcher, processes_carrying(fixture.child_marker()))
             state, = Path(fixture.environment["VERIFY_STEPS_DIR"]).glob("*.state")
-            os.kill(watcher, signal.SIGSTOP)
+            descriptor = open_descendant_pidfd(watcher)
             try:
+                signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 _ = release.write_text("release\n")
                 wait_until(lambda: state.read_text().strip() == "local_noncompiling", state.parent,
                            timeout=30, processes=(process,))
@@ -101,13 +106,16 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
                 self.assertEqual(build_folders.build_folder_state(folder), "free",
                                  "the live Mac watcher keeps the completed step's folder")
             finally:
-                os.kill(watcher, signal.SIGCONT)
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+                finally:
+                    os.close(descriptor)
         else:
             _ = release.write_text("release\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertEqual((fixture.runner_state / "copy-signal").read_text(), str(signal.SIGTERM))
-        self.assertFalse((fixture.runner_state / "cargo-stopped").exists())
+        self.assertTrue((fixture.runner_state / "cargo-finished").is_file())
         self.assertEqual(len(fixture.saved_results()), 1)
         fixture.assert_copy_record("natedev_won", "natedev")
         record = fixture.last_call()
@@ -117,7 +125,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         mac_test_script = str(VERIFY.parent.parent / "mac_test" / "mac_test.py")
         # No second copy after the first gives way: the next check is an hour off.
         self.environment["BUILD_TARGETS_POLL_S"] = "3600"
-        process, copy = self.start_copy_call(copy={"TEST_COPY_WAIT": "1", "TEST_COPY_CLAIM": mac_test_script})
+        process, copy, _ = self.start_copy_call(copy={"TEST_COPY_WAIT": "1", "TEST_COPY_CLAIM": mac_test_script})
 
         admission = caller_admission(self, self.root, self.environment)
         identity = ["--claim-id", "new-test-claim", "--episode", "new-test-episode", "--attempt", "new-test-attempt"]
@@ -139,7 +147,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         _ = (self.runner_state / "cargo-release").write_text("release\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
-        self.assertFalse((self.runner_state / "cargo-stopped").exists())
+        self.assertTrue((self.runner_state / "cargo-finished").is_file())
         self.assertEqual(len(self.saved_results()), 1)
         self.assert_copy_record("gave_way", "natedev")
         self.assertEqual(claim("release").returncode, 0)

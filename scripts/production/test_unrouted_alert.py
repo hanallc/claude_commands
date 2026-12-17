@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.production import change_routing, staff, unrouted_alert
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.production.staff_test_support import fixture_member, production_staff_record
 
@@ -29,6 +30,7 @@ class UnroutedAlertTests(unittest.TestCase):
     root: Path = Path()
     config: Path = Path()
     row: dict[str, str] = {}
+    recipient: str = ""
 
     @override
     def setUp(self) -> None:
@@ -38,7 +40,10 @@ class UnroutedAlertTests(unittest.TestCase):
         source_config = Path(__file__).resolve().parents[2] / "config/change_review.conf"
         _ = copy_config_file_fixture(source_config, self.root / "change_review.conf")
         self.config = self.root / "review_links.conf"
-        _ = write_config_fixture(self.config, "unrouted_alert_recipient=alert-owner\nunrouted_alert_retry_seconds=60\n")
+        holder = fixture_member("showrunner", name="alert-owner")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, holder.id)
+        self.recipient = f"staff:{holder.id}"
+        _ = write_config_fixture(self.config, "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=60\n")
         self.row = {"#": "C8", "Change": "A broken producer"}
 
     def notify(self, reason: str = "conflict") -> None:
@@ -96,7 +101,7 @@ assert 'send' not in sys.modules
             self.notify()
         send.assert_called_once()
         recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
-        self.assertEqual(recipient, "alert-owner")
+        self.assertEqual(recipient, self.recipient)
         for text in ("List: top", "Row: C8", "Change: A routing conflict", "Reason: conflict", "Candidates: one, two"):
             self.assertIn(text, message)
         path = next((self.root / "links/.review-link-unrouted").glob("*.json"))
@@ -108,18 +113,18 @@ assert 'send' not in sys.modules
         def send(recipient: str, sender: str, message: str) -> None:
             del recipient, sender, message
             entered.set()
-            if not release.wait(5):
+            if not release.wait(TEST_HANG_GUARD_SECS):
                 raise RuntimeError("test did not release the alert")
         with patch.object(unrouted_alert, "send_message", side_effect=send) as sent, ThreadPoolExecutor(max_workers=2) as executor:
             first = executor.submit(self.notify)
             try:
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS), "the first alert did not reach the send")
                 second = executor.submit(self.notify)
-                second.result(5)
+                LauncherHangGuard("second render while the first alert is pending").result(second)
                 self.assertEqual(sent.call_count, 1)
             finally:
                 release.set()
-            first.result(5)
+            LauncherHangGuard("first render after the alert send").result(first)
         self.notify_after_acceptance()
 
     def notify_after_acceptance(self) -> None:

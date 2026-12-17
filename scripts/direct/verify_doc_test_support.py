@@ -26,6 +26,7 @@ import unittest
 
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
@@ -147,8 +148,10 @@ class VerifyDocFixture(unittest.TestCase):
         tools.mkdir()
         self.executable(tools / "cargo", CARGO_STUB)
         self.executable(tools / "rustc", '#!/bin/sh\nprintf "rustc fixture\\n"\n')
-        _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+        _ = write_config_fixture(self.root / "build_targets.conf",
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "lanes.natedev.workspace=99\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         for name in ("ssh", "rsync", "scp", "gh", "systemd-run"):
             self.executable(tools / name, "#!/bin/sh\nexit 99\n")
         write_unconfigured_berth(tools)
@@ -192,7 +195,7 @@ class VerifyDocFixture(unittest.TestCase):
             "BUILD_HOLD_DIR": str(self.root / "build-hold"),
             "LINT_CONFIG_READER": str(SCRIPTS / "lint/lint_config.sh"),
             "LINT_SKIP_SWEEP": "1",
-            "LINT_CONFIG_FILE": str(self.config), **config_environment(self.root),
+            **config_environment(self.root),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
         })
         private = private_copy_config(self.root)
@@ -201,8 +204,8 @@ class VerifyDocFixture(unittest.TestCase):
             line, _ = conf.editable_line(private.settings, key)
             copy_settings[line] = f"{key}={value}\n"
         _ = private.settings.write_text("".join(copy_settings))
-        _ = write_config_fixture(Path(private.environment["COPIES_CONFIG"]), "git_timeout_seconds=600\n")
         configuration = Path(self.environment["CONF_DIR"])
+        _ = write_config_fixture(configuration / "copies.conf", "git_timeout_seconds=600\n")
         _ = shutil.copy2(private.settings, configuration / "build_folders.conf")
         self.environment.update({key: value for key, value in private.environment.items() if key != "CONF_DIR"})
         with mock.patch.dict(os.environ, self.environment, clear=True):
@@ -225,8 +228,9 @@ class VerifyDocFixture(unittest.TestCase):
                               capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
 
     def verify(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        arguments, pin = machine_pin(arguments)
         return subprocess.run(["bash", str(VERIFY), "doc", *arguments], cwd=self.repo,
-                              env=self.environment, capture_output=True, text=True, check=False,
+                              env={**self.environment, **pin}, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
     def pass_records(self) -> list[Path]:
@@ -241,10 +245,11 @@ class VerifyDocFixture(unittest.TestCase):
         holders.mkdir()
         _ = (holders / "other").write_text("private hold")
         settings = self.root / "mac.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.repo.name}=\n", template="mac_test")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(settings, f"linux_only.{self.repo.name}=\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\nlanes.mac.workspace=1\n"
+            + UNREACHABLE_WAIT_FIXTURE)
         self.environment["MAC_TEST_CONFIG"] = str(settings)
         self.environment["CONF_DIR"] = str(Path(settings).parent)
         self.environment["MAC_IDLE_STATE_DIR"] = str(self.root / "mac-idle")

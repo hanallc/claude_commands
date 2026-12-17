@@ -42,7 +42,7 @@ only I can bump
 - **Key files:** `scripts/lint/memory_admit.py` — admission decisions, the queue rows and `explain_queue`; `scripts/build_queue/build_queue.py` — the queue view and the bump CLI; `scripts/build_queue/queue_evidence.py` — recorded need, charge, and release text; `scripts/build_queue/head_facts.py` — bump rows, head time, token waits; `mods/unit-board/hooks/register.tsx` — `tablePane()` and the `build:queue` command; `mods/unit-board/hooks/queue.tsx` — the pane view; `scripts/build_queue/admission_protocol.py`, `scripts/build_queue/admission_service.py`, `scripts/build_queue/admission_client.py` — the queue service, its socket protocol and its client (new in Phase 5).
 - **Test lanes:** `scripts/build_queue/test_*.py`, `scripts/lint/test_memory_admit.py`, `mods/unit-board/tests/queue.test.ts`.
 - **Test:** `env -u PYTHONUNBUFFERED -u REFUSAL_WATCH_INVENTORY python3 -m unittest <module>` from the worktree root; the mod's test command as `docs/as-built/unit-board.md` names it.
-- **Lint:** `basedpyright --pythonpath ~/.local/state/merge-gate/typecheck-venv/bin/python <the slot's own Python files>`; footer must read `0 errors, 0 warnings, 0 notes`.
+- **Lint:** Run `basedpyright --pythonpath ~/.local/state/gate/typecheck-venv/bin/python <the slot's own Python files>`. The output must show `0 errors, 0 warnings, 0 notes`.
 - **Ownership (showrunner, 2026-10-30):** queue-unit owns `scripts/build_queue/` and `commands/build/queue.md` (from report-unit), and `scripts/lint/memory_admit.py` with `scripts/lint/test_memory_admit.py` (from resources-unit), and `scripts/lint/memory_gate.sh` (from resources-unit, with Phase 7; builds showrunner, 2026-10-31). queue-unit also owns resources Phases 15 and 27, now Phases 8 and 9 of this plan: one owner for admission changes in `memory_admit.py` (builds showrunner, 2026-10-31). resources-unit keeps its other in-flight `memory_admit.py` phases until they land (admit-head, queue order, `/showrunner:bump` priority, strict-window cap, 24B); until then each `memory_admit.py` edit is coordinated with resources-unit through berth, and resources-unit reviews the diff. `scripts/message/roster.py` is shutdown-unit's (natedev): moving `unit_labels_for` and its file-only helpers to the new `scripts/message/unit_labels.py` is approved (showrunner, 2026-10-30), and the notice carries an also-touches line. `mods/unit-board/` is natedev unit-board-unit's; the build queue parts of `register.tsx` change under an also-touches line.
 - **Resources Phase 26 is built (58391add, on `origin/builds` at e2773be6, in this branch at d309bbed):** the queue order comes from `priority_rank` and the user's bump sets a priority in `memory_admit.py`; `bump_order`, `holds_younger` and `bump_waiter` are gone, and `priority_since` stays. Phase 4 carries its fields (Phase 4d). Phase 10 carries Phase 26's state into the queue service (Phase 10's Decided block, 2026-10-31).
 - **Cut over, no shadow (user, 2026-10-31):** "we should cutover and not try to run the old and the new at the same time." Phase 5 builds the queue service's new files, and no build uses them. Phase 10 makes the service live in one merge; nothing runs the service beside the old checker.
@@ -124,9 +124,9 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 - There is no set budget. Room = free memory now − `safety_gib` (3) − the keep-aside of every running run. A hana CI job takes no fixed margin (resources Phase 88, 9fb57973c): a registered job is charged through its reservation, and an unregistered job counts once in the cap. A run starts when its need fits the room, pressure is calm and it is its turn. 10t's budget controller (`budget.py`, `budget_replay.py`) and 10y's backfill and strict windows are deleted; neither landed alone.
 - An admitted step keeps its accepted need for its whole life. Its keep-aside is max(0, need − anonymous use). A nextest step in an observed test phase uses its frozen need, max(test peak, history N × `test_phase_margin`). Need is never cut to a limit.
-- Order: bumped first, then the time the run first joined, then pid. A younger run starts only when its need fits room minus the first run's need. When no run of ours is admitted, no slot is held and pressure is calm, the first run starts even if it does not fit. Idle CI rows and unowned scopes are not runs of ours.
-- Pressure (full avg10 > 5, or swap > 85% with some avg10 > 25) holds starts while it lasts. An unreadable reading also holds starts. The head line then says "pressure unreadable: <path>", and after `reading_alert_seconds` one message goes to the natedev session. The alert clears when readings return.
-- When a step of a running run (BUILDLOG_RUN identity) ends, its charge stays as the run's slot for `slot_gap_seconds`. The next step takes the slot at once, with no spacing and no order. A larger next step gets its extra before any waiting run when the extra fits the room with no pressure. A restart drops held slots; state.json holds no slot fields.
+- Order: bumped first, then the time the run first joined, then pid. A younger run starts only when its need fits room minus the first run's need. When no run of ours is admitted, no slot is held and pressure is calm, the first run starts without room only when its need is above total memory less the safety; otherwise it waits for room (List 2671). Idle CI rows and unowned scopes are not runs of ours.
+- Pressure (full avg10 > 5, or swap > 85% with some avg10 > 25) holds starts while it lasts. An unreadable reading also holds starts. The head line then says "pressure unreadable: <path>", and after `reading_alert_seconds` one message goes to the holder of the `build-reading-alerts` staff duty. The alert clears when readings return.
+- When a step of a running run (BUILDLOG_RUN identity) ends, its charge stays as the run's slot for `next_step_gap_seconds`. The next step takes the slot at once, with no spacing and no order. A larger next step gets its extra before any waiting run when the extra fits the room with no pressure. A restart drops held slots; state.json holds no slot fields.
 - At most one new start each `recovery_start_seconds`, at all times; slot reuse is not a start. Estimate refresh uses `estimate_refresh_seconds`.
 - The queue view, card, build-why and memory page show used, kept aside, room, safety and other, and the **cap** (anonymous use + CI use + free − safety), with the numbers of the last admission pass. The word "budget" is gone.
 - `session_send_argv` lives in `scripts/message/session_send.py`. `SEND_SCRIPT` is its one patch point, and a sender test fails if it starts the real `send.py`. Admission code never imports `sweep`: that edge made an import cycle.
@@ -137,7 +137,7 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 - `scripts/build_queue/admission_service.py`, `admission_client.py` — pass evidence, the unreadable-reading alert, slot hold.
 - `scripts/build_queue/queue_view.py`, `queue_card.py`, `queue_evidence.py`, `head_facts.py` — cap and room text.
 - `scripts/message/session_send.py` — the session sender.
-- `config/build_admission.conf` — `safety_gib=3`, `slot_gap_seconds=10`, `estimate_refresh_seconds=600`, `reading_alert_seconds=300`, `recovery_start_seconds=5`, `test_phase_margin=1.2`; `peak_hold_seconds.merge-gate=180` stays. Deleted: the budget keys, `build_free_check_calm`, `head_seconds`, `strict_seconds`, `backfill_seconds`, `recovery_window_seconds`, `ramp_seconds`.
+- `config/build_admission.conf` — `safety_gib=3`, `next_step_gap_seconds=10`, `estimate_refresh_seconds=600`, `reading_alert_seconds=300`, `recovery_start_seconds=5`, `test_phase_margin=1.2`; `peak_hold_seconds.merge-gate=180` stays. Deleted: the budget keys, `build_free_check_calm`, `head_seconds`, `strict_seconds`, `backfill_seconds`, `recovery_window_seconds`, `ramp_seconds`.
 - `docs/as-built/build-memory-admission.md` — the rules.
 
 **Ruled out:** a budget that follows measured use (10t); time windows that let younger runs pass the first in line (10y); slot fields in state.json; a cancel command.
@@ -385,12 +385,12 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 **Ruled out:** a speed claim from the hana runs.
 
-### Phase 20a — An outage message reaches the builds session, and a gate near its end keeps its profile's value  · status: done
+### Phase 20a — The outage message reaches its recipient, and a gate rerun keeps its profile value · status: done
 
 #### As-built
 
 - `scripts/message/roster.py:1286` also catches `herdr.HerdrFailure`, so `send.py` keeps the session entries and delivers from a service with no herdr on its PATH.
-- `down_alert`'s phone push reads "The builds session did not take the message. Builds wait until the service answers."
+- `down_alert` sends a phone push if it cannot deliver the message to the `build-queue-alerts` duty holder. The push says builds wait until the service answers.
 - A merge gate rerun sets `progress_total = 0`, so `publish_progress` publishes nothing, and `progress_profile.clear_counter` removes the counter file. The rerun keeps the full need. `progress_phase` is gone, and the first pass counter is `suites:1`.
 
 **Files:**
@@ -492,7 +492,7 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 - `merge_gate.py` with `--tests-only` or on the merge path runs no type job: `--type-dirs` defaults to no folders. An explicit `--type-dirs scripts` still runs the check. `gate_reservation(repo, temporary, hold, *, type_dirs=())` sizes from the folders.
 - `merge_gate.py --nightly`, from the 03:00 `claude-nightly.timer`, sets `NIGHTLY_TYPE_DIRS = ("scripts",)` and runs the full check. It splits `type_failures` from `failed`.
 - A nightly type failure tells the showrunner, with the failing files and the first `NIGHTLY_TYPE_DIAGNOSTIC_LINES` (20) lines, and writes no `full-required` marker. A red nightly with no failed job says the full suite is required.
-- `memory_admit.merge_gate_shape(argv)` returns `MERGE_GATE_TYPES` when `--type-dirs` is in the argv, else `MERGE_GATE_TESTS`. `admission_service.py` stores the shape, and `reservation_profile_key` keys on it, so a nightly profile does not raise a test-only gate's need.
+- `memory_admit.gate_shape(argv)` returns `GATE_TYPES` when `--type-dirs` is in the argv, else `GATE_TESTS`. `admission_service.py` stores the shape, and `reservation_profile_key` keys on it, so a nightly profile does not raise a test-only gate's need.
 - Workers keep their type check on changed files and caller modules.
 
 **Files:**
@@ -604,11 +604,11 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 **Acceptance gate:** copies suites pass; basedpyright 0/0/0. Change-Review: `copies.py list` output.
 
-### Phase 20 — One build queue outage sends one message to the builds session and no repeated phone pushes  · status: done
+### Phase 20 — The build queue reports each outage once · status: done
 
 #### As-built
 
-- A long outage of the build queue service sends one message. `down_alert` in `scripts/build_queue/admission_client.py` sends it to session `builds` with `session_send_argv`, sender `build-admission`. The text names the journal command and the restart command.
+- `down_alert` in `scripts/build_queue/admission_client.py` sends one message to the `build-queue-alerts` duty holder for a long outage. The sender is `build-admission`. The text names the journal command and the restart command.
 - A send result other than `sent` adds one blocked phone push through `alert.blocked`, with the action "On natedev, run: systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service". `--clears-when` runs `admission_client.py view`, which exits nonzero while the service is down.
 - The claim stays when a send sent or kept a message. It releases only when both sends return `failed`, `refused` or `retry`.
 - `_check_outage_alert()` in `scripts/build_queue/admission_service.py` runs from `run_once`. It clears the `build-admission` claim once, after `silence_seconds` of listener uptime, with the last usable config. A failed clear prints one line and retries. Listener setup clears nothing.
@@ -1234,7 +1234,16 @@ Moved from builds-resources Phase 27 (builds showrunner, 2026-10-31): one owner 
 #### As-built
 
 - `scripts.lib.build_folders.create_build_folder(request: BuildFolderRequest) -> Path` accepts `UniqueBuildFolder(prefix, parent)` or `StableOwnerFolder(name, parent, mode)`. Unique allocation is atomic with mode `0700`. Stable allocation preserves existing contents and permissions.
-- `InheritedTemporaryParent` reads `TMPDIR` at allocation. `ExplicitBuildParent` preserves the supplied parent. `SystemTemporaryParent` selects `/tmp`. `UnitRunParent` uses `unit_runs.run_roots()`. The merge gate requires `/dev/shm` without a disk fallback.
+- `InheritedTemporaryParent` reads `TMPDIR` at allocation. `ExplicitBuildParent` preserves the supplied parent. `SystemTemporaryParent` selects `/tmp`. `UnitRunParent` uses `unit_runs.run_roots()`.
+- The merge gate uses `<build root>/test-runs/<repo>/<unit>/<copy>` for a numbered copy.
+  Worktrees use their output name in place of the copy number.
+  The main checkout uses `<build root>/test-runs/<repo>/main`.
+  The Mac Linux guest gate uses `/build/test-runs/<repo>/<unit>/<copy>`.
+  The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
+  Direct tests on a guest numbered copy use `<copy>/target/test-runs`.
+  A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
+  Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
+  The native Mac uses `/private/tmp` (List 542). The gate keeps the folders of earlier runs.
 - `FOLDER_PREFIXES` defines build names. `MKDTEMP_SUFFIX_PATTERN` defines eight-character allocator suffixes. `temporary_build_folder(request: UniqueBuildFolder) -> Generator[Path]` uses standard-library cleanup and permission repair. Callers retain ownership records and cleanup order.
 - The CLI prints one path. Forms are `unique --kind KIND [--owner TEXT] [--parent PATH | --system-temp]` and `unique --prefix TEXT [--parent PATH | --system-temp]`. Stable forms are `stable --name NAME (--parent PATH | --unit-root)`, `stable --path PATH`, and `stable --run-temp RUN`. `run-temp-path RUN` only names the path.
 - `scratch.new()` and `scratch.target()` retain registration and task naming. `copy_record.root()` and `copy_record.copies_root()` retain root authority. `unit_runs.RUN_TEMP_NAME` names run temporary folders. `unit_runs.activate()` maintains current and former markers.
@@ -1985,8 +1994,8 @@ A root-owned service stops and starts only by the user or under a sudo rule that
 Run these checks from the phase checkout:
 
 ```sh
-./scripts/lib/py scripts/production/targeted_test.py --checkout "$PWD"
-basedpyright --pythonpath ~/.local/state/merge-gate/typecheck-venv/bin/python <changed-Python-files>
+./scripts/lib/py scripts/production/gate.py --affected --checkout "$PWD"
+basedpyright --pythonpath ~/.local/state/gate/typecheck-venv/bin/python <changed-Python-files>
 ./scripts/lib/py -m scripts.berth.work_order --repository-root "$PWD" validate --document docs/plans/builds-queue.md --phase 44
 ```
 
@@ -2115,7 +2124,7 @@ Contact no live service, session, Mac, or AWS account.
 2. The 44b kept-caller rows in `test_hold_applies.py` and `test_build_targets.py` stay green with no assertion change.
 3. Add a row to the `hold --drain` test in `test_hold_enforcer.py`: the output has no "waits by itself" and no "its own hold gate" text, and it says the drain stops waiting runs. The `test_build_hold.py:1020` row without `--drain` stays the same.
 
-**Verification:** `python3 -m unittest scripts.build_targets.test_build_targets scripts.build_hold.test_hold_applies scripts.build_hold.test_hold_enforcer scripts.build_hold.test_build_hold scripts.build_queue.test_admission_service`, then `targeted_test.py` for the unit, and basedpyright on each changed file with zero findings.
+**Verification:** `python3 -m unittest scripts.build_targets.test_build_targets scripts.build_hold.test_hold_applies scripts.build_hold.test_hold_enforcer scripts.build_hold.test_build_hold scripts.build_queue.test_admission_service`, then `gate.py --affected` for the unit. Run basedpyright on each changed file. Require zero findings.
 
 ### Phase 44i — Queue priority holds an ordered list of units  · status: done
 **Depends on:** none. Runs on builds-queue beside Phase 44, ahead of it. Ordered urgent by builds on 2026-11-11 for the user: the user bumped demo, then cables. The second bump replaced the first, and cables' nextest stayed at place 6.
@@ -2141,7 +2150,7 @@ Work:
 2. `RunUseUnavailable` stays only for a real read failure.
 3. Tests: one row each for a promised step and a gone step: the cap is a number, and room equals the value before the change.
 
-**Workers:** 1 writer. **Verification:** the memory_admit and admission tests, `targeted_test.py`, and basedpyright with zero findings.
+**Workers:** 1 writer. **Verification:** Run the memory_admit and admission tests and `gate.py --affected`. Run basedpyright and require zero findings.
 
 ### Phase 44h — Admission never starts a GPU test step that the GPU cannot hold  · status: todo
 **Depends on:** 44f, because both edit `scripts/lint/memory_admit.py`. Starts after 44f, before 44e. Ordered by builds on 2026-11-11. Facts from hana: the natedev GPU has 16303 MiB. One full hana suite peaks at 15768 MiB. Per test: median 279 MiB, p90 791 MiB, largest 7971 MiB. Two hana suites at once ran out of GPU memory (OutOfMemory RenderError at 05:34 and 09:17).
@@ -2574,18 +2583,18 @@ The "unowned processes" rename moved to Phase 44e on 2026-11-11, because 44e rew
 **Gotchas:** never take `record_lock` twice in one process: `flock` on a second open file blocks the same process. The deploy stop script keeps its own refusal as the last guard.
 
 ### Phase 45 — Merge gates take their route from the queue  · status: todo
-**Depends on:** 44 and aws-unit's repair of the uncertain cloud launch. Checkpoint 3 of section 8 in `docs/plans/builds-queue-placement.md`. `merge_gate --tests-only` takes the same queue route as a full gate and keeps its exit codes. Tell the sdlc showrunner before this phase edits `merge_gate.py`, because natest phase 119 changed `run_gate_suites`. Phase 119 is at 14581684f on builds-natest: merge builds first, keep its selection lines before the `cloud.route` call, and keep its empty-selection result. Tell the sdlc showrunner when this phase is on main. The Work Order follows at phase start.
+**Depends on:** 44 and aws-unit's repair of the uncertain cloud launch. Checkpoint 3 of section 8 in `docs/plans/builds-queue-placement.md`. `gate.py --tests-only` takes the same queue route as a full gate and keeps its exit codes. Tell the sdlc showrunner before you edit `gate.py`. Natest phase 119 changed `run_gate_suites`. Phase 119 is at 14581684f on builds-natest: merge builds first, keep its selection lines before the `cloud.route` call, and keep its empty-selection result. Tell the sdlc showrunner when this phase is on main. The Work Order follows at phase start.
 
 **Constraints from 10g (architect review of 10g, 2026-11-10).** aws-unit's repair is commit `0ab15ffc4` (on builds and main): it keeps `GateLaunchPending` after an uncertain launch and adds reconciliation tests. Build on it and keep its tests through the scaler cutover. Reuse Phase 44's completion and retry contract and its claim ownership and deploy constraints (Phase 44 items 3 to 5).
 
 **Constraints from 44b (architect review of 44b, 2026-11-10).**
-1. The hold check at `merge_gate.py:472` is `build_targets.caller_waits_on_hold(holds, directory)`; `caller_holds_only_own` is gone. Keep this check when gate routing moves to the queue.
+1. The hold check at `gate.py:534` calls `build_targets.caller_waits_on_hold(holds, directory)`. Keep this check when gate routing moves to the queue. Keep `caller_holds_only_own` removed.
 2. Keep the Phase 44c rule: a hold decision uses the checked requesting process's lineage, never the service's.
 3. The deploy runs `build_hold.py drain --for '<purpose>'` before the stop-convert, as Phase 44 deploy step 3 does.
 
 **Workers:** 2 writers.
 - Queue writer: placement types, protocol, service policy, and their tests.
-- Adapter writer: `merge_gate.py`, `cloud_gate.py`, and their route and lifecycle tests.
+- Adapter writer: `gate.py`, `cloud_gate.py`, and their route and lifecycle tests.
 
 ### Phase 46 — Every view names the machine a step runs on, and the old route code is gone  · status: todo
 **Depends on:** 45. Checkpoint 4 of section 8 in `docs/plans/builds-queue-placement.md`. The Work Order follows at phase start. It switches the remaining readers first and deletes the old selectors only after their last caller switches. Phase 44 item 4 (claim ownership) applies.
@@ -2655,7 +2664,7 @@ The "unowned processes" rename moved to Phase 44e on 2026-11-11, because 44e rew
 - `scripts/lint/memory_test_support.py` — `gate_isolation_environment(root)`, which keeps a gate subprocess away from the caller's holds and session records
 - `scripts/lint/test_memory_admit.py` — `test_shell_accepts_shape_source` keeps only the `shape` case
 - `docs/as-built/build-memory-admission.md` — the fail-closed paragraph states the retry and that the shell does not check `source`
-- `docs/plans/builds-production.md` — queue-unit's Units row owns `scripts/lint/memory_gate.sh`
+- `docs/plans/builds-production-live.md` — queue-unit's Units row owns `scripts/lint/memory_gate.sh`
 
 **Binds later work:** Phase 10 ("Every build, view and command uses the queue service…") replaces this wait loop with `admission_client.py`. These wait rules move with the loop, and `test_memory_gate_wait.py` moves to the client with its assertions.
 
@@ -2679,3 +2688,8 @@ The "unowned processes" rename moved to Phase 44e on 2026-11-11, because 44e rew
 **Binds later work:** a durable write still syncs the state file on the loop thread, so a View waits behind each Release and TokenWait sync. The next item "Durable writes leave the admission service loop" waits on the live probe.
 
 **Ruled out:** a larger `query_timeout_seconds`; a lock on service state; a second state-owning thread.
+
+### Phase macboot — A Mac claim whose run is proven ended is freed at once  · status: closed (superseded)
+**From builds, 2026-11-22 11:22 EST (bob review, gap 2).**
+
+**Closed 2026-11-30 07:50 EST by builds and bob: superseded.** Main does items 1 and 2 through L292 (6bc7dc3fb4, 70a9283f76, 370b71f5f0) and 7ac14a6e8b, and item 3 through `mac_queue_run.py` `blocking_run`, which checks the block for every run kind. Branch queue-macboot (f07f0ca6fb) stays; nothing is removed.

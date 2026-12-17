@@ -23,6 +23,7 @@ from unittest.mock import patch
 from scripts.feature_log import feature_log
 from scripts.feature_log.feature_log import locked, state_dir, vault_dir
 from scripts.lib import test_hang_guard
+from scripts.production import session_staff
 
 
 TODAY = "2026-10-10"
@@ -747,14 +748,19 @@ class FeatureLogTests(unittest.TestCase):
         _ = temporary_checkout(empty, dates=())
         dated = self.root / "dated-checkout"
         (sha,) = temporary_checkout(dated, dates=("2026-10-03T01:30:00+00:00",))
+        document = dated / "hana-production.md"
+        _ = document.write_text("# Hana production\n")
         for first in (empty, self.root / "missing-checkout"):
             with self.subTest(first=first.name):
-                project = feature_log.PROJECTS["hana"]._replace(checkouts=(first, dated))
-                with patch.dict(feature_log.PROJECTS, {"hana": project}):
+                project = feature_log.PROJECTS["hana"]._replace(
+                    checkouts=(first, feature_log.StaffShowrunnerCheckout("hana")))
+                with (patch.dict(feature_log.PROJECTS, {"hana": project}),
+                      patch.object(session_staff, "local_showrunner_document", return_value=document) as locate):
                     result = self.cli(self.add_arguments(
                         title=first.name, link=sha,
                     ) + ["--separate-result"])
 
+                locate.assert_called_once_with("hana")
                 self.assertEqual(result.status, 0, result.stderr)
                 note = feature_log.parse_note(self.note("hana", first.name.replace("-", " ")))
                 self.assertEqual(note["completed_date"], "2026-10-02")

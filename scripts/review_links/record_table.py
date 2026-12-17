@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote
 
+from scripts.for_you.action import SERVICE_REQUESTER_KEYS
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import fuzzy_search, page_frame
 
 
 DELIVERY_WINDOW_SECONDS = 30
@@ -71,11 +72,13 @@ def filter_facets(fields: Mapping[str, str]) -> tuple[FilterFacet, ...]:
 
 def count_filter_row(facets: tuple[FilterFacet, ...], data: Mapping[str, str],
                      selected: Mapping[str, str], counts: Mapping[str, Counter[str]], *,
-                     staff_filters: tuple[str, ...]) -> bool:
-    """Count an eligible row for every facet and return whether it matches."""
+                     staff_filters: tuple[str, ...], count_eligible: bool = True) -> bool:
+    """Return whether the row matches the facets. Count it if eligible."""
     excluded = sum(bit for name, field, bit, _ in facets
                    if (choice := selected.get(name)) and choice != data[field]
                    and (name != "show" or choice != "all"))
+    if not count_eligible:
+        return not excluded
     for name, field, _, count_mask in facets:
         if excluded & count_mask:
             continue
@@ -88,14 +91,19 @@ def count_filter_row(facets: tuple[FilterFacet, ...], data: Mapping[str, str],
 
 
 OWNER_QUERY_KEYS = ("owner", "showrunner")
-LIST_QUERY_FIELDS = ("show", "unread", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state")
+LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
+
+
+def identity_value(value: str) -> str:
+    """Encode the identity characters that the HTML parser changes."""
+    if "%" in value or "\r" in value or "\0" in value:
+        value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
+    return value
 
 
 def identity_attribute(value: str) -> str:
     """Preserve identity characters that the HTML parser changes."""
-    if "%" in value or "\r" in value or "\0" in value:
-        value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
-    return html.escape(value, quote=True)
+    return html.escape(identity_value(value), quote=True)
 
 
 def chip_row(name: str, chips: Iterable[Chip], selected: str, *, encode_values: bool = False,
@@ -138,7 +146,7 @@ def words_box(element_id: str, placeholder: str, *, value: str = '') -> str:
     identity = html.escape(element_id, quote=True)
     words = html.escape(placeholder, quote=True)
     initial = f' value="{html.escape(value, quote=True)}"' if value else ''
-    return (f'<div class="record-filter-words"><input type="search" id="{identity}" data-filter-words'
+    return (f'<div class="record-filter-words"><input type="search" id="{identity}" data-filter-words data-reload-safe'
             + f' autocomplete="off" aria-label="{words}" placeholder="{words}"{initial}>'
             + f'<button type="button" id="{identity}-clear" data-clear-filter-words aria-label="Clear filter">×</button></div>')
 
@@ -249,6 +257,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
 '''
 
 
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
+
+
 STYLE = EMPTY_RESULT_STYLE + '''<style>
 [hidden]{display:none!important}body{background:var(--bg);color:var(--ink)}
 main{font-size:15px;line-height:1.5}
@@ -298,7 +312,6 @@ font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-chevron{font-size:22px;line-height:1;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
 .list-state{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
 .warning{color:var(--warning)}.error{color:var(--error)}.accent{color:var(--accent)}.room{color:var(--room)}.muted{color:var(--ink-3)}
-.list-dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .list-table td:last-child{text-align:center}[data-detail]>td{padding:0;background:var(--hover)}
 .list-panel{display:grid;grid-template-columns:1fr 1fr;gap:32px;padding:4px 24px 24px;border-left:3px solid var(--accent);text-align:left}
 .list-panel h3{font-size:12px;letter-spacing:.03em;text-transform:uppercase;color:var(--ink-3);margin:16px 0 5px}
@@ -306,7 +319,7 @@ font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-panel a,.list-counts a{color:var(--accent)}.list-panel ol.list-log{list-style:none;padding:0;font-size:13px}
 .list-log-panel{contain:size;display:flex;flex-direction:column;min-width:0;min-height:0}
 .list-log-panel h3{flex:none}
-.list-log-scroll{min-height:0;overflow-y:auto}
+.list-log-scroll{min-height:0;overflow-y:auto;scrollbar-color:var(--ink-3) transparent}
 .list-log-scroll .list-log{margin-bottom:0}
 .list-log li{display:grid;grid-template-columns:130px 1fr;gap:12px;padding:6px 0;border-bottom:1px dashed var(--line)}
 .list-log time,.list-log small{color:var(--ink-3)}.list-log small{display:inline;font-size:inherit}
@@ -367,7 +380,7 @@ border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var
 
 DATE_TIME_STYLE = '''<style>
 .later-menu{position:relative}
-[data-later-menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:5;width:280px;max-width:calc(100vw - 32px);padding:5px;box-sizing:border-box;
+[data-later-menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:5;width:max-content;max-width:calc(100vw - 32px);padding:5px;box-sizing:border-box;
 background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.35)}
 [data-later-menu] [hidden]{display:none!important}
 [data-later-menu] button{margin:0;font:inherit;min-height:40px;padding:6px 14px;border:1px solid var(--ink-3);border-radius:8px;
@@ -409,6 +422,11 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 
 DETAIL_SCRIPT = r'''
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
+function actionNoticeStatus(item,questionKey){
+ const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+ return recordDetails(item)?.querySelector(selector);
+}
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
 function recordFromDetail(element){
  return element?.closest('[data-list-item]');
@@ -430,9 +448,11 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
-SCRIPT = (DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
-          + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS) + r''';
+SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+          + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
+          + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
+const staffIdPattern=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const encodeIdentity=value=>value.replace(/[%\r\0]/g,character=>encodeURIComponent(character));
 const staffChipId=value=>decodeURIComponent(value.slice(staffChipPrefix.length));
 const staffChipValue=id=>staffChipPrefix+encodeIdentity(id);
@@ -554,6 +574,7 @@ function activeChipLabels(content,selector){
 }
 const filterControl={
  wordValues:new WeakMap(),
+ ownerReplacement:new WeakMap(),
  getWords(control){return this.wordValues.get(control) ?? '';},
  setWords(control,value){
   this.wordValues.set(control,value);
@@ -587,8 +608,17 @@ const filterControl={
  updateOwners(row,owners){
   const [all,...choices]=this.buttons(row);
   const current=new Map(choices.map(button=>[this.ownerId(button),button]));
-  for(const [id,button] of current)
-   if(!owners.has(id) && button.getAttribute('aria-pressed')!=='true') button.remove();
+  this.ownerReplacement.delete(row);
+  for(const [id,button] of current){
+   if(owners.has(id)) continue;
+   if(button.getAttribute('aria-pressed')==='true'){
+    const name=button.dataset.ownerName;
+    const legacyName=id===name && !staffIdPattern.test(id) && !serviceRequesterKeys.has(id);
+    const matches=legacyName ? [...owners].filter(([,choice])=>choice.name===name) : [];
+    this.ownerReplacement.set(row,{from:id,to:matches.length===1 ? matches[0][0] : ''});
+   }
+   button.remove();
+  }
   for(const [id,{name,label}] of owners){
    let button=current.get(id);
    if(!button){
@@ -634,9 +664,18 @@ const filterControl={
   }
  }
 };
-function recordItemLink(params,resolve){
- const item=params.get('jump') || params.get('item'),saved=history.state?.recordTable;
- return item && (!saved || saved.pendingItem) ? resolve(item) : item;
+function resolveRecordLink(value,kind,{resolveItem,hasKey}){
+ if(!value || kind==='key') return {key:value,pending:false};
+ const key=resolveItem?.(value) ?? value;
+ return {key,pending:Boolean(resolveItem && hasKey && !hasKey(key))};
+}
+function recordItemKind(params,options){
+ if(options.stableItemLinks) return !params.get('jump') && params.get('item-kind')==='id' ? 'id' : 'key';
+ const saved=history.state?.recordTable;
+ return saved && !saved.pendingItem ? 'key' : 'id';
+}
+function recordItemLink(params,options){
+ return resolveRecordLink(params.get('jump') || params.get('item'),recordItemKind(params,options),options);
 }
 function resolveShownRecordId(index,value){
  if(!value || index.has(value)) return value;
@@ -653,9 +692,10 @@ function createRecordTable(options){
 const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false;
+const pendingFilterIds=new Set();
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
-let highlightedRow,highlightTimer;
+let clearHighlight;
 const opened=new Set(),filterNames=options.filters || [],filters={};
 const columns=[...content.querySelectorAll('[data-sort]')].map(button=>button.textContent);
 const rowMotion=new Map(),actionNotices=new Map();
@@ -674,16 +714,21 @@ let openItem=null,openNeedsRecord=false,focusShowOnClose=false;
 // Changes when a row opens or closes; never on a remount, a snapshot or a link to the open row.
 let openSession=0;
 let shownRevision,statusError='',savedDisplayFailed=false;
+let linkedReadError='',missingLinkNotice='';
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
-function preserveRecordRowTop(update){
- const before=visibleRecordRow(openItem),key=openItem?.dataset.key;
- const top=before?.getBoundingClientRect().top;
+function preserveRecordRowTop(update,{topInset}={}){
+ const before=visibleRecordRow(openItem)?.getBoundingClientRect(),key=openItem?.dataset.key;
+ const oldInset=topInset?.();
+ const wasVisible=before && oldInset!==undefined && before.bottom>oldInset && before.top<innerHeight;
  const result=update();
  const after=visibleRecordRow(openItem);
- if(top!==undefined && after && key===openItem.dataset.key)
+ if(before && after && key===openItem.dataset.key){
+  const newInset=wasVisible ? topInset() : oldInset;
+  const top=newInset>oldInset ? Math.max(before.top,newInset) : before.top;
   trackRecordRowDuringMotion(after,top,rowMotion);
+ }
  return result;
 }
 /** @typedef {{key: string, index: string, offset: number}} LogPosition */
@@ -841,6 +886,10 @@ function drawDetailStatus(){
  detailError.textContent=error;
 }
 function itemError(message){statusError=message;drawDetailStatus();}
+function itemLinkError(message){
+ linkedReadError=message;
+ if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
+}
 function queueItemUpdate(item,update){
  if(item!==openItem){update?.(item,recordDetails(item));return;}
  if(update){
@@ -912,6 +961,8 @@ function returnItemDetail(){
  itemRequest=null;
  savedDisplayFailed=false;
  statusError='';
+ linkedReadError='';
+ missingLinkNotice='';
  delete openItem.openDetails;
  recordDetails(openItem).replaceChildren(...viewDetail.childNodes);
  inlineView.remove();
@@ -984,7 +1035,7 @@ function presentNewDetail(item,children,wasMissing){
 }
 // The open row keeps its node through a new snapshot and takes the new data.
 function keepOpenRow(){
- const item=openItem,key=item?.dataset.key;
+ const item=openItem,key=item && resolveStoredItem(item.dataset.key);
  const next=inlineView && options.itemRevision && item && !item.isConnected && opened.has(key) && itemWithKey(key);
  if(!next) return;
  for(const {name} of [...item.attributes]) if(!next.hasAttribute(name)) item.removeAttribute(name);
@@ -993,7 +1044,7 @@ function keepOpenRow(){
  const children=[...recordDetails(next).childNodes],wasMissing=!detailMissing.hidden;
  next.replaceWith(item);
  detailMissing.hidden=true;
- presentNewDetail(item,children,wasMissing);
+ if(children.length || !options.retainEmptyDetail) presentNewDetail(item,children,wasMissing);
 }
 function mount(data){
  const key=data.key;
@@ -1021,8 +1072,11 @@ if(options.mount){
 
 const sortValues=data=>options.sortValues?.(data) ?? JSON.parse(data.sortValues);
 const words=()=>content.querySelector('[data-filter-words]') ?? content.querySelector('#list-search');
+const wordsOf=control=>control.hasAttribute?.('data-filter-words') ? filterControl.getWords(control) : control.value;
 const sharedWords=()=>words().hasAttribute?.('data-filter-words');
-const currentWords=()=>sharedWords() ? filterControl.getWords(words()) : words().value;
+const currentWords=()=>wordsOf(words());
+// A page can move its words box out of the old root before replace, so replace reads the box that bind used.
+let boundWords=null;
 if(sharedWords()) addEventListener('pageshow',()=>setTimeout(()=>filterControl.setWords(words(),currentWords()),0));
 const chipRow=name=>filterControl.row(content,name);
 const isStaffChipFilter=name=>options.staffChipFilters?.includes(name);
@@ -1034,7 +1088,7 @@ function filterSelection(name){
   return {
    set(value,fallback='all'){
     const stored=isStaffChipFilter(name) ? encodeIdentity(value) : value;
-    const allowHidden=name!=='show' || Boolean(options.selectShow);
+    const allowHidden=name!=='show' || Boolean(options.selectShow) || Boolean(options.keepHiddenShow?.(value,type));
     return filterValue(filterControl.select(row,filterChipValue(name,stored),{allowHidden,fallback}));
    },
    bind(change){filterControl.bind(row,value=>change(filterValue(value)));},
@@ -1042,9 +1096,23 @@ function filterSelection(name){
   };
  }
  const control=content.querySelector('#list-'+name);
- return {
+ if(control.matches('input[type="checkbox"]')) return {
   set(value){control.checked=value===control.value;return control.checked ? control.value : '';},
   bind(change){control.addEventListener('change',()=>change(control.checked ? control.value : ''));}
+ };
+ const attribute='data-'+name+'-chip';
+ return {
+  set(value){
+   for(const button of control.querySelectorAll('['+attribute+']'))
+    button.setAttribute('aria-pressed',String(button.getAttribute(attribute)===value));
+   return value;
+  },
+  bind(change){
+   control.addEventListener('click',event=>{
+    const button=event.target.closest('['+attribute+']');
+    if(button) change(button.getAttribute(attribute));
+   });
+  }
  };
 }
 function placeParams(){
@@ -1052,17 +1120,40 @@ function placeParams(){
  options.place?.(params);
  return params;
 }
-const resolveItem=value=>options.resolveItem?.(value) ?? value;
-const itemLinkKey=()=>recordItemLink(placeParams(),resolveItem);
-function place(){return readPlace(placeParams());}
+const resolveStoredItem=value=>options.resolveStoredItem?.(value) ?? value;
+const resolveItem=value=>options.resolveItem?.(value) ?? resolveStoredItem(value);
+const canResolveItem=Boolean(options.resolveItem || options.resolveStoredItem);
+const linkLookup={stableItemLinks:options.stableItemLinks,hasKey:options.hasKey,resolveItem:canResolveItem ? resolveItem : undefined};
+const itemLinkKey=()=>recordItemLink(placeParams(),linkLookup).key;
+const hasFilterKeys=()=>keys.size>0 || pendingFilterIds.size>0;
+function readFilterKeys(params,saved){
+ if(!options.stableItemLinks){
+  keys=new Set(params.getAll('key').map(saved ? resolveStoredItem : resolveItem));
+  return;
+ }
+ keys=new Set();
+ pendingFilterIds.clear();
+ for(const [field,kind] of [['key','key'],['filter-key','key'],['filter-id','id']]){
+  for(const value of params.getAll(field)){
+   const {key,pending}=resolveRecordLink(value,kind,linkLookup);
+   if(pending) pendingFilterIds.add(value);else keys.add(key);
+  }
+ }
+}
+function place({revealOnLoad=false}={}){
+ const top=readPlace(placeParams());
+ if(revealOnLoad && !history.state?.recordTable) revealKey=linkedItem;
+ return top;
+}
 function itemWithKey(key){
  if(options.hasKey && !options.hasKey(key)) return;
  return options.entries ? options.entries().map(dataset=>({dataset})).find(item=>item.dataset.key===key) :
   [...content.querySelectorAll('[data-list-item]')].find(item=>item.dataset.key===key);
 }
-function readPlace(params,followingItemLink=false){
+function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
  placeHash=location.hash;
- keys=new Set(params.getAll('key'));
+ const saved=followingItemLink ? null : history.state?.recordTable;
+ if(!keepKeys) readFilterKeys(params,saved);
  owner=ownerQueryKeys.map(key=>params.get(key)).find(Boolean) || '';show=params.get('show') || defaultShow;query=params.get('q') || '';
  sort=params.get('sort') || '';direction=params.get('dir')==='desc' ? 'desc' : 'asc';
  type=params.get('type') || '';
@@ -1071,43 +1162,40 @@ function readPlace(params,followingItemLink=false){
  if(!options.shows.includes(show)) show=defaultShow;
  show=options.selectShow?.(show,type) ?? show;
  if(!columns.includes(sort)) sort='';
- const item=params.get('item');
- const saved=followingItemLink ? null : history.state?.recordTable;
+ const item=params.has('item') ? resolveStoredItem(params.get('item')) : null;
  if(saved){
-  const key=saved.opened.includes(item) ? item : saved.opened[0];
+  const savedKeys=saved.opened.map(resolveStoredItem);
+  const key=savedKeys.includes(item) ? item : savedKeys[0];
   if(key) openCard(key);else opened.clear();
  }else if(!followingItemLink && item){
-  if(keys.size) keys.add(item);
+  if(hasFilterKeys()) keys.add(item);
   if(!['owner','showrunner','show','q','sort','dir','type','source-owner',...filterNames].some(key=>params.has(key))){
    owner='';show='all';
    query='';type='';for(const name of filterNames) filters[name]='';}
-  if(itemWithKey(item)){openCard(item);revealKey=item;}
+  if(itemWithKey(item)){openCard(item);if(options.mount) revealKey=item;}
   else if(inlineView && !options.keepItemOnMissingLink) opened.clear();
  }else if(inlineView && !followingItemLink) opened.clear();
  linkedItem=options.missingItem ? saved?.linkedItem ?? (
   !options.persistLinkedTarget || params.get('linked')==='1' ? item ?? '' : '') : '';
- pendingItem=Boolean(options.resolveItem && linkedItem && saved?.pendingItem);
+ if(linkedItem) linkedItem=resolveStoredItem(linkedItem);
+ pendingItem=Boolean(canResolveItem && linkedItem && saved?.pendingItem && recordItemKind(params,options)==='id');
  const reveal=options.revealLinked && params.get('reveal')==='1';
- revealedLinkedItem=reveal || saved?.revealedLinkedItem===linkedItem ? linkedItem : '';
+ revealedLinkedItem=reveal || (saved?.revealedLinkedItem && resolveStoredItem(saved.revealedLinkedItem)===linkedItem) ? linkedItem : '';
  owner=options.resolveOwner?.(owner) ?? owner;
  if(sharedWords()) filterControl.setWords(words(),query);
  return saved?.top;
 }
-function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}){
+function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump,revealInView=false}={}){
  if(unappliedOnly && location.hash===placeHash) return false;
  const params=placeParams();
- let unresolved=false;
- const key=recordItemLink(params,value=>{
-  const resolved=resolveItem(value);
-  unresolved=Boolean(options.resolveItem && !options.hasKey?.(resolved));
-  return resolved;
- });
+ const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
+ const focusTarget=Boolean(params.get('jump')) || resolveStoredItem(key)===awaitedJump;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
   const hash=location.hash;
   void motion.finished.then(()=>{
-   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump});
+   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump,revealInView});
   });
   return true;
  }
@@ -1115,18 +1203,32 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  if(inheritFilters){
   for(const [name,value] of Object.entries({owner,show,q:query,sort,dir:direction,type,'source-owner':sourceOwner,...filters}))
    if(!params.has(name)) params.set(name,value);
-  if(!params.has('key')) keys.forEach(key=>params.append('key',key));
  }
- readPlace(params,true);
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved});
+ const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
+ readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending,
+  revealInView:revealInView || resolveStoredItem(key)===awaitedReveal});
  return true;
 }
-function retryItemLink(){
- if(!pendingItem || !linkedItem || location.hash!==placeHash) return false;
- const key=resolveItem(linkedItem);
- if(!options.hasKey?.(key)) return false;
- jump(key,{pushPlace:false,focusTarget:false,keepMatchingFilters:true});
- return true;
+function retryLinks(){
+ if(location.hash!==placeHash) return false;
+ let filtersResolved=false;
+ for(const value of pendingFilterIds){
+  const {key,pending}=resolveRecordLink(value,'id',linkLookup);
+  if(pending) continue;
+  pendingFilterIds.delete(value);
+  keys.add(key);
+  filtersResolved=true;
+ }
+ if(pendingItem && linkedItem){
+  const {key,pending}=resolveRecordLink(linkedItem,'id',linkLookup);
+  if(!pending && options.hasKey?.(key)){
+   jump(key,{pushPlace:false,focusTarget:false,keepMatchingFilters:true});
+   return true;
+  }
+ }
+ if(filtersResolved) writePlace(false,history.state?.recordTable?.top);
+ return false;
 }
 function compare(a,b){
  if(Array.isArray(a)) return a[0]-b[0] || compare(a[1],b[1]);
@@ -1186,26 +1288,28 @@ function animateRow(table,item,showRow,previousItem=item){
  rowMotion.set(item,{spacer,clip,copy,animation,finished,leaving:!showRow,sortValues:showRow ? sortValues(item.dataset) :
   previous?.sortValues ?? sortValues(item.dataset)});
 }
+const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
 function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
- const hidden=key=>{
-  const item=items.find(item=>item.dataset.key===key);
-  return !item || item.hidden || openItem!==item ||
-   !recordDetails(item)?.querySelector('[data-send-status]');
+ const hidden=(key,questionKey)=>{
+  const item=items ? items.find(item=>item.dataset.key===key) :
+   content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
  const messages=[];
- for(const [key,{hiddenMessage}] of actionNotices)
-  if(hiddenMessage && hidden(key)) messages.push(hiddenMessage);
- if(latestActionFailure && hidden(latestActionFailure.key)) messages.push(latestActionFailure.message);
+ for(const {key,questionKey,hiddenMessage} of actionNotices.values())
+  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+ if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
+  messages.push(latestActionFailure.message);
  showActionFailure(status,messages.join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
  const key=item.dataset.key;
- actionNotices.set(key,{message,hiddenMessage});
- if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,message:label+': '+message};
- const status=recordDetails(item)?.querySelector('[data-send-status]');
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
+ const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
  apply(false,{animate:true});
  const restored=mounted.get(key);
@@ -1214,7 +1318,6 @@ function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
   animateRow(content.querySelector('table'),restored,true,item);
  }
 }
-function isSelected(item){return !keys.size || keys.has(item.dataset.key);}
 function canRevealLinked(item,selection){
  return item.dataset.key===revealedLinkedItem || options.revealLinked?.(item.dataset,selection);
 }
@@ -1244,7 +1347,8 @@ function matches(item,selection,counts){
 }
 const normalizeWords=value=>options.normalizeWords?.(value) ?? value.trim().toLowerCase();
 function currentSelection(overrides={}){
- return {owner,show,query:normalizeWords(query),type,sourceOwner,keys,filters:{...filters},...overrides};
+ const selectedKeys=pendingFilterIds.size ? new Set([...keys,...pendingFilterIds]) : keys;
+ return {owner,show,query:normalizeWords(query),type,sourceOwner,keys:selectedKeys,filters:{...filters},...overrides};
 }
 function apply(write=true,layout={}){
  holdLog();
@@ -1258,7 +1362,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const hasKey=options.hasKey ?? (key=>rows.some(item=>item.dataset.key===key));
  const missingLinkedItem=linkedItem!=='' && !hasKey(linkedItem);
  if(missingLinkedItem){
-  keys.delete(linkedItem);
+  if(!options.stableItemLinks) keys.delete(linkedItem);
   if(openItem?.dataset.key!==linkedItem) opened.delete(linkedItem);
   if(dismissMissingItem) linkedItem='';
  }
@@ -1268,18 +1372,20 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }
  if(revealedLinkedItem!==linkedItem) revealedLinkedItem='';
  const previousOwner=owner,previousShow=show,previousFilters={...filters};
- owner=options.resolveOwner?.(owner) ?? owner;
+ const replacement=filterControl.ownerReplacement.get(chipRow('owner'));
+ owner=(replacement?.from===owner ? replacement.to : options.resolveOwner?.(owner)) ?? owner;
  // Use one clock read for the rows, the owner selection, and the counts.
  const now=Date.now();
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
  for(const name of filterNames)
   filters[name]=filterSelection(name).set(filters[name]);
+ options.filtersSelected?.(filters);
  const active=currentSelection({now});
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);
@@ -1359,7 +1465,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   button.querySelector('[data-sort-mark]').textContent=active ? direction==='desc' ? ' ↓' : ' ↑' : '';
  });
  const empty=content.querySelector('[data-empty]');
- const missing=[...keys].filter(key=>!hasKey(key));
+ const missing=[...active.keys].filter(key=>!hasKey(key));
  let notice=content.querySelector('[data-missing-keys]');
  if(missing.length || notice || options.missingItem){
   if(!notice){
@@ -1375,14 +1481,17 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   const message=linkedItem && missingLinkedItem && openItem?.dataset.key!==linkedItem ? options.missingItem(linkedItem) : '';
   const inside=openItem && message;
   showActionFailure(missingItem,inside ? '' : message);
-  if(detailLinkNotice) showActionFailure(detailLinkNotice,inside || '');
+  missingLinkNotice=inside || '';
+  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
- if(group) group.hidden=!keys.size;
- const selection=items.filter(isSelected);
+ if(group) group.hidden=!hasFilterKeys();
+ const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ // A page can count rows that it has not read yet; they show when they arrive.
+ if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
- if(countLine) countLine.textContent=options.counts(selection,count,{show,keys,counts});
+ if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
  if(!options.mount) showHiddenActionResults(items);
  restoreLog();
  options.applied?.(selection,active,{rows,matches,count});
@@ -1398,6 +1507,16 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   (closedHiddenItem || revealedLinkedItem!==previousReveal || owner!==previousOwner || show!==previousShow ||
    filterNames.some(name=>filters[name]!==previousFilters[name])))
   writePlace(pushPlace,top);
+ if(!options.mount && revealKey){
+  if(revealKey!==linkedItem) revealKey='';
+  else if(openItem?.dataset.key===revealKey && !openItem.hidden){
+   revealKey='';
+   const row=openItem.querySelector('.list-row');
+   const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+   const bounds=row.getBoundingClientRect();
+   if(bounds.top<inset || bounds.bottom>innerHeight) scrollRecordRow(row);
+  }
+ }
  if(inlineView && (rowMotion.size || trackedRecordRow)){
   const row=visibleRecordRow(openItem);
   if(row && rowMotion.size){
@@ -1412,10 +1531,14 @@ function writePlace(push=false,top){
  const place=new URLSearchParams({owner,show,q:query,sort,dir:direction,...(type ? {type} : {}),...(sourceOwner ? {'source-owner':sourceOwner} : {}),
   ...Object.fromEntries(filterNames.filter(name=>filters[name]).map(name=>[name,filters[name]]))});
  const item=linkedItem || [...opened][0];
- if(item) place.set('item',item);
+ if(item){
+  place.set('item',item);
+  if(options.stableItemLinks) place.set('item-kind',linkedItem && pendingItem ? 'id' : 'key');
+ }
  if(options.persistLinkedTarget && linkedItem) place.set('linked','1');
  if(linkedItem && revealedLinkedItem===linkedItem) place.set('reveal','1');
- keys.forEach(key=>place.append('key',key));
+ keys.forEach(key=>place.append(options.stableItemLinks ? 'filter-key' : 'key',key));
+ pendingFilterIds.forEach(id=>place.append('filter-id',id));
  const hash='#'+place,state=placeState(top);
  if(push && hash!==location.hash) history.pushState(state,'',location.pathname+hash);
  else history.replaceState(state,'',location.pathname+hash);
@@ -1425,9 +1548,11 @@ function writePlace(push=false,top){
 function restorePlace(event){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
+ if(!options.mount) revealKey='';
  const top=place();
- if(retryItemLink()) return;
- apply(false,{top,normalizeOwner:!history.state?.recordTable});
+ if(retryLinks()) return;
+ const newPlace=!history.state?.recordTable;
+ apply(Boolean(newPlace && options.stableItemLinks && hasFilterKeys()),{top,normalizeOwner:newPlace});
  if(options.keepItemOnMissingLink && !history.state?.recordTable && linkedItem && !itemWithKey(linkedItem))
   history.replaceState(placeState(scrollY),'');
  if(Number.isFinite(top)) scrollTo({top,behavior:'instant'});
@@ -1438,14 +1563,43 @@ function saveDeparturePlace(){
   writePlace(false,scrollY);
  }else history.replaceState(placeState(scrollY),'');
 }
+function scrollRecordRow(row){
+ row.style.scrollMarginTop='16px';
+ if(typeof measurePageActions==='function') measurePageActions();
+ row.scrollIntoView({block:'start',behavior:'instant'});
+}
+function highlightRecordRow(row){
+ row.dataset.recordHighlight='';
+ const isAnimating=()=>row.getAnimations().some(animation=>
+  animation.animationName==='record-highlight' && animation.playState!=='finished');
+ const clear=()=>{
+  clearHighlight=undefined;
+  clearTimeout(timer);
+  row.removeEventListener('animationend',onEnd);
+  row.removeEventListener('animationcancel',onEnd);
+  row.removeAttribute('data-record-highlight');
+ };
+ const onEnd=event=>{
+  // A row that moves can cancel its animation and start another one.
+  if(event.target===row && event.animationName==='record-highlight' && !isAnimating()) clear();
+ };
+ const timer=isAnimating() ? undefined : setTimeout(clear,1200);
+ clearHighlight=clear;
+ row.addEventListener('animationend',onEnd);
+ row.addEventListener('animationcancel',onEnd);
+}
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
- keepItemOnMissing=options.keepItemOnMissingLink}={}){
+ keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
+ key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
+ // A clicked link to a row that loads later goes to that row when it arrives.
+ awaitedJump=!target && focusTarget ? key : '';
+ awaitedReveal=!target && revealInView ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){
-  if(keys.size) keys.add(key);
+  if(hasFilterKeys()) keys.add(key);
   openCard(key);
   const selection=currentSelection();
   if(!preserveFilters && !canRevealLinked(target,selection) && !matches(target,selection)){
@@ -1471,17 +1625,31 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   notice?.scrollIntoView({block:'nearest',behavior:'instant'});
   return;
  }
- const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
- if(!focusTarget) return;
- highlightedRow?.removeAttribute('data-record-highlight');
- clearTimeout(highlightTimer);
- row.style.scrollMarginTop='16px';
+ if(!focusTarget){
+  if(revealInView && !options.mount){
+   const session=openSession;
+   // The Console shows Studio after it sends the destination.
+   requestAnimationFrame(()=>{
+    if(openSession!==session || openItem?.dataset.key!==key) return;
+    // A refresh can replace the row before this frame.
+    const row=visibleRecordRow(openItem);
+    if(!row) return;
+    const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+    const box=row.getBoundingClientRect();
+    if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
+     scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+   });
+  }
+  return;
+ }
+ const row=mountedTarget.querySelector('.list-row');
+ clearHighlight?.();
+ // The frozen top can change size after its last measure, so measure it before the scroll.
+ if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
- row.scrollIntoView({block:'start',behavior:'instant'});
- row.dataset.recordHighlight='';
- highlightedRow=row;
- highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
+ scrollRecordRow(row);
+ highlightRecordRow(row);
 }
 function openCard(key){
  if(!opened.has(key)) openSession++;
@@ -1521,10 +1689,12 @@ function resetSelection(now){
 function resetFilters(){
  const reset=resetSelection();
  ({owner,sourceOwner,show,type,query,keys}=reset);
+ pendingFilterIds.clear();
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
- options.firstFilter(content).focus({preventScroll:true});
+ if(options.focusFirstFilter) options.focusFirstFilter(content);
+ else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
  if(boundRoots.has(content)) return;boundRoots.add(content);
@@ -1533,7 +1703,7 @@ function bind(){
  };
  const changeFilter=()=>{if(sharedWords()) query=currentWords();changePlace(true);};
  content.querySelector('[data-clear-linked-reviews]')?.addEventListener('click',()=>{
-  keys.clear();changeFilter();words().focus({preventScroll:true});
+  keys.clear();pendingFilterIds.clear();changeFilter();words().focus({preventScroll:true});
  });
  content.addEventListener('click',followRecordLink);
  filterSelection('owner').bind(value=>{
@@ -1545,15 +1715,24 @@ function bind(){
  if(chipRow('type')) filterSelection('type').bind(value=>{if(value===type) return;type=value;changeFilter();});
  for(const name of filterNames)
   filterSelection(name).bind(value=>{if(value===filters[name]) return;filters[name]=value;changeFilter();});
+ boundWords=words();
  if(sharedWords()) filterControl.bind(words(),value=>{if(value!==query){query=value;changePlace();}});
  else words().addEventListener('input',event=>{query=event.target.value;changePlace();});
  content.querySelectorAll('[data-sort]').forEach(button=>button.addEventListener('click',()=>{
   const selected=columns[Number(button.dataset.sort)];direction=sort===selected && direction==='asc' ? 'desc' : 'asc';
   sort=selected;changePlace();
  }));
+ // A drag that starts in a text field and ends on the row selects text; the release does not toggle the row.
+ let pressedInField=false;
+ content.addEventListener('pointerdown',event=>{
+  pressedInField=event.target instanceof Element && Boolean(event.target.closest('input,textarea,[contenteditable]'));
+ },true);
  content.addEventListener('click',event=>{
-  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item) return;
-  if(event.target.closest('a') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
+  // A keyboard click (detail 0) has no press of its own.
+  const fromField=pressedInField && event.detail>0;pressedInField=false;
+  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
+  // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
+  if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
   if(expanded) openCard(key);else closeCard(key,{write:false});
   apply(true,{animate:true});
@@ -1561,7 +1740,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryItemLink,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,itemLinkError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
@@ -1586,29 +1765,38 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item){
+ startAction(item,{redraw=true,questionKey}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
-  actionNotices.delete(item.dataset.key);
-  const status=recordDetails(item)?.querySelector('[data-send-status]');
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
-  apply(false,{animate:true});
+  if(redraw) apply(false,{animate:true});
+  else showHiddenActionResults();
   return submission;
  },
  showActionResult,
- actionNotice(item){return actionNotices.get(item.dataset.key)?.message ?? '';},
+ actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},
  get hasActiveRowAnimations(){return rowMotion.size>0;},
  settled(){return Promise.all([...rowMotion.values()].map(motion=>motion.finished));},
  replace(draw=true){
-  const previous=currentWords(),previousQuery=query;
+  const previous=boundWords ? wordsOf(boundWords) : currentWords(),previousQuery=query;
   holdLog();
   openNeedsRecord=Boolean(openItem && options.mount);
   for(const gap of windowGaps.splice(0)) gap.remove();
   for(const node of mounted.values()){resize?.unobserve(node);options.unmount?.(node);node.remove();}
   mounted.clear();measured.clear();content=contentProxy();
+  if(options.resolveStoredItem){
+   const resolved=[...opened].map(resolveStoredItem);
+   opened.clear();
+   resolved.forEach(key=>opened.add(key));
+   keys=new Set([...keys].map(resolveStoredItem));
+   if(linkedItem) linkedItem=resolveStoredItem(linkedItem);
+   if(revealedLinkedItem) revealedLinkedItem=resolveStoredItem(revealedLinkedItem);
+  }
   keepOpenRow();
   if(sharedWords()){query=previous;filterControl.setWords(words(),query);}
   bind();if(draw) applyRows(query!==previousQuery);
@@ -1701,7 +1889,8 @@ function pickerSummary(zone,at){
  return date.format(at)+' '+dateTimeClock(hour*60+minute);
 }
 let parkTimeListId=0;
-function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN}){
+function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN,
+                                  prepareMenu=()=>{},openCustom=false}){
  const currentZone=typeof zone==='function' ? zone : ()=>zone;
  const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
  const custom=menu.querySelector('[data-later-custom]'),chooseItem=menu.querySelector('[data-later-choose]');
@@ -1710,7 +1899,8 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   if(!menu.hidden){closeDateTimePicker(menu,true);return;}
   showParkPresets(menu,settings());
   menu.hidden=false;toggle.setAttribute('aria-expanded','true');
-  items()[0].focus();
+  if(openCustom) choose();
+  else items()[0].focus();
  });
  const grid=custom.querySelector('[data-later-grid]'),time=custom.querySelector('[data-later-time]');
  const times=custom.querySelector('[data-later-times]'),timeChoices=custom.querySelector('[data-later-time-choices]');
@@ -1724,14 +1914,14 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
  const dayLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',dateStyle:'full'});
  let selected=new Date(),display=new Date();
  const today=zone=>{const now=zoneParts(zone,Date.now());return new Date(Date.UTC(now.year,now.month-1,now.day));};
- const update=(normalize=false)=>{
+ const update=(normalize=false,edited=false)=>{
   const zone=currentZone();
   const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
   const clock=valid ? dateTimeClock(minutes) : '';
   time.setAttribute('aria-invalid',String(!valid));
   if(valid && normalize) time.value=clock;
   field.value=valid ? dayText(selected)+'T'+clock : '';
-  field.dispatchEvent(new Event('input',{bubbles:true}));
+  field.dispatchEvent(new CustomEvent('input',{bubbles:true,detail:{edited}}));
   const retry=retryTime();
   const at=Number.isFinite(retry) ? retry : valid ? dateTimeEpoch(zone,selected,minutes) : NaN;
   custom.querySelector('[data-later-summary]').textContent=Number.isFinite(at)
@@ -1750,7 +1940,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
  const acceptTime=option=>{
   time.value=option.textContent;
   showTimes(false);
-  update();
+  update(false,true);
  };
  timeChoices.addEventListener('mousedown',event=>event.preventDefault());
  timeChoices.addEventListener('click',()=>{
@@ -1784,7 +1974,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
    else showTimes(false);
   }
  });
- const draw=()=>{
+ const draw=(edited=false)=>{
   const zone=currentZone();
   const current=today(zone),currentText=dayText(current),selectedText=dayText(selected);
   const step=settings().step,now=zoneParts(zone,Date.now());
@@ -1826,9 +2016,9 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
    button.setAttribute('aria-selected',String(button.dataset.date===selectedText));
    button.tabIndex=button.dataset.date===tabDate ? 0 : -1;button.disabled=date<current;
    if(button.dataset.date===currentText) button.setAttribute('aria-current','date');
-   button.addEventListener('click',()=>{selected=date;draw();focusCalendar();});row.append(button);
+   button.addEventListener('click',()=>{selected=date;draw(true);focusCalendar();});row.append(button);
   }
-  update();
+  update(false,edited);
  };
  function choose(){
   const zone=currentZone(),draft=parseDateTimeDraft(field.value);
@@ -1840,7 +2030,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   }
   const current=today(zone);
   display=new Date(selected<current ? current : selected);
-  custom.hidden=false;menu.dataset.choosing='true';draw();
+  custom.hidden=false;menu.dataset.choosing='true';prepareMenu();draw();
   focusCalendar();
  }
  chooseItem.addEventListener('click',choose);
@@ -1850,7 +2040,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   draw();
   if(hadFocus && button.disabled) focusCalendar();
  }));
- time.addEventListener('input',()=>{showTimes(false);update();});
+ time.addEventListener('input',()=>{showTimes(false);update(false,true);});
  time.addEventListener('blur',()=>{showTimes(false);update(true);});
  toggle.parentElement.addEventListener('focusout',event=>{
   if(menu.hidden) return;
@@ -1872,7 +2062,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   const date=new Date(day+'T00:00:00Z');
   date.setUTCDate(date.getUTCDate()+days);
   if(date<today(currentZone())) return;
-  selected=date;display=new Date(date);draw();focusCalendar();
+  selected=date;display=new Date(date);draw(true);focusCalendar();
  });
  menu.addEventListener('keydown',event=>{
   if(event.defaultPrevented || event.isComposing) return;
@@ -1880,7 +2070,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
      (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) return;
   if(event.key==='Escape'){event.preventDefault();closeDateTimePicker(menu,true);return;}
   if(custom.contains(event.target)){
-   if(event.key==='Enter' && event.target!==timeChoices){
+   if(event.key==='Enter' && (event.target===time || grid.contains(event.target))){
     event.preventDefault();update(true);if(!save.disabled) form.requestSubmit(save);
    }
    return;

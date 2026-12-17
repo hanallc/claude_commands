@@ -8,28 +8,43 @@ from pathlib import Path
 import unittest
 
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.source_scan_test_support import module_nodes
+
+
+STREAM_FALLBACK = re.compile(r"^([A-Za-z_][A-Za-z_0-9.]*)\.(stderr|stdout)\.strip\(\) or "
+                             + r"\1\.(stderr|stdout)\.strip\(\)(?:$| or )")
+
+
+def scans_stream_fallbacks(path: Path) -> bool:
+    """Select the Python files that are not test modules or the shared failure module."""
+    return path.suffix == ".py" and not path.name.startswith("test_") and path.name != "process_failure.py"
+
+
+def starts_with_a_strip(node: ast.BoolOp) -> bool:
+    """Keep each or-expression whose text can start with a strip call, so only those are unparsed."""
+    first = node.values[0]
+    return isinstance(first, ast.BoolOp) or (isinstance(first, ast.Call) and isinstance(first.func, ast.Attribute)
+                                             and first.func.attr == "strip")
+
+
+def tree_stream_fallbacks(tree: ast.AST) -> list[int]:
+    """Give the line of each failure expression that discards one captured stream for the other."""
+    lines: list[int] = []
+    for node in module_nodes(tree):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and starts_with_a_strip(node):
+            matched = STREAM_FALLBACK.match(ast.unparse(node))
+            if matched and matched[2] != matched[3]:
+                lines.append(node.lineno)
+    return lines
 
 
 def stream_fallback_copies(folder: Path) -> list[tuple[Path, int]]:
     """Find failure expressions that discard one captured stream for the other."""
-    pattern = re.compile(r"^([A-Za-z_][A-Za-z_0-9.]*)\.(stderr|stdout)\.strip\(\) or "
-                         + r"\1\.(stderr|stdout)\.strip\(\)(?:$| or )")
-    hits: list[tuple[Path, int]] = []
-    for path in sorted(folder.rglob("*.py")):
-        if path.name.startswith("test_") or path.name == "process_failure.py":
-            continue
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
-            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-                matched = pattern.match(ast.unparse(node))
-                if matched and matched[2] != matched[3]:
-                    hits.append((path.relative_to(folder), node.lineno))
-    return hits
+    return [(path.relative_to(folder), line) for path in sorted(folder.rglob("*.py")) if scans_stream_fallbacks(path)
+            for line in tree_stream_fallbacks(ast.parse(path.read_text(), filename=str(path)))]
 
 
 class ProcessFailureTests(unittest.TestCase):
-    def test_callers_never_discard_a_failure_stream(self) -> None:
-        self.assertEqual(stream_fallback_copies(Path(__file__).resolve().parents[1]), [])
-
     def test_scan_detects_either_fallback_order_and_ignores_output_conditions(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

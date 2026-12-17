@@ -104,7 +104,6 @@ production format, with status `planned`:
 - **Merge tests:** give the command for the app package's tests, if one exists. Exclude type checks. The nightly run checks types.
   Use `bash ~/.claude/scripts/direct/verify.sh test app`, for example.
   These tests find failures across packages. Give a command, never a bare package name.
-- **Log:** `docs/handoff/<name>-production-log.md`.
 - **Change review:** `~/rust/hanadocs/change-review/change-review - <showrunner>.md`,
   named for the top-level showrunner that will run it (a child production uses
   its root's list); `change_review.py showrunner --production <showrunner name>` prints the
@@ -117,13 +116,15 @@ production format, with status `planned`:
   would add myself goes in a unit's Work Order instead.
 </WriteProductionDoc>
 
+To use the handoff log, pass `--log docs/handoff/<name>-production-log.md` to `add_showrunner.py` at launch.
+
 ---
 
 <Validate>
 Validate every `todo` phase in every unit plan:
 
 ```sh
-~/.claude/scripts/lib/py -m scripts.berth.work_order \
+env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.berth.work_order \
   --repository-root "${REPO}" validate --document "<unit plan>" --phase <N>
 ```
 

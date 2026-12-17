@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Check a hand command with a model, run it in a queue place, and record the attempt.
 
-  hand_made.py --why '<why>' --machine <natedev|mac|mac-linux> [--machine ...] [--repo <checkout>] -- <argv...>
+  hand_made.py --why '<why>' [--repo <checkout>] -- <argv...>
 
-Four steps: the model check, the place in the line of a named machine, the run, and one
+No caller word names a machine (L2602 part a). The queue picks the machine; a producer permission pins it.
+
+Four steps: the model check, the place in the line of each machine, the run, and one
 row in the build log. A no, a check without an answer, or a checked file that changed
 before the run ends the attempt with no run. Each attempt has its own row. It sets no
 signal handler.
@@ -22,11 +24,11 @@ except FileNotFoundError:
 import argparse
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import errno
+from functools import partial
 import hashlib
 import json
-import math
 import os
 from pathlib import Path, PurePath
 import re
@@ -38,15 +40,15 @@ import time
 import uuid
 from typing import BinaryIO, Literal, cast
 
-from scripts.accounts.role_map import CLAUDE_GROUPS, ClaudeGroup
+from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
-from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, execution_identity, placement, queue_place
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
 from scripts.build_targets import build_targets
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
                                              entry_kind, home_folder, main_folder, setup_failed)
 from scripts.buildlog import parse, record, store, treekey
-from scripts.lib import build_steps, conf_reads, models_registry
+from scripts.lib import build_steps, conf
 from scripts.lib.build_steps import HAND_MADE
 from scripts.notify import review
 from scripts.production import hand_made_guest, hand_made_limit, hand_made_mac
@@ -55,7 +57,6 @@ from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, Machine
                                                 stream)
 
 DESCRIPTION = "Check a hand command with a model, run it in a queue place, and record the attempt."
-SECTION = "cli.hand_made"
 # The exit status of an attempt with no program status. The record row tells it from a program exit 2.
 REFUSED_EXIT = 2
 PYTHON = re.compile(r"python[0-9.]*")
@@ -123,42 +124,30 @@ Give the reason in one sentence. For a no, name the thing that caused it."""
 
 
 @dataclass(frozen=True)
-class CheckSettings:
-    """The four keys of the [cli.hand_made] section of the model registry."""
+class AttemptSettings:
+    """The limits and model settings for one hand made attempt."""
     model: str
     effort: str
     role: ClaudeGroup
     time_limit_seconds: float
     max_script_bytes: int
+    output_tail_bytes: int
 
 
-def read_settings(text: str) -> CheckSettings:
-    """Read the section with the registry reader; a missing or bad key is a refusal."""
-    section = models_registry.parse_registry(text).get(SECTION)
-    if section is None:
-        raise Refused(f"the model registry has no [{SECTION}] section")
-    settings = conf_reads.trace_values(models_registry.registry_path(), text, section)
-
-    def value(key: str) -> str:
-        found = settings.get(key, "")
-        if not found:
-            raise Refused(f"the model registry has no {SECTION}.{key}")
-        return found
-
-    model, _, effort = value("claude.model").partition(":")
-    if not model or not effort:
-        raise Refused(f"{SECTION}.claude.model must be model:effort")
-    role = value("claude.role")
-    if role not in CLAUDE_GROUPS:
-        raise Refused(f"{SECTION}.claude.role must be one of {', '.join(CLAUDE_GROUPS)}")
+def read_settings() -> AttemptSettings:
+    """Read and validate the settings before the attempt starts."""
+    settings = conf.read("cli")
     try:
-        time_limit = float(value("check_time_limit_seconds"))
-        max_bytes = int(value("max_script_bytes"))
-    except ValueError as error:
-        raise Refused(f"[{SECTION}] has a value that is not a number: {error}") from error
-    if not math.isfinite(time_limit) or time_limit <= 0 or max_bytes <= 0:
-        raise Refused(f"{SECTION}.check_time_limit_seconds and max_script_bytes must be more than 0")
-    return CheckSettings(model, effort, role, time_limit, max_bytes)
+        model, _, effort = settings.text("hand_made.claude.model").partition(":")
+        if not model or not effort:
+            raise Refused("cli.hand_made.claude.model must be model:effort")
+        role = cast(ClaudeGroup, settings.text("hand_made.claude.role"))
+        time_limit = settings.number("hand_made.check_time_limit_seconds")
+        max_bytes = settings.whole("hand_made.max_script_bytes")
+        output_tail_bytes = settings.whole("hand_made.output_tail_bytes")
+    except conf.Unusable as error:
+        raise Refused(str(error)) from error
+    return AttemptSettings(model, effort, role, time_limit, max_bytes, output_tail_bytes)
 
 
 @dataclass(frozen=True)
@@ -611,7 +600,7 @@ def parse_verdict(value: object) -> Verdict | Refused:
 
 
 def check(argv: Sequence[str], files: Sequence[CheckedFile], machines: Sequence[str], repo: Path,
-          settings: CheckSettings, runner: review.ProcessRunner) -> CheckResult:
+          settings: AttemptSettings, runner: review.ProcessRunner) -> CheckResult:
     """One model call on the account of the configured role, in the message review's call form."""
     deadline = time.monotonic() + settings.time_limit_seconds
     try:
@@ -688,6 +677,7 @@ class NatedevRun:
     place: ProgramPlace
     program: Program
     temp: Path
+    output_tail_bytes: int
     started_at: float | None = None
 
     @property
@@ -724,7 +714,7 @@ class NatedevRun:
             finally:
                 os.close(status_write)
             self.started_at = time.time()
-            tail = hand_made_limit.OutputTail(output)
+            tail = hand_made_limit.OutputTail(output, self.output_tail_bytes)
             with process:
                 status = stream(process, tail)
             if setup_failed(status, status_read):
@@ -736,14 +726,15 @@ class NatedevRun:
 
 
 @contextmanager
-def natedev_route(line: Line, placed: Placed, program: Program) -> Generator[MachineRun]:
+def natedev_route(line: Line, placed: Placed, program: Program, *,
+                  output_tail_bytes: int) -> Generator[MachineRun]:
     """Run the program in the natedev queue place of a local grant; the queue applies the natedev hold."""
     if not isinstance(placed, wire.LocalPlacementGranted):
         raise MachineFailed("the queue gave natedev a remote assignment")
     held = HeldReservation(placed.grant)
     try:
         with line.local_place(held) as place:
-            yield NatedevRun(place, program, line.folder / "tmp")
+            yield NatedevRun(place, program, line.folder / "tmp", output_tail_bytes)
     finally:
         line.close(placed, held.status, "")
 
@@ -751,16 +742,22 @@ def natedev_route(line: Line, placed: Placed, program: Program) -> Generator[Mac
 # The machine that runs the command with the files that the check read. Another machine runs the
 # command in its own copy of the checkout, and finds the first word in that copy or on its own PATH.
 LOCAL_MACHINE = "natedev"
-# One entry for each machine.
-ROUTES: Mapping[str, Machine] = {
-    LOCAL_MACHINE: Machine(natedev_route, natedev_refusal),
-    "mac": Machine(hand_made_mac.mac_route, hand_made_mac.mac_refusal),
-    hand_made_guest.MACHINE: Machine(hand_made_guest.guest_route, hand_made_guest.guest_refusal)}
+MACHINES = (LOCAL_MACHINE, "mac", hand_made_guest.MACHINE)
+
+
+def machine_routes(output_tail_bytes: int) -> Mapping[str, Machine]:
+    """Use the same output limit for every route that checks the output tail."""
+    return {
+        LOCAL_MACHINE: Machine(partial(natedev_route, output_tail_bytes=output_tail_bytes), natedev_refusal),
+        "mac": Machine(hand_made_mac.mac_route, hand_made_mac.mac_refusal),
+        hand_made_guest.MACHINE: Machine(partial(hand_made_guest.guest_route, output_tail_bytes=output_tail_bytes),
+                                        hand_made_guest.guest_refusal),
+    }
 
 
 @dataclass
 class PlacementLine:
-    """The one placement request of an attempt, with a candidate for each named machine."""
+    """The one placement request of an attempt, with a candidate for each machine."""
     request: wire.PlacementRequest
     setup: queue_place.PlaceSetup
 
@@ -792,8 +789,8 @@ class PlacementLine:
 
 
 def placement_request(request: Request, local: wire.AdmitRequest) -> wire.PlacementRequest:
-    """One placement request with a candidate for each named machine; the first free machine takes the run."""
-    constraints = build_targets.fixed_placement_constraints(request.repo, "", build_targets.HAND_MADE_KIND,
+    """One placement request with a candidate for each machine; the first free machine takes the run."""
+    constraints = build_targets.fixed_placement_constraints(request.repo, "", placement.HAND_MADE_KIND,
         request.argv, owning_session(), execution_identity.SourceKeyUnavailable("a hand made run names no commit"))
     candidates = tuple(item for item in constraints.candidates if item.destination.target in request.machines)
     missing = [name for name in request.machines if all(item.destination.target != name for item in candidates)]
@@ -801,8 +798,9 @@ def placement_request(request: Request, local: wire.AdmitRequest) -> wire.Placem
         raise Refused(f"queue place: no line for {', '.join(missing)} in build_targets.conf")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-        replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
-        local=queue_place.local_context(local))
+        replace(constraints, candidates=candidates), run=local.run,
+        identity=local.identity,
+        local=queue_place.local_context(local), plan=local.plan)
 
 
 @contextmanager
@@ -812,7 +810,9 @@ def placement_line(request: Request) -> Generator[Line]:
         with queue_place.place_setup(HAND_MADE.step, request.repo) as setup:
             refresh = setup.request
             assert refresh is not None, "a named place takes a reservation"
-            yield PlacementLine(placement_request(request, refresh()), setup)
+            with admission_client.declared_step(admission_records.StepPlan(1, 1)):
+                local = refresh()
+            yield PlacementLine(placement_request(request, local), setup)
     except wire.AdmissionUnavailable as error:
         raise Refused(f"queue place: {error.reason}") from error
 
@@ -824,9 +824,8 @@ def default_output() -> BinaryIO:
 @dataclass(frozen=True)
 class Services:
     """The outside world of an attempt; tests give their own."""
-    registry_text: Callable[[], str] = models_registry.registry_text
     runner: review.ProcessRunner = review.run_process
-    routes: Mapping[str, Machine] = field(default_factory=lambda: ROUTES)
+    routes: Callable[[int], Mapping[str, Machine]] = machine_routes
     output: Callable[[], BinaryIO] = default_output
     line: Callable[[Request], AbstractContextManager[Line]] = placement_line
 
@@ -867,17 +866,16 @@ def run_start_change(request: Request, start: Path | None, files: Sequence[Check
 
 
 def run_placed(line: Line, placed: Placed, request: Request, files: Sequence[CheckedFile], program: Program,
-               fields: record.HandMadeFields, services: Services) -> int:
+               fields: record.HandMadeFields, route: Machine, output: Callable[[], BinaryIO]) -> int:
     """Check the files again on natedev, and run the program on the machine that the queue gave the run."""
-    machine = placed.assignment.destination.target
     changed = run_start_change(request, program.start, files, fields)
     fields["sha_checked_at"] = now_text()
     if changed:
         line.close(placed, None, "a checked file changed after the check")
         raise Refused(f"{changed}; start a new attempt to check the new text")
-    with services.routes[machine].route(line, placed, program) as run, (line.folder / "output.log").open("ab") as log:
+    with route.route(line, placed, program) as run, (line.folder / "output.log").open("ab") as log:
         try:
-            status = run.run(OutputCopy(log, services.output()))
+            status = run.run(OutputCopy(log, output()))
         finally:
             # Only a program that started gives a start time; a machine that failed before the start gives none.
             fields["run_started_at"] = None if run.started_at is None else store.utc_iso(run.started_at)
@@ -889,7 +887,8 @@ def run_placed(line: Line, placed: Placed, request: Request, files: Sequence[Che
 
 def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str, started: float,
                 services: Services) -> int:
-    settings = read_settings(services.registry_text())
+    settings = read_settings()
+    routes = services.routes(settings.output_tail_bytes)
     fields["check_model"], fields["check_effort"] = settings.model, settings.effort
     fields["check_started_at"] = now_text()
     # The run starts this file, so execvp never goes on to a later PATH match that the check did not read.
@@ -898,12 +897,12 @@ def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str,
     program = Program(request.argv, request.repo, start, tuple((item.path, item.sha256) for item in files))
     fields["files"] = [record.HandMadeFile(path=str(item.path), sha256_check=item.sha256, sha256_run=None)
                        for item in files]
-    refusals = {name: reason for name in request.machines if (reason := services.routes[name].refusal(program))}
+    refusals = {name: reason for name in request.machines if (reason := routes[name].refusal(program))}
     if len(refusals) == len(request.machines):
         raise Refused("; ".join(f"{name} cannot take the run: {reason}" for name, reason in refusals.items()))
     for name, reason in refusals.items():
         note(f"{name} cannot take the run: {reason}; the run stands only in the lines of the other machines")
-    # The machines that can take the run; the record keeps each named machine.
+    # The machines that can take the run; the record keeps each machine.
     request = replace(request, machines=tuple(name for name in request.machines if name not in refusals))
     result = check(request.argv, files, request.machines, request.repo, settings, services.runner)
     fields["check_ended_at"] = now_text()
@@ -924,7 +923,7 @@ def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str,
                 fields["machine"], fields["placed_at"] = machine, store.utc_iso(now)
                 fields["queue_wait_s"] = round(now - requested, 3)
                 try:
-                    status = run_placed(line, placed, request, files, program, fields, services)
+                    status = run_placed(line, placed, request, files, program, fields, routes[machine], services.output)
                 except MachineFailed as failure:
                     fields["failed_machines"].append(machine)
                     if not isinstance(placed, wire.Assignment) or len(request.machines) == 1:
@@ -980,7 +979,6 @@ def attempt(request: Request, services: Services) -> int:
 
 class Arguments(argparse.Namespace):
     why: str = ""
-    machine: list[str] = []
     repo: str = ""
     argv: list[str] = []
 
@@ -998,8 +996,6 @@ def work_tree_top(folder: Path) -> Path | None:
 def parse_request(argv: Sequence[str]) -> Request:
     parser = argparse.ArgumentParser(prog="hand_made.py", description=DESCRIPTION)
     _ = parser.add_argument("--why", required=True, help="why the command runs; it goes into the record")
-    _ = parser.add_argument("--machine", action="append", required=True,
-                            help="a machine that can take the run; repeat for each machine")
     _ = parser.add_argument("--repo", default="", help="the checkout that runs the command (default: this folder)")
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER, help="-- and the command")
     args = parser.parse_args(argv, namespace=Arguments())
@@ -1008,15 +1004,10 @@ def parse_request(argv: Sequence[str]) -> Request:
         parser.error("give the command after --")
     if not args.why.strip():
         parser.error("--why needs text")
-    machines = tuple(dict.fromkeys(args.machine))
-    later = [name for name in machines if name not in ROUTES]
-    if later:
-        parser.error(f"machine {', '.join(later)} comes in a later phase; this phase accepts only "
-                     + ", ".join(ROUTES))
     repo = Path(args.repo or os.getcwd()).resolve()
     if work_tree_top(repo) != repo:
         parser.error(f"--repo must be the top folder of a git work tree: {repo}")
-    return Request(args.why.strip(), machines, repo, tuple(command))
+    return Request(args.why.strip(), MACHINES, repo, tuple(command))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

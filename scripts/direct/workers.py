@@ -20,7 +20,8 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Never, Protocol, cast
 
-from scripts.agents import detached_run_process, worker_lifecycle
+from scripts.production.development_roles import base_kind
+from scripts.agents import detached_runs, worker_lifecycle
 from scripts.direct import recorder_state
 from scripts.production import staff, worker_admission, session_staff
 from scripts.lib import unit_runs
@@ -77,7 +78,7 @@ def resolve_live_unit_director(
     dependencies(run / STATE)
     context = worker_lifecycle.read_json_object(run / STATE)
     owner = unit_runs.run_owner(context, record)
-    if not isinstance(owner, staff.StaffRow) or owner.kind not in ("unit", "showrunner"):
+    if not isinstance(owner, staff.StaffRow) or base_kind(owner.kind) not in ("unit", "showrunner"):
         return NoLiveUnitDirector()
     match unit_lookup.checked_conversation(owner.current_session, record=record, registry=registry):
         case unit_lookup.ProvedLiveUnit(
@@ -115,12 +116,11 @@ def run_has_live_director(run: Path) -> bool | UnknownUnitDirector:
 
 
 def live_detached_runs(run: Path) -> tuple[tuple[Path, dict[str, object]], ...]:
-    """Recorded supervisors only; no process discovery by name."""
+    """Keep records with a live waiter, command group, or slice."""
     records: list[tuple[Path, dict[str, object]]] = []
     for path in sorted((run / "detached_runs").glob("*.json")):
         record = worker_lifecycle.read_json_object(path)
-        pid = record.get("pid")
-        if record.get("status") == "running" and isinstance(pid, int) and detached_run_process.supervises(pid, path):
+        if detached_runs.recorded_command_in_use(path, record):
             records.append((path, record))
     return tuple(records)
 
@@ -140,7 +140,7 @@ def retained_detached_runs(
     """Commands owned by unit workers, including workers about to be paused."""
     membership = staff.local_snapshot()
     owner = worker_admission.cleanup_parent(membership, run, prepared)
-    members = membership.find(kind="worker", parent=owner.id)
+    members = membership.children(owner.id, "worker")
     references = {str(row.id) for row in members}
     histories = {run, *(path for row in members for path in session_staff.worker_run_index(membership).get(row.id, ()))}
     return tuple((path, record) for history in sorted(histories)
@@ -155,7 +155,7 @@ def finish_prepared_session(run: Path, ended_runs: Sequence[Path], remove_scratc
 
     membership = staff.local_snapshot()
     owner = membership.by_current_session(staff.runtime_id())
-    if owner is None or owner.kind not in ("unit", "showrunner") or not unit_runs.points_to_run(owner, run):
+    if owner is None or base_kind(owner.kind) not in ("unit", "showrunner") or not unit_runs.points_to_run(owner, run):
         print(f"end_session: {run}: the prepared run pointer changed.", file=sys.stderr)
         return 1
     for folder in ended_runs:
@@ -203,7 +203,7 @@ def shown_name(run: Path, address: str, *, role: str = "", held_design_id: str =
     parent = membership.parent_of(member)
     if parent is None:
         return address
-    if parent.kind != "unit":
+    if base_kind(parent.kind) != "unit":
         return titles.worker_title(str(run), address, record)
     owner = membership.parent_of(parent)
     assigned_role = role
@@ -211,7 +211,7 @@ def shown_name(run: Path, address: str, *, role: str = "", held_design_id: str =
         assigned_role = member.role.value if isinstance(member.role, staff.KnownWorkerRole) else ""
     jobs: dict[str, JobKey] = {"impl": "implementer", "test": "tester", "fix": "repair_worker",
                                "review": "code_reviewer"}
-    peers = [row.name for row in membership.find(kind="worker", parent=parent.id)]
+    peers = [row.name for row in membership.children(parent.id, "worker")]
     ordinal = peers.index(member.name) + 1
     return titles.unit_worker_title(owner.name if owner is not None else "", parent.name,
                                     jobs.get(assigned_role, "worker"),

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import decision_priority
 from scripts.notify import silence
 from scripts.notify import pushover
@@ -29,11 +30,12 @@ class DecisionPriorityTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")})))
         _ = self.enterContext(patch.object(pushover, "log"))
+        _ = write_config_fixture(self.root / "notify.conf")
         self.configure(1800)
 
     def configure(self, seconds: int) -> None:
         _ = (self.root / "send.conf").write_text(
-            f"# range: 0.001..\ndecision_high_priority_window_seconds={seconds}\n")
+            f"# range: 0.001..\ndecision_high_priority_window_seconds={seconds}\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
 
     def test_decision_deadline_window_includes_its_upper_boundary_only(self) -> None:
         for offset, expected in ((3600, "0"), (1800, "1"), (1, "1"), (0, "0"), (-1, "0")):

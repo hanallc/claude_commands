@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.production.cli_fixture import process_boundary
 
 import json
+import shlex
 import shutil
 import unittest
 from pathlib import Path
@@ -110,11 +111,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         real_git = shutil.which("git")
         if real_git is None:
             self.fail("git is required for the checkpoint fixture")
+        # A shell wrapper: each git call of the hand-off passes through it, and sh starts fast.
         self.executable(self.bin / "git", "\n".join([
-            "#!/usr/bin/env python3", "import os,sys", "from pathlib import Path",
-            "if 'push' in sys.argv[1:]:",
-            f" Path({str(self.state / 'unexpected-push')!r}).touch()",
-            " raise SystemExit(91)", f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])", "",
+            "#!/bin/sh", 'for word in "$@"; do', '    if [ "$word" = push ]; then',
+            f"        : > {shlex.quote(str(self.state / 'unexpected-push'))}", "        exit 91", "    fi", "done",
+            f'exec {shlex.quote(real_git)} "$@"', "",
         ]))
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -127,6 +128,27 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(len(self.events("send.py")), 2)
         self.assertEqual(self.events("send.py")[0], self.events("send.py")[1])
         self.assertEqual(review.read_bytes(), written)
+    def test_published_handoff_retry_fast_forwards_without_promotion(self) -> None:
+        _ = self.child_production()
+        checkpoint = self.dated_checkpoint("checkpoint(alpha): handoff")
+        self.write(self.checkout, "operator.txt", "Keep local work\n")
+        showrunner = self.showrunner_state()
+        first = self.run_handoff(checkpoint)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertIn("showrunner checkout: kept", first.stdout)
+        self.assertEqual(self.showrunner_state(), showrunner)
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{published}^2"), checkpoint)
+        tested = self.events("checkpoint-test")
+        (self.checkout / "operator.txt").unlink()
+
+        retry = self.run_handoff(checkpoint)
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), published)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+        self.assertEqual(self.events("checkpoint-test"), tested)
+
     def test_failed_handoff_push_rolls_back_and_retry_acknowledges_only_after_push(self) -> None:
         _ = self.child_production()
         checkpoint = self.checkpoint()
@@ -257,26 +279,54 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          "merge_checkpoint: example-style reports to example; --root-self needs a root")
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual(self.events("send.py"), [])
-    def test_untracked_parent_file_does_not_refuse_a_handoff(self) -> None:
+    def prepare_kept_checkout_handoff(self) -> None:
         _ = self.child_production()
+        registry = self.bin / "showrunners.py"
+        self.executable(registry, registry.read_text().replace(
+            "print('session:fake-child')",
+            "print({'example': 'session:fake-showrunner', 'example-style': 'session:fake-child'}[sys.argv[2]])",
+        ))
+
+    def assert_kept_checkout_messages(self, checkpoint: str, before: str, tip: str) -> None:
+        self.assertEqual(self.events("send.py"), [
+            ["--to", "session:fake-showrunner", "--from", "example", "--text",
+             f"showrunner checkout {self.checkout} kept at {before[:7]} (the merged tip is {tip[:7]}): "
+             + "the checkout has local changes. Clear the cause; the next merge moves it.",
+             "--timeout", "10"],
+            ["--to", "session:fake-child", "--from", "example", "--text",
+             f"hand-off {checkpoint[:7]} merged as {tip[:7]}.", "--timeout", "10"],
+        ])
+
+    def test_untracked_parent_file_does_not_refuse_a_handoff(self) -> None:
+        self.prepare_kept_checkout_handoff()
         checkpoint = self.checkpoint()
+        before = self.git("rev-parse", "HEAD")
         self.write(self.checkout, "untracked.txt", "unrelated local note\n")
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.checkout / "untracked.txt").read_text(), "unrelated local note\n")
-        self.assertEqual(len(self.events("send.py")), 1)
-    def test_staged_parent_file_refuses_a_handoff_before_merge_or_push(self) -> None:
-        _ = self.child_production()
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assert_kept_checkout_messages(checkpoint, before, tip)
+    def test_handoff_publishes_without_the_staged_showrunner_file(self) -> None:
+        self.prepare_kept_checkout_handoff()
         checkpoint = self.checkpoint()
-        self.write(self.checkout, "staged.txt", "unrelated staged change\n")
-        _ = self.git("add", "staged.txt")
-        before = self.git("rev-parse", "HEAD")
+        staged_path = "staged.txt"
+        self.write(self.checkout, staged_path, "unrelated staged change\n")
+        _ = self.git("add", staged_path)
+        before = self.showrunner_state()
+
         result = self.run_handoff(checkpoint)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("staged paths in merge checkout: staged.txt", result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
-        self.assertEqual(self.events("send.py"), [])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("showrunner checkout: kept — the checkout has local changes", result.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), tip)
+        self.assertEqual(self.git("rev-parse", f"{tip}^2", cwd=self.origin), checkpoint)
+        self.assertEqual(self.git("ls-tree", "--name-only", tip, "--", staged_path, cwd=self.origin), "")
+        self.assertEqual(self.showrunner_state(), before)
+        self.assertEqual((self.checkout / staged_path).read_text(), "unrelated staged change\n")
+        self.assertEqual((self.state / "notified-tip").read_text(), tip)
+        self.assert_kept_checkout_messages(checkpoint, before.head, tip)
     def test_handoff_promotes_after_push_before_acknowledgment(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()

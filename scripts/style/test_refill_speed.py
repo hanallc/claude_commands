@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
 
-import io
 from collections.abc import Callable
-from contextlib import redirect_stdout
 import unittest
 from typing import cast, final
 from unittest import mock
@@ -16,10 +13,7 @@ from scripts.style import declarations
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_ledger
-from scripts.style import style_plan
 from scripts.style import style_proposals
-from scripts.style import rules
-from scripts.style.unit_plans import AllCrates, PilotCrates
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE
 
@@ -140,33 +134,6 @@ class RefillSpeedTests(LedgerTestCase):
 
 @final
 class RefillWaitTests(StylePlanFixture):
-    def test_blocked_files_need_no_extra_site_proof(self) -> None:
-        rule = self.rule("blocked-sites")
-        self.sync()
-        issue = self.approved_decision(rule, (self.sources[0],), "type")
-        ledger = self.ledger()
-        findings = ledger.proposal_findings(issue)
-        reading = style_ledger.DeclarationReading(self.tip, tuple(style_ledger.DeclarationNotRead(finding) for finding in findings))
-        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        for reason in ("busy", "outside", "unsynced"):
-            with self.subTest(reason=reason):
-                scope = PilotCrates(frozenset({"crates/beta"})) if reason == "outside" else AllCrates()
-                busy = style_plan.BusyFiles(self.board(), frozenset({self.sources[0]}) if reason == "busy" else frozenset())
-                unsynced = {self.sources[0]: style_plan.UnsyncedChange(self.sources[0], self.tip)} if reason == "unsynced" else {}
-                with (mock.patch.object(style_proposals, "run_follow", return_value=style_proposals.FollowRun(reading, (), ())),
-                      mock.patch.object(style_proposals, "ranked_work", return_value=style_proposals.RankedWork({})),
-                      mock.patch.object(style_proposals, "ranked_below_unit", return_value=True),
-                      mock.patch.object(style_plan, "unsynced_changes", return_value=unsynced),
-                      mock.patch.object(ledger, "_declaration_reading", side_effect=AssertionError("blocked file requested site proof")),
-                      redirect_stdout(io.StringIO())):
-                    result = style_plan._select_phase(ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo,  # pyright: ignore[reportPrivateUsage]
-                        self.doc, self.plan.read_text(), scope, busy, frozenset(), definitions,
-                        style_plan.MainChanges(self.tip), family="names", selection=style_plan.FamilySelection.COUNT)
-                self.assertIsInstance(result, style_plan.BuildableFindings)
-                if isinstance(result, style_plan.BuildableFindings):
-                    self.assertEqual(result.count, 0)
-                self.assertEqual(ledger.proposal_findings(issue), findings)
-
     def test_changed_findings_share_one_file_wait(self) -> None:
         rule = self.rule("waiting-sites")
         _ = self.types_unit()

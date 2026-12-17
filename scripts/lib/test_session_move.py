@@ -1,7 +1,7 @@
 """Check the cutover with private roots and one live process."""
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 import errno
@@ -19,12 +19,19 @@ import unittest
 from unittest import mock
 from typing import cast, override
 
-from scripts.lib import copy_record, scratch, session_folder, session_move
+from scripts.lib import build_folders, copy_record, scratch, session_folder, session_move
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint import tmp_sweep
 from scripts.lint.memory_test_support import config_environment
 from scripts.message import session_records
 from scripts.production import staff
+
+
+def add_proc_pid(proc: Path, pid: int) -> Path:
+    link = proc / str(pid)
+    link.symlink_to(Path("/proc") / str(pid), target_is_directory=True)
+    return link
 
 
 class SessionMoveTests(unittest.TestCase):
@@ -32,6 +39,7 @@ class SessionMoveTests(unittest.TestCase):
     root: Path = Path()
     former: Path = Path()
     scratch_root: Path = Path()
+    proc: Path = Path()
     holds: Path = Path()
     claude: str = ""
     project: str = "-workspace"
@@ -42,10 +50,14 @@ class SessionMoveTests(unittest.TestCase):
         self.root = self.base / "session"
         self.former = self.base / "former-temp" / "claude" / "session"
         self.scratch_root = self.base / "scratch"
+        self.proc = self.base / "proc"
         self.holds = self.base / "holds.json"
         self.claude = f"claude-{os.getuid()}"
-        for path in (self.root, self.former, self.scratch_root):
+        for path in (self.root, self.former, self.scratch_root, self.proc):
             path.mkdir(parents=True)
+        if Path("/proc").is_dir():
+            _ = add_proc_pid(self.proc, os.getpid())
+            _ = self.enterContext(mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **config_environment(self.base / "config"),
             session_folder.ROOT_ENV: str(self.root),
@@ -104,6 +116,30 @@ class SessionMoveTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
         self.assertFalse((self.root / session_folder.LOCK).exists())
         self.assertFalse(self.holds.with_name(self.holds.name + ".lock").exists())
+
+    def test_a_held_source_prevents_the_selection_lock_and_move_records(self) -> None:
+        source = self.leaf("recorded")
+        target = self.index(source.name, "demo")
+        roots = session_move.MoveRoots.configured()
+        names = session_move.source_publication_names(roots, source)
+        hold_names = build_folders.hold_publication_names
+
+        @contextmanager
+        def independent_source(changes: Collection[build_folders.PublicationName], *,
+                               extend: bool = False) -> Generator[build_folders.PublicationHold]:
+            with hold_names(changes, extend=extend, borrow=tuple(changes) != names) as held:
+                yield held
+
+        with (build_folders.hold_publication_names(names),
+              mock.patch.object(session_folder, "selection_lock") as select,
+              mock.patch.object(build_folders, "hold_publication_names", independent_source)):
+            status, _, errors = self.invoke()
+        self.assertEqual(status, 1, errors)
+        self.assertIn("publication name is held", errors)
+        select.assert_not_called()
+        self.assertTrue(source.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertFalse((self.root / session_move.JOURNAL).exists())
 
     def test_real_run_keeps_a_folder_with_no_transcript_and_moves_the_others(self) -> None:
         kept = self.leaf("a-missing-transcript")
@@ -543,12 +579,20 @@ class SessionMoveTests(unittest.TestCase):
     def test_merge_refuses_a_destination_that_belongs_to_another_session(self) -> None:
         source = self.leaf("old")
         folder = self.index(source.name, "demo")
-        session_folder.write_record(folder, {"owner": "other", "session_id": "other"})
+        session_folder.write_record(folder, {"owner": "old", "session_id": "old"})
         target = folder / self.claude / self.project / source.name
         target.mkdir(parents=True)
         _ = (target / "draft.md").write_bytes(b"foreign")
 
-        status, _, errors = self.invoke()
+        manifest = session_move.read_manifest
+
+        def change_owner(fd: int, *, removal: session_move.SourceRemoval) -> session_move.TreeManifest:
+            content = manifest(fd, removal=removal)
+            session_folder.write_record(folder, {"owner": "other", "session_id": "other"})
+            return content
+
+        with mock.patch.object(session_move, "read_manifest", side_effect=change_owner):
+            status, _, errors = self.invoke()
 
         self.assertEqual(status, 1)
         # The diagnostic identifies the owner that prevents a merge.
@@ -557,24 +601,141 @@ class SessionMoveTests(unittest.TestCase):
         self.assertEqual((source / "draft.md").read_bytes(), b"scratch content\n")
         self.assertFalse((self.root / session_move.JOURNAL).exists())
 
+    def test_move_replaces_a_stale_index_link_and_keeps_the_foreign_folder(self) -> None:
+        source = self.leaf("old")
+        launch = session_folder.claude_launch(["--session-id", "other"])
+        with session_folder.prepare_launch(launch, {}, self.base / "demo", member=session_folder.FolderOwner.UNSTAFFED):
+            foreign = self.index(source.name, "demo")
+        record = session_folder.FolderRecord(owner="other", session_id="other")
+        keep = foreign / "keep"
+        _ = keep.write_bytes(b"foreign data")
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "demo")}) + "\n", encoding="utf-8")
+        destination = self.root / "demo-2"
+        target = destination / self.claude / self.project / source.name
+
+        status, output, errors = self.invoke("--dry-run")
+        self.assertEqual(status, 0, errors)
+        self.assertIn(str(target), output)
+        self.assertEqual(session_folder.folder_for(self.root, source.name), foreign)
+
+        status, _, errors = self.invoke()
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(session_folder.folder_for(self.root, source.name), destination)
+        self.assertEqual((target / "draft.md").read_bytes(), b"scratch content\n")
+        self.assertFalse(source.exists())
+        self.assertEqual(keep.read_bytes(), b"foreign data")
+        self.assertEqual(session_folder.read_record(foreign), record)
+
+    def test_move_replaces_an_index_link_to_a_removed_folder(self) -> None:
+        source = self.leaf("old")
+        self.index(source.name, "gone").rmdir()
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "demo")}) + "\n", encoding="utf-8")
+
+        status, _, errors = self.invoke()
+
+        self.assertEqual(status, 0, errors)
+        destination = self.root / "demo"
+        self.assertEqual(session_folder.folder_for(self.root, source.name), destination)
+        self.assertEqual((destination / self.claude / self.project / source.name / "draft.md").read_bytes(),
+                         b"scratch content\n")
+
+    def test_a_copy_runs_without_the_root_lock_and_keeps_its_reservation(self) -> None:
+        source = self.leaf("copied")
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "demo")}) + "\n", encoding="utf-8")
+        copy = session_move.resume_copy
+        chosen: list[Path] = []
+
+        def unlocked(job: session_move.MoveJournal, journal: int, roots: session_move.MoveRoots, root_fd: int,
+                     session_pids: frozenset[int]) -> int:
+            with session_folder.root_lock(self.root, deadline=0):
+                chosen.append(session_folder.select_folder(self.root, "demo", {"owner": "other", "session_id": "other"}))
+            return copy(job, journal, roots, root_fd, session_pids)
+
+        with mock.patch.object(session_move, "resume_copy", side_effect=unlocked):
+            status, _, errors = self.invoke()
+
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(chosen, [self.root / "demo-2"])
+        self.assertEqual(session_folder.folder_for(self.root, source.name), self.root / "demo")
+
     def merge_into_existing_leaf(self, session: str) -> tuple[Path, Path]:
         source = self.leaf(session)
         target = self.index(session, "demo") / self.claude / self.project / session
         target.mkdir(parents=True)
         return source, target
 
+    def test_the_move_reads_processes_once_per_stage(self) -> None:
+        for merge in (False, True):
+            with self.subTest(merge=merge):
+                source = self.leaf(f"process-reads-{merge}")
+                target = self.index(source.name, "demo") / self.claude / self.project / source.name
+                for index in range(3):
+                    _ = (source / f"file-{index}.md").write_bytes(b"scratch content")
+                stage = self.root / session_move.JOURNAL / session_move.STAGED
+                if merge:
+                    target.mkdir(parents=True)
+                    _ = (target / "draft.md").write_bytes(b"older content")
+                    os.utime(target / "draft.md", (10, 10))
+                    os.utime(source / "draft.md", (20, 20))
+                expected = [(source,)] * 2
+                expected += [(source, target, stage)] * 3 if merge else [(source,)] * 2
+
+                with mock.patch.object(session_move, "process_uses", return_value=()) as scan:
+                    status, _, errors = self.invoke()
+
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(scan.call_args_list, [mock.call(paths, frozenset()) for paths in expected])
+                self.assertFalse(source.exists())
+                self.assertEqual((target / "draft.md").read_bytes(), b"scratch content\n")
+                if merge:
+                    self.assertEqual((target / "draft.md.session-move.1").read_bytes(), b"older content")
+
+    def test_merge_recovery_reads_processes_before_stage_cleanup(self) -> None:
+        source, target = self.merge_into_existing_leaf("open-stage-during-recovery")
+        _ = (target / "draft.md").write_bytes((source / "draft.md").read_bytes())
+        journal = self.root / session_move.JOURNAL
+        stage = journal / session_move.STAGED
+        staged_file = stage / "draft.md"
+        rmdir = os.rmdir
+
+        def stop_after_source_removal(name: str | bytes | Path, *, dir_fd: int | None = None) -> None:
+            rmdir(name, dir_fd=dir_fd)
+            if name == source.name:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(os, "rmdir", side_effect=stop_after_source_removal):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = self.invoke()
+
+        with mock.patch.object(session_move, "process_uses",
+                               return_value=((staged_file, 12345, tmp_sweep.HOLDS_FILE),)) as scan:
+            status, _, errors = self.invoke()
+
+        scan.assert_called_once_with((source, target, stage), frozenset())
+        self.assertEqual(status, 1, errors)
+        self.assertIn(f"{stage}: process 12345 {tmp_sweep.HOLDS_FILE} ({staged_file})", errors)
+        self.assertFalse(source.exists())
+        self.assertTrue(staged_file.is_file())
+        self.assertTrue((journal / session_move.MOVE_RECORD).is_file())
+        status, _, errors = self.invoke()
+        self.assertEqual(status, 0, errors)
+        self.assertFalse(stage.exists())
+
     def test_merge_stops_when_the_session_registers_during_the_scan(self) -> None:
         source, target = self.merge_into_existing_leaf("register-during-scan")
         registry = session_records.RegistryRead((), ())
         resumed = self.live_registry(source.name)
-        scans = 0
 
         def register(paths: tuple[Path, ...], _pids: frozenset[int]) -> session_move.SourceProcessUses:
-            nonlocal registry, scans
+            nonlocal registry
             if target in paths:
-                scans += 1
-                if scans == 2:
-                    registry = resumed
+                registry = resumed
             return ()
 
         with (mock.patch.object(session_records, "read_registry", side_effect=lambda: registry),
@@ -637,15 +798,11 @@ class SessionMoveTests(unittest.TestCase):
     def test_merge_refuses_a_parent_replaced_during_the_scan(self) -> None:
         source, target = self.merge_into_existing_leaf("parent-replaced")
         moved = target.with_name("former-destination")
-        scans = 0
 
         def replace_parent(paths: tuple[Path, ...], _pids: frozenset[int]) -> session_move.SourceProcessUses:
-            nonlocal scans
             if target in paths:
-                scans += 1
-                if scans == 2:
-                    _ = target.rename(moved)
-                    target.mkdir()
+                _ = target.rename(moved)
+                target.mkdir()
             return ()
 
         with (mock.patch.object(session_move, "process_uses", side_effect=replace_parent),
@@ -654,7 +811,7 @@ class SessionMoveTests(unittest.TestCase):
 
         rename.assert_not_called()
         self.assertEqual(status, 1, errors)
-        self.assertIn(f"{target}: parent changed", errors)
+        self.assertIn(f"{target}: parent changed during the move", errors)
         self.assertEqual(list(moved.iterdir()), [])
         self.assertEqual(list(target.iterdir()), [])
         self.assertTrue((source / "draft.md").is_file())
@@ -667,24 +824,26 @@ class SessionMoveTests(unittest.TestCase):
         published_info = published.stat()
         resumed = self.live_registry(source.name)
         registry = session_records.RegistryRead((), ())
-        scans = 0
+        removing = False
         read_entry = session_move.read_entry
+        remove_tree = session_move.remove_tree
 
-        def count_scan(paths: tuple[Path, ...], _pids: frozenset[int]) -> session_move.SourceProcessUses:
-            nonlocal scans
-            if target in paths:
-                scans += 1
-            return ()
+        def start_removal(parent: int, name: str, fd: int, mount: int,
+                          proof: session_move.CopyDeletion | session_move.MergeStageDeletion | None = None,
+                          relative: Path = session_move.TREE_ROOT) -> None:
+            nonlocal removing
+            removing = isinstance(proof, session_move.CopyDeletion)
+            remove_tree(parent, name, fd, mount, proof, relative)
 
         def register_during_hash(parent: int, path: Path, info: os.stat_result,
                                  kind: session_move.HashedEntry, mount: int) -> session_move.TreeEntry:
             nonlocal registry
-            if scans == 2 and os.path.samestat(info, published_info):
+            if removing and os.path.samestat(info, published_info):
                 registry = resumed
             return read_entry(parent, path, info, kind, mount)
 
         with (mock.patch.object(session_records, "read_registry", side_effect=lambda: registry),
-              mock.patch.object(session_move, "process_uses", side_effect=count_scan),
+              mock.patch.object(session_move, "remove_tree", side_effect=start_removal),
               mock.patch.object(session_move, "read_entry", side_effect=register_during_hash)):
             status, _, errors = self.invoke()
 
@@ -1121,6 +1280,7 @@ class SessionMoveTests(unittest.TestCase):
                     try:
                         self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
                         self.assertEqual(child.stdout.readline(), b"ready\n")
+                        link = add_proc_pid(self.proc, child.pid)
                         status, output, errors = self.invoke()
                         self.assertEqual(status, 0, errors)
                         self.assertEqual(output,
@@ -1130,6 +1290,7 @@ class SessionMoveTests(unittest.TestCase):
                         self.assertFalse(target.exists())
                     finally:
                         child.stdin.close()
+                link.unlink()
                 status, _output, errors = self.invoke()
                 self.assertEqual(status, 0, errors)
                 self.assertFalse(source.exists())
@@ -1140,19 +1301,29 @@ class SessionMoveTests(unittest.TestCase):
         if sys.platform != "linux" or not unshare or not mount or not shell:
             self.skipTest("Linux bind mounts require unshare and mount")
         code = """
+import os
+from pathlib import Path
 import sys
 from unittest import mock
 from scripts.lib import session_move
+from scripts.lib.test_session_move import add_proc_pid
+from scripts.lint import tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
-with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-      mock.patch.object(session_records, "read_registry", return_value=session_records.RegistryRead((), ()))):
-    sys.exit(session_move.main([]))
+proc = Path(sys.argv[1])
+link = add_proc_pid(proc, os.getpid())
+try:
+    with (mock.patch.object(tmp_sweep, "PROC_DIR", str(proc)),
+          mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+          mock.patch.object(session_records, "read_registry", return_value=session_records.RegistryRead((), ()))):
+        sys.exit(session_move.main([]))
+finally:
+    link.unlink()
 """
         result = subprocess.run(
             [unshare, "--map-root-user", "--mount", "--propagation", "private",
              shell, "-c", '"$1" --bind "$2" "$3" && shift 3 && exec "$@"', "bind-fixture",
-             mount, str(source), str(mount_point), sys.executable, "-c", code],
+             mount, str(source), str(mount_point), sys.executable, "-c", code, str(self.proc)],
             capture_output=True, text=True,
             check=False, timeout=TEST_HANG_GUARD_SECS,
         )
@@ -1335,7 +1506,7 @@ with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapsho
         def resume_during_index_write(parent: int, name: str, value: object) -> None:
             nonlocal registry
             write_record(parent, name, value)
-            if name == session_folder.RECORD:
+            if name == session_folder.record_path(folder).name:
                 registry = resumed
 
         with (mock.patch.object(session_records, "read_registry", side_effect=lambda: registry),
@@ -1359,6 +1530,45 @@ with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapsho
         self.assertIn(f"{source} -> {target} (.id index)", output)
         self.assertFalse(source.exists())
         self.assertEqual((target / "draft.md").read_bytes(), b"scratch content\n")
+
+    def test_file_opened_during_reservation_does_not_block_the_next_move(self) -> None:
+        source = self.leaf("becomes-busy")
+        held_file = source / "draft.md"
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "busy")}) + "\n", encoding="utf-8")
+        folder = self.root / "busy"
+        target = folder / self.claude / self.project / source.name
+        movable = self.leaf("movable")
+        moved = self.index(movable.name, "demo") / self.claude / self.project / movable.name
+        opened = False
+        write_record = session_move.write_record_at
+
+        def open_during_reservation(parent: int, name: str, value: object) -> None:
+            nonlocal opened
+            write_record(parent, name, value)
+            if name == session_folder.record_path(folder).name:
+                opened = True
+
+        def scan(paths: tuple[Path, ...], _pids: frozenset[int]) -> session_move.SourceProcessUses:
+            if opened and source in paths:
+                return ((held_file, 12345, tmp_sweep.HOLDS_FILE),)
+            return ()
+
+        with (mock.patch.object(session_move, "write_record_at", side_effect=open_during_reservation),
+              mock.patch.object(session_move, "process_uses", side_effect=scan)):
+            status, output, errors = self.invoke()
+
+        self.assertEqual(status, 0, errors)
+        self.assertIn(f"{source}: process 12345 {tmp_sweep.HOLDS_FILE} ({held_file})", errors)
+        self.assertNotIn("live copy pending", errors)
+        self.assertEqual(held_file.read_bytes(), b"scratch content\n")
+        self.assertFalse(target.exists())
+        self.assertFalse((self.root / session_move.JOURNAL / session_move.MOVE_RECORD).exists())
+        self.assertFalse(movable.exists())
+        self.assertEqual((moved / "draft.md").read_bytes(), b"scratch content\n")
+        self.assertEqual(output.splitlines()[-1],
+                         "session_move: moved 1 folders (0.00 GiB), kept 1 live, refused 0 other")
 
     def test_session_that_resumes_during_verification_keeps_its_source(self) -> None:
         source = self.leaf("resuming")
@@ -1462,14 +1672,16 @@ with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapsho
         session_folder.write_record(base, record)
         launcher_root = self.base / "launcher-root"
         launcher_root.mkdir()
-        (launcher_root / base.name).mkdir()
-        session_folder.write_record(launcher_root / base.name, record)
+        member = session_folder.member_for(row, snapshot)
+        launch = session_folder.claude_launch(["--session-id", str(current)])
+        requested = session_folder.claude_launch(["--session-id", str(holder)])
 
         with (mock.patch.object(staff, "local_snapshot", return_value=snapshot),
+              session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(self.root)}, self.base, member=member),
+              session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member),
+              session_folder.prepare_launch(requested, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member) as prepared,
               mock.patch.object(session_records, "read_registry", return_value=self.live_registry(str(current)))):
-            with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(launcher_root)}):
-                launcher = session_folder.launch_folder(session_folder.member_for(row, snapshot), str(holder))
-            assert launcher is not None
+            launcher = Path(prepared["TMPDIR"])
             status, output, errors = self.invoke("--dry-run")
             self.assertEqual(status, 0, errors)
             self.assertIn(str(self.root / launcher.name), output)

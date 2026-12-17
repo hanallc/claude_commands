@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Protocol
 
 from scripts.style import candidate_generators as generators
@@ -86,14 +87,22 @@ def regex_configuration() -> RegexConfiguration:
     return RegexConfiguration(path, RegexConfigState.PRESENT, content, tuple(ignores))
 
 
+@lru_cache(maxsize=8)
+def _file_digest(path: str, state: tuple[int, int, int, int, int]) -> str:
+    """Hash a file once for each state. A write to the file sets a new change time, so the state changes."""
+    _ = state  # The state is only the cache key.
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def regex_tool_identity() -> str:
     """Hash ripgrep and its current external configuration."""
     executable = shutil.which("rg") or "rg"
-    tool = Path(executable).read_bytes()
+    status = Path(executable).stat()
+    tool = _file_digest(executable, (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns))
     config = regex_configuration()
     external = tuple((path, hashlib.sha256(Path(path).read_bytes()).hexdigest())
                      for path in config.ignore_files if Path(path).is_absolute())
-    return input_identity((executable, hashlib.sha256(tool).hexdigest(), config.path, config.state.value,
+    return input_identity((executable, tool, config.path, config.state.value,
                            hashlib.sha256(config.content).hexdigest(), external))
 
 

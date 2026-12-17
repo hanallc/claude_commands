@@ -71,7 +71,7 @@ class TreeWatchCleanupTests(unittest.TestCase):
     def run_test_path(self, step_status: int) -> subprocess.CompletedProcess[str]:
         script = "set -euo pipefail\n" + shell_functions(
             VERIFY, "remove_tool_folder", "remove_tree_watch", "after_tree_change", "stop_tree_watch",
-            "cancel_tree_run", "finish_tree_watch",
+            "finish_hana_gpu_cost", "cancel_tree_run", "finish_tree_watch",
         )
         script += f"""
 verify_helper() {{ printf 'build folders: remove refused\\n' >&2; return {REMOVE_REFUSED}; }}
@@ -124,7 +124,7 @@ MAC_RUNNER_PID="" MAC_RUNNER_LAUNCHING=0 MAC_RUNNER_PRIOR_JOB="" CMD=test RUN_ST
 
     def test_forwarded_signal_collects_the_runner_and_keeps_its_status(self) -> None:
         result, directory = self.run_script(
-            ("stop_tree_watch", "find_mac_runner_pid", "forward_mac_runner_signal"),
+            ("stop_tree_watch", "find_mac_runner_pid", "finish_hana_gpu_cost", "forward_mac_runner_signal"),
             """
 collect_child() { printf '%s %s\\n' "$1" "$2" > "$FIXTURE_DIR/collected"; }
 MAC_RUNNER_PID=4242 MAC_RESULT_FILE="" MAC_LOG_FILE=""
@@ -162,10 +162,12 @@ collect_hold_wait() {{ :; }}
 release_wait_claim() {{ :; }}
 remove_step_record() {{ :; }}
 finish_verify_run() {{ :; }}
+finish_verify_script_pin() {{ :; }}
 initialize_step_record() {{ :; }}
 note_event() {{ :; }}
 cache_lookup() {{ LOOKUP_STATUS=0; printf 'verify.sh: recorded pass\\n'; }}
 HOLD_WAIT_DIR=$1 HOLD_WAITER_PID="" MAC_ONLY=0 BUILD_FOLDERS_SCRIPT=build_folders.py
+CMD=lint ARGS=(sample)
 """
         script += hold_trap_and_lookup() + "printf 'no cached exit\\n'\n"
         return run_bash(script, str(temporary_folder(self)))
@@ -199,6 +201,7 @@ run_step() {{ return "$STEP_STATUS"; }}
 finish_step_token() {{ return "$2"; }}
 verify_cleanup() {{ finish_run "$1"; }}
 finish_verify_run() {{ :; }}
+finish_verify_script_pin() {{ :; }}
 note_event() {{ :; }}
 build_seconds() {{ printf '0'; }}
 lint_failure_is_the_tree() {{ [[ "$CMD" == lint ]]; }}

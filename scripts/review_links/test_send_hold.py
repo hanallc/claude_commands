@@ -76,6 +76,15 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
 
+    def test_replay_keeps_the_requested_delivery_receipt(self) -> None:
+        replays = Replays()
+        holds = Holds(self.folder, replays)
+        headers = {"X-Review-Delivery-Result": "studio-answer"}
+        hold_id = holds.hold("/review", {**headers, "Cookie": "private"}, b"answer", 60)["hold"]
+        self.assertTrue(holds.send_now(hold_id))
+        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(replays.sent, [("/review", headers, b"answer")])
+
     def test_a_pending_file_without_a_timer_waits_before_its_answer(self) -> None:
         holds = Holds(self.folder, Replays())
         hold_id = holds.hold("/review", {}, b"words", 60)["hold"]
@@ -84,6 +93,19 @@ class HoldsTests(unittest.TestCase):
         started = time.monotonic()
         self.assertIs(after.result(hold_id, wait=0.3), HoldState.PENDING)
         self.assertGreaterEqual(time.monotonic() - started, 0.25)
+
+    def test_active_bodies_include_pending_sends_after_restart(self) -> None:
+        holds = Holds(self.folder, Replays())
+        review = holds.hold("/review", {}, b"review words", 60)["hold"]
+        images = holds.hold("/images", {}, b"image words", 60)["hold"]
+        self.assertTrue(holds.stop_if_idle())
+        after = Holds(self.folder, Replays())
+        after.recover()
+        self.assertEqual(after.active_bodies("/images"), (b"image words",))
+        self.assertIs(after.undo(images), UndoResult.UNDONE)
+        self.assertEqual(after.active_bodies("/images"), ())
+        self.assertEqual(after.active_bodies("/review"), (b"review words",))
+        self.assertIs(after.undo(review), UndoResult.UNDONE)
 
     def test_a_stop_waits_for_a_hold_request_and_refuses_one_after_it(self) -> None:
         holds = Holds(self.folder, Replays())
@@ -178,6 +200,32 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(after.result(late, wait=5), OK)
         self.assertEqual(replays.sent, [("/list", {}, b"later")])
 
+    def test_stop_when_idle_waits_for_a_running_replay_and_a_later_timer_sends_nothing(self) -> None:
+        started, finish, calls = threading.Event(), threading.Event(), list[str]()
+
+        def slow(path: str, _headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            calls.append(path)
+            started.set()
+            _ = finish.wait(5)
+            return OK
+
+        holds = Holds(self.folder, slow)
+        _ = holds.hold("/review", {}, b"words", 0.0)
+        self.assertTrue(started.wait(5))
+        # The later timer ends well after the stop, so a loaded machine cannot fire it first.
+        later = holds.hold("/list", {}, b"later", 2.0)["hold"]
+        stopped = list[bool]()
+        stopper = threading.Thread(target=lambda: stopped.append(holds.stop_when_idle(5)))
+        stopper.start()
+        stopper.join(0.1)
+        self.assertTrue(stopper.is_alive())
+        finish.set()
+        stopper.join(5)
+        self.assertEqual(stopped, [True])
+        time.sleep(2.3)
+        self.assertEqual(calls, ["/review"])
+        self.assertIs(holds.result(later, wait=0), HoldState.PENDING)
+
     def test_a_crash_during_a_replay_leaves_a_may_have_left_result(self) -> None:
         holds = Holds(self.folder, Replays())
         hold_id = holds.hold("/review", {}, b"words", 60)["hold"]
@@ -221,6 +269,84 @@ class HoldsTests(unittest.TestCase):
         assert isinstance(result, HeldResponse)
         self.assertEqual(result.status, 503)
         self.assertIn(b"The held send failed", result.body)
+
+    def test_a_disconnected_list_replay_stays_active_until_its_handler_exits(self) -> None:
+        started, disconnected, finish = threading.Event(), threading.Event(), threading.Event()
+        bodies: list[bytes] = []
+        handlers: list[threading.Thread] = []
+
+        class ListHolds(Holds):
+            @override
+            def _release(self, hold_id: str) -> None:
+                try:
+                    super()._release(hold_id)
+                finally:
+                    disconnected.set()
+
+        def replay(path: str, headers: Mapping[str, str], body: bytes) -> send_hold.HoldReplayOutcome:
+            def write() -> None:
+                with holds.list_commit_handler(body.decode(), path, headers[send_hold.LIST_COMMIT_HEADER]) as accepted:
+                    if accepted is not None:
+                        bodies.append(accepted)
+                    started.set()
+                    _ = finish.wait(5)
+
+            handler = threading.Thread(target=write)
+            handlers.append(handler)
+            handler.start()
+            self.assertTrue(started.wait(5))
+            raise ConnectionResetError("Replay connection closed.")
+
+        holds = ListHolds(self.folder, replay)
+        hold_id = holds.hold("/list", {}, b"sequence unlink", 60, validate_list=lambda: None)["hold"]
+        try:
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(disconnected.wait(5))
+            self.assertEqual(bodies, [b"sequence unlink"])
+            self.assertEqual(holds.active_bodies("/list"), (b"sequence unlink",))
+            self.assertIs(holds.result(hold_id, wait=0), HoldState.PENDING)
+            self.assertFalse(holds.stop_if_idle())
+        finally:
+            finish.set()
+            for handler in handlers:
+                handler.join(5)
+        self.assertEqual(holds.active_bodies("/list"), ())
+        self.assertEqual(holds.result(hold_id, wait=0), send_hold.failed("The held send failed: Replay connection closed."))
+
+    def test_a_tracked_replay_result_waits_until_its_handler_exits(self) -> None:
+        # List 2628: a page read after the result found the card still hidden by the exiting handler.
+        answered, finish = threading.Event(), threading.Event()
+        handlers: list[threading.Thread] = []
+        accepted: list[bool] = []
+
+        def replay(path: str, headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            def handle() -> None:
+                with holds.replay_handler(headers[send_hold.REPLAY_PROOF_HEADER]) as claimed:
+                    accepted.append(claimed)
+                    answered.set()
+                    # The handler has answered and exits only when the fixture lets it.
+                    _ = finish.wait(5)
+
+            handler = threading.Thread(target=handle)
+            handlers.append(handler)
+            handler.start()
+            self.assertTrue(answered.wait(5), path)
+            return OK
+
+        holds = Holds(self.folder, replay, tracked_paths=frozenset(("/images",)))
+        hold_id = holds.hold("/images", {}, b"approved", 60)["hold"]
+        try:
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(answered.wait(5))
+            self.assertIs(holds.result(hold_id, wait=0.2), HoldState.PENDING)
+            self.assertEqual(holds.active_bodies("/images"), (b"approved",))
+        finally:
+            finish.set()
+        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.active_bodies("/images"), ())
+        self.assertEqual(accepted, [True])
+        for handler in handlers:
+            handler.join(5)
 
     def test_a_restart_sends_each_held_send_and_deletes_old_results(self) -> None:
         before = Holds(self.folder, Replays())
@@ -428,7 +554,9 @@ UNDO_CORNER_PROBE = r"""<script>
   const gutter = __GUTTER__;
   if (stack().parentElement !== parent) failures.push('The toast stack is outside the ' + label + '.');
   const toasts = [...stack().children];
-  if (toasts[0].offsetWidth === toasts[1].offsetWidth)
+  const short = toasts.find(toast => toast.querySelector('span')?.textContent === 'Saved.');
+  const shortWidth = short?.offsetWidth || 0;
+  if (!shortWidth || toasts.some(toast => toast !== short && toast.offsetWidth <= shortWidth))
    failures.push('The ' + label + ' stack must show a short and a long toast.');
   const bounds = stack().getBoundingClientRect();
   if (bounds.top < 23)
@@ -451,11 +579,14 @@ UNDO_CORNER_PROBE = r"""<script>
   }
  };
  try {
-  const receivers = [null, 'Name'.repeat(160)];
-  if (__SHORT__) receivers.push(...Array(4).fill('Name'.repeat(160)));
-  const shown = waitFor(() => stack()?.children.length === receivers.length);
-  const sends = receivers.map(receiver => heldFetch('/send', {method:'POST'}, receiver).catch(error => error));
-  await shown;
+  const longReceivers = Array(__SHORT__ ? 5 : 1).fill('Name'.repeat(160));
+  const send = receiver => heldFetch('/send', {method:'POST'}, receiver).catch(error => error);
+  const longShown = waitFor(() => stack()?.children.length === longReceivers.length);
+  const sends = longReceivers.map(send);
+  await longShown;
+  const allShown = waitFor(() => stack()?.children.length === sends.length);
+  sends.push(send(null));
+  await allShown;
   checkCorner(host.body);
   const dialog = host.createElement('dialog');
   host.body.append(dialog);
@@ -471,6 +602,12 @@ UNDO_CORNER_PROBE = r"""<script>
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
+
+
+class ResultWaitTests(unittest.TestCase):
+    def test_a_result_read_answers_pending_before_the_page_limit_ends(self) -> None:
+        self.assertEqual(send_hold.result_wait(15), 7.5)
+        self.assertEqual(send_hold.result_wait(120), send_hold.RESULT_WAIT_SECONDS)
 
 
 class HeldSendScriptTests(unittest.TestCase):

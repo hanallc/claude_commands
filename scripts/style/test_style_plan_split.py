@@ -213,11 +213,11 @@ class StylePlanTests(StylePlanFixture):
         self.assertIn("| 0 | 0 | 2 |", table)
         self.assertEqual(result.ready + result.changed + result.structure + result.other, 2)
 
-    def test_refill_and_split_readers_agree_on_rank_waits_and_changed_judgments(self) -> None:
+    def decisions_with_rank_wait_and_changed_judgment(self) -> tuple[Path, style_ledger.Ledger, tuple[style_ledger.HeldFinding, ...]]:
         name_rule = self.rule("shared-name-inputs")
         type_rule = self.rule("shared-type-inputs", "tier: C\nfamily: types\ninput_scope: file\n")
         self.sync()
-        issue, findings = self.judged_findings(name_rule, tuple((path, 1, "pub fn value() {}")
+        issue, _ = self.judged_findings(name_rule, tuple((path, 1, "pub fn value() {}")
                                                               for path in self.sources[:2]))
         ledger = self.ledger()
         # The helper files each finding after hold(); site evidence consumes the current ledger row.
@@ -233,6 +233,19 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_drop("2001")
         self.commit_files({self.sources[1]: "pub fn value() { changed(); }\n"})
         self.finish_judging()
+        return issue, ledger, findings
+
+    def test_refill_reports_rank_waits_and_changed_judgments_together(self) -> None:
+        issue, _, _ = self.decisions_with_rank_wait_and_changed_judgment()
+        with mock.patch.object(style_proposals, "proposal_command") as command:
+            _, output, errors = self.run_next()
+        self.assertEqual(errors, "")
+        self.assertIn(f"waiting: {self.sources[0]} has open types work\n", output)
+        self.assertIn(f"waiting {issue}: {self.sources[1]} changed since it was judged (1 finding)\n", output)
+        command.assert_not_called()
+
+    def test_split_uses_rank_waits_and_changed_judgments(self) -> None:
+        _, ledger, findings = self.decisions_with_rank_wait_and_changed_judgment()
         scopes: dict[rules.Family, unit_plans.PilotScope] = {"names": unit_plans.AllCrates(), "types": unit_plans.AllCrates()}
         cache = style_ledger.GitReadCache(self.repo)
         expected = {self.sources[0]: style_proposals.RankWait("names", self.sources[0], "types")}
@@ -247,20 +260,12 @@ class StylePlanTests(StylePlanFixture):
         reading = style_ledger.DeclarationReading(self.tip, tuple(style_ledger.DeclarationNotRead(finding) for finding in findings))
         definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
         measured_at = "2026-10-28T12:00:00+00:00"
-        output = io.StringIO()
         with (mock.patch.object(style_plan, "family_pilot_scopes", return_value=scopes),
               mock.patch.object(style_proposals.RankExemptions, "allows", return_value=False),
-              mock.patch.object(style_proposals, "run_follow", return_value=style_proposals.FollowRun(reading, (), ())),
-              mock.patch.object(ledger, "declaration_reading", return_value=reading), redirect_stdout(output)):
+              mock.patch.object(ledger, "declaration_reading", return_value=reading)):
             split = style_plan.classify_split(ledger, "names", self.doc, self.base(), unit_plans.AllCrates(),
                                               style_plan.BusyFiles(self.board(), frozenset()), definitions, cache, measured_at)
-            _ = style_plan._select_phase(ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo,  # pyright: ignore[reportPrivateUsage]
-                                         self.doc, self.plan.read_text(), unit_plans.AllCrates(),
-                                         style_plan.BusyFiles(self.board(), frozenset()), frozenset(), definitions, style_plan.MainChanges(self.tip), family="names")
         self.assertEqual(split, style_ledger.RecordedSplit(0, 1, 1, 0, measured_at))
-        self.assertIn(f"waiting names: {self.sources[0]} has open types work\n", output.getvalue())
-        changed = next(finding for finding in findings if finding.path == self.sources[1])
-        self.assertIn(f"waiting {issue}: {changed.path} changed since it was judged (1 finding)\n", output.getvalue())
 
 
     def test_split_changes_only_refill_results_and_keeps_the_plan_and_decisions(self) -> None:
@@ -700,11 +705,11 @@ class RefillRecordingTests(unittest.TestCase):
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.style import unit_files
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 class BranchFileLocationTests(StaffTestCase):

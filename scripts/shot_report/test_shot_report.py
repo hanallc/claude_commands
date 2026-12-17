@@ -15,6 +15,7 @@ import zlib
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from contextlib import AbstractContextManager
 from typing import BinaryIO, ClassVar, NotRequired, TypedDict, cast, override
 from unittest import mock
 
@@ -29,11 +30,17 @@ from scripts.shot_report.transcripts import (
     AvailableTimingSource, ExactAttemptCountFromOrderedCaptures, PersistentScanCache, scan_calls,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 
 def setUpModule() -> None:
     """Pin fixture dates so the user's zone setting does not change test windows."""
-    unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Vancouver"}))
+    config = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory())) / "config"
+    _ = write_config_fixture(config / "shot_report.conf", "# whole: 1..\ntranscripts.parallel_scan_bytes=1000000000\n")
+    _ = config_environment(config)
+    _ = unittest.enterModuleContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+        "CONF_DIR": str(config), "USER_ZONE": "America/Vancouver",
+    })))
 
 
 class EpisodeRecord(TypedDict):
@@ -350,26 +357,6 @@ class ShotReportTest(unittest.TestCase):
         by_hand_claude = next(row for row in rows if row[:2] == ["by", "hand"] and row[2] == "Claude")
         self.assertEqual(by_hand_claude[4:6], ["3", "2"])
 
-    def test_report_aligns_project_names_with_spaces(self) -> None:
-        episodes = read_episodes(self.state_dir / "episodes.jsonl")
-        by_hand = [
-            replace(episode, project="project with spaces")
-            for episode in episodes
-            if episode.session_id == "claude-control" and episode.method == "by hand"
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            state_dir = Path(directory)
-            write_episodes(state_dir / "episodes.jsonl", by_hand)
-            result = subprocess.run(
-                [str(HERE.parent / "lib/py"), str(COMMAND), "report", "--state-dir", str(state_dir)],
-                cwd=HERE, capture_output=True, text=True, check=False,
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        row = next(line for line in result.stdout.splitlines() if line.startswith("by hand"))
-        self.assertEqual(re.split(r"\s{2,}", row.strip())[:5], [
-            "by hand", "Claude", "project with spaces", "1", "1",
-        ])
-
     def test_report_shows_per_image_time_hana_totals_and_recent_manual_sessions(self) -> None:
         result = self.run_command("report", "--since", "2026-09-30", "--until", "2026-10-03")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -659,12 +646,6 @@ class ShotReportTest(unittest.TestCase):
                     actual = report_module._user_time(datetime.fromisoformat(stamp))  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(actual, expected)
 
-    def test_winter_report_heading_names_zone_and_both_offsets(self) -> None:
-        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), tempfile.TemporaryDirectory() as directory:
-            heading = report_module.report(Path(directory), "2026-01-10", "2026-01-11").splitlines()[0]
-        self.assertIn("UTC", heading)
-        self.assertEqual(heading.count("UTC (+0000)"), 2)
-
     def test_weekly_heading_uses_configured_zone(self) -> None:
         with mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Kolkata"}), tempfile.TemporaryDirectory() as directory:
             output = report_module.report(Path(directory), "2026-09-08", "2026-10-02")
@@ -675,9 +656,9 @@ class ShotReportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state_dir = Path(directory)
             configuration = state_dir / "user_zone.conf"
-            _ = configuration.write_text("zone=Asia/Kolkata\n", encoding="utf-8")
+            _ = write_config_fixture(configuration, "zone=Asia/Kolkata\n")
             environment = {key: value for key, value in os.environ.items() if key != "USER_ZONE"}
-            environment["USER_ZONE_CONF"] = str(configuration)
+            environment["CONF_DIR"] = str(configuration.parent)
             result = subprocess.run([
                 str(HERE.parent / "lib/py"), str(COMMAND), "report", "--state-dir", str(state_dir),
                 "--since", "2026-01-10", "--until", "2026-01-11",

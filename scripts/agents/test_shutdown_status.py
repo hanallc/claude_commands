@@ -19,16 +19,15 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread, current_thread
 from typing import cast, final, override
 from collections.abc import Generator
-from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.agents import shutdown, restart, shutdown_record, stop_resume, inventory, remote, status_entry
 from scripts.accounts import role_map
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.herdr import herdr, worker_panes
-from scripts.production import staff, session_staff, completion_receipt, unit_config, worker
-from scripts.production.production_doc import Production
+from scripts.production import staff, session_staff
 from scripts.whoami.account import UnreadableAccount
 from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
@@ -171,7 +170,8 @@ class ShutdownStatusTests(ShutdownTestCase):
         self.assertEqual(shutdown_record.read(), ["earlier", str(row.id)])
 
     def test_named_resume_cleanup_precedes_a_stop_after_the_row_lock_releases(self) -> None:
-        row = fixture_member("producer", name="resume-race")
+        row = fixture_member("producer", name="resume-race",
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "producer"))
         shutdown_record.save([str(row.id)])
         operation = staff.row_operation
         stopped_again: list[str] = []
@@ -196,39 +196,12 @@ class ShutdownStatusTests(ShutdownTestCase):
         self.assertEqual(stopped_again, [str(row.id)])
         self.assertEqual(shutdown_record.read(), [str(row.id)])
 
-    def test_retired_resume_clears_only_a_proven_native_session(self) -> None:
-        owner = fixture_member("showrunner", name="recovery-owner")
-        row = fixture_member("unit", name="recovery", parent=owner.id,
-                             worktree=staff.PresentWorktree("natedev", self.root / "unit"))
-        production = Production(self.root / "production.md", owner.name, "production", self.root,
-                                self.root / "log.md", ZoneInfo("UTC"), owner)
-        unit = shutdown.RetiredUnitRecovery(production, row.name, self.root / "unit", row.name,
-                                            unit_config.StandbyPlan(), row.current_session)
-        receipt = completion_receipt.OwnedReceipt(row, {"session_id": row.current_session,
-                                                       "doc": str(production.doc), "unit": row.name})
-        for already, proven in ((False, False), (False, True), (True, True)):
-            with self.subTest(already=already, proven=proven):
-                shutdown_record.save(["earlier", str(row.id)])
-                with (patch.object(shutdown, "recovery_find_unit", return_value=
-                                   shutdown.NoRecoveryRequired(production, row.name) if already else unit),
-                      patch.object(shutdown, "recovery_resume_record", return_value=self.root / "resume"),
-                      patch.object(completion_receipt, "read_receipt", return_value=receipt),
-                      patch.object(shutdown, "recovery_refusals", return_value=[]),
-                      patch.object(shutdown, "recovery_make_worktree"),
-                      patch.object(unit_config, "restore"), patch.object(unit_config, "discard_parked"),
-                      patch.object(staff, "restore_unit", return_value=row),
-                      patch.object(shutdown, "recovery_launch"),
-                      patch.object(shutdown, "recovery_resumed_session_proven", return_value=proven),
-                      patch.object(completion_receipt, "write_receipt"),
-                      patch.object(worker, "restore", return_value=worker.ExitCode.OK)):
-                    self.assertEqual(shutdown.main(["resume", str(row.id), "--retired"]), 0 if proven else 1)
-                self.assertEqual(shutdown_record.read(), ["earlier"] if proven else ["earlier", str(row.id)])
-
     def test_paused_resume_removes_the_row_only_after_a_delivered_continuation(self) -> None:
         from scripts.whoami import quota_state
 
         owner = fixture_member("showrunner", name="resume-owner")
-        row = fixture_member("unit", name="resume-unit", parent=owner.id)
+        row = fixture_member("unit", name="resume-unit", parent=owner.id,
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"))
         notice = "Codex workers have no capacity. Send no assign."
         for delivered, held in ((True, False), (False, False), (True, True)):
             with self.subTest(delivered=delivered, held=held):
@@ -349,6 +322,56 @@ else:
         self.assertEqual(result, 0)
         self.assertIn("natedev:\n  no sessions on claude2\n", standard_output.getvalue())
 
+    def test_status_shows_the_recorded_test_kind(self) -> None:
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="test_producer", name="fixture-test-producer")
+        report = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        with (patch.object(status_entry, "inventory", return_value=report),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--here"]), 0)
+        self.assertIn("\n  test_producer fixture-test-producer ", output.getvalue())
+        self.assertNotIn("\n  producer fixture-test-producer ", output.getvalue())
+
+    def test_peer_status_omits_the_test_route(self) -> None:
+        route = role_map.RoleMap({}, "codex1", test=role_map.TestAccounts("claude2", "codex3"))
+        payload = status_entry.PeerStatusAuthority(staff.StaffSnapshot(()), route).encode()
+        self.assertNotIn('"test"', payload)
+        self.assertIn('"test"', role_map.encode_role_map(route))
+        received = status_entry.decode_peer_status_authority(payload)
+        assert isinstance(received, status_entry.PeerStatusAuthority)
+        self.assertEqual(received.accounts.workers, "codex1")
+
+    def test_status_preserves_live_routes_without_a_test_key(self) -> None:
+        groups = fixture_groups_file(self.root)
+        groups.parent.mkdir(parents=True)
+        _ = groups.write_text('{"units":"claude2"}\n')
+        _ = groups.with_name("accounts.json").write_text('{"workers":"codex1"}\n')
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="unit", name="live-director")
+        local = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        peer = empty_inventory("Mac")
+
+        def read_local(login: str) -> Inventory:
+            self.assertEqual(login, LOGIN)
+            self.assertEqual(role_map.read_role_map(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+            return local
+
+        def read_peer(arguments: list[str], *, stdin: str,
+                      cancellation: remote.RemoteCallCancellation | None = None) -> tuple[int, str]:
+            del cancellation
+            self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
+            payload = cast(dict[str, str], json.loads(stdin))
+            self.assertEqual(cast(object, json.loads(payload["role_map"])),
+                             {"groups": {"units": "claude2"}, "workers": "codex1"})
+            return 0, json.dumps(peer)
+
+        with (patch.object(staff, "provides_peer_authority", return_value=True),
+              patch.object(status_entry, "inventory", side_effect=read_local),
+              patch.object(remote, "run_remote", side_effect=read_peer),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json"]), 0)
+        self.assertEqual(cast(object, json.loads(output.getvalue())), [local, peer])
+
     def test_status_names_the_workers_kept_by_the_director_pause(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = fixture_member("unit", name="selected", parent=owner.id)
@@ -410,7 +433,7 @@ else:
         self.assertEqual([line.split(" · ")[-1] for line in lines], ["paused (workers kept: impl)", "paused (workers kept)"])
 
     def test_status_starts_the_peer_before_finishing_the_local_report(self) -> None:
-        authority = staff.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+        authority = status_entry.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
         self.allow_leaf(ShutdownSendLeaf.RUN_REMOTE)
         run_remote = remote.run_remote
         popen = subprocess.Popen[str]
@@ -437,7 +460,7 @@ else:
                     cancellation: remote.RemoteCallCancellation | None = None,
                 ) -> tuple[int, str]:
                     self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
-                    self.assertEqual(staff.decode_peer_status_authority(stdin), authority)
+                    self.assertEqual(status_entry.decode_peer_status_authority(stdin), authority)
                     peer_threads.append(current_thread())
                     with patch.object(subprocess, "Popen", new=start_child):
                         result = run_remote(arguments, stdin=stdin, cancellation=cancellation)
@@ -457,7 +480,7 @@ else:
                     report["login"] = login
                     return report
 
-                with (patch.object(staff, "peer_status_authority", side_effect=lambda: authority),
+                with (patch.object(status_entry, "peer_status_authority", side_effect=lambda: authority),
                       patch.object(status_entry, "inventory", side_effect=local),
                       patch.object(remote, "run_remote", side_effect=peer),
                       patch.object(remote, "other_machine", return_value="Mac"),

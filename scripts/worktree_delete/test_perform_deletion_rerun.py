@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from scripts.agents import remote as staff_remote
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production.test_production_doc import enrolled_document
@@ -250,6 +251,26 @@ class ProtectedDeletionTests(unittest.TestCase):
         return preview_id
 
     def test_protected_integration_refs_during_validation_and_deletion(self) -> None:
+        self.check_protected_integration_refs((
+            ("local worktree", False, "protected production"),
+            ("local worktree", True, "protected production"),
+            ("local clone", False, ""),
+            ("local clone", True, ""),
+            ("missing staff record", True, "cannot read the staff record"),
+            ("different basenames", False, ""),
+        ))
+
+    def test_protected_origin_refs_across_clones_and_unreadable_registrations(self) -> None:
+        self.check_protected_integration_refs((
+            ("unrelated repository with the same origin ref", True, ""),
+            ("file and SSH access", True, ""),
+            ("HTTPS and SSH access", True, ""),
+            ("wrapped registration", True, ""),
+            ("unresolved registration", True, ""),
+            ("unresolved enrolled registration", True, ""),
+        ))
+
+    def check_protected_integration_refs(self, cases: tuple[tuple[str, bool, str], ...]) -> None:
         repo, origin, tree = self.root / "repo", self.root / "origin.git", self.root / "integration"
         _ = subprocess.run(["git", "init", "-qb", "main", str(repo)], check=True)
         _ = subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
@@ -262,8 +283,11 @@ class ProtectedDeletionTests(unittest.TestCase):
         _ = git(repo, "remote", "add", "origin", str(origin))
         _ = git(repo, "worktree", "add", "-qb", "integration", str(tree))
         _ = git(repo, "push", "-q", "origin", "main", "integration")
+        detached = self.root / "detached-production"
+        _ = git(self.root, "clone", "-q", str(origin), str(detached))
+        _ = git(detached, "switch", "--detach", "main")
         doc = repo / "fixture-production-live.md"
-        enrolled_document(doc, repo, tree, "integration")
+        enrolled_document(doc, tree)
         local = staff_remote.local_machine()
         owner = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(local, doc))
         other_origin = self.root / "other.git"
@@ -274,17 +298,22 @@ class ProtectedDeletionTests(unittest.TestCase):
         config = self.root / "machines"
         config.mkdir()
         _ = shutil.copyfile(Path(__file__).resolve().parents[2] / "config/machines.conf", config / "machines.conf")
+        _ = write_config_fixture(config / "user_zone.conf")
         binaries = self.root / "bin"
         binaries.mkdir()
         self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config),
                                                  "GIT_ALLOW_PROTOCOL": "file",
                                                  "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"}))
         other_host = staff_remote.other_machine()
+        claude = self.root / ".claude"
+        claude.mkdir(exist_ok=True)
+        (claude / "scripts").symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
         ssh = binaries / "ssh"
         _ = ssh.write_text("#!/bin/sh\n"
                            + f'[ "$1" = -o ] && [ "$2" = BatchMode=yes ] && [ "$3" = {other_host} ] || exit 255\n'
-                           + f'[ "$4" = {shlex.quote(shlex.join(("cat", str(doc))))} ] || exit 255\n'
-                           + f'exec cat {shlex.quote(str(doc))}\n')
+                           + f'case "$4" in {shlex.quote(shlex.join(("cat", str(doc))))}|*" symbolic-ref --quiet HEAD")\n'
+                           + '    exec sh -c "$4" ;;\n'
+                           + '    *) exit 255 ;;\nesac\n')
         ssh.chmod(0o755)
 
         def attempt(checkout: Path, worktree: Path, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -296,38 +325,26 @@ class ProtectedDeletionTests(unittest.TestCase):
         protected_refs = tuple(git(folder, *pattern) for folder in protected_repos)
         self.assertNotIn("refs/remotes/origin/HEAD", protected_refs[0])
         staff_file = self.root / "staff.json"
-        for index, (case, confirmed, refusal) in enumerate((
-                ("local worktree", False, "protected production"),
-                ("local worktree", True, "protected production"),
-                ("local clone", False, ""),
-                ("local clone", True, ""),
-                ("missing staff record", True, "cannot read the staff record"),
-                ("unrelated repository with the same origin ref", True, ""),
-                ("different basenames", False, ""),
-                ("file and SSH access", True, ""),
-                ("HTTPS and SSH access", True, ""),
-                ("wrapped registration", True, ""),
-                ("unresolved registration", True, ""),
-                ("unresolved enrolled registration", True, ""))):
+        for index, (case, confirmed, refusal) in enumerate(cases):
             with self.subTest(case=case, confirmed=confirmed), ExitStack() as restore:
                 _ = restore.callback(staff_file.write_bytes, staff_file.read_bytes())
                 _ = restore.callback(doc.write_bytes, doc.read_bytes())
                 config = repo / ".git/config"
                 _ = restore.callback(config.write_bytes, config.read_bytes())
                 upstream = other_origin if case == "unrelated repository with the same origin ref" else origin
-                host = other_host if upstream == other_origin else local
+                host = other_host if upstream == other_origin or case == "unresolved enrolled registration" else local
                 location = staff.WrappedDoc(host, doc) if case == "wrapped registration" else staff.LiveDoc(host, doc)
                 _ = staff.set_doc(owner.id, location)
                 unresolved_id = ""
                 if case == "unresolved registration":
-                    unresolved = self.root / "unresolved.md"
+                    unresolved = detached / "production.md"
                     _ = unresolved.write_text("# Unresolved registration\n")
                     unresolved_id = str(fixture_member("showrunner", name="unresolved", doc=staff.LiveDoc(local, unresolved)).id)
-                    _ = staff.set_doc(owner.id, staff.WrappedDoc(local, self.root / "retained.md"))
-                    _ = (self.root / "retained.md").write_text("- **Merge branch:** retained\n")
+                    retained_doc = repo / "retained.md"
+                    _ = retained_doc.write_text("# Wrapped production\n")
+                    _ = staff.set_doc(owner.id, staff.WrappedDoc(local, retained_doc))
                 if case == "unresolved enrolled registration":
-                    _ = doc.write_text("\n".join(line for line in doc.read_text().splitlines()
-                                                if "Merge branch" not in line))
+                    enrolled_document(doc, self.root / "missing-integration")
                     unresolved_id = str(owner.id)
                 if case == "local worktree":
                     checkout, worktree = repo, tree
@@ -344,9 +361,7 @@ class ProtectedDeletionTests(unittest.TestCase):
                 staff_bytes = staff_file.read_bytes()
                 protected_preview = ""
                 if refusal and confirmed:
-                    retained_doc = self.root / "preview-retained.md"
-                    _ = retained_doc.write_text("- **Merge branch:** integration\n")
-                    _ = staff.set_doc(owner.id, staff.WrappedDoc(local, retained_doc))
+                    _ = staff.set_doc(owner.id, staff.WrappedDoc(local, doc))
                     protected_preview = self.confirmed_preview(checkout, worktree)
                     _ = staff_file.write_bytes(staff_bytes)
                 if case == "missing staff record":

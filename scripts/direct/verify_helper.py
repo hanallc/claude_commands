@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import contextvars
 from dataclasses import dataclass
 import hashlib
@@ -21,7 +21,7 @@ import sysconfig
 import tempfile
 import time
 import traceback
-from types import ModuleType
+from types import FrameType, ModuleType
 from typing import Callable, cast
 
 
@@ -29,6 +29,8 @@ PARENT_CHECK_INTERVAL_SECONDS = 1
 # One request carries the caller's whole environment, so a large read takes it in a few calls.
 READ_SIZE = 65536
 PR_SET_PDEATHSIG = 1
+# The helper waits here between calls. A call can remove the folder that the helper started in.
+HELPER_DIRECTORY = "/"
 # A top-level main marks a program that the helper runs inside the helper process.
 TOP_LEVEL_MAIN = re.compile(rb"^def main\(", re.MULTILINE)
 
@@ -210,7 +212,7 @@ def replace_environment(values: dict[str, str]) -> None:
 
 def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProcess]) -> tuple[str, str, str]:
     environment = os.environ.copy()
-    arguments, directory, search = sys.argv, os.getcwd(), sys.path[:]
+    arguments, search = sys.argv, sys.path[:]
     streams = sys.stdin, sys.stdout, sys.stderr
     temporary_parent = tempfile.tempdir
     status = "fallback"
@@ -276,9 +278,10 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
                 os.close(descriptor)
             sys.stdin, sys.stdout, sys.stderr = streams
             sys.argv, sys.path[:] = arguments, search
-            os.chdir(directory)
+            os.chdir(HELPER_DIRECTORY)
             replace_environment(environment)
             tempfile.tempdir = temporary_parent
+            keep_for_cleanup()
         _ = stdout.seek(0)
         _ = stderr.seek(0)
         output, errors = stdout.read(), stderr.read()
@@ -289,6 +292,32 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
         except OSError:
             pass
     return status, output, errors
+
+
+def signal_marker() -> Path | None:
+    """Name the file, next to the helper lock, where the helper records a group signal."""
+    return Path(sys.argv[1] + ".signal") if len(sys.argv) == 2 else None
+
+
+def keep_for_cleanup() -> None:
+    """Keep serving a placement request; verify.sh stops it after it stops the request.
+
+    The helper shares the verify.sh process group, so it also gets each group signal. Bash can drop a
+    trapped signal, so the helper writes the signal number to the marker and verify.sh sends it again.
+    """
+    marker = signal_marker()
+
+    def record_group_signal(number: int, _frame: FrameType | None) -> None:
+        if marker is None:
+            return
+        try:
+            _ = marker.write_text(f"{number}\n")
+        except OSError:
+            pass
+
+    # A handler, not SIG_IGN: a child process starts with the default action.
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        _ = signal.signal(number, record_group_signal)
 
 
 def stop_when_parent_exits(parent: int) -> None:
@@ -308,6 +337,8 @@ def main() -> int:
             _ = target.write("verify_helper.py\t0\t0\n")
     parent = os.getppid()
     stop_when_parent_exits(parent)
+    os.chdir(HELPER_DIRECTORY)
+    keep_for_cleanup()
     programs: dict[str, LoadedProgram | SeparateProcess] = {}
     sources = LoadedSources()
     with os.fdopen(os.dup(0), "rb", buffering=0) as source, os.fdopen(os.dup(1), "wb") as reply:
@@ -324,12 +355,24 @@ def main() -> int:
                 break
             sources.refresh(programs)
             started = time.time_ns()
-            result = run_call(call, programs)
+            try:
+                result = run_call(call, programs)
+            except Exception:
+                # The call can have run, and the helper state is not known. Report the error and stop.
+                # Close the request pipe first, so that verify.sh runs each later call in its own process.
+                source.close()
+                with suppress(OSError):
+                    os.close(0)
+                _ = reply.write(b"".join(os.fsencode(value) + b"\0"
+                                         for value in ("stopped", "", traceback.format_exc())))
+                reply.flush()
+                break
             sources.record(started)
             _ = reply.write(b"".join(os.fsencode(value) + b"\0" for value in result))
             reply.flush()
-    if len(sys.argv) == 2:
+    if marker := signal_marker():
         Path(sys.argv[1]).unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
     return 0
 
 

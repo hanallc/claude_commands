@@ -35,8 +35,12 @@ class LocalReleaseEvents(AbstractContextManager["LocalReleaseEvents"]):
         # Watch existing parents to detect new directories before reading state.
         paths = set(self.directories)
         for directory in self.directories:
-            if directory.is_dir():
-                paths.update(path for path in directory.iterdir() if path.is_dir())
+            try:
+                # scandir reads the entry type from the listing, so a plain folder needs no stat call.
+                with os.scandir(directory) as entries:
+                    paths.update(Path(entry.path) for entry in entries if entry.is_dir())
+            except (FileNotFoundError, NotADirectoryError):
+                continue
         for directory in (*self.directories, *(path.parent for path in self.wake_files)):
             paths.add(directory)
             parent = directory.parent

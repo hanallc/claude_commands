@@ -47,6 +47,11 @@ Telemetry does not stop the launch.
 
 `owner_staff_id` is the run's owner field.
 Owner lookup uses a fixed staff id and reads the current unit or showrunner row.
+A scan of past runs (`plan_history.plan_runs`, project timing, `unit_lookup.read_run_states`, `pass_record.staff_directory`) reads an owner with no staff row as `RunOwnerRetired`.
+`staff_directory` keeps the recorded fields of that run, so `merge_checkpoint.merged_checkpoints` and `production_lifecycle.py load --resume` read past it.
+Retirement removes the rows of a unit and its workers, so one retired owner does not stop the scan.
+A live run read still requires the row.
+A scan of run folders also reads a retired owner as `RunOwnerRetired`, with no anomaly line: `unit_runs.director` gives no session (so `held_by_session` puts the run under `""`), `tmp_sweep` keeps no such run as an unreadable record, and the worker dispatch scan in `worker.py` skips it.
 Fixed owner references resolve current staff facts.
 Historical session identities remain event-time data.
 Saved event names remain historical text.
@@ -244,13 +249,14 @@ or more open and none named, `<N> phases are open (<ids>); name one with
 --phase`. `decision` and `status` also take a closed phase by its newest ledger.
 `open` takes a late finding for a closed phase: it writes the parked ledger of
 the newest instance that the run started, which `review-trial` reads.
-`open --accepted` records a late finding that is already fixed, with the
-`finding_verdict` event that `verdict` writes. It refuses an open or unnamed
-phase and `--held-for-decision`. `assign_claude.py` passes the assigned phase to `landed` and `abandon`. Findings get stable
-ids (`F001…`) that survive across rounds, so "the same finding came back" is a
-fact the script can check rather than a judgment the unit director has to make.
+`open --accepted` records a fixed finding for a closed phase and writes a `finding_verdict` event.
+It requires the name of the closed phase.
+`assign_claude.py` passes the assigned phase to `landed` and `abandon`.
+Each finding keeps its ID (`F001…`) across repair rounds.
 Repair states are `open`, `repair_in_flight`, `fixed_pending_review`, `accepted`, and `routed`.
-Decision states are `held_for_decision` and `decided`.
+The reader skips findings in retired decision states and omits retired lens names from its output.
+The ledger keeps those saved entries and labels.
+`decision` records a ruling on an accepted finding.
 A routed finding remains unresolved outside the gating batch.
 Its receiving checkpoint records closure through `close-route`.
 
@@ -328,7 +334,7 @@ findings.py status --session-dir <dir> [--phase <id>]
 
 ```text
 progress_history.py start-run --session-dir <dir> --working-dir <dir> [--plan-doc <path>]
-progress_history.py start-phase --session-dir <dir> --phase-id <id> --phase-title <title> [--work-order-file <path>] [--started-at <ISO with zone>]
+progress_history.py start-phase --session-dir <dir> --phase-id <id> --phase-title <title> [--plan-doc <path>] [--work-order-file <path>] [--started-at <ISO with zone>]
 pass_record.py start-pass ...        # launcher only
 pass_record.py finish-pass ...       # launcher only, or --orphaned-launcher --status canceled
 progress_history.py start-activity --session-dir <dir> --label <label> --activity <text> [--started-at <ISO with zone>]
@@ -346,7 +352,7 @@ progress_history.py phase-count --plan-doc <path> [--phase-percent <N>]
 progress_history.py aggregate [--percent <N>]
 ```
 
-`review-trial` reports code, UX, and simplify counts and review times for one phase instance.
+`review-trial` reports code and UX counts and review times for one phase instance.
 [Review regime records](review-regime-trial.md) define its sources, output, and checkpoint parser.
 
 `drop-phase` closes an open phase as stopped and records `phase_dropped` with the newest finished instance ID and reason.
@@ -434,7 +440,8 @@ retired ids puts the active phase at an ordinal that matches neither number.
 The Phases count adds the run's active phase when the run's own plan has no
 heading for it, so "Phase 32" never sits beside "of 31". `start-phase` refuses
 such a phase: an id other than `ad hoc` that the run's plan does not list exits
-and names the heading to add. hana cables, 2026-10-19: Phase 32's heading was
+and names the heading to add. With `--plan-doc <path>`, the check reads that
+plan, for example the plan in a phase worktree, in place of the run's plan. hana cables, 2026-10-19: Phase 32's heading was
 only in a scratch clone, and the report read "19 of 31 done" beside "Phase 32".
 
 The ETA line comes from `_phase_eta_line(session_dir, phase_number)`, which
@@ -633,10 +640,9 @@ phase table and vault note show: the open phase ends at its latest stated
 promise and later phases are predicted from it. Under a gate with no clear
 time it reads `after G<k>`.
 
-`eta_band_seconds` names both outcomes. `EtaBand` carries the projected
-`remaining`, `earliest`, and `latest` seconds in that order;
-`EtaProjectionUnavailable` says the displayed percentage and elapsed time do
-not support a projection.
+`eta_band_seconds` returns an `EtaBand` or an `EtaProjectionUnavailable`.
+`EtaBand` gives the `remaining`, `earliest`, and `latest` seconds in that order.
+`EtaProjectionUnavailable` marks a projection without usable inputs or a usable rate factor.
 
 `ETA low` and `ETA high` close the row with the two arrivals that same
 percentage still allows, each followed by its own distance from the ETA as
@@ -645,12 +651,12 @@ hand. Both come from re-running the ETA's own projection over a percentage moved
 a plausible distance each way, which makes the band asymmetric on purpose: at
 20% a few points of optimism cost far more hours than the same few points of
 pessimism save, and a symmetric band would hide exactly that. The distance is
-the phase estimate's own measured error when a calibration cleared its sample
-floor, and ten percentage points otherwise. Neither end may stray past double or
-half the reported rate whatever the measured error says — a spread wider than
-the percentage itself would otherwise push the pessimistic end to 1% and quote
-an arrival ninety-nine times the elapsed clock. Both cells are blank wherever
-the ETA is. The project row's low and high shift the chain's finish by the
+the measured error when calibration has enough samples.
+The distance is ten percentage points when calibration has too few samples.
+`direct.conf` sets the cap in `plan_history.max_rate_factor`.
+The shipped factor of 2.0 limits each end to double or half the reported progress.
+Both cells are blank when the projection is unavailable.
+The project row's low and high shift the chain's finish by the
 open phase's own band: its projection's band, else the range of its stated
 promise, else the Phase row's band beside it, so a promise stated with no range
 still gets a low and a high (user, 2026-10-26). A finished plan's low and high

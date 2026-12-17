@@ -20,6 +20,7 @@ from typing import cast, final, override
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
 from scripts.production import gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.lib import build_folders
 from scripts.production.gate_modules import GateRefused
 from scripts.build_queue import queue_place as queue, admission_client as client, admission_protocol as wire, admission_service as service
@@ -124,48 +125,51 @@ class SharedGateAdmissionTests(ServiceGateFixture):
         self.assertEqual(adjusted.remaining_need, recorded_use)
         self.assert_gate_released()
 
-    def test_suites_refuse_unwritable_memory_parent_before_admission(self) -> None:
-        gate_root = self.root
+    def test_suites_refuse_an_unwritable_test_runs_parent_before_admission(self) -> None:
+        parent = self.root / "gate-test-runs"
         access = os.access
 
         def writable(path: str | os.PathLike[str], mode: int) -> bool:
-            return False if Path(path) == gate_root else access(path, mode)
+            return False if Path(path) == parent else access(path, mode)
 
-        with mock.patch.dict(os.environ, self.environment), \
-             mock.patch.object(build_folders, "configured_gate_root", return_value=gate_root), \
-             mock.patch.object(os, "access", side_effect=writable), \
-             mock.patch.object(gate, "gate_reservation") as admission:
-            with self.assertRaisesRegex(GateRefused,
-                                        f"requires a writable gate folder at {gate_root}"):
+        with (mock.patch.dict(os.environ, {**self.environment, "TMPDIR": str(self.root)}),
+              mock.patch.object(os, "access", side_effect=writable),
+              mock.patch.object(gate, "gate_reservation") as admission):
+            with self.assertRaisesRegex(GateRefused, f"requires a writable gate folder at {parent}"):
                 _ = gate.run_suites(self.checkout)
             admission.assert_not_called()
         self.assert_gate_released()
 
     def test_suites_report_old_gate_folders_and_keep_their_records(self) -> None:
-        tmpfs = self.root / "gate-tmpfs"
-        parent = gate.gate_test_parent(tmpfs)
-        parent.mkdir(parents=True)
+        parent = self.root / "gate-test-runs"
+        fixture_parent = gate.gate_test_parent(parent / "mg-fixture")
+        self.assertEqual(fixture_parent, parent / "mg-fixture" / "gate-tests")
+        fixture_parent.mkdir(parents=True)
         held = build_folders.create_build_folder(build_folders.UniqueBuildFolder(
-            "merge-gate-test-", build_folders.ExplicitBuildParent(parent)))
+            "merge-gate-test-", build_folders.ExplicitBuildParent(fixture_parent)))
         release = cast(Callable[[Path], None], getattr(build_folders, "_release_build_folder"))
         self.addCleanup(release, held)
         free = build_folders.create_build_folder(build_folders.UniqueBuildFolder(
-            "merge-gate-", build_folders.ExplicitBuildParent(parent)))
+            "merge-gate-", build_folders.ExplicitBuildParent(fixture_parent)))
         release(free)
+        suite = build_folders.create_build_folder(build_folders.UniqueBuildFolder(
+            "g-", build_folders.ExplicitBuildParent(parent)))
+        release(suite)
         # The shared parent also holds a folder from another program.
-        foreign = tmpfs / "foreign"
+        foreign = parent / "foreign"
         foreign.mkdir()
-        (tmpfs / "foreign.lock").touch()
-        with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(build_folders, "configured_gate_root", return_value=tmpfs),
+        foreign.with_suffix(".lock").touch()
+        with (mock.patch.dict(os.environ, {**self.environment, "TMPDIR": str(self.root)}),
               mock.patch.object(gate, "gate_reservation", side_effect=GateRefused("stopped at admission")),
               redirect_stderr(io.StringIO()) as report):
             with self.assertRaisesRegex(GateRefused, "stopped at admission"):
                 _ = gate.run_suites(self.checkout)
         self.assertTrue(free.is_dir())
-        self.assertTrue(free.with_name(free.name + ".lease.json").is_file())
+        self.assertTrue(build_folders.lease_path(free).is_file())
         self.assertTrue(held.is_dir())
         self.assertTrue(foreign.is_dir())
+        self.assertTrue(suite.is_dir())
+        self.assertTrue(build_folders.lease_path(suite).is_file())
         self.assertCountEqual(report.getvalue().splitlines(), [
             f"kept for a manual removal list: {folder} (gate, an earlier test fixture created this folder)"
             for folder in (held, free)
@@ -175,6 +179,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
     def test_gate_reservation_refuses_unusable_config_before_default_sizing_admission(self) -> None:
         config = self.root / "invalid-config" / "build_admission.conf"
         _ = write_config_fixture(config, "safety_gib=invalid")
+        _ = write_config_fixture(config.with_name("build_targets.conf"))
         diagnostics = io.StringIO()
         with mock.patch.dict(os.environ, {**self.environment, "CONF_DIR": str(config.parent)}), \
              mock.patch.object(step_estimator, "memory_config", wraps=step_estimator.memory_config) as read_config, \
@@ -219,7 +224,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
             return connect(sockets, request, deadline)
 
         with (mock.patch.dict(os.environ, self.environment),
-              mock.patch.object(gate, "queue_place", wraps=queue.queue_place) as acquire,
+              mock.patch.object(queue, "queue_place", wraps=queue.queue_place) as acquire,
               mock.patch.object(hold, "wait_until_free", wraps=hold.wait_until_free) as before_check,
               mock.patch.object(hold, "admits", check_hold),
               mock.patch.object(client.AcquisitionSockets, "open", open_connection)):
@@ -231,7 +236,8 @@ class SharedGateAdmissionTests(ServiceGateFixture):
                 place.status = 0
             self.assertEqual(calls, ["hold check", "connection attempt", "hold check"])
             acquire.assert_called_once_with("gate", self.checkout,
-                before_check=client.AdmissionHoldCheck(hold.wait_until_free, hold.admits))
+                before_check=client.AdmissionHoldCheck(hold.wait_until_free, hold.admits),
+                trace_sampling=wire.ProcessTreeTraceSampling())
             before_check.assert_not_called()
         self.assert_gate_released()
         row, = self.gate_history()
@@ -309,7 +315,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
              mock.patch.object(client, "admit", side_effect=acquire), redirect_stderr(output):
             with gate.gate_reservation(self.checkout, self.state, gate.BuildHoldWait()):
                 pass
-        self.assertIn("head older-step: nextest needs 0.4 GiB", output.getvalue())
+        self.assertIn("behind older-step: nextest, which waits for memory on natedev", output.getvalue())
         self.assertIsInstance(waits[0].reason, admission_records.BehindHead)
         self.assertIsInstance(client.release(busy.reservation, 0, busy.cleanup_timing), wire.Ok)
         self.assert_gate_released()
@@ -686,7 +692,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                      governor_mib: int = 4096,
                      type_dirs: tuple[str, ...] = ()) -> AdmissionRun:
         """Hold real jobs until a controlled sample, then release them through fixture events."""
-        self.configure_gate(f"merge_gate_governor_gib={governor_mib / 1024}")
+        self.configure_gate(f"gate_memory_limit_gib={governor_mib / 1024}")
         self.write(self.state / "concurrency-barrier", "held")
         if type_dirs:
             self.write(self.state / "types-hold", "held")
@@ -706,7 +712,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                        kind: gate.GateJobKind = gate.GateJobKind.TEST_MODULE) -> gate.RunningGateJob:
             job = start(suite, path, argv, repo, environment, log, kind=kind)
             started[job.process.pid] = job
-            wait_for_file(self.state / ("types-ran" if job.kind is gate.GateJobKind.TYPE_CHECK
+            wait_for_file(self.state / (f"type-{job.process.pid}.started" if job.kind is gate.GateJobKind.TYPE_CHECK
                                         else f"{job.process.pid}.started"))
             concurrent_starts.append({key(active) for active in started.values() if active.process.poll() is None})
             return job
@@ -725,7 +731,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                 sampled.add(pid)
                 measured[pid] = measured_peaks.get(key(job), 12.0)
                 if job.kind is gate.GateJobKind.TYPE_CHECK:
-                    (self.state / "types-sampled").touch()
+                    (self.state / f"type-{pid}.sampled").touch()
                 else:
                     (self.state / f"{pid}.released").touch()
             return {os.getpid(): 24.0 + sum(measured.values()), **measured}
@@ -747,7 +753,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         job, = observed.gate.jobs
         self.assertEqual((job.returncode, job.killed_for, job.peak_mib), (0, "", 8192.0))
         self.assertEqual(observed.gate.peak_memory_mib, 8216.0)
-        self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"hooks/test_first.py": 8192.0})
         self.assertRegex(observed.report, r"(?m)^Gate tests: .*peak memory: 8\.023 GiB \(sampled memory\); full suite: --full$")
         self.assert_gate_released()
@@ -764,7 +770,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(observed.sampled_before_reservation, set())
         self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
         self.assertEqual(len(observed.gate.jobs), self.module_count)
-        self.assertEqual(gate.read_measures(self.state / "runner" / "module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner" / "module_peak_mib.json"),
                          {"lib/test_first.py": 12.0, "lib/test_second.py": 12.0})
 
     @gate_suites("lib")
@@ -789,14 +795,38 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
     @gate_suites("types")
     def test_a_types_suite_module_keeps_its_own_reservation_and_peak_record(self) -> None:
         self.record_module_peaks({"types/test_first.py": 100.0})
-        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 4065.0})
-        observed = self.observe_gate({"types/basedpyright": 4065.0}, type_dirs=("scripts",))
+        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 5500.0, "scripts/types": 5600.0})
+        observed = self.observe_gate({"types/basedpyright/scripts/types": 5700.0}, type_dirs=("scripts/types",))
         self.assertTrue(observed.gate.passed, observed.report)
-        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0, "types/basedpyright": 4878.0})
-        self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
+        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0,
+                                                     "types/basedpyright/scripts/types": 6720.0})
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"types/test_first.py": 12.0})
-        self.assertEqual(gate.read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 4065.0})
+        self.assertEqual(read_measures(self.state / "runner/types_peak_mib.json"),
+                         {"scripts": 5500.0, "scripts/types": 5700.0})
         self.assertIn("module: types/test_first.py", observed.report)
+
+    @gate_suites("hooks", "lib")
+    def test_type_groups_respect_the_whole_reservation_and_run_an_oversize_group_alone(self) -> None:
+        directories = ("scripts/hooks", "scripts/lib", "scripts/production")
+        keys = {f"types/basedpyright/{folder}" for folder in directories}
+        whole_key = " ".join(directories)
+        for whole_peak, max_groups in ((5500.0, 1), (11000.0, 2)):
+            with self.subTest(whole_peak=whole_peak):
+                if max_groups == 2:
+                    self.restore_fixture(("hooks", "lib"))
+                peaks_path = self.state / "runner/types_peak_mib.json"
+                gate.save_measures(peaks_path, {whole_key: whole_peak, "scripts/production": 12000.0})
+                observed = self.observe_gate(dict.fromkeys(keys, 300.0), governor_mib=30000, type_dirs=directories)
+                self.assertTrue(observed.gate.passed, observed.report)
+                starts = [active & keys for active in observed.concurrent_starts]
+                self.assertEqual(max(map(len, starts)), max_groups)
+                self.assertIn({"types/basedpyright/scripts/production"}, starts)
+                for active in starts:
+                    if len(active) > 1:
+                        self.assertLessEqual(sum(observed.reservations_mib[key] for key in active), whole_peak * 1.2)
+                self.assertEqual(observed.reservations_mib["types/basedpyright/scripts/production"], 14400.0)
+                self.assertEqual(read_measures(peaks_path), {whole_key: whole_peak, **dict.fromkeys(directories, 300.0)})
 
 
 if __name__ == "__main__":

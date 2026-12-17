@@ -14,6 +14,7 @@ import json
 import math
 import mmap
 import os
+from statistics import median
 import subprocess
 import sys
 import uuid
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal, NotRequired, Protocol, TypedDict, cast
 from itertools import chain
 
-from scripts.build_queue import admission_records as records, placement, progress_profile as progress, snapshot_codec as codec, step_estimator
+from scripts.build_queue import admission_records as records, placement, progress_profile as progress, remote_use, snapshot_codec as codec, step_estimator
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, ServiceJobState, ScopeActivityReader, ScopeProcesses,
     SESSION_KEYS, environment_values)
@@ -35,6 +36,7 @@ from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, Li
 from scripts.lint.build_shape import (BuildShape, recorded_build_shape)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
+from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, MacOnly, PinnedTarget
 from scripts.build_hold.override_guard import require_shared_state_write
 from scripts.lib import conf
@@ -52,6 +54,7 @@ from scripts.lib.test_phase import (
 )
 
 from scripts.buildlog import record, store
+from scripts.production import land_runs, staff
 
 
 from scripts.build_queue.admission_records import (
@@ -64,7 +67,6 @@ from scripts.build_queue.admission_records import (
     BetweenStepsSlot,
     CallerRun,
     CapNotRecorded,
-    CapUnavailable,
     CappedAtBudget,
     CompilerJob,
     CompilerServiceMemory,
@@ -106,6 +108,7 @@ from scripts.build_queue.admission_records import (
     NeedSourceNotRecorded,
     NeedsMemory,
     NextStartAt,
+    RetryAfterMemoryStop,
     NoFloor,
     NoHeadroom,
     NoOrderHold,
@@ -194,7 +197,7 @@ GATE_TESTS = "tests"
 GATE_TYPES = "types"
 
 
-def merge_gate_shape(argv: Sequence[str]) -> str:
+def gate_shape(argv: Sequence[str]) -> str:
     """Separate type-check profiles from test-only profiles."""
     return GATE_TYPES if "--type-dirs" in argv else GATE_TESTS
 
@@ -288,6 +291,10 @@ class AdmittedEvent(QueueLifeIdentity):
     # The step was the first queued row in queue order.
     is_head: bool
     passed: NotRequired[PassedRows]
+    room: NotRequired[int]
+    loan: NotRequired[int]
+    fit: NotRequired[Literal["free", "loan"]]
+    aws_gate_state: NotRequired[str]
 
 
 class LeftEvent(QueueLifeIdentity):
@@ -623,12 +630,18 @@ def blocker_fields(blocker: Blocker) -> dict[str, str]:
 @dataclass(frozen=True)
 class UsableAdmissionConfiguration:
     config: MemoryConfig
-    cloud_gate_slots: int
+    cloud_gate_lane: target_config.LaneLimit | target_config.MissingLane
+    hana_gpu_lane_count: int
     cloud_gate_stale_pushes: int
     progress_profile_rank: int
     peak_history_share_percent: int
     progress_profile_sweep_seconds: float
     remote_start_hold_seconds: int
+
+    @property
+    def cloud_gate_lane_count(self) -> int:
+        lane = self.cloud_gate_lane
+        return 0 if isinstance(lane, target_config.MissingLane) else target_config.lane_count(lane)
 
 
 @dataclass(frozen=True)
@@ -641,16 +654,21 @@ def read_admission_configuration() -> UsableAdmissionConfiguration | UnusableAdm
     try:
         with conf.diagnostics(report=False) as messages:
             settings = conf.read("build_admission")
-            cloud_gate_slots = settings.whole("cloud_gate_slots")
+            registry = conf.read("build_targets")
+            cloud_limit = target_config.enabled_lane_limit(registry, "claude-aws", "claude_commands")
+            cloud_key = target_config.lane_key("claude-aws", "claude_commands")
+            cloud_gate_lane = (target_config.MissingLane(cloud_key) if target_config.lane_key_is_missing(registry, cloud_key)
+                               else cloud_limit)
+            hana_gpu_lane_count = target_config.lane_count(target_config.enabled_lane_limit(registry, "hana-gpu", "hana"))
             cloud_gate_stale_pushes = settings.whole("cloud_gate_stale_pushes")
             progress_profile_rank = settings.whole("progress_profile_rank")
             peak_history_share_percent = settings.whole("peak_history_share_percent")
             progress_profile_sweep_seconds = settings.number("progress_profile_sweep_seconds")
             remote_start_hold_seconds = settings.whole("remote_start_hold_seconds")
-        config = records.read_memory_config(report=False)
+        config = records.read_memory_config(report=False, settings=settings, registry=registry)
         return UsableAdmissionConfiguration(replace(config,
             diagnostics=(*config.diagnostics, *records.configuration_diagnostics(messages))),
-            cloud_gate_slots, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
+            cloud_gate_lane, hana_gpu_lane_count, cloud_gate_stale_pushes, progress_profile_rank, peak_history_share_percent,
             progress_profile_sweep_seconds, remote_start_hold_seconds)
     except conf.Unusable as error:
         return UnusableAdmissionConfiguration(str(error))
@@ -672,12 +690,8 @@ def memory_room(host: HostMemory | ReadingUnavailable, runs: Sequence[RunMemory]
                   for run in runs)
     used = sum(run.use.bytes for run in runs if isinstance(run.use, AnonymousRunUse))
     kept = sum(run.bytes for run in holds)
-    unavailable = tuple(run for run in runs if isinstance(run.use, RunUseUnavailable))
-    # Reserve RAM for the measured swap-in burst while MemAvailable tracks current use.
-    cap: int | CapUnavailable = (CapUnavailable(unavailable) if unavailable
-                                 else max(0, used + ci_use + host.available - safety - agent_swap_demand))
     return MemoryRoom(host.available, safety, used, kept,
-                      host.available - safety - kept - agent_swap_demand, cap, holds, total=host.total,
+                      host.available - safety - kept - agent_swap_demand, holds, total=host.total,
                       ci_use=ci_use, agent_swap_demand=agent_swap_demand, returning_swap=returning_swap)
 
 
@@ -1221,7 +1235,8 @@ def member_programs(members: Iterable[int], proc: Path, *, skip_unreadable: bool
         try:
             programs[pid] = _read_proc_text(proc / str(pid) / "comm").strip()
         except OSError as error:
-            if not skip_unreadable and error.errno != errno.ENOENT:
+            # A process that ends during the read gives ESRCH in place of ENOENT.
+            if not skip_unreadable and error.errno not in (errno.ENOENT, errno.ESRCH):
                 raise
     return programs
 
@@ -1261,16 +1276,39 @@ def compiler_jobs(source: ScopeSource, proc: Path) -> tuple[tuple[CompilerJob, .
     return jobs, source if complete else records.NoSource()
 
 
+def sccache_service() -> Path:
+    return builds_slice_cgroup() / "sccache.service"
+
+
+def service_members(directory: Path) -> frozenset[int]:
+    """Read the process ids of a service cgroup."""
+    members = directory / "cgroup.procs"
+    check_memory_reading(members)
+    return frozenset(int(member) for member in members.read_text().split() if member.isdecimal())
+
+
+def scope_compiler_use(scope: Path, proc: Path = PROC) -> AnonymousRunUse | RunUseUnavailable:
+    """Read the compilers that sccache runs for one step scope: the same jobs that the step row counts."""
+    directory = sccache_service()
+    try:
+        pids = service_members(directory)
+    except FileNotFoundError:
+        return AnonymousRunUse(0)
+    except (OSError, ValueError) as error:
+        return RunUseUnavailable(f"{directory}: {error}")
+    jobs, _ = compiler_jobs(ScopeSource(directory, pids), proc)
+    return sum_swap_backed_use((AnonymousRunUse(0), *(job.use for job in jobs if job.scope == scope)))
+
+
 def sccache_memory(proc: Path = PROC) -> list[StepMemory]:
     """Charge the compiler service outside the step scopes. Each step counts its compiler jobs."""
-    directory = builds_slice_cgroup() / "sccache.service"
+    directory = sccache_service()
     try:
         reading = slice_working_set(directory)
         try:
-            members = (directory / "cgroup.procs").read_text().split()
+            pids = service_members(directory)
         except OSError:
             return [CompilerServiceMemory(reading.bytes, swap_bytes=reading.swap_bytes, pid=PidNotRecorded())]
-        pids = frozenset(int(member) for member in members if member.isdecimal())
         programs = member_programs(pids, proc, skip_unreadable=True)
         servers = [pid for pid, program in programs.items() if program == "sccache"]
         jobs, source = compiler_jobs(ScopeSource(directory, pids), proc)
@@ -1286,12 +1324,32 @@ class LiveMemoryReading(RuntimeError):
     """A test tried to read the host's memory state."""
 
 
+def _resolved_path(path: Path) -> str:
+    """Give the os.path.realpath answer; on Linux, one kernel lookup for an existing path.
+
+    os.path.realpath reads each parent of the path, so a deep scope tree costs time squared.
+    """
+    if sys.platform == "linux":
+        try:
+            descriptor = os.open(path, os.O_PATH)
+        except OSError:
+            return os.path.realpath(path)
+        try:
+            return os.readlink(f"/proc/self/fd/{descriptor}")
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+    return os.path.realpath(path)
+
+
 def check_memory_reading(path: Path) -> None:
     record_path = os.environ.get("BUILDLOG_LIVE_MEMORY_TRIPWIRE", "")
     if not record_path:
         return
-    live_path = os.path.realpath(path)
-    cgroup = Path(live_path).is_relative_to("/sys/fs/cgroup")
+    live_path = _resolved_path(path)
+    # realpath gives a clean absolute path, so a text compare gives the result of Path.is_relative_to.
+    cgroup = live_path == "/sys/fs/cgroup" or live_path.startswith("/sys/fs/cgroup/")
     if live_path not in ("/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat") and not cgroup:
         return
     try:
@@ -1446,6 +1504,8 @@ def read_reservation(path: Path) -> Reservation:
     row["call_id"] = CallRecord(call) if isinstance(call, str) else NoCallRecord()
     if "job" in row:
         row["job"] = codec.parse_snapshot_value(row["job"], StepJob)
+    if "item" in row:
+        row["item"] = codec.parse_snapshot_value(row["item"], records.ItemRecord)
     return cast(Reservation, cast(object, row))
 
 
@@ -1515,8 +1575,6 @@ class WaiterAdmission:
     state: QueuedWaiter | TokenWaitingWaiter
     cargo_folder: placement.CargoFolderFree | placement.CargoFolderWait = placement.CargoFolderFree()
     run_limit_line: HeldByRunLimit | NotHeldByRunLimit = NotHeldByRunLimit()
-
-
 
 
 def queue_life_identity(row: Waiter) -> QueueLifeIdentity:
@@ -1643,6 +1701,9 @@ class MemoryWaitIncomplete:
     """A later admission has no recorded token return time."""
 
 
+LandingHistoryMark = Literal["landing", "ordinary", "unmarked"]
+
+
 @dataclass(frozen=True)
 class QueueStepLifetime:
     pid: int
@@ -1654,6 +1715,9 @@ class QueueStepLifetime:
     token_gaps: tuple[QueueTokenGap, ...]
     end: ReservationEnded | LeftQueue | StepStillOpen
     memory_wait_s: float | MemoryWaitIncomplete
+    session_id: str = ""
+    unit: str = ""
+    landing_merge: LandingHistoryMark = "unmarked"
 
 
 def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
@@ -1664,6 +1728,8 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
         return ()
     grouped: dict[tuple[int, str, float], list[dict[str, object]]] = {}
     for event in events:
+        if event.get("kind") not in ("admitted", "ended", "left", "token_gap"):
+            continue
         pid, start, since = event.get("pid"), event.get("start_time"), event.get("since")
         if type(pid) is not int or not isinstance(start, str) or type(since) not in (int, float):
             continue
@@ -1676,13 +1742,23 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
         intervals: dict[str, ReservationInterval] = {}
         gaps: list[QueueTokenGap] = []
         end: ReservationEnded | LeftQueue | StepStillOpen = StepStillOpen()
-        step, repo = "", ""
+        step, repo, session, unit = "", "", "", ""
+        landing_merge: LandingHistoryMark = "unmarked"
+        # Use the first admission or departure to classify the original queue wait.
+        for row in rows:
+            if row.get("kind") in ("admitted", "left"):
+                mark = row.get("landing_merge")
+                if isinstance(mark, bool):
+                    landing_merge = "landing" if mark else "ordinary"
+                break
         # The append path preserves event order, including equal timestamps.
         for row in rows:
             try:
                 kind = row.get("kind")
                 step = str(row.get("step", step))
                 repo = str(row.get("repo", repo))
+                session = str(row.get("session_id") or session)
+                unit = str(row.get("unit") or unit)
                 if kind == "admitted":
                     admitted = cast(AdmittedEvent, codec.parse_snapshot_value(row, AdmittedEvent))
                     reservation = admitted["reservation_id"]
@@ -1723,7 +1799,8 @@ def read_queue_lifetimes(directory: Path) -> tuple[QueueStepLifetime, ...]:
             wait = max(0.0, end.ended_at - since)
         else:
             wait = MemoryWaitIncomplete()
-        steps.append(QueueStepLifetime(pid, start, since, step, repo, ordered, tuple(gaps), end, wait))
+        steps.append(QueueStepLifetime(pid, start, since, step, repo, ordered, tuple(gaps), end, wait,
+                                       session, unit, landing_merge))
     return tuple(sorted(steps, key=lambda step: (step.since, step.pid, step.start_time)))
 
 
@@ -1852,6 +1929,13 @@ def queue_wait_reason(decision: AdmissionDecision, need: int, available: int,
     return ReadyForAdmission()
 
 
+def memory_stop_retry_cause(cause: HeadCause, row: Waiter) -> HeadCause:
+    """Mark a memory wait of a retry after a memory stop, so the page names why it waits."""
+    if row.get("memory_kill_retry", False) and isinstance(cause, (MemoryPressure, NeedsMemory)):
+        return replace(cause, attempt=RetryAfterMemoryStop())
+    return cause
+
+
 @dataclass(frozen=True)
 class QueuedHead:
     waiter: Waiter
@@ -1891,16 +1975,37 @@ class NoReservation:
 
 @dataclass(frozen=True)
 class NoEndedStepSlot:
-    """The ended step has no live caller run."""
+    """The ended step leaves no memory hold."""
+
+
+@dataclass(frozen=True)
+class LegacyGapUnavailable:
+    """The service has no legacy gap timing."""
 
 
 def ended_step_slot(row: Reservation, ended_at: float,
-                    policy: AdmissionPolicy) -> BetweenStepsSlot | NoEndedStepSlot:
+                    timing: AdmissionPolicy | LegacyGapUnavailable, *,
+                    retry: bool = False) -> BetweenStepsSlot | NoEndedStepSlot:
     """Keep a live caller's accepted need during the gap after its step ends."""
+    if row.get("step_plan_ended"):
+        return NoEndedStepSlot()
     origin = row.get("run_origin", FoundRun(row.get("build_run", NoLiveBuildRun())))
     if not isinstance(origin, CallerRun) or not isinstance(origin.run, LiveBuildRun):
         return NoEndedStepSlot()
+    plan = row.get("step_plan", records.NoStepPlan())
+    if isinstance(plan, records.StepPlan) and plan.number == plan.count and not retry:
+        return NoEndedStepSlot()
     waiter = row.get("queue_waiter", {})
+    queue_place: records.HoldQueuePlace | records.HoldQueuePlaceNotRecorded = records.HoldQueuePlaceNotRecorded()
+    if isinstance(plan, records.StepPlan):
+        since = waiter.get("since", ended_at)
+        queue_place = records.HoldQueuePlace(waiter.get("unit", ""), waiter.get("order_since", since),
+                                           since, row["pid"])
+        lifetime = records.PlannedHold(ended_at, plan)
+    elif isinstance(timing, AdmissionPolicy):
+        lifetime = records.TimedHold(ended_at + timing.timing.slot_gap_seconds)
+    else:
+        return NoEndedStepSlot()
     identity = reservation_identity(row)
     absent = records.EndedStepFactNotRecorded()
     job = row.get("job", GATE_JOB_NOT_RECORDED)
@@ -1908,9 +2013,11 @@ def ended_step_slot(row: Reservation, ended_at: float,
         row.get("package") or waiter.get("package") or PackageNotRecorded(),
         step_project(waiter.get("repository_name", ""), row["repo"]) or absent,
         identity["folder"] or absent, row.get("slot_staff", records.NoEndedStepStaff()), job=job,
-        caller_name=identity["session_name"] or absent)
-    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"],
-                            ended_at + policy.timing.slot_gap_seconds, facts)
+        caller_name=identity["session_name"] or absent, item=row.get("item") or waiter.get("item"))
+    finalization = row.get("finalization")
+    return BetweenStepsSlot(origin.run, row.get("reservation_id", ""), row["need"], lifetime, facts,
+                            ended_peak=finalization["peak"] if finalization is not None else 0,
+                            queue_place=queue_place)
 
 
 def between_steps(slot: RunSlot) -> BetweenStepsSlot:
@@ -1920,7 +2027,14 @@ def between_steps(slot: RunSlot) -> BetweenStepsSlot:
 
 def slot_in_force(slot: RunSlot, now: float) -> bool:
     """Keep a claimed slot until its waiter leaves or its run ends."""
-    return isinstance(slot, ContinuationSlot) or now < slot.expires_at
+    if isinstance(slot, ContinuationSlot):
+        return True
+    lifetime = slot.lifetime
+    return isinstance(lifetime, records.PlannedHold) or now < lifetime.expires_at
+
+
+def return_slot_claims(slots: tuple[RunSlot, ...], returned: set[str] | frozenset[str]) -> tuple[RunSlot, ...]:
+    return tuple(state for state in slots if between_steps(state).reservation not in returned)
 
 
 def test_phase_charge(phase: TestPhaseStarted) -> int:
@@ -2037,7 +2151,8 @@ def run_memories(inputs: QueueInputs) -> tuple[RunMemory, ...]:
     return tuple(groups.values())
 
 
-PROGRESS_STEPS = ("build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "test-affected", "cargo")
+PROGRESS_STEPS = frozenset({"build", "check", "clippy", "mend", "nextest", "test", "t", "gate", "cargo"}
+                           | records.TEST_JOB_FAMILY)
 
 
 def reservation_profile_key(row: Reservation, host: str) -> str:
@@ -2066,7 +2181,8 @@ def progress_memory(row: Reservation, reading: MeasuredMemory, attributed: Attri
         if row["step"] == "nextest" and isinstance(reading.peak_history, TestPhaseStarted):
             phase = reading.peak_history
             if isinstance(counter, progress.ProgressCounter) and counter.phase == "test:1":
-                need = test_phase_charge(replace(phase, need=replace(phase.need, bytes=window.bytes)))
+                # The window peak of the tests that remain replaces the test peak so far, the same rule as a check step.
+                need = math.ceil(window.bytes * phase.need.margin)
             else:
                 window = progress.NoMatchingProfile("test phase reset or unmatched phase")
                 need = full_need
@@ -2112,10 +2228,65 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
     return memory_room(inputs.host, run_memories(inputs), policy, ci_use=ci_use)
 
 
+def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
+                             admissions: list[WaiterAdmission], now: float, policy: AdmissionPolicy,
+                             next_start: NextStartAt) -> set[str]:
+    """Release the planned holds that let an earlier step start now."""
+    planned = [(state, slot, lifetime) for state in inputs.slots
+               if isinstance(lifetime := (slot := between_steps(state)).lifetime, records.PlannedHold)]
+    if not planned:
+        return set()
+    positions = {records.waiter_owner(row): index for index, (_, row) in enumerate(ordered)}
+    captured = inputs.planned_hold_order
+    context = QueueOrderContext(inputs.priority, {})
+
+    def admits_after_release(position: int, released: set[str]) -> bool:
+        remaining = replace(inputs, slots=return_slot_claims(inputs.slots, released))
+        room = inputs_room(remaining, policy)
+        if not isinstance(room, MemoryRoom):
+            return False
+        walk = admission_walk(remaining, ordered, room, now, policy, room.kept, room.used,
+                              policy.safety_bytes, next_start)
+        return walk[position].decision.state == "admit"
+
+    for entry in admissions:
+        row, decision = entry.waiter, entry.decision
+        owner = records.waiter_owner(row)
+        if (not isinstance(entry.state, QueuedWaiter) or not isinstance(decision.room.basis, DoesNotFit)
+                or not isinstance(decision.order_hold, NoOrderHold) or owner in inputs.stopped_clients
+                or not can_use_natedev(row) or owner in inputs.pending_remote_starts):
+            continue
+        eligible: list[BetweenStepsSlot] = []
+        for state, slot, lifetime in planned:
+            successor = captured.successor_positions.get(slot.reservation)
+            if successor is not None and owner in captured.waiter_positions:
+                earlier = captured.waiter_positions[owner] < successor
+            elif isinstance(state, ContinuationSlot) and state.owner in positions:
+                earlier = positions[owner] < positions[state.owner]
+            elif isinstance(place := slot.queue_place, records.HoldQueuePlace):
+                order = unit_order(place.unit, "", context, run=slot.run)
+                earlier = waiter_order(row) < (priority_rank(order), place.order_since, place.since, place.pid)
+            else:
+                earlier = row.get("order_since", row["since"]) < lifetime.ended_at
+            if earlier:
+                eligible.append(slot)
+
+        position = positions[owner]
+        eligible.sort(key=lambda slot: slot.bytes)
+        for slot in eligible:
+            released = {slot.reservation}
+            if admits_after_release(position, released):
+                return released
+        combined: set[str] = set()
+        for slot in reversed(eligible):
+            combined.add(slot.reservation)
+            if len(combined) > 1 and admits_after_release(position, combined):
+                return combined
+    return set()
+
+
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
-    candidate = first_queued_waiter((row for _, row in ordered), inputs.pending_remote_starts)
-    queued_head: QueuedHead | NoQueuedHead = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     safety = policy.safety_bytes
     returned_claims: set[str] = set()
     while True:
@@ -2124,15 +2295,24 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start)
         if not inputs.slots:
             break
-        held_owners = {records.waiter_owner(entry.waiter) for entry in admissions
+        held_owners = {records.waiter_owner(entry.waiter)
+                       for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
-        if not held_owners:
+        # A held owner cannot use its claim, so the claim returns to the line, planned or timed (List 2856).
+        returned = {slot.slot.reservation for slot in inputs.slots
+                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners}
+        if not returned and isinstance(room, MemoryRoom):
+            returned = planned_holds_to_release(inputs, ordered, admissions, now, policy, next_start)
+        if not returned:
             break
         # Return the claim before checking the earlier row's room again.
-        returned_claims.update(slot.slot.reservation for slot in inputs.slots
-                               if isinstance(slot, ContinuationSlot) and slot.owner in held_owners)
-        inputs = replace(inputs, slots=tuple(slot for slot in inputs.slots
-            if not isinstance(slot, ContinuationSlot) or slot.owner not in held_owners))
+        returned_claims.update(returned)
+        inputs = replace(inputs, slots=return_slot_claims(inputs.slots, returned))
+    candidate = first_queued_waiter((entry.waiter for entry in admissions
+        if records.waiter_owner(entry.waiter) not in inputs.stopped_clients
+        and not ("gpu_claim" in entry.waiter and isinstance(entry.state, QueuedWaiter)
+                 and isinstance(gpu_claim_wait_cause(inputs, entry), NeedsMemory))), inputs.pending_remote_starts)
+    queued_head = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     clear = (isinstance(room, MemoryRoom) and isinstance(inputs.pressure, NoPressureHold)
              and isinstance(inputs.build_space, records.NoBuildSpaceHold))
     totals = AdmissionDecision("admit" if clear else "hold",
@@ -2146,9 +2326,13 @@ def start_spacing_after(now: float, policy: AdmissionPolicy) -> NextStartAt:
 
 def gpu_test_reservation(row: Reservation, gpu: GpuTestSlots) -> bool:
     """Count an admitted local step of a GPU repository that runs tests."""
+    return gpu.holds(gpu_test_repository(row), row["step"])
+
+
+def gpu_test_repository(row: Reservation) -> str:
+    """Read the repository recorded at admission."""
     waiter = row.get("queue_waiter")
-    repository = waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
-    return gpu.holds(repository, row["step"])
+    return waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
 
 
 def repository_run_owner(row: Reservation | Waiter) -> str:
@@ -2156,6 +2340,30 @@ def repository_run_owner(row: Reservation | Waiter) -> str:
     if isinstance(run, LiveBuildRun):
         return records.run_owner(run.pid, run.start_time)
     return records.run_owner(row["pid"], row["start_time"])
+
+
+def holder_name(row: Waiter) -> str:
+    """Name a step by session and step, the words a wait line shows for what holds it (List 2862)."""
+    return f"{row.get('session_name') or row.get('unit') or 'run ' + str(row['pid'])} {row.get('step', '')}"
+
+
+def reservation_holder_name(row: Reservation) -> str:
+    """Name an admitted step by the session of its queue row and its own step."""
+    waiter = row.get("queue_waiter")
+    name = waiter.get("session_name") or waiter.get("unit") if waiter is not None else ""
+    return f"{row.get('session_name') or name or 'run ' + str(row['pid'])} {row['step']}"
+
+
+def run_holder_names(inputs: QueueInputs) -> dict[str, str]:
+    """Name each run owner by its running step; a run between steps keeps the "between steps" name."""
+    names = {records.run_owner(step.run.pid, step.run.start_time): f"{step.session_name or step.unit} {step.step}"
+             for step in inputs.running if isinstance(step.run, LiveBuildRun) and (step.session_name or step.unit)}
+    names.update((repository_run_owner(row), reservation_holder_name(row)) for row in inputs.reservations)
+    return names
+
+
+def folder_holder_names(holders: Mapping[str, Sequence[str]], folder: placement.CargoFolder | None) -> tuple[str, ...]:
+    return tuple(holders.get(str(folder.path), ())) if folder is not None else ()
 
 
 def reserved_repository_runs(inputs: QueueInputs, limits: records.RepositoryRunLimits) -> dict[str, set[str]]:
@@ -2184,6 +2392,16 @@ def can_use_natedev(row: Waiter) -> bool:
     return not isinstance(route, MacOnly) and (not isinstance(route, PinnedTarget) or route.target == "natedev")
 
 
+def gpu_claim_reserve(inputs: QueueInputs) -> int:
+    """Count the part of each claim holder's grant that does not appear in measured use."""
+    if not any("gpu_claim" in row.get("queue_waiter", {}) for row in inputs.reservations):
+        return 0
+    return sum(max(0, reservation_need(row, step.measured)
+                   - (attributed.use.bytes if isinstance(attributed.use, AnonymousRunUse) else 0))
+               for row, step, attributed in attributed_step_uses(inputs)
+               if "gpu_claim" in row.get("queue_waiter", {}))
+
+
 def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]],
                    room: MemoryRoom | ReadingUnavailable,
                    now: float, policy: AdmissionPolicy, kept: int, used: int, safety: int,
@@ -2193,6 +2411,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         remaining, readable = room.signed_room, True
     else:
         remaining, readable = 0, False
+    available_for_floor = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
+    if any("gpu_claim" in row for _, row in ordered):
+        available_for_floor -= gpu_claim_reserve(inputs)
     claims = {slot.owner: slot for slot in inputs.slots if isinstance(slot, ContinuationSlot)}
     decisions: list[WaiterAdmission] = []
     clear = isinstance(inputs.pressure, NoPressureHold)
@@ -2204,17 +2425,28 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     new_started = False
     gpu = policy.gpu_tests
     # The reservation is the slot: it ends at release or when its owner exits.
-    gpu_used = sum(gpu_test_reservation(row, gpu) for row in inputs.reservations)
+    gpu_used = Counter(gpu.count_key(gpu_test_repository(row))
+                       for row in inputs.reservations if gpu_test_reservation(row, gpu))
+    gpu_holders: dict[str, list[str]] = {}
+    for reserved in inputs.reservations:
+        if gpu_test_reservation(reserved, gpu):
+            gpu_holders.setdefault(gpu.count_key(gpu_test_repository(reserved)), []).append(
+                reservation_holder_name(reserved))
     limits = policy.repository_runs
     repository_runs = reserved_repository_runs(inputs, limits)
+    run_names = run_holder_names(inputs)
     run_limit_waiters: dict[str, str] = {}
     first_held_by_run_limit: dict[str, RankedWaiter] = {}
     first_for_folder: dict[placement.CargoFolder, Waiter] = {}
+    started_folders: set[placement.CargoFolder] = set()
+    gpu_folders: set[placement.CargoFolder] = set()
+    folder_holders = {path: list(names) for path, names in inputs.cargo_folder_holders.items()}
     folder_slot_bytes: dict[placement.CargoFolder, int] = {}
     for owner, claim in claims.items():
         folder = inputs.cargo_folders.get(owner)
-        if folder is not None:
-            folder_slot_bytes[folder] = folder_slot_bytes.get(folder, 0) + claim.slot.bytes
+        if folder is None:
+            continue
+        folder_slot_bytes[folder] = folder_slot_bytes.get(folder, 0) + claim.slot.bytes
     first_folder_wait: Waiter | NoWaiter = NoWaiter()
     first_held: RankedWaiter | NoWaiter = NoWaiter()
     first_held_other_than_gpu: RankedWaiter | NoWaiter = NoWaiter()
@@ -2227,12 +2459,39 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         need = row["need"]
         extra = max(0, need - held)
         reused = claim is not None
-        within = reused and need <= held
+        # A retry after a memory stop takes no slot loan: it waits for room and calm pressure (List 888).
+        within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
-        fresh = not estimate_expired(row, now, policy)
         local_route = can_use_natedev(row)
         local = local_route and isinstance(state, QueuedWaiter)
+        wait = inputs.local_waits.get(owner)
+        folder = inputs.cargo_folders.get(owner) if local_route else None
+        folder_busy = folder in inputs.occupied_cargo_folders or folder in gpu_folders
+        # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
+        if "gpu_claim" in row:
+            folder_busy = folder_busy or folder in started_folders
+            # Subtract claim holder reserves and starts in this pass.
+            floor_room = available_for_floor - safety
+            fits = isinstance(inputs.host, HostMemory) and need <= floor_room
+            can_start = (local and not remote_start_pending and disk_allows_start and wait is None
+                         and limits.enabled and not folder_busy and fits)
+            decision = AdmissionDecision("admit" if can_start else "hold",
+                need + safety, 0, safety, used, charged=used + kept, free_passes=fits, reused_slot=reused,
+                room=RoomCheck(need, floor_room, fits, basis=Fits() if fits else DoesNotFit()))
+            cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
+                            else placement.CargoFolderFree())
+            decisions.append(WaiterAdmission(row, decision, state, cargo_folder))
+            if can_start:
+                if folder is not None:
+                    gpu_folders.add(folder)
+                    folder_holders.setdefault(str(folder.path), []).append(holder_name(row))
+                memory_head_seen = True
+                remaining += held - need
+                available_for_floor -= need
+                new_started |= not reused
+            continue
+        fresh = not estimate_expired(row, now, policy)
         repository = row.get("repository_name", "")
         verify_owner = inputs.verify_slot_requests.get(owner)
         limit: records.RepositoryRunLimit | records.NoRepositoryRunLimit = records.NoRepositoryRunLimit()
@@ -2246,11 +2505,10 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         # A run that already holds a place does not wait behind a new run of its repository (rule 7).
         follows_run_limit = runs is not None and not exempt and run_owner not in runs
         run_wait: records.RunLimitFree | records.RunLimitWait = records.RunLimitFree()
-        if (follows_run_limit and isinstance(limit, records.RepositoryRunLimit)
-                and runs is not None and run_owner not in runs and len(runs) >= limit.maximum):
-            run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine)
-        folder = inputs.cargo_folders.get(owner) if local_route else None
-        folder_busy = folder in inputs.occupied_cargo_folders
+        if (isinstance(limit, records.RepositoryRunLimit) and runs is not None
+                and (limit.maximum == 0 or follows_run_limit and len(runs) >= limit.maximum)):
+            run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine,
+                                            tuple(sorted(run_names.get(held, "run " + held) for held in runs)))
         earlier = first_for_folder.get(folder, NoWaiter()) if folder is not None else NoWaiter()
         if not isinstance(earlier, NoWaiter):
             earlier_limit = run_limit_waiters.get(records.waiter_owner(earlier))
@@ -2260,19 +2518,24 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         released = (folder_slot_bytes.get(folder, 0) - held
                     if folder is not None and not folder_busy and isinstance(earlier, NoWaiter) else 0)
         checked_room = remaining + released
-        alone = local and not memory_head_seen and not inputs.reservations and all(
-            isinstance(slot, ContinuationSlot) and slot.owner == owner for slot in active_slots)
         fits = extra <= checked_room
+        # A step alone starts without room only when it can never fit; otherwise it waits for room (List 2671).
+        alone = local and not memory_head_seen and not inputs.reservations and all(
+            isinstance(slot, ContinuationSlot) and slot.owner == owner for slot in active_slots
+        ) and isinstance(inputs.host, HostMemory) and isinstance(inputs.host.total, int) and (
+            extra > inputs.host.total - safety)
         basis: StartBasis = (WithinSlot() if within else Fits() if fits else
                              StartsAlone() if alone else DoesNotFit())
         room_passes = not isinstance(basis, DoesNotFit)
         spacing = (inputs.spacing.at if isinstance(inputs.spacing, NextStartAt) and not due else
                    next_start.at if new_started and now < next_start.at else 0.0)
-        wait = inputs.local_waits.get(owner)
         ready = (local and disk_allows_start and wait is None and not remote_start_pending and fresh
                  and (within or readable and clear and room_passes) and (reused or not spacing))
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
-        gpu_wait = GpuSlotWait(gpu_used, gpu.slots) if gpu_step and gpu_used >= gpu.slots else GpuSlotFree()
+        gpu_key, gpu_limit = gpu.count_key(repository), gpu.limit(repository)
+        gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit, tuple(gpu_holders.get(gpu_key, ())))
+                    if gpu_step and gpu_used[gpu_key] >= gpu_limit
+                    else GpuSlotFree())
         order_hold: NoOrderHold | HeldBehindHead = NoOrderHold()
         ahead = first_held_other_than_gpu if GPU_WAIT_MAY_PASS and not gpu_step else first_held
         if follows_run_limit and (limited := first_held_by_run_limit.get(repository)) is not None:
@@ -2297,7 +2560,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             room_passes, order_hold, 0.0 if reused else spacing,
             reused_slot=reused, room=RoomCheck(extra, checked_room, room_passes, basis=basis),
             gpu=gpu_wait, run_limit=run_wait)
-        cargo_folder = placement.CargoFolderWait() if folder_busy else placement.CargoFolderFree()
+        cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
+                        else placement.CargoFolderFree())
         # A row that waits for its own repository limit, or behind such a row, holds back no
         # other repository, also when it is not ready or does not fit in memory. Its place as
         # memory head starts only when its limit no longer holds it (rule 8).
@@ -2307,19 +2571,34 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         run_limit_line: HeldByRunLimit | NotHeldByRunLimit = HeldByRunLimit() if held_by_run_limit else NotHeldByRunLimit()
         decisions.append(WaiterAdmission(row, decision, state, cargo_folder, run_limit_line))
         if can_start:
+            if folder is not None:
+                started_folders.add(folder)
+                folder_holders.setdefault(str(folder.path), []).append(holder_name(row))
             memory_head_seen = True
             remaining += held + released - need
-            gpu_used += gpu_step
+            available_for_floor -= need
+            gpu_used[gpu_key] += gpu_step
+            if gpu_step:
+                gpu_holders.setdefault(gpu_key, []).append(holder_name(row))
             if runs is not None:
                 runs.add(run_owner)
+                run_names[run_owner] = holder_name(row)
             if not reused:
                 new_started = True
+        elif remote_start_pending and local and not folder_busy and isinstance(order_hold, NoOrderHold):
+            # A row that starts on another machine keeps its place and its own need on natedev.
+            # Rows behind it start in the room that is left (List 705).
+            memory_head_seen = True
+            remaining -= extra
         elif local or folder_busy:
             if folder_busy and isinstance(first_folder_wait, NoWaiter):
                 first_folder_wait = records.stored_waiter(row)
             if held_by_run_limit:
                 run_limit_waiters[owner] = repository
                 _ = first_held_by_run_limit.setdefault(repository, row)
+            elif owner in inputs.stopped_clients and not folder_busy:
+                # A row whose queue client stopped keeps its place, but the rows behind it may start (List 1188).
+                pass
             else:
                 memory_head_seen |= local
                 if isinstance(first_held, NoWaiter):
@@ -2395,6 +2674,45 @@ def admission_wait_holder(decision: AdmissionDecision, reason: WaitReason,
     return wait_holder_identity(session_id, session_name, unit)
 
 
+def gpu_claim_wait_cause(inputs: QueueInputs, entry: WaiterAdmission) -> HeadCause:
+    row, decision = entry.waiter, entry.decision
+    owner = records.waiter_owner(row)
+    if owner in inputs.pending_remote_starts:
+        return BehindHead("remote startup", row["since"], "")
+    if can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
+        return inputs.build_space
+    if isinstance(entry.cargo_folder, placement.CargoFolderWait):
+        return entry.cargo_folder
+    if isinstance(local_wait := inputs.local_waits.get(owner), placement.EvidenceNeeded):
+        return ReadingUnavailable(local_wait.reason)
+    if isinstance(inputs.host, ReadingUnavailable):
+        return inputs.host
+    if not decision.free_passes:
+        return NeedsMemory(row["need"], decision.room.room + decision.reserve, decision.threshold,
+                           reserve=decision.reserve)
+    return ReadyForAdmission()
+
+
+def gpu_floor_wait(row: Waiter, reason: records.WaitingStepReason) -> bool:
+    cause = reason.cause if isinstance(reason, HeadAdmissionStatus) else reason
+    return "gpu_claim" in row and isinstance(cause, NeedsMemory)
+
+
+def numbered_waiting_view(reading: records.QueueRead) -> records.QueueRead:
+    """Keep only numbered waiters for reason and blocker lookup."""
+    floor_waits = gpu_floor_waits(reading)
+    if not floor_waits:
+        return reading
+    waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in floor_waits)
+    return replace(reading, view=replace(reading.view, waiting=waiting))
+
+
+def gpu_floor_waits(reading: QueueRead) -> set[tuple[int, float]]:
+    reasons = {(step.pid, step.since): step.reason for step in reading.view.waiting}
+    return {key for _, row in reading.ordered if (key := (row["pid"], row["since"])) in reasons
+            and gpu_floor_wait(row, reasons[key])}
+
+
 def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> PassResult:
     next_start = start_spacing_after(now, policy)
     resolved = head_policy(inputs, now, policy, next_start)
@@ -2412,14 +2730,19 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         within = isinstance(decision.room.basis, WithinSlot)
         remote_start_pending = owner in inputs.pending_remote_starts
         local_wait = inputs.local_waits.get(owner)
+        holds_place = "gpu_claim" in row
         if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
-            reason: WaitReason = entry.state
+            reason = entry.state
         else:
-            expired = estimate_expired(row, now, policy)
-            if (not remote_start_pending and can_use_natedev(row)
+            expired = not holds_place and estimate_expired(row, now, policy)
+            if holds_place:
+                cause: HeadCause = (queue_order_reason(decision, RecordedQueueIdentities())
+                                    if isinstance(decision.order_hold, HeldBehindHead)
+                                    else gpu_claim_wait_cause(inputs, entry))
+            elif (not remote_start_pending and can_use_natedev(row)
                     and isinstance(inputs.build_space, records.BuildSpaceHold)):
                 if expired:
-                    cause: HeadCause = EstimateExpired(row.get("estimated_at", now))
+                    cause = EstimateExpired(row.get("estimated_at", now))
                 elif isinstance(decision.order_hold, HeldBehindHead):
                     cause = queue_order_reason(decision, RecordedQueueIdentities())
                 else:
@@ -2446,7 +2769,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
             elif expired:
                 cause = EstimateExpired(row.get("estimated_at", now))
             else:
-                cause = cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities()))
+                cause = memory_stop_retry_cause(
+                    cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities())), row)
             if isinstance(cause, StartSpacingWait):
                 spacing_waits[owner] = cause.at
             reason = HeadAdmissionStatus(decision, row["need"], available, cause=cause) if first else cause
@@ -2458,11 +2782,12 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         blocker: BlockingIndex | NoSingleBlocker | BlockerNotRequested = BlockerNotRequested()
         if owner in inputs.blockers_for and decision.state == "hold" and isinstance(entry.state, QueuedWaiter):
             if not endings:
-                endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy), now, policy)
+                endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy),
+                                    now, policy)
                                 for ended in range(len(inputs.running)))
             blocker = blocking_index(owner, endings)
-        rows.append(PassRow(owner, decision, reason, blocker, proposal,
-                            admission_wait_holder(decision, reason, inputs, resolved.room)))
+        holder = records.NoHolder() if holds_place else admission_wait_holder(decision, reason, inputs, resolved.room)
+        rows.append(PassRow(owner, decision, reason, blocker, proposal, holder))
     return PassResult(tuple(rows), resolved)
 
 def released_resident_bytes(running: tuple[RunningStep, ...], ended: frozenset[int]) -> int:
@@ -2569,7 +2894,9 @@ def queue_read_from(inputs: QueueInputs, policy: AdmissionPolicy) -> QueueRead:
 
 def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                          result: PassResult) -> QueueRead:
-    ordered = ranked_queue_waiters(inputs)
+    paths = {records.waiter_owner(row): path for path, row in inputs.ordered}
+    ordered = [(paths[owner], rank_waiter(entry.waiter, inputs.waiter_orders[owner]))
+               for entry in result.policy.walk if (owner := records.waiter_owner(entry.waiter)) in paths]
     candidate = result.policy.queued_head
     identities = RecordedQueueIdentities()
     available = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
@@ -2603,7 +2930,8 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                            package=row["package"] if "package" in row else PackageNotRecorded(),
                            job=row.get("job", GATE_JOB_NOT_RECORDED),
                            route=records.waiter_route(row), ci_runner=row.get("ci_runner", ""),
-                           ci_job_start=records.waiter_job_start(row), what=row.get("what", ""))
+                           ci_job_start=records.waiter_job_start(row), what=row.get("what", ""),
+                           gate_targets=row.get("gate_targets"), item=row.get("item"))
         waiting.append(step)
         if isinstance(candidate, QueuedHead) and records.waiter_owner(row) == records.waiter_owner(candidate.waiter):
             width = row.get("test_threads")
@@ -2617,7 +2945,8 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                                     cause=cast(HeadAdmissionStatus, admission.reason).cause)
         else:
             line.append(LineWaiter(step, own.state == "admit", own, *decision_checks(own, step.need, available)))
-    if waiting and isinstance(first, NoWaiter):
+    if isinstance(first, NoWaiter) and any(not gpu_floor_wait(row, step.reason)
+                                         for (_, row), step in zip(ordered, waiting, strict=True)):
         first = TokenWaitersOnly()
     # The compiler source records scan evidence for the alert. The queue view uses sources for swap ownership.
     running = tuple(replace(step, measured=replace(step.measured, anonymous_source=records.NoSource()))
@@ -2632,7 +2961,7 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
         WaitingLine(tuple(line), len(line), sum(item.fits_now for item in line),
                     min((item.waiter.need for item in line), default=0), max((item.waiter.need for item in line), default=0),
                     min((item.waiter.since for item in line), default=inputs.now)),
-        inputs, tuple(row for _, row in ordered), inputs.reservations,
+        replace(inputs, ordered=ordered), tuple(row for _, row in ordered), inputs.reservations,
         inputs.spacing, inputs.priority, room=result.policy.room, policy=policy)
     return QueueRead(view, explanation, ordered)
 
@@ -2796,7 +3125,7 @@ class FinalizationIntents(Protocol):
 def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, now: datetime,
                          status: int | OutcomeNotRecorded = OUTCOME_NOT_RECORDED, *,
                          intents: FinalizationIntents,
-                         end_kind: StepEnd | TokenReturn | HandOff) -> HistoryRecorded | NoHistoryRecorded:
+                         end_kind: StepEnd | TokenReturn | HandOff, landing_merge: bool = False) -> HistoryRecorded | NoHistoryRecorded:
     """Save the peak before removing evidence; the service owns reservation state."""
     maximum = path.with_suffix(".max")
     history_path = path.parent / "anon_peaks.jsonl"
@@ -2804,7 +3133,7 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         targets.extend((progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                        Path(str(sidecar) + ".cloud.json"), sidecar))
+                        remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar))
     require_shared_state_write(Path(__file__), "lint/memory_admit.py", *targets)
     recovering = "finalization" in row
     if not recovering:
@@ -2879,19 +3208,50 @@ def finalize_reservation(path: Path, row: Reservation, outcome: FinalOutcome, no
                          else HandOff() if intent.get("end_kind") == "handoff" else StepEnd()),
             "peak": PeakSampled(intent["peak"]) if intent["peak"] > 0 else NoPositiveSample(),
         }
-        append_queue_time(path.parent, cast(dict[str, object], codec.snapshot_value(event)), ended_at)
+        append_queue_time(path.parent, {**cast(dict[str, object], codec.snapshot_value(event)),
+                                       "landing_merge": landing_merge}, ended_at)
     maximum.unlink(missing_ok=True)
     path.with_suffix(".wave").unlink(missing_ok=True)
     if row["sidecar"]:
         sidecar = Path(row["sidecar"])
         for sample in (progress.progress_path(sidecar, "json"), progress.progress_path(sidecar, "log"),
-                       Path(str(sidecar) + ".cloud.json"), sidecar):
+                       remote_use.use_path(sidecar), Path(str(sidecar) + ".cloud.json"), sidecar):
             try:
                 sample.unlink(missing_ok=True)
             except PermissionError:
                 pass
     intents.clear(row)
     return result
+
+
+def landing_wait_report(directory: Path, since: float) -> str:
+    """Summarize completed memory waits for the selected queue arrivals."""
+    try:
+        members = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        members = staff.StaffSnapshot(())
+    landing: list[float] = []
+    before: list[float] = []
+    unit: list[float] = []
+    for step in read_queue_lifetimes(directory):
+        wait = step.memory_wait_s
+        if step.since < since or isinstance(wait, MemoryWaitIncomplete):
+            continue
+        if step.landing_merge == "landing":
+            landing.append(wait)
+            continue
+        staff_chain = tuple(land_runs.session_staff_chain(members, step.session_id))
+        if (step.landing_merge == "unmarked" and step.step == "gate"
+                and any(member.id == land_runs.NATEMERGE_STAFF_ID for member in staff_chain)):
+            before.append(wait)
+        elif step.unit or any(member.kind == "unit" for member in staff_chain):
+            unit.append(wait)
+    lines = ["Group\tCount\tMedian (s)\tMax (s)"]
+    for group, waits in (("Pre-merge tests", landing), ("Pre-merge tests before (by session)", before), ("Unit steps", unit)):
+        stats = f"{median(waits):.1f}\t{max(waits):.1f}" if waits else "-\t-"
+        lines.append(f"{group}\t{len(waits)}\t{stats}")
+    lines.append("The report excludes older sessions for unmarked pre-merge tests.")
+    return "\n".join(lines)
 
 
 def main() -> None:
@@ -2939,17 +3299,19 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
         if isinstance(memory, GoneMemory):
             continue
         identity = reservation_identity(row)
+        waiter = row.get("queue_waiter", {})
         running.append(RunningStep(identity["session_id"], identity["session_name"],
                                    identity["step"], identity["folder"], row["need"], memory,
                                    run=row.get("build_run", NoLiveBuildRun()), started_at=step_estimator.epoch(row["admitted_at"]),
                                    unit=identity.get("unit", ""), pid=row["pid"],
-                                   project=step_project(row.get("queue_waiter", {}).get("repository_name", ""), row["repo"]),
+                                   project=step_project(waiter.get("repository_name", ""), row["repo"]),
                                    package=row["package"] if "package" in row else PackageNotRecorded(),
                                    job=row.get("job", GATE_JOB_NOT_RECORDED),
-                                   ci_runner=row.get("queue_waiter", {}).get("ci_runner", ""),
+                                   ci_runner=waiter.get("ci_runner", ""),
                                    route=(records.waiter_route(row["queue_waiter"]) if "queue_waiter" in row
                                           else ANY_ELIGIBLE_TARGET),
-                                   what=row.get("queue_waiter", {}).get("what", "")))
+                                   what=waiter.get("what", ""), gate_targets=waiter.get("gate_targets"),
+                                   item=row.get("item") or waiter.get("item")))
         rows.append(row)
     running.extend(RunningStep("", "sccache.service", "compile", "builds.slice", 0, value,
                    pid=value.pid if isinstance(value, CompilerServiceMemory) else PidNotRecorded())

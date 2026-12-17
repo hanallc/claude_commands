@@ -238,7 +238,7 @@ Other pushers release their holds before tests, validation, Mac pulls, and CI wa
 | `merge_checkpoint.promote_local_checkout` | Main fetch, fast-forward, and eligible push. |
 | `models_registry.store_registry` | Main publication, including fetch, row replay, commit, and push retries. It takes the main lock before the registry lock. |
 | `main_publish.ready` and `main_publish.push` | Separate short holds for preparation and publication. |
-| `merge_gate.promote` | Fetch, ancestry checks, fast-forward, and push after the hold and release waits. |
+| `gate.promote` | Fetch, ancestry checks, fast-forward, and push after the hold and release waits. |
 | `production_lifecycle.promote_main` | Fetch, main checks, and direct or local promotion after CI checks. |
 | `push_direct.sh` | Main publication checks and push through the shell entry. |
 | `restore_unreleased.sh` | Main push through the shell entry after changelog edits and commit. |
@@ -252,11 +252,10 @@ Clearing one completed target preserves other targets and an undelivered notice.
 An old queue without a `pulls` field means one `~/.claude` pull with an unrecorded source.
 An explicit empty list means the pulls finished and only the notice can remain.
 
-After its configured retries, promotion queues SSH exit 255 without a remote `rc=` line and returns `MacPullPending`.
-An answering Mac whose pull fails still fails promotion.
+Promotion does not use this queue: a merge does nothing for the Mac, and the Mac's own `claude-sync` job pulls main.
 `zone.py drain --pulled <path>` skips only the target already pulled by promotion.
 It pulls the other pending targets before it sends the notice.
-`main_publish.mac_pull_command(mac, source)` builds the remote command for `main_publish.pull_mac` and `merge_checkpoint.pull_mac_checkout`.
+`main_publish.mac_pull_command(mac, source)` builds the remote command for `main_publish.pull_mac`.
 `main_publish.remote_path` supplies the shared remote path quoting.
 The command is:
 

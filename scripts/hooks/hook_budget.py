@@ -12,7 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
-__all__ = ["pause_state_root", "print_hook_error", "run_hook_with_budget"]
+__all__ = ["pause_state_root", "print_hook_error", "record_path", "run_hook_with_budget", "scheduled_prompts_path"]
 
 _HOOK_BUDGET_SECONDS = 5
 
@@ -24,6 +24,14 @@ class HookBudgetSpent(Exception):
 def pause_state_root() -> Path:
     return Path(os.environ.get("CONVERSATION_PAUSE_STATE_DIR")
                 or Path.home() / ".local/state/conversation-pause")
+
+
+def record_path(session_id: str) -> Path:
+    return pause_state_root() / f"{session_id}.json"
+
+
+def scheduled_prompts_path(session_id: str) -> Path:
+    return pause_state_root() / "scheduled-prompts" / f"{session_id}.json"
 
 
 def print_hook_error(error: Exception) -> None:
@@ -45,6 +53,13 @@ def _exit_hook_process(run: Callable[[], int]) -> NoReturn:
             _ = sys.stderr.flush()
         finally:
             os._exit(status)
+
+
+def _fork() -> int:
+    # A child copies the unwritten stream buffers, and its exit writes them. Write them once, first.
+    _ = sys.stdout.flush()
+    _ = sys.stderr.flush()
+    return os.fork()
 
 
 def _signal_worker(pid: int) -> None:
@@ -87,7 +102,7 @@ def _supervise_hook(work: Callable[[], None], owner: BinaryIO, deadline: float, 
     _ = os.setsid()
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as completion, os.fdopen(writer, "wb") as running:
-        pid = os.fork()
+        pid = _fork()
         if pid == 0:
             owner.close()
             completion.close()
@@ -112,7 +127,7 @@ def run_hook_with_budget(work: Callable[[], None]) -> None:
     deadline = time.monotonic() + budget
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as owner, os.fdopen(writer, "wb") as owned:
-        pid = os.fork()
+        pid = _fork()
         if pid == 0:
             owned.close()
             _exit_hook_process(lambda: _supervise_hook(work, owner, deadline, budget))

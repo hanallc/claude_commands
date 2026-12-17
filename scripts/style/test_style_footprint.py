@@ -10,17 +10,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import final, override
 
 from scripts.style import style_footprint
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 SCRIPT = Path(__file__).with_name("style_footprint.py")
@@ -39,7 +40,9 @@ class StyleFootprintTests(unittest.TestCase):
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
-        _ = fixture.git("init", "-q", "--initial-branch=main")
+        _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
+        (fixture.repo / ".git/info").mkdir(exist_ok=True)
+        _ = fixture.git("config", "maintenance.auto", "false")
         _ = fixture.git("config", "user.name", "Footprint tests")
         _ = fixture.git("config", "user.email", "footprint@example.invalid")
         _ = fixture.git("config", "commit.gpgsign", "false")
@@ -64,7 +67,14 @@ class StyleFootprintTests(unittest.TestCase):
     def commit(self) -> str:
         _ = self.git("add", "--all")
         _ = self.git("commit", "--allow-empty", "-qm", "Fixture change")
-        return self.git("rev-parse", "HEAD")
+        return self.loose_head()
+
+    def loose_head(self) -> str:
+        """Read the commit that HEAD names from the loose ref file a fixture commit writes."""
+        head = (self.repo / ".git/HEAD").read_text().strip()
+        if not head.startswith("ref: "):
+            return head
+        return (self.repo / ".git" / head.removeprefix("ref: ")).read_text().strip()
 
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         output, errors = io.StringIO(), io.StringIO()
@@ -1925,7 +1935,11 @@ class StyleFootprintTests(unittest.TestCase):
         base = self.commit()
         for path, text in after.items():
             self.write(path, text)
-        head = self.commit()
+        if after.keys() <= before.keys():
+            _ = self.git("commit", "--all", "--allow-empty", "-qm", "Fixture change")
+            head = self.loose_head()
+        else:
+            head = self.commit()
         changes = style_footprint.changes_between(self.repo, base, head)
         return style_footprint.prove_item_moves(changes, style_footprint.RevisionTree(self.repo, base))
 
@@ -1934,6 +1948,20 @@ class StyleFootprintTests(unittest.TestCase):
         self.assertIsInstance(result, style_footprint.NoItemMoves, result)
         assert isinstance(result, style_footprint.NoItemMoves)
         self.assertIn(reason, result.reason)
+
+    def test_revision_texts_leave_missing_names_with_spaces_to_git_show(self) -> None:
+        self.write("src/lib.rs", "pub fn kept() {}\n")
+        head = self.commit()
+        # A missing name prints `<name> missing`; these names make that header three words long.
+        missing = [f"{head}:a b", f"{head}:src blob", f"{head}:src 12"]
+        for name in missing:
+            with self.subTest(name=name), self.assertRaises(style_footprint.CheckCouldNotRun):
+                _ = style_footprint.revision_texts(self.repo, [f"{head}:src/lib.rs", name])
+        with mock.patch.object(style_footprint, "git", return_value="shown\n") as shown:
+            texts = style_footprint.revision_texts(self.repo, [*missing, f"{head}:src/lib.rs", f"{head}:src"])
+        self.assertEqual(texts[f"{head}:src/lib.rs"], "pub fn kept() {}\n")
+        self.assertEqual([texts[name] for name in (*missing, f"{head}:src")], ["shown\n"] * 4)
+        self.assertEqual([call.args[2] for call in shown.call_args_list], [*missing, f"{head}:src"])
 
     def test_whole_sibling_test_file_moves_require_normal_review(self) -> None:
         source = "// Keep the fixture comment.\nuse super::*;\nconst LIMIT: usize = 3;\n"
@@ -2127,13 +2155,146 @@ class StyleFootprintTests(unittest.TestCase):
         self.assert_move_refused("render leaves src/report.rs without a re-export, and src/caller.rs still uses its old "
                                  + "path", before, after)
 
-    def test_a_public_function_move_out_of_a_public_module_is_refused_without_a_reexport(self) -> None:
+    def test_a_public_function_move_out_of_a_public_module_needs_no_unused_reexport(self) -> None:
         after = {
             "src/format.rs": "pub(crate) fn width() -> usize { 8 }\n\n/// Render the report.\npub fn render() -> usize { 3 }\n",
             "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
             "src/caller.rs": "pub(crate) fn call() -> usize { crate::format::render() }\n",
         }
-        self.assert_move_refused("other crates can reach src/report.rs", self.PUBLIC_FILES, after)
+        result = self.prove_move(self.PUBLIC_FILES, after)
+        assert isinstance(result, style_footprint.ItemMoves), result
+        [move] = result.moves
+        self.assertEqual(move.name, "render")
+
+    def test_a_workspace_crate_can_keep_an_old_public_path_in_use(self) -> None:
+        before = {**self.PUBLIC_FILES,
+                  "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                      + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+                  "other/src/lib.rs": "use provider::report::{render as draw};\n"
+                                      + "pub fn frame() -> usize { draw() }\n"}
+        after = {
+            "src/format.rs": "pub(crate) fn width() -> usize { 8 }\n\n/// Render the report.\npub fn render() -> usize { 3 }\n",
+            "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
+            "src/caller.rs": "pub(crate) fn call() -> usize { crate::format::render() }\n",
+        }
+        self.assert_move_refused("render leaves src/report.rs without a re-export, and other/src/lib.rs may use "
+                                 + "its old path", before, after)
+
+    def test_an_untouched_use_group_can_keep_an_old_path_in_use(self) -> None:
+        before = {**self.LIMIT_FILES, "src/reader.rs": "use crate::writer::{LIMIT};\n\n"
+                                                        + "pub(crate) fn read() -> usize { LIMIT }\n"}
+        after = {"src/writer.rs": self.LIMIT_MOVED["src/writer.rs"],
+                 "src/constants.rs": self.LIMIT_MOVED["src/constants.rs"]}
+        self.assert_move_refused("src/reader.rs: a use group names LIMIT", before, after)
+
+    def test_a_module_alias_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            **self.PUBLIC_FILES,
+            "src/lib.rs": self.PUBLIC_FILES["src/lib.rs"] + "pub use report as old;\n",
+            "src/caller.rs": "pub(crate) fn call() -> usize { crate::old::render() }\n",
+        }
+        after = {
+            "src/format.rs": before["src/format.rs"] + "\n/// Render the report.\npub fn render() -> usize { 3 }\n",
+            "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
+        }
+        self.assert_move_refused("render leaves src/report.rs without a re-export, and src/caller.rs may use its old path",
+                                 before, after)
+
+    def test_an_included_file_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            **self.PUBLIC_FILES,
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+            "other/src/lib.rs": 'include!("call.inc");\n',
+            "other/src/call.inc": "pub fn frame() -> usize { provider::report::render() }\n",
+        }
+        after = {
+            "src/format.rs": before["src/format.rs"] + "\n/// Render the report.\npub fn render() -> usize { 3 }\n",
+            "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
+            "src/caller.rs": "pub(crate) fn call() -> usize { crate::format::render() }\n",
+        }
+        self.assert_move_refused("render leaves src/report.rs without a re-export, and other/src/call.inc may use "
+                                 + "its old path", before, after)
+
+    def test_a_grouped_alias_of_a_parent_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            "src/lib.rs": "mod caller;\nmod format;\nmod inner;\nuse crate::inner::{self as old};\n",
+            "src/inner.rs": "pub mod report;\n",
+            "src/inner/report.rs": "pub(crate) fn render() -> usize { 3 }\n",
+            "src/format.rs": "",
+            "src/caller.rs": "pub fn frame() -> usize { crate::old::report::render() }\n",
+        }
+        after = {
+            "src/format.rs": before["src/inner/report.rs"],
+            "src/inner/report.rs": "",
+        }
+        self.assert_move_refused("render leaves src/inner/report.rs without a re-export, and src/caller.rs may use "
+                                 + "its old path", before, after)
+
+    def test_a_reexport_through_a_private_parent_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            "src/lib.rs": "mod format;\nmod inner;\npub use inner::report as old;\n",
+            "src/inner.rs": "pub mod report;\n",
+            "src/inner/report.rs": "pub fn render() -> usize { 3 }\n",
+            "src/format.rs": "",
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+            "other/src/lib.rs": "pub fn frame() -> usize { provider::old::render() }\n",
+        }
+        after = {
+            "src/format.rs": "pub fn render() -> usize { 3 }\n",
+            "src/inner/report.rs": "",
+        }
+        self.assert_move_refused("render leaves src/inner/report.rs without a re-export, and other/src/lib.rs may use "
+                                 + "its old path", before, after)
+
+    def assert_public_move_refused(self, path: str, other_files: dict[str, str]) -> None:
+        before = {**self.PUBLIC_FILES, **other_files}
+        after = {
+            "src/format.rs": before["src/format.rs"] + "\n/// Render the report.\npub fn render() -> usize { 3 }\n",
+            "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
+            "src/caller.rs": "pub(crate) fn call() -> usize { crate::format::render() }\n",
+        }
+        self.assert_move_refused(f"render leaves src/report.rs without a re-export, and {path} may use its old path",
+                                 before, after)
+
+    def test_alternate_rust_source_paths_can_keep_an_old_path_in_use(self) -> None:
+        self.assert_public_move_refused("other/src/call.inc", {
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[lib]\npath = "src/lib.inc"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+            "other/src/lib.inc": '#[path = "call.inc"]\nmod call;\n',
+            "other/src/call.inc": "pub fn frame() -> usize { provider::report::render() }\n",
+        })
+
+    def test_a_canonically_equivalent_identifier_can_keep_an_old_path_in_use(self) -> None:
+        before = {path: text.replace("LIMIT", "KEY") for path, text in self.LIMIT_FILES.items()}
+        before["src/lib.rs"] += "mod caller;\n"
+        before["src/caller.rs"] = "pub(crate) fn call() -> usize { crate::writer::KEY }\n"
+        after = {path: text.replace("LIMIT", "KEY") for path, text in self.LIMIT_MOVED.items()}
+        self.assert_move_refused("KEY leaves src/writer.rs without a re-export, and src/caller.rs may use its old path",
+                                 before, after)
+
+    def test_a_procedural_macro_string_can_keep_an_old_path_in_use(self) -> None:
+        self.assert_public_move_refused("macros/src/lib.rs", {
+            "macros/Cargo.toml": '[package]\nname = "macros"\nversion = "0.1.0"\nedition = "2021"\n'
+                                 + '[lib]\nproc-macro = true\n',
+            "macros/src/lib.rs": "use proc_macro::TokenStream;\n"
+                                  + "#[proc_macro]\npub fn generate(_: TokenStream) -> TokenStream {\n"
+                                  + '    "fn generated() -> usize { provider::report::render() }".parse().unwrap()\n'
+                                  + "}\n",
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n'
+                                + 'macros = { path = "../macros" }\n',
+            "other/src/lib.rs": "macros::generate!();\n",
+        })
+
+    def test_a_doctest_can_keep_an_old_path_in_use(self) -> None:
+        self.assert_public_move_refused("other/src/lib.rs", {
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+            "other/src/lib.rs": "//! ```\n//! assert_eq!(provider::report::render(), 3);\n//! ```\n",
+        })
 
     def test_an_item_move_is_refused_when_the_reexport_widens_its_visibility(self) -> None:
         after = {**self.LIMIT_MOVED, "src/writer.rs": self.LIMIT_MOVED["src/writer.rs"].replace("use ", "pub use ")}

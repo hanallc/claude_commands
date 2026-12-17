@@ -19,6 +19,7 @@ from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.helper_tree_test_support import verify_test_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.direct.tree_watch_test_support import TreeWatchFixture, write_workspace
 from scripts.direct.test_verify_lint_scope import assert_clippy_calls
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
@@ -70,12 +71,12 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
         self.assertNotIn("copies.py", counts, rows)
         # The trace counts interpreter starts, not calls inside the helper.
         self.assertEqual(counts["tree_watch.py"], 2, rows)
-        self.assertEqual(counts["memory_kill.py"], 1, rows)
+        self.assertEqual(counts["memory_kill.py"], 0, rows)
         self.assertEqual(counts["step_context.py"], 0, rows)
         # The live helper serves context and folder calls without new interpreters.
         self.assertEqual(counts["build_folders.py"], 0, rows)
-        # The dev features read also runs in the helper, so no inline Python starts for it.
-        self.assertEqual(len(rows), 6, counts)
+        # Count 6 starts plus 1 per local step. Subtract 1 for memory_kill.py in the restarted helper.
+        self.assertEqual(len(rows), 12, counts)
         # The per-run helper reads the dev features; no Python process of its own starts.
         calls = [line.split("\t") for line in Path(str(trace) + ".calls").read_text().splitlines()]
         in_helper = Counter(call[0] for call in calls)
@@ -132,10 +133,13 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
 
             with self.subTest(fixture="nested SSH"):
                 routing = set_up_fixture(self.addCleanup, VerifySshTargetsFixture())
-                routing.configure("linux,natedev")
-                result = routing.verify("test", "sample", "--target", "linux")
+                routing.configure("mac,natedev")
+                routing.enable_mac()
+                with (routing.root / "mac_test.conf").open("a") as settings:
+                    _ = settings.write(f"linux_only.{routing.root.name}=\n")
+                result = routing.verify("test", "sample", "--target", "mac")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual([event["target"] for event in routing.ssh_events()], ["linux"])
+                self.assertEqual([event["target"] for event in routing.ssh_events()], ["mac"])
                 self.assertEqual(routing.local_runs(), [])
                 self.assertFalse(variables.keys() & routing.environment.keys())
         self.assertFalse(hook.with_suffix(".sh.ran").exists())
@@ -150,7 +154,7 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
         harness = self.root / "code-key.sh"
         _ = harness.write_text("\n".join(shell_function(VERIFY.read_text(), name) for name in ("hash_stream", "lint_code_files", "lint_code_key")))
         environment = {**self.environment, "HOME": str(home), "BUILD_HELPER_ROOT": str(home / ".claude/scripts"),
-                       "LINT_CONFIG_FILE": str(self.config),
+                       "CONF_DIR": str(self.config.parent),
                        "FIX_RETURN_SCRIPT": str(fix_return), "PY": str(self.root / "python-must-not-start")}
         bash = shutil.which("bash")
         assert bash is not None
@@ -189,7 +193,8 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
             tool = shutil.which(name)
             assert tool is not None
             (tools / name).symlink_to(tool)
-        unreadable = self.root / "unreadable.conf"
+        unreadable = self.root / "unreadable/lint.conf"
+        unreadable.parent.mkdir()
         _ = unreadable.write_text("# no read permission\n")
         unreadable.chmod(0)
         self.addCleanup(unreadable.chmod, 0o600)
@@ -203,9 +208,9 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
             with self.subTest(path=path):
                 environment["PATH"] = path  # The restricted PATH forces the real shasum fallback.
                 self.assertEqual(key(), original)
-                environment["LINT_CONFIG_FILE"] = str(unreadable)
+                environment["CONF_DIR"] = str(unreadable.parent)
                 _ = key(unreadable=True)
-                environment["LINT_CONFIG_FILE"] = str(self.config)
+                environment["CONF_DIR"] = str(self.config.parent)
 
 
 class VerifyOutputRootsTests(unittest.TestCase):
@@ -253,13 +258,13 @@ class VerifyOutputRootsTests(unittest.TestCase):
                 + shell_function(VERIFY.read_text(), "set_gate_metadata") + "\n"
                 + shell_function(VERIFY.read_text(), "load_metadata") + "\n"
                 + "cargo() { [[ ${CARGO_FAIL:-0} == 0 ]] || return 1; cat metadata.json; }\n"
-                + 'set_gate_metadata\nprintf "%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
+                + 'GATE_METADATA_FILE=cargo-metadata\nset_gate_metadata\nprintf "%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
                 + 'mkdir .cargo\nprintf \'[build]\\nbuild-dir = "changed-build"\\n\' > .cargo/config.toml\n'
                 + 'METADATA_READY=0; CMD=doc; ARGS=(); load_metadata\n'
                 + 'printf "reused:%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n'
                 + 'export BUILDLOG_OUTPUT_ROOTS=stale; CARGO_FAIL=1\n'
                 + 'set_gate_metadata || true\n'
-                + 'printf "failed:%s:%s\\n" "$GATE_METADATA" "$BUILDLOG_OUTPUT_ROOTS"\n')
+                + 'test ! -e "$GATE_METADATA_FILE"\nprintf "failed::%s\\n" "$BUILDLOG_OUTPUT_ROOTS"\n')
             _ = (workspace / "metadata.json").write_text(metadata)
             environment = verify_test_environment()
             environment.update({"PY": sys.executable, "VERIFY_START_DIR": str(VERIFY.parent),
@@ -293,9 +298,11 @@ class PairedTreeKeyTests(TreeWatchFixture):
         session = self.root / "session"
         session.mkdir(exist_ok=True)
         _ = (session / "lint.conf").write_text("# key input\n")
+        _ = write_config_fixture(session / "direct.conf")
         harness = session / "keys.sh"
         _ = harness.write_text('set -euo pipefail\nCMD=$1; shift; ARGS=("$@")\n'
-                               + 'GATE_METADATA=$TEST_METADATA\n'
+                               + 'GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"\n'
+                               + 'printf "%s\\n" "$TEST_METADATA" > "$GATE_METADATA_FILE"\n'
                                + "\n".join(shell_function(VERIFY.read_text(), name) for name in ("verify_helper", "lint_code_files", "tree_key", "set_verdict_keys")) + '''
 tree_key
 tree_key --tree-content
@@ -305,7 +312,7 @@ printf '%s\\n' "$VERDICT_KEY" "$VERDICT_TREE_KEY"
         self.environment.update({
             "PY": sys.executable, "TEST_METADATA": json.dumps(self.metadata),
             "TREE_WATCH_SCRIPT": str(VERIFY.with_name("tree_watch.py")),
-            "CACHE_DIR": str(session / "cache"), "LINT_CONFIG_FILE": str(session / "lint.conf"),
+            "CACHE_DIR": str(session / "cache"), "CONF_DIR": str(session),
             "HOME": str(self.root), "BUILD_HELPER_ROOT": str(self.root / ".claude/scripts"),
             "FILTER_RUN": "0", "HOLD_WAIT_DIR": str(session),
         })

@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
-from typing import NamedTuple, cast, override
+from typing import BinaryIO, NamedTuple, TextIO, cast, override
 from unittest.mock import ANY, Mock, call, patch
 
 
@@ -34,6 +34,7 @@ from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.production import session_staff, unit_config
+from scripts.production import checkpoint_store, stranded_checkpoints
 from scripts.production import waits_on
 from scripts.astra import astra_work
 from scripts.herdr import herdr, worker_panes
@@ -44,7 +45,7 @@ from scripts.production import style_units
 from scripts.style import style_ledger
 from scripts.style.ledger_test_support import write_style_units
 from scripts.production import staff
-from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_runtime_id, recorded_unit
+from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_runtime_id, private_publication_peer, recorded_unit
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.direct import phase_table
@@ -159,10 +160,12 @@ class UnitPhasesTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
         _ = self.enterContext(patch("socket.gethostname", return_value="natedev"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(private_publication_peer(self.root))
         from scripts.message import process_table
         sessions = self.root / "sessions"
         sessions.mkdir()
         self.enterContext(patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(sessions),
+                                                    "STALL_WATCH_STATE_DIR": str(self.root / "stall-watch"),
                                                     "UNIT_HISTORY_DIR": str(self.root / "history"),
                                                     "UNIT_QUEUE_STATE_DIR": str(self.root / "queue"),
                                                     "XDG_STATE_HOME": str(self.root / "state"),
@@ -190,19 +193,22 @@ class UnitPhasesTests(unittest.TestCase):
         _ = (self.root / "table-conf/statusline.conf").write_text("# whole: 1..\ncounts.retry_seconds=7\n")
         environment = {"HOME": str(self.root), "NOTIFIER_STATE_DIR": str(notifier),
                        "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
+                       "USER_ZONE": "",
                        "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links")}
-        read_text = Path.read_text
+        open_path = Path.open
 
-        def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        def open_source(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                        errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
             if path == ledger:
                 raise PermissionError(str(path))
-            return read_text(path, encoding=encoding, errors=errors)
+            return cast(TextIO | BinaryIO, open_path(path, mode, buffering, encoding, errors, newline))
 
         with (patch.dict(os.environ, environment),
               patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(()))):
             cache = counts_row.write_unit(member.id)
             self.assertEqual(cache.read_text().splitlines()[:2], ["Review: 1 efficiency", ""])
-            with patch.object(Path, "read_text", read), patch.object(time, "time", return_value=1000):
+            self.assertIn(str(self.root / "table-conf/user_zone.conf"), cache.read_text().splitlines()[2:])
+            with patch.object(Path, "open", open_source), patch.object(time, "time", return_value=1000):
                 cache = counts_row.write_unit(member.id)
             line, due, *sources = cache.read_text().splitlines()
             self.assertEqual((line, due), ("", "1007"))
@@ -417,7 +423,7 @@ class UnitPhasesTests(unittest.TestCase):
 
     def test_old_recorder_state_refuses_each_entry_point_before_writing(self) -> None:
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="shape-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="shape", parent=owner.id,
                                 worktree=staff.PresentWorktree("natedev", self.root))
@@ -499,11 +505,16 @@ class UnitPhasesTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, "", "")
 
         def capacity_stop() -> subprocess.CompletedProcess[str]:
+            from scripts.whoami import quota_state
+
+            faults = fixture_member("showrunner", name="fixture-faults")
+            _ = staff.move_duty(staff.Duty.SHOWRUNNER_FAULTS, faults.id)
             output, errors = io.StringIO(), io.StringIO()
             opened = worker_panes.OpenWorker(worker, "pane-1", "terminal-1", herdr.AgentStatus.WORKING)
             closed = worker_panes.ClosedWorker(worker)
             arguments = ["stop"]
-            with (patch.object(session_staff, "pane_parents", return_value=[member]),
+            with (patch.object(quota_state, "no_worker_mode", return_value=True),
+                  patch.object(session_staff, "pane_parents", return_value=[member]),
                   patch.object(worker_panes, "observe_parents", return_value={member.id: [opened]}),
                   patch.object(worker_panes, "observe", side_effect=[[opened], [closed]]) as observed,
                   patch.object(worker_panes, "observe_worker", return_value=closed),
@@ -515,13 +526,12 @@ class UnitPhasesTests(unittest.TestCase):
                   patch.object(worker_panes, "forget_restart"),
                   patch.object(message_send, "send", return_value=message_send.Result("sent", "fixture")),
                   patch.object(worker_capacity, "_send", return_value=True) as send,
-                  patch.object(showrunners, "load_settings_from", return_value={"faults_to": "fixture-faults"}),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
                 code = worker_capacity.main(arguments)
             if code == 1:
                 stop_row.assert_not_called()
                 self.assertEqual(observed.call_count, 1)
-                self.assertEqual(send.call_args_list, [call(member.id, ANY), call("fixture-faults", ANY)])
+                self.assertEqual(send.call_args_list, [call(member.id, ANY), call(f"staff:{faults.id}", ANY)])
                 self.assertIn(refusal.strip(), str(send.call_args_list))
             else:
                 stop_row.assert_called_once_with(worker, ANY, deadline=ANY)
@@ -1292,6 +1302,114 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(result.entries, (unit_phases.WorkItem("Acctload",
                          "Checkpoint e34ccac01 at 17:20; not in the merge line"),))
 
+    def test_board_lists_each_reported_local_checkpoint_file(self) -> None:
+        member = self.member("devtools")
+        _ = self.repository()
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.write_run(member, "checkpoint", [
+            ("acctload", "Load the account"), ("release", "Release the package")], [
+            self.phase_event("checkpoint", "acctload", checkpoint_commit="a" * 40, timestamp_epoch=now - 600),
+            self.phase_event("checkpoint", "release", checkpoint_commit="b" * 40, timestamp_epoch=now - 300)])
+        state = self.root / "stall-watch"
+        first = checkpoint_store.Checkpoint(
+            member.id, "acctload", "a" * 40, now - 600, self.root, "first", reported=now - 120)
+        second = first._replace(commit="c" * 40, time=now - 540, event_id="second")
+        unreported = first._replace(phase="release", commit="d" * 40, event_id="unreported", reported=None)
+        for record in (first, second, unreported):
+            self.assertTrue(checkpoint_store.save(state, record))
+        before = {path: path.read_bytes() for path in state.rglob("*.json")}
+        view = land_queue.LandView({}, {}, {}, frozenset(), {})
+        with patch.object(land_queue, "land_view", return_value=view):
+            rows = detail_rows(self.blocks([member], {}), member.name)
+        self.assertCountEqual([row.state for row in rows if row.work == "Load the account (acctload)"], [
+            "Checkpoint aaaaaaaaa at 17:50; reported 17:58",
+            "Checkpoint ccccccccc at 17:51; reported 17:58",
+        ])
+        self.assertEqual([row.state for row in rows if row.work == "Release the package (release)"],
+                         ["Checkpoint bbbbbbbbb at 17:55; not in sdlc's merge line"])
+        self.assertEqual({path: path.read_bytes() for path in state.rglob("*.json")}, before)
+
+    def test_board_lists_only_overdue_checkpoints_outside_the_merge_line(self) -> None:
+        member = self.member("devtools")
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        base = self.repository()
+        carried = commit_repository(self.root, "Carried checkpoint", allow_empty=True)
+        tip = commit_repository(self.root, "Merge line tip", allow_empty=True)
+        _ = self.git("switch", "-qc", "separate-checkpoint", base)
+        commit = commit_repository(self.root, "Separate checkpoint", allow_empty=True)
+        _ = self.git("switch", "-q", "main")
+        integration = self.root / "integration"
+        _ = self.git("worktree", "add", "-b", "integration", str(integration), tip)
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"- **Merge checkout:** `{integration}`\n")
+        owner_id = staff.StaffId("merge-owner")
+        owner = staff.StaffRow(owner_id, "showrunner", "merge-owner", staff.StaffRoot(), current_session=owner_id,
+                               doc=staff.LiveDoc("natedev", doc))
+        snapshot = staff.StaffSnapshot((member, owner))
+        pending = checkpoint_store.Checkpoint(member.id, "6", commit, now - 600, self.root, "first")
+        reported = pending._replace(phase="7", event_id="second", reported=now - 120)
+        fresh = pending._replace(phase="8", time=now - 300, event_id="fresh")
+        queued = pending._replace(phase="9", commit=carried, event_id="queued")
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text(json.dumps([{"destination": owner.name, "commits": [tip]}]))
+        with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
+              patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(subprocess, "run", wraps=subprocess.run) as git):
+            lines = unit_phases.orphan_checkpoint_lines([fresh, queued, pending, reported], snapshot,
+                                                       now=now, zone=ZoneInfo("UTC"))
+        self.assertTrue(git.call_args_list)
+        self.assertTrue(all(cast(float, call.kwargs["timeout"]) > 0 for call in git.call_args_list))
+        self.assertEqual(lines, [
+            f"devtools phase 6: checkpoint {commit[:9]} at 17:50; report pending",
+            f"devtools phase 7: checkpoint {commit[:9]} at 17:50; reported 17:58",
+        ])
+
+    def test_board_reports_the_repository_when_a_checkpoint_git_read_times_out(self) -> None:
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        commit = self.repository()
+        record = checkpoint_store.Checkpoint("unit", "6", commit, now - 600, self.root, "first")
+        with (patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(stranded_checkpoints, "git_check_seconds", return_value=2),
+              patch.object(stranded_checkpoints, "merge_rows", return_value=stranded_checkpoints.MergeLine([])),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 2)) as git,
+              session_staff.anomalies() as anomalies):
+            self.assertEqual(unit_phases.orphan_checkpoint_lines([record], staff.StaffSnapshot(()),
+                                                                 now=now, zone=ZoneInfo("UTC")), [])
+        self.assertGreater(cast(float, git.call_args.kwargs["timeout"]), 0)
+        self.assertLessEqual(cast(float, git.call_args.kwargs["timeout"]), 2)
+        self.assertTrue(any(f"{self.root}: Git cat-file exceeded its deadline" in line for line in anomalies))
+
+    def test_board_requires_the_repository_and_commit_for_a_pending_notice(self) -> None:
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.repository()
+        commit = commit_repository(self.root, "Unmerged checkpoint", allow_empty=True)
+        valid = checkpoint_store.Checkpoint("unit", "6", commit, now - 600, self.root, "first")
+        missing_repository = valid._replace(phase="7", repository=self.root / "missing")
+        missing_commit = valid._replace(phase="8", commit="1" * 40)
+        with (patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(stranded_checkpoints, "merge_rows", return_value=stranded_checkpoints.MergeLine([])),
+              session_staff.anomalies()):
+            lines = unit_phases.orphan_checkpoint_lines([missing_repository, missing_commit, valid],
+                                                       staff.StaffSnapshot(()), now=now, zone=ZoneInfo("UTC"))
+        self.assertEqual(lines, [f"unit phase 6: checkpoint {commit[:9]} at 17:50; report pending"])
+
+    def test_board_hides_pending_checkpoints_on_local_origin_main_without_fetching(self) -> None:
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        merged = self.repository()
+        tip = commit_repository(self.root, "Advance origin main", allow_empty=True)
+        _ = self.git("update-ref", "refs/remotes/origin/main", tip)
+        pending = commit_repository(self.root, "Unmerged checkpoint", allow_empty=True)
+        closed = checkpoint_store.Checkpoint("unit", "6", merged, now - 600, self.root, "merged")
+        opened = closed._replace(phase="7", commit=pending, event_id="pending")
+        with (patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(stranded_checkpoints, "merge_rows", return_value=stranded_checkpoints.MergeLine([])),
+              patch.object(subprocess, "run", wraps=subprocess.run) as git):
+            lines = unit_phases.orphan_checkpoint_lines([closed, opened], staff.StaffSnapshot(()),
+                                                       now=now, zone=ZoneInfo("UTC"))
+        self.assertEqual(lines, [f"unit phase 7: checkpoint {pending[:9]} at 17:50; report pending"])
+        self.assertNotIn("fetch", [cast(list[str], call.args[0])[3] for call in git.call_args_list])
+
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
         member = self.member("finished")
         dependent = self.member("dependent")
@@ -1453,9 +1571,8 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertFalse(waits_on.on_main(repository, checkpoint))
         self.assertTrue(waits_on.on_main(repository, base))
         self.assertFalse(waits_on.on_main(self.root, base))
-        doc = self.root / "cargo-production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n"
-                           + f"- **Showrunner checkout:** {repository}\n- **Log:** LOG\n")
+        doc = repository / "cargo-production.md"
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc("natedev", doc))
         members: list[staff.StaffRow] = []
         for name in ("handler", "port"):
@@ -1495,9 +1612,8 @@ class UnitPhasesTests(unittest.TestCase):
         foreign_new = commit_repository(foreign, "AWS new spend tool", allow_empty=True)
         _ = subprocess.run(["git", "-C", str(foreign), "update-ref", "refs/remotes/origin/main", "HEAD"],
                            check=True, capture_output=True)
-        foreign_doc = self.root / "aws-production.md"
-        _ = foreign_doc.write_text(f"# Production\n- **Merge branch:** main\n"
-                                   + f"- **Showrunner checkout:** {foreign}\n- **Log:** LOG\n")
+        foreign_doc = foreign / "aws-production.md"
+        _ = foreign_doc.write_text("# Production\n- **Merge branch:** main\n")
         foreign_owner = fixture_member("showrunner", name="aws-owner", doc=staff.LiveDoc("natedev", foreign_doc))
         targets = [fixture_member("unit", name=name, parent=owner.id,
                                   worktree=staff.PresentWorktree(machine, self.root / f"{name}-worktree"))
@@ -1825,7 +1941,7 @@ class UnitPhasesTests(unittest.TestCase):
                 row: dict[str, object] = {"commit": "b" * 40, "production": "sdlc", "unit": "other", "phase": "delivery",
                     "landed": True, "step": "push", "state": "done", "detail": "", "time": recorded}
                 _ = path.write_text(json.dumps(row) + "\n")
-                self.assertIn("b" * 40, land_runs.last_results())
+                self.assertEqual(land_runs.last_results()["b" * 40]["time"], "")
                 rendered = self.blocks([member], {})
                 self.assertIn(("Now", "Delivery (delivery)",
                     "Checkpoint aaaaaaaaa at time not recorded; not in sdlc's merge line"), detail_rows(rendered, member.name))
@@ -2724,7 +2840,7 @@ class UnitPhasesTests(unittest.TestCase):
         first = fixture_member("unit", name="first", parent=owner.id)
         second = fixture_member("unit", name="second", parent=owner.id)
         doc = self.root / "status-production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = staff.set_doc(owner.id, staff.LiveDoc("natedev", doc))
         first_session = unit("first", live("first")).session
         assert first_session is not None
@@ -2750,10 +2866,10 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertIn("**second** — idle", resumed)
         self.assertNotIn("The unit is paused", resumed)
         for activity, hold, expected, detached in (("busy", "", "busy", False), ("shell", "", "busy", False),
-                ("busy", "pause", "paused", False), ("busy", "exit", "exited", False),
+                ("busy", "pause", "paused", False), ("busy", "exit", "busy", False),
                 ("idle", "", "busy", True), ("busy", "", "busy", True),
                 ("starting", "", "busy", False), ("starting", "", "busy", True),
-                ("starting", "pause", "paused", True), ("starting", "exit", "exited", True)):
+                ("starting", "pause", "paused", True), ("starting", "exit", "busy", True)):
             with self.subTest(activity=activity, hold=hold):
                 _ = staff.resume(first.id)
                 if hold == "pause":
@@ -2816,6 +2932,8 @@ class UnitPhasesTests(unittest.TestCase):
     def test_anomaly_keys_follow_the_joined_text_and_use_the_configured_window(self) -> None:
         config = self.root / "table-conf/production.conf"
         _ = write_config_fixture(config, "units_anomaly_repeat_minutes=2.5\n")
+        holder = fixture_member("producer", name="anomaly-recipient")
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, holder.id)
         messages = (("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
                     ("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
                     ("anomaly: census took longer than 11 s", "anomaly: café unreadable"))
@@ -2850,16 +2968,19 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "anomaly: could not send unit anomalies: repeat setting unavailable\n")
 
     def assert_anomaly_delivery(self, *, send_code: int, send_output: str = "") -> None:
+        _ = self.git("init", "-q", "-b", "main")
         from scripts.production import session_staff
 
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="anomaly-owner", doc=staff.LiveDoc("natedev", doc))
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, owner.id)
         member = fixture_member("unit", name="member", parent=owner.id)
         config = self.root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "production.conf",
-                                 "unit_anomalies_to=fixture-director\nunits_anomaly_repeat_minutes=60\n")
+                                 "unit_anomalies_to=unit-anomalies\nunits_anomaly_repeat_minutes=60\n")
+        _ = write_config_fixture(config / "user_zone.conf")
         def observed(*, record: staff.StaffSnapshot, running: object = None) -> tuple[session_staff.LabeledSession, ...]:
             self.assertEqual(record.by_id(member.id), member)
             self.assertIsNone(running)
@@ -2900,7 +3021,7 @@ class UnitPhasesTests(unittest.TestCase):
         call = sender.call_args
         assert call is not None
         command = cast(list[str], call.args[0])
-        self.assertEqual(command[command.index("--to") + 1], "fixture-director")
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{owner.id}")
         self.assertRegex(command[command.index("--key") + 1], r"^unit-anomalies:[0-9a-f]{12}$")
         self.assertEqual(command[command.index("--repeat-minutes") + 1], "60")
         message = command[command.index("--text") + 1]
@@ -2910,14 +3031,15 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(len(extra), 1 if send_code else 0, output.getvalue())
         if send_code:
             self.assertEqual(extra, [
-                "anomaly: could not send unit anomalies to fixture-director: "
+                f"anomaly: could not send unit anomalies to staff:{owner.id}: "
                 + "stderr: fixture send failed fixture failure detail stdout: fixture delivery detail"
             ])
         self.assertEqual(staff.by_id(member.id), member)
 
     def test_table_without_anomalies_sends_no_message(self) -> None:
+        _ = self.git("init", "-q", "-b", "main")
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="quiet-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
@@ -2936,9 +3058,11 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(staff.by_id(member.id), member)
 
     def test_census_failure_preserves_director_presence_and_reports_workers_unknown(self) -> None:
+        _ = self.git("init", "-q", "-b", "main")
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="failed-owner", doc=staff.LiveDoc("natedev", doc))
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, owner.id)
         _ = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
 
@@ -2963,10 +3087,12 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual([line for line in lines if line.startswith("anomaly:")],
                          ["anomaly: census took longer than 10 s"])
         sender.assert_called_once()
+        arguments = cast(list[str], sender.call_args.args[0])
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"staff:{owner.id}")
 
     def production_document(self, doc: Path) -> None:
-        _ = doc.write_text(doc.read_text() + f"\n- **Merge branch:** main\n"
-                           + f"- **Showrunner checkout:** {self.root}\n- **Log:** log.md\n")
+        _ = self.git("init", "-q", "-b", "main")
+        _ = doc.write_text(doc.read_text() + "\n- **Merge branch:** main\n")
         _ = fixture_member("showrunner", name="show", doc=staff.LiveDoc(remote.local_machine(), doc))
 
     def test_main_keeps_plan_history_functions_intact_while_it_reads_and_renders(self) -> None:
@@ -3098,7 +3224,7 @@ class UnitPhasesTests(unittest.TestCase):
     def test_style_kind_routes_to_the_ticket_table(self) -> None:
         doc = self.root / "style-production.md"
         _ = doc.write_text(f"# Production\n- **Kind:** style\n- **Merge branch:** style/main\n"
-                           + f"- **Branch point:** main\n- **Showrunner checkout:** `{self.root}`\n")
+                           + "- **Branch point:** main\n")
         write_style_units(doc)
         self.production_document(doc)
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True,
@@ -3139,8 +3265,7 @@ class UnitPhasesTests(unittest.TestCase):
         from scripts.style import style_config
 
         doc = self.root / "product-production.md"
-        _ = doc.write_text(f"# Production\n- **Kind:** product\n- **Merge branch:** main\n"
-                           + f"- **Showrunner checkout:** {self.root}\n")
+        _ = doc.write_text("# Production\n- **Kind:** product\n- **Merge branch:** main\n")
         write_style_units(doc, (style_config.StyleUnitAssignment(
             "cargo-liner-style", ("names", "values", "types", "modules")),))
         self.production_document(doc)
@@ -3203,7 +3328,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = self.enterContext(patch.dict(os.environ, {"STYLE_LEDGER_STATE_DIR": str(self.root / "state")}))  # pyright: ignore[reportAny]
         doc = self.root / "style-production.md"
         _ = doc.write_text(f"# Production\n- **Kind:** style\n- **Merge branch:** style/main\n"
-                           + f"- **Branch point:** main\n- **Showrunner checkout:** `{self.root}`\n")
+                           + "- **Branch point:** main\n")
         write_style_units(doc)
         self.production_document(doc)
         owner = fixture_member("showrunner", name="show", doc=staff.LiveDoc(remote.local_machine(), doc))

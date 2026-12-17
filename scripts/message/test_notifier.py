@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import json
 import os
 import shlex
@@ -10,12 +12,15 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
+from uuid import uuid4
 
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.production_doc import read_production
 from scripts.production.update_registration import scheduled_prompt
@@ -28,6 +33,7 @@ from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lib import user_zone
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 SCRIPT = Path(__file__).with_name("notifier.sh")
@@ -53,7 +59,11 @@ class NotifierTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, fixture_zsh_environment())))
+        _ = write_config_fixture(self.root / "config/user_zone.conf")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_zsh_environment(),
+            "NOTIFIER_PLATFORM": "linux",
+        })))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.owned = OwnedTestProcesses()
         self.addCleanup(self.owned.finish)
@@ -91,14 +101,42 @@ class NotifierTests(unittest.TestCase):
         self.live_socket.bind(str(self.socket_path))
         self.record("sid-1")
 
-    def scheduled_owner(self) -> tuple[staff.StaffRow, Path]:
+    def scheduled_owner(self, name: str = "demo") -> tuple[staff.StaffRow, Path]:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         doc = self.root / "production.md"
-        _ = doc.write_text(f"# Production — demo\n\n## Production Context\n\n"
-                           + f"- **Merge branch:** main\n- **Showrunner checkout:** `{self.root}`\n"
-                           + "- **Log:** production.log\n- **Updates:** every 2 minutes\n")
-        owner = recorded_showrunner("demo", doc)
+        _ = doc.write_text(f"# Production — {name}\n\n## Production Context\n\n"
+                           + "- **Merge branch:** main\n"
+                           + "- **Updates:** every 2 minutes\n")
+        owner = recorded_showrunner(name, doc)
         self.record(owner.current_session)
         return owner, doc
+
+    def test_tick_registers_the_refusal_scan_without_a_showrunner(self) -> None:
+        hostname = self.launcher_dir / "hostname"
+        _ = hostname.write_text("#!/bin/sh\necho natedev\n")
+        hostname.chmod(0o755)
+        with mock.patch.dict(os.environ, {"NOTIFIER_REFUSED_ACTIONS": "1"}):
+            _ = self.successful("tick")
+            folder = self.state_dir / "refused-actions"
+            configuration = (folder / "conf").read_text()
+            self.assertIn("EVERY=1\n", configuration)
+            self.assertIn("-m scripts.production.refused_actions scan\n", configuration)
+            _ = self.successful("stop", "refused-actions")
+            _ = self.successful("tick", now=MINUTE + 60)
+            self.assertIn("ENABLED=0\n", (folder / "state").read_text())
+            self.assertEqual((folder / "conf").read_text(), configuration)
+        self.assertFalse(self.launch_pids.exists())
+
+    def test_tick_installs_and_runs_refusals_only_on_natedev(self) -> None:
+        hostname = self.launcher_dir / "hostname"
+        _ = hostname.write_text("#!/bin/sh\necho mac\n")
+        hostname.chmod(0o755)
+        with mock.patch.dict(os.environ, {"NOTIFIER_REFUSED_ACTIONS": "1"}):
+            _ = self.successful("tick")
+            self.assertFalse((self.state_dir / "refused-actions").exists())
+            _ = self.successful("new", "refused-actions", "--every", "1", "--run", "true")
+            _ = self.successful("tick", now=MINUTE + 60)
+        self.assertFalse(self.launch_pids.exists())
 
     def test_fixed_timer_delivers_to_current_session_after_clear_without_rewriting_its_target(self) -> None:
         owner, doc = self.scheduled_owner()
@@ -138,26 +176,188 @@ class NotifierTests(unittest.TestCase):
         assert retained is not None
         self.assertEqual(retained.current_session, current)
 
+    def test_scheduled_timer_without_a_socket_reuses_its_delivery_id_after_a_move(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        row, _document = self.scheduled_owner(f"{prefix}-showrunner")
+        name = "fixture-renamed-showrunner"
+        row = staff.rename(row.id, name)
+        config_dir = Path(os.environ["CONF_DIR"])
+        for config in ("machines", "send"):
+            _ = write_config_fixture(config_dir / f"{config}.conf")
+        _ = write_config_fixture(config_dir / "staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        _ = write_config_fixture(config_dir / "send_repeat_guard.conf", "# whole: 3..\nrepeat_count=10\n")
+        sender = self.root / "scheduled-send.py"
+        _ = sender.write_text("""import json, os, sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.message import codex_daemon, roster, send
+from scripts.production import staff
+
+args = sys.argv[1:]
+if "--to" not in args:
+    raise SystemExit(0)
+Path(os.environ["FAKE_SEND_ARGS"]).write_text("\\n".join(args))
+host = os.environ["NOTICE_MACHINE"]
+identity = args[args.index("--to") + 1].removeprefix("staff:")
+owner = staff.resolve_owner(staff.snapshot(), staff.StaffId(identity))
+assert isinstance(owner, staff.StaffOwner)
+root = Path(os.environ["XDG_STATE_HOME"])
+thread = owner.native_session
+entry = roster.RosterEntry(
+    machine=host, kind="codex", role="showrunner", name=owner.row.name, status="idle",
+    reach=roster.Messageable(f"codex:{thread}"), cwd=str(root), showrunner=roster.RunsProduction(owner.row.name),
+    director=roster.NoDirector(), assignment=roster.NotAWorker(), thread=roster.CodexThread(thread),
+    daemon=codex_daemon.CodexDaemon(root, root / "codex.sock"),
+)
+
+def queue(daemon, thread, text, **options):
+    assert daemon.socket == root / "codex.sock"
+    options["before_request"]()
+    with (root / "deliveries.jsonl").open("a") as output:
+        output.write(json.dumps([thread, text]) + "\\n")
+    if os.environ.get("NOTICE_QUEUE_UNCONFIRMED"):
+        return codex_daemon.QueueUnconfirmed("fixture lost the queue reply")
+    return codex_daemon.Queued()
+
+with (patch.object(send, "machine", return_value=host),
+      patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+      patch.object(codex_daemon, "queue", side_effect=queue)):
+    result = send.send(send.parse(args))
+print(result.outcome.upper() + ": " + result.detail)
+raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
+""")
+        py = SCRIPT.parents[1] / "lib/py"
+        _ = self.fake_send.write_text("#!/bin/sh\nexec "
+                                     + shlex.join([str(py), str(sender)]) + ' "$@"\n')
+        state = self.root / "private-state"
+        state.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(state), "NOTICE_MACHINE": "natedev"})))
+        _ = self.successful("new", name, "--to", f"session:{row.id}", "--every", "2", "--prompt", "scheduled",
+                            "--test-role", row.kind)
+        (self.sessions_dir / "live.json").unlink()
+        started = datetime.fromtimestamp(NOW, ZoneInfo("UTC"))
+        row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=started)
+        notifier, calls = self.record_fire_processes()
+        with (mock.patch(__name__ + ".SCRIPT", notifier), mock.patch.dict(os.environ, {"SHOWN_ZONE": "UTC"})):
+            _ = self.successful("fire", name, now=MINUTE + 120, send_rc=3)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "send.py scheduled-target", "update_registration.py delivery", "send.py --to",
+        ])
+        self.assertTrue(self.send_args.exists(), (self.state_dir / name / "fire.log").read_text())
+        first = self.send_args.read_text().splitlines()
+        self.assertEqual(first[first.index("--to") + 1], f"staff:{row.id}")
+        self.assertIn(f"--production {name}", "\n".join(first))
+        receipt = first[first.index("--delivery-id") + 1]
+        self.assertTrue(staff.delivery_recorded(row.id, receipt))
+        record = staff.snapshot()
+        current = record.by_id(row.id)
+        assert current is not None and isinstance(current.ownership, staff.RecordedOwnership)
+        fenced = replace(current, ownership=replace(current.ownership, fenced=True))
+        write_text_atomic(self.root / "staff.json", replace(
+            record, rows=tuple(fenced if member.id == row.id else member for member in record.rows)).encode())
+        successor = staff.publish_owner(fenced, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
+                                        "codex", "mac", started_at=started)
+        with mock.patch.dict(os.environ, {"NOTICE_MACHINE": "mac"}):
+            _ = self.successful("tick", now=MINUTE + 240)
+            retry = self.send_args.read_text().splitlines()
+            self.assertEqual(retry, first)
+            _ = self.successful("tick", now=MINUTE + 360)
+        following = self.send_args.read_text().splitlines()
+        self.assertEqual(following[following.index("--to") + 1], f"staff:{row.id}")
+        self.assertNotEqual(following[following.index("--delivery-id") + 1], receipt)
+        deliveries = [cast(tuple[str, str], json.loads(line))
+                      for line in (state / "deliveries.jsonl").read_text().splitlines()]
+        self.assertEqual([thread for thread, _text in deliveries], [row.current_session, successor.current_session])
+
+        with mock.patch.dict(os.environ, {"NOTICE_MACHINE": "mac"}):
+            with mock.patch.dict(os.environ, {"NOTICE_QUEUE_UNCONFIRMED": "1"}):
+                _ = self.successful("tick", now=MINUTE + 480)
+            uncertain = self.send_args.read_text().splitlines()
+            uncertain_id = uncertain[uncertain.index("--delivery-id") + 1]
+            _ = self.successful("tick", now=MINUTE + 600)
+        following = self.send_args.read_text().splitlines()
+        following_id = following[following.index("--delivery-id") + 1]
+        self.assertNotEqual(following_id, uncertain_id)
+        self.assertFalse(staff.delivery_recorded(row.id, uncertain_id))
+        fire_log = (self.state_dir / name / "fire.log").read_text()
+        self.assertTrue(staff.delivery_recorded(row.id, following_id), fire_log)
+        self.assertEqual(fire_log.count(f"delivery {uncertain_id!r} is uncertain"), 1)
+        delivered = [cast(tuple[str, str], json.loads(line))
+                     for line in (state / "deliveries.jsonl").read_text().splitlines()]
+        self.assertEqual([thread for thread, _text in delivered],
+                         [row.current_session, successor.current_session, successor.current_session,
+                          successor.current_session])
+
     def test_tick_drains_repeat_notices_only_from_the_configured_local_state(self) -> None:
         pending = self.root / "repeat-outbox"
         pending.mkdir()
         launched = self.root / "drain.argv"
         launcher = self.launcher_dir / "systemd-run"
         _ = launcher.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {shlex.quote(str(launched))}\n')
-        config = self.root / "selected.conf"
+        config = self.root / "selected"
+        _ = write_config_fixture(config / "user_zone.conf")
         with mock.patch.dict(os.environ, {"NOTIFIER_REPEAT_STATE": str(pending),
-                                         "SEND_REPEAT_CONFIG": str(config), "XDG_STATE_HOME": str(self.root / "xdg")}):
+                                         "CONF_DIR": str(config), "XDG_STATE_HOME": str(self.root / "xdg")}):
             _ = self.successful("tick")
             _ = self.successful("tick")
         arguments = launched.read_text().splitlines()
         self.assertIn("--no-block", arguments)
         self.assertIn("SEND_REPEAT_STATE=" + str(pending), arguments)
-        self.assertIn("SEND_REPEAT_CONFIG=" + str(config), arguments)
+        self.assertIn("CONF_DIR=" + str(config), arguments)
         self.assertIn("XDG_STATE_HOME=" + str(self.root / "xdg"), arguments)
         self.assertEqual(arguments[-2:], [str(self.fake_send), "repeat-notices"])
         self.assertIn("notices", arguments)
         self.assertTrue(any(value.endswith("/repeat_guard.py") for value in arguments))
         self.assertFalse(self.send_args.exists(), "the tick ran the drain synchronously")
+
+    def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
+        launched = self.root / "job-retry.argv"
+        result = self.root / "job-retry.log"
+        launcher = self.launcher_dir / "systemd-run"
+        _ = launcher.write_text(f'''#!/bin/sh
+printf "%s\\n" "$@" >> {shlex.quote(str(launched))}
+while [ "$1" != -- ]; do shift; done
+shift
+env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
+''')
+        _ = self.new()
+        _ = self.successful("tick", now=MINUTE + 120)
+        self.assertTrue(self.send_args.is_file())
+        self.assertFalse(launched.exists())
+
+        staff_file = Path(os.environ["STAFF_FILE"])
+        pending = staff_file.parent / "document-jobs/pending"
+        pending.mkdir(parents=True)
+        job = pending.parent / f"i1716-{uuid4().hex[:8]}-job"
+        job.mkdir()
+        pointer = pending / "saved-job"
+        _ = pointer.write_text(str(job) + "\n")
+        _ = self.successful("tick", now=MINUTE + 240)
+        arguments = launched.read_text().splitlines()
+        self.assertEqual(arguments.count("--no-block"), 1)
+        self.assertIn(f"STAFF_FILE={staff_file}", arguments)
+        self.assertEqual(arguments[-1], "retry-document-notices")
+        self.assertTrue(arguments[-2].endswith("/herdr/turn_end.py"))
+        self.assertFalse(pointer.exists())
+        self.assertEqual(result.read_text(), "")
+
+        _ = launched.unlink()
+        home = self.root / "default-home"
+        default_pending = home / ".local/state/staff/document-jobs/pending"
+        default_pending.mkdir(parents=True)
+        default_pointer = default_pending / "saved-job"
+        _ = default_pointer.write_text(str(job) + "\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            _ = os.environ.pop("STAFF_FILE")
+            _ = self.successful("tick", now=MINUTE + 360)
+        arguments = launched.read_text().splitlines()
+        command = arguments[arguments.index("--") + 1:]
+        self.assertEqual(len(command), 3)
+        self.assertTrue(command[0].endswith("/lib/py"))
+        self.assertEqual(command[-1], "retry-document-notices")
+        self.assertFalse(default_pointer.exists())
+        self.assertEqual(result.read_text(), "")
 
     def record(self, session_id: str, path: Path | None = None, updated: int = 1) -> None:
         record = {
@@ -168,10 +368,10 @@ class NotifierTests(unittest.TestCase):
         _ = (self.sessions_dir / "live.json").write_text(json.dumps(record))
 
     def run_cli(self, *args: str, now: int = NOW, send_rc: int = 0) -> subprocess.CompletedProcess[str]:
-        owned = OwnedTestProcesses()
         command = ["zsh", str(SCRIPT), *args]
         environment = self.owned.environment({
             **os.environ,
+            "CONF_DIR": os.environ.get("CONF_DIR", str(self.root / "config")),
             "NOTIFIER_STATE_DIR": str(self.state_dir),
             "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
             "NOTIFIER_SEND": str(self.fake_send),
@@ -181,29 +381,19 @@ class NotifierTests(unittest.TestCase):
             "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
         })
         if not process_boundary_for_case(self) and "SHOWN_ZONE" not in environment:
-            config = environment.get("USER_ZONE_CONF") or str(
-                Path(user_zone.__file__).resolve().parents[2] / "config/user_zone.conf")
-            if not Path(config).is_absolute():
-                config = str(Path.cwd() / config)
             try:
-                with mock.patch.object(user_zone, "CONF", config):
-                    zone = invoke_cli(user_zone, user_zone.main, [], environment, self.root)
+                zone = invoke_cli(user_zone, user_zone.main, [], environment, self.root)
             except Exception:
                 # The shell ignores helper failures and uses the machine zone.
                 environment["SHOWN_ZONE"] = ""
             else:
                 environment["SHOWN_ZONE"] = zone.stdout.rstrip("\n") if zone.returncode == 0 else ""
-        child = subprocess.Popen(
-            command,
-            env=environment,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        owned.track(child, group=True)
-        try:
-            output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
-            return subprocess.CompletedProcess(command, child.wait(), output, errors)
-        finally:
-            owned.finish()
+        # A tick can exit before its background jobs finish. Keep ownership until test cleanup.
+        child = self.enterContext(launch_process(
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
+        output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+        return subprocess.CompletedProcess(command, child.wait(), output, errors)
 
     def successful(self, *args: str, now: int = NOW, send_rc: int = 0) -> str:
         result = self.run_cli(*args, now=now, send_rc=send_rc)
@@ -408,34 +598,48 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(self.state()["NEXT_DUE"], str(MINUTE + 240))
         self.assertRegex(self.lines()[-1], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+ / \d\d:\d\d:\d\d UTC \| exit 0 \| to session:sid-1 uds:.+ \| fake send result$")
 
-    def test_scheduled_prompt_fire_ignores_schedule_and_hold(self) -> None:
+    def record_fire_processes(self) -> tuple[Path, Path]:
+        scripts = self.root / "fixture-checkout/scripts"
+        (scripts / "message").mkdir(parents=True)
+        (scripts / "lib").mkdir()
+        notifier = scripts / "message/notifier.sh"
+        _ = notifier.write_text(SCRIPT.read_text())
+        calls = self.root / "fire-processes"
+        python = scripts / "lib/py"
+        source = SCRIPT.parents[1]
+        _ = python.write_text(
+            "#!/bin/sh\n"
+            + 'printf "%s %s\\n" "${1##*/}" "${2-}" >> ' + shlex.quote(str(calls)) + "\n"
+            + f'script=${{1#{shlex.quote(str(scripts))}/}}\nshift\n'
+            + f'exec {shlex.quote(str(source / "lib/py"))} {shlex.quote(str(source))}/"$script" "$@"\n'
+        )
+        python.chmod(0o755)
+        sender = self.root / "recorded-send"
+        _ = sender.write_text(
+            "#!/bin/sh\n"
+            + f'printf "send.py %s\\n" "$1" >> {shlex.quote(str(calls))}\n'
+            + f'exec {shlex.quote(str(self.fake_send))} "$@"\n'
+        )
+        sender.chmod(0o755)
+        _ = self.enterContext(mock.patch.object(self, "fake_send", sender))
+        return notifier, calls
+
+    def test_legacy_scheduled_prompt_fire_ignores_schedule_and_hold_without_owner_lookup(self) -> None:
         owner = self.scheduled_owner()[0]
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root / "home")})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(self.root / "home"), "SHOWN_ZONE": "UTC",
+        })))
         _ = self.successful("new", "example", "--to", "session:" + owner.id, "--every", "2",
                             "--prompt", "scheduled", "--hold")
         configuration = self.state_dir / "example" / "conf"
         with configuration.open("a") as output:
             _ = output.write("FROM=showrunner-timer-old-name\n")
         before = configuration.read_bytes()
-        scripts = self.root / "scripts"
-        (scripts / "message").mkdir(parents=True)
-        (scripts / "lib").mkdir()
-        notifier = scripts / "message/notifier.sh"
-        _ = notifier.write_text(SCRIPT.read_text())
-        calls = self.root / "delivery.calls"
-        python = scripts / "lib/py"
-        source = SCRIPT.parents[1]
-        _ = python.write_text(
-            "#!/bin/sh\n"
-            + 'case "$1" in */production/update_registration.py) '
-            + f'printf "%s\\n" "$2" >> {shlex.quote(str(calls))} ;; esac\n'
-            + f'script=${{1#{shlex.quote(str(scripts))}/}}\nshift\n'
-            + f'exec {shlex.quote(str(source / "lib/py"))} {shlex.quote(str(source))}/"$script" "$@"\n'
-        )
-        python.chmod(0o755)
+        notifier, calls = self.record_fire_processes()
+        fire_processes = ["sessions.py member-socket", "update_registration.py delivery", "send.py --to"]
         with mock.patch(__name__ + ".SCRIPT", notifier):
             _ = self.successful("fire", "example")
-        self.assertEqual(calls.read_text().splitlines(), ["delivery"])
+        self.assertEqual(calls.read_text().splitlines(), fire_processes)
         arguments = self.send_args.read_text().splitlines()
         self.assertIn("--text", arguments)
         self.assertEqual(arguments[arguments.index("--from") + 1], "showrunner-timer-" + owner.name)
@@ -445,7 +649,7 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(self.state()["NEXT_DUE"], str(MINUTE + 120))
         with mock.patch(__name__ + ".SCRIPT", notifier):
             _ = self.successful("fire", "example", now=NOW + 1)
-        self.assertEqual(calls.read_text().splitlines(), ["delivery", "delivery"])
+        self.assertEqual(calls.read_text().splitlines(), fire_processes * 2)
         self.assertEqual(len([line for line in self.lines() if " | exit 0 | " in line]), 2)
         self.assertEqual(configuration.read_bytes(), before)
 
@@ -545,6 +749,21 @@ class NotifierTests(unittest.TestCase):
             _ = self.successful("tick", send_rc=3)
         self.assertIn("clear-check: fake send result", (self.state_dir / "notifier.log").read_text())
 
+    def test_tick_retries_question_push_retirement_only_when_bindings_exist(self) -> None:
+        notify = self.root / "notify"
+        with mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(notify)}):
+            _ = self.successful("tick")
+            self.assertFalse(self.send_args.exists())
+            bindings = notify / "question-pushes"
+            bindings.mkdir(parents=True)
+            _ = (bindings / "fixture.json").write_text("{}")
+            _ = self.successful("tick")
+            self.assertEqual(self.send_args.read_text().splitlines(), ["question-push-drain"])
+            self.send_args.unlink()
+            _ = (notify / "silence-kept.jsonl").write_text("{}\n")
+            _ = self.successful("tick")
+        self.assertEqual(self.send_args.read_text().splitlines(), ["question-push-release"])
+
     def test_tick_on_another_notifier_state_never_reads_the_real_emergencies(self) -> None:
         state = self.root / "xdg"
         (state / "message").mkdir(parents=True)
@@ -565,7 +784,7 @@ class NotifierTests(unittest.TestCase):
             ["zsh", str(SCRIPT), "tick"],
             env=self.owned.environment({
                 **os.environ,
-                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "PATH": os.pathsep.join((str(fake_bin), str(self.launcher_dir), os.environ["PATH"])),
                 "NOTIFIER_STATE_DIR": str(self.state_dir),
                 "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
                 "NOTIFIER_SEND": str(self.fake_send),
@@ -646,31 +865,40 @@ class NotifierTests(unittest.TestCase):
         for args in (("new", "bad/name", "--to", "x", "--every", "1", "--command", "x"),
                      ("new", "x", "--to", "x", "--every", "0", "--command", "x")):
             self.assertEqual(self.run_cli(*args).returncode, 2)
+        self.assertIn("[--test-role <kind>]", self.run_cli().stderr)
         _ = self.successful("remove", "example")
         _ = self.successful("remove", "example")
         self.assertEqual(self.run_cli("status", "example").returncode, 1)
 
-    def test_health_fails_after_two_failed_runs(self) -> None:
-        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 3'")
+    def test_health_reports_the_first_failed_tick_without_sending(self) -> None:
+        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 7'")
         _ = self.successful("tick")
         fire_log = self.state_dir / "example" / "fire.log"
         _ = fire_log.write_text("earlier | run exit 3\nlater | run timeout\n")
-        _ = self.successful("fire", "example")
         self.assertEqual(self.successful("health", "example").strip(), "ok")
-        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 7'")
-        _ = self.successful("fire", "example")
-        failing = self.run_cli("health", "example")
-        self.assertEqual(failing.returncode, 1)
-        self.assertEqual(failing.stdout.strip(), "failing: last two runs exit 3, exit 7")
+        for code, minute in ((7, 1), (9, 2)):
+            with self.subTest(code=code):
+                now = MINUTE + minute * 60
+                _ = self.successful("new", "example", "--every", "1", "--run", f"/bin/sh -c 'exit {code}'", now=now)
+                _ = self.successful("tick", now=now)
+                _ = self.wait_for_text(fire_log, f"run result exit {code}")
+                self.assertFalse(self.send_args.exists())
+                failing = self.run_cli("health", "example", now=now)
+                self.assertEqual(failing.returncode, 1)
+                self.assertEqual(failing.stdout.strip(), f"failing: last run exit {code}")
+                self.assertFalse(self.send_args.exists())
 
-    def test_health_is_ok_after_a_success_between_failed_runs(self) -> None:
-        for code in (3, 0, 7):
-            _ = self.successful("new", "example", "--every", "1", "--run", f"/bin/sh -c 'exit {code}'")
-            _ = self.successful("fire", "example")
+    def test_health_recovers_after_a_successful_run(self) -> None:
         _ = self.successful("tick")
+        for code in (3, 0, 7):
+            with self.subTest(code=code):
+                _ = self.successful("new", "example", "--every", "1", "--run", f"/bin/sh -c 'exit {code}'")
+                _ = self.successful("fire", "example")
+                health = self.run_cli("health", "example")
+                self.assertEqual(health.returncode, 1 if code else 0)
+                self.assertEqual(health.stdout.strip(), f"failing: last run exit {code}" if code else "ok")
         self.assertEqual([line.rsplit(" | ", 1)[-1] for line in self.lines()],
                          ["run result exit 3", "run result exit 0", "run result exit 7"])
-        self.assertEqual(self.successful("health", "example").strip(), "ok")
 
     def test_run_only_tick_logs_success_without_sending(self) -> None:
         output = self.root / "runs"
@@ -688,22 +916,18 @@ class NotifierTests(unittest.TestCase):
         _ = self.successful("tick", now=MINUTE + 120)
         self.assertEqual(self.wait_for_text(output, "runrun"), "runrun")
 
-    def test_run_only_timeout_counts_as_a_failed_run_in_health(self) -> None:
-        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 7'")
-        _ = self.successful("tick", now=MINUTE + 60)
-        _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result exit 7")
-        self.assertFalse(self.send_args.exists())
+    def test_health_fails_after_one_run_timeout(self) -> None:
         slow = self.root / "slow-run"
         blocked = self.root / "run-blocked"
         os.mkfifo(blocked)
         _ = slow.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$$\" >> {self.blocked_pids}\nexec /bin/cat < {blocked}\n")
         slow.chmod(0o755)
         _ = self.successful("new", "example", "--every", "1", "--run", str(slow), "--timeout", "1")
-        _ = self.successful("tick", now=MINUTE + 120)
+        _ = self.successful("tick", now=MINUTE + 60)
         _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result timeout")
-        failing = self.run_cli("health", "example", now=MINUTE + 120)
+        failing = self.run_cli("health", "example", now=MINUTE + 60)
         self.assertEqual(failing.returncode, 1)
-        self.assertEqual(failing.stdout.strip(), "failing: last two runs exit 7, timeout")
+        self.assertEqual(failing.stdout.strip(), "failing: last run timeout")
         self.assertFalse(self.send_args.exists())
 
     def test_run_marker_wait_reports_an_exited_child(self) -> None:
@@ -729,7 +953,7 @@ class NotifierTests(unittest.TestCase):
         )
         job.chmod(0o755)
         _ = self.successful("new", "example", "--every", "1", "--run", str(job))
-        tick = subprocess.Popen(
+        tick = self.enterContext(launch_process(
             ["zsh", str(SCRIPT), "tick"],
             env=self.owned.environment({
                 **os.environ,
@@ -738,9 +962,8 @@ class NotifierTests(unittest.TestCase):
                 "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
                 "NOTIFIER_NOW_EPOCH": str(MINUTE + 60),
             }),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        self.owned.track(tick, group=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
         try:
             _, stderr = tick.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(tick.returncode, 0, stderr)

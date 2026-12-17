@@ -1,6 +1,7 @@
 """The shared page status keeps state, age and request timing together."""
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
@@ -18,15 +19,61 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
-from scripts.review_links.browser_test_support import STATUS_PAGES, firefox_probe_results, status_configuration
+from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
+from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
+                                                       firefox_until_complete, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
                             current_session=staff.StaffId("session-owner"))
+
+
+class CodeBlockTests(unittest.TestCase):
+    def test_long_fence_closes_only_at_a_line_of_the_same_length(self) -> None:
+        for length in (4, 6):
+            for line_end in ("\n", "\r\n"):
+                with self.subTest(length=length, line_end=line_end):
+                    fence = "`" * length
+                    code = line_end.join(("```", "#222", fence + "`", "Answers"))
+                    text = line_end.join((fence + "sh", code, fence))
+                    self.assertEqual(page_frame.render_code_blocks(text, lambda prose: prose),
+                                     page_frame.copy_code_block(code))
+
+    def test_fenced_code_ends_at_its_first_closing_line(self) -> None:
+        for line_end in ("\n", "\r\n"):
+            with self.subTest(line_end=line_end):
+                code = "  printf x" + line_end * 2
+                adjacent = line_end.join(("```sh", "```", "```sh", code, "```"))
+                self.assertIsNone(page_frame.CODE_BLOCK.fullmatch(adjacent))
+                self.assertEqual(page_frame.render_code_blocks(adjacent, self.fail),
+                                 page_frame.copy_code_block("") + page_frame.copy_code_block(code))
+
+    def test_one_fence_fullmatches_with_lf_and_crlf(self) -> None:
+        for line_end in ("\n", "\r\n"):
+            for code in ("", "  printf x" + line_end + "printf y  " + line_end):
+                with self.subTest(line_end=line_end, code=code):
+                    lines = ("```sh", code, "```") if code else ("```sh", "```")
+                    match = page_frame.CODE_BLOCK.fullmatch(line_end.join(lines))
+                    if match is None:
+                        self.fail("The code fence must match the complete text.")
+                    self.assertEqual(page_frame.code_block_html(match), page_frame.copy_code_block(code))
+
+
+class ImageZoomAssetTests(unittest.TestCase):
+    def test_a_served_page_gets_the_zoom_once(self) -> None:
+        page = b"<html><head><title>x</title></head><body><p>x</p></body></html>"
+        once = page_frame.with_zoom(page)
+        script, style = page_frame.ZOOM_SCRIPT.encode(), page_frame.ZOOM_STYLE.encode()
+        self.assertEqual((once.count(script), once.count(style)), (1, 1))
+        # The script adds its panel to the body, so it runs at the end of the body.
+        self.assertLess(once.index(style), once.index(b"</head>"))
+        self.assertLess(once.index(b"<p>x</p>"), once.index(script))
+        self.assertLess(once.index(script), once.index(b"</body>"))
+        self.assertEqual(page_frame.with_zoom(once), once)
+        self.assertEqual(page_frame.with_zoom(b"<p>fragment</p>"), b"<p>fragment</p>")
 
 
 class PageStatusTests(unittest.TestCase):
@@ -51,9 +98,35 @@ class PageStatusTests(unittest.TestCase):
                 source = (scripts / path).read_text(encoding='utf-8')
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
+    def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images, investigations_page,
+                                          list_page, new_item_dialog, page_version, review_page)
+        pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
+            ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
+            ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
+            ("change browser", change_browser.VERSION_PARTS, change_browser.SCRIPT_VERSION),
+            ("images", images.VERSION_PARTS, images.SCRIPT_VERSION),
+            ("investigations", investigations_page.VERSION_PARTS, investigations_page.SCRIPT_VERSION),
+            ("list", list_page.VERSION_PARTS, list_page.SCRIPT_VERSION),
+            ("review", review_page.VERSION_PARTS, review_page.SCRIPT_VERSION))
+        for _, parts, version in pages:
+            self.assertEqual(page_version.script_version(*parts), version)
+        shared = {"New item SCRIPT": new_item_dialog.SCRIPT, "New item STYLE": new_item_dialog.STYLE,
+                  "New item PAGE_STATE_STYLE": new_item_dialog.PAGE_STATE_STYLE, "STYLE": page_frame.STYLE,
+                  "REFRESH_SCRIPT": page_frame.REFRESH_SCRIPT, "HEADING_STYLE": page_frame.HEADING_STYLE,
+                  "OWNER_STYLE": page_frame.OWNER_STYLE, "PAGE_SCRIPT_ERRORS": page_frame.PAGE_SCRIPT_ERRORS,
+                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS}
+        for name, part in shared.items():
+            index = page_version.SHARED_PARTS.index(part)
+            changed = (*page_version.SHARED_PARTS[:index], part + "//", *page_version.SHARED_PARTS[index + 1:])
+            with self.subTest(part=name), patch.object(page_version, "SHARED_PARTS", changed):
+                for page, parts, version in pages:
+                    self.assertNotEqual(page_version.script_version(*parts), version, page)
+
     def test_page_owner_uses_current_name_and_parent_chain(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
+        _ = write_config_fixture(root / "review_links.conf")
         _ = config.write_text("page.list.owner=owner\nowner.default=default\n", encoding="utf-8")
         document = root / "remote" / "production.md"
         live = staff.LiveDoc("natedev", document)
@@ -69,7 +142,9 @@ class PageStatusTests(unittest.TestCase):
         self.assertEqual(review_submissions.page_owner("list", settings, replace(rows, rows=(parent, default, wrapped))), parent)
         self.assertEqual(review_submissions.page_owner("list", settings, replace(rows, rows=(parent, default))), default)
         self.assertEqual(review_submissions.page_owner("images", settings, rows), default)
-        with (patch.object(staff, "local_snapshot", return_value=rows),
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        with (patch.object(staff, "local_snapshot", return_value=replace(rows, rows=(*rows.rows, producer))),
               patch.dict(os.environ, {"CONF_DIR": str(root)}),
               patch.object(subprocess, "Popen", side_effect=AssertionError("The owner launched a process."))):
             page = serve.owned_document(b'<html><head></head><body><main><h1>The List</h1></main></body></html>', "list")
@@ -80,7 +155,7 @@ class PageStatusTests(unittest.TestCase):
                       + page_frame.HEADING_MEASURE.encode() + b'</main>', page)
         self.assertIn(page_frame.HEADING_STYLE.encode(), page)
         self.assertIn(b'class="staff-name" data-color-text="role.showrunner"', page)
-        self.assertIn(b'aria-label="New item for Current &amp; name" title="New item for Current &amp; name"', page)
+        self.assertIn(b'aria-label="New item" title="New item"', page)
         self.assertEqual(page.count(b'<dialog id="review-new-item"'), 1)
         self.assertEqual(page_frame.with_owner(page, "list", owner, rows, lambda: self.fail("The dialog already exists.")), page)
 
@@ -114,9 +189,20 @@ class PageStatusTests(unittest.TestCase):
   frameElement.style.height='800px';
   await painted();
   const frozen=document.querySelector('.page-top');
+  // Under load the resize observer can measure the new frame width a few frames late.
+  const measured=()=>Math.abs(parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)-
+   frozen.getBoundingClientRect().height)<1;
+  for(const end=performance.now()+5000;!measured() && performance.now()<end;) await painted();
   const parts=[frozen,...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
   const boxes=()=>parts.map(element=>element.getBoundingClientRect());
   const content=document.querySelector('#jump-link');
+  const rootStyle=getComputedStyle(document.documentElement);
+  const padding=parseFloat(rootStyle.scrollPaddingTop);
+  check(padding===stuckPageActionsBottom() &&
+   Math.abs(padding-frozen.getBoundingClientRect().height)<1,
+   'Scroll padding and the action reader use the measured header height.');
+  check(getComputedStyle(content).getPropertyValue('--page-top-height')==='',
+   'Page content does not inherit the measured header height.');
   const before=boxes(), contentTop=content.getBoundingClientRect().top;
   scrollTo({top:600,behavior:'instant'});
   await painted();
@@ -219,6 +305,12 @@ class PageStatusTests(unittest.TestCase):
  const hold=(id,receiver='The producer of the final review card')=>
   heldFetch('/hold-'+id,{method:'POST'},receiver).catch(error=>error);
  const undoButtons=()=>[...stack().querySelectorAll('button')];
+ const toasts=()=>stack()?.querySelectorAll('button').length || 0;
+ const insetMatchesStack=()=>Math.abs(inset()-(host.defaultView.innerHeight-stack().getBoundingClientRect().top))<1;
+ const settle=async (test,condition)=>{
+  for(let frame=0;frame<60 && !test();frame++) await painted();
+  if(!test()) throw new Error('Undo stack did not settle: '+condition);
+ };
  const clearButtons=()=>{
   const top=stack().getBoundingClientRect().top;
   return [...controls.querySelectorAll('button')].every(button=>{
@@ -255,7 +347,7 @@ class PageStatusTests(unittest.TestCase):
   scrollTo({top:bottom(),behavior:'instant'});
   const baseline=bottom(),start=controls.getBoundingClientRect().bottom;
   const first=hold('a');
-  await painted();
+  await settle(()=>toasts()===1 && insetMatchesStack(),'one toast and its measured inset');
   const one=stack().getBoundingClientRect();
   check(one.width<=280 && Math.abs(one.right-374)<1 && Math.abs(one.bottom-820)<1,
    'The stack wraps at 280 px and stays at the bottom right.');
@@ -263,7 +355,7 @@ class PageStatusTests(unittest.TestCase):
   check(Math.abs(inset()-one.height-24)<1 && Math.abs(bottom()-baseline-inset())<1,
    'The scroll range and scroll padding use the measured stack height and bottom gap.');
   const second=hold('b','Another producer');
-  await painted();
+  await settle(()=>toasts()===2 && insetMatchesStack(),'two toasts and their measured inset');
   const both=stack().getBoundingClientRect();
   check(both.height>one.height && Math.abs(inset()-both.height-24)<1,
    'The scroll padding grows when a second toast appears.');
@@ -271,10 +363,12 @@ class PageStatusTests(unittest.TestCase):
   await painted();
   check(clearButtons(),'All last card buttons can scroll fully above the stack.');
   undoButtons().at(-1).click();
-  await second;await painted();
+  await second;
+  await settle(()=>toasts()===1 && insetMatchesStack(),'one toast and the reduced inset after Undo');
   check(Math.abs(inset()-one.height-24)<1,'The scroll padding shrinks when one toast leaves.');
   undoButtons()[0].click();
-  await first;await painted();
+  await first;
+  await settle(()=>!stack() && !root.hasAttribute('data-send-undo-space'),'no stack or inset after Undo');
   check(!stack() && !root.hasAttribute('data-send-undo-space') &&
    getComputedStyle(root).scrollPaddingBottom==='auto' && bottom()===baseline,
    'The scroll space and scroll padding disappear when the stack empties.');
@@ -284,7 +378,7 @@ class PageStatusTests(unittest.TestCase):
     def test_phone_undo_stack_caps_below_the_frozen_header(self) -> None:
         self.check_phone_undo_stack(r'''
   const sends=Array.from({length:20},(_,index)=>hold(index.toString(16)));
-  await painted();
+  await settle(()=>toasts()===20 && insetMatchesStack(),'twenty toasts and their measured inset');
   const box=stack(),initial=box.getBoundingClientRect();
   check(box.scrollHeight>box.clientHeight && initial.top>=96,
    'The capped stack scrolls below the 56 px console header and a full button.');
@@ -311,7 +405,8 @@ class PageStatusTests(unittest.TestCase):
   check(last.bottom<=box.getBoundingClientRect().bottom && last.top>=top,
    'The last Undo button scrolls fully into view.');
   buttons.forEach(button=>button.click());
-  await Promise.all(sends);await painted();
+  await Promise.all(sends);
+  await settle(()=>!stack(),'no capped stack after Undo');
   check(!stack(),'Undo removes the capped stack.');
 ''')
 
@@ -319,7 +414,7 @@ class PageStatusTests(unittest.TestCase):
     def test_short_undo_stack_fits_one_full_toast(self) -> None:
         self.check_phone_undo_stack(r'''
   const first=hold('a'),second=hold('b');
-  await painted();
+  await settle(()=>toasts()===2 && insetMatchesStack(),'two toasts and their inset in the short viewport');
   const box=stack();
   box.scrollTop=box.scrollHeight;
   const area=box.getBoundingClientRect(),last=box.lastElementChild.getBoundingClientRect();
@@ -373,7 +468,8 @@ class PageStatusTests(unittest.TestCase):
   const box=footer.closest('.review-box');
   const baseline=footer.getBoundingClientRect().bottom;
   const first=hold('a'),second=hold('b');
-  await painted();
+  await settle(()=>toasts()===2 && footer.getBoundingClientRect().bottom<baseline,
+   'two toasts and a raised footer in the linked card');
   check(footer.getBoundingClientRect().bottom<baseline && clearsStack(),
    'Later fits above the stack in a full-height linked card.');
   const bottomWithStack=footer.getBoundingClientRect().bottom;
@@ -383,17 +479,22 @@ class PageStatusTests(unittest.TestCase):
   later.click();await painted();
   check(!doc.querySelector('[data-later-menu]').hidden,'Later opens its menu.');
   undoButtons().forEach(button=>button.click());
-  await Promise.all([first,second]);await painted();
+  await Promise.all([first,second]);
+  await settle(()=>!stack() && !doc.documentElement.hasAttribute('data-send-undo-space'),
+   'no stack or linked card inset after Undo');
   check(!stack() && !doc.documentElement.hasAttribute('data-send-undo-space') &&
    footer.getBoundingClientRect().bottom===baseline,'Undo restores the full-height card.');
   later.click();
   const sends=Array.from({length:20},(_,index)=>hold(index.toString(16)));
-  await painted();
+  await settle(()=>toasts()===20 && box.hasAttribute('data-whole-scroll'),
+   'twenty toasts and whole-card scrolling');
   box.scrollTop=box.scrollHeight;
   check(box.hasAttribute('data-whole-scroll') && box.scrollTop>0 && clearsStack(),
    'With a capped stack, the full card scrolls until Later clears the stack.');
   undoButtons().forEach(button=>button.click());
-  await Promise.all(sends);await painted();
+  await Promise.all(sends);
+  await settle(()=>!stack() && !box.hasAttribute('data-whole-scroll'),
+   'no stack and body-only scrolling after Undo');
   check(!box.hasAttribute('data-whole-scroll') && footer.getBoundingClientRect().bottom===baseline,
    'The body scrolls again after the stack leaves.');
 ''', linked_card=card)
@@ -665,16 +766,24 @@ class PageStatusTests(unittest.TestCase):
   document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
   document.querySelector('#geographies').textContent='Geography';
   const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  // The page measures the frozen top in its resize listener. A slow frame can apply the new frame width after two frames.
+  const resized=()=>new Promise(resolve=>addEventListener('resize',resolve,{once:true}));
   const frozen=document.querySelector('.page-top'), regions=document.querySelector('nav.regions');
   const banner=document.querySelector('[data-page-status]');
   for(const state of ['Live','Late']){
    for(const width of [1440,320]){
+    const sized=resized();
     frameElement.style.width=width+'px';
     banner.dataset.state=state;
     scrollTo({top:2000,behavior:'instant'});
+    await sized;
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
+    const top=parseFloat(getComputedStyle(regions).top);
+    if(Math.abs(top-above)>=1){
+     failures.push(width+' px, '+state+': the sticky offset must match the frozen top height.');
+    }
     const hit=document.elementFromPoint((bar.left+bar.right)/2,bar.top+1);
     if(scrollY<1000 || Math.abs(bar.top-above)>=1 || bar.bottom>innerHeight || !regions.contains(hit)){
      failures.push(width+' px, '+state+': the region filter must stay in view below the frozen top and take a click at its top.');
@@ -686,9 +795,11 @@ class PageStatusTests(unittest.TestCase):
   spacer.style.height='400px';
   quotas.before(spacer);
   for(const width of [1440,440]){
+   const sized=resized();
    frameElement.style.width=width+'px';
    history.replaceState(null,'',location.pathname);
    scrollTo({top:0,behavior:'instant'});
+   await sized;
    await painted();
    location.hash='prices-quotas';
    await painted();
@@ -751,49 +862,10 @@ class PageStatusTests(unittest.TestCase):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the Builds paused badge.")
-    def test_builds_paused_badge_matches_main_and_stays_visible(self) -> None:
-        markup = builds_page()
-        paused = (b'<script>document.addEventListener("DOMContentLoaded",()=>setPaused(true));</script>'
-                  + b'<style>*,*::before,*::after{animation:none!important;transition:none!important}</style></head>')
-        markup = markup.replace(b'</head>', paused, 1)
-        still = markup.replace(b'<head>', b'<head><script>window.fetch=()=>new Promise(()=>{});</script>', 1)
-        for width in (1440, 320):
-            with self.subTest(width=width):
-                self.assertTrue(firefox_screenshot(still, width, 800) == firefox_screenshot(without_frozen_top(still), width, 800),
-                                "At scroll zero the paused page must match the page without the frozen top.")
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- try{
-  frameElement.style.height='800px';
-  document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
-  const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const badge=document.querySelector('#paused');
-  // The badge takes no clicks; a hit test with clicks on shows what is drawn on top.
-  badge.style.pointerEvents='auto';
-  for(const width of [1440,320]){
-   frameElement.style.width=width+'px';
-   scrollTo({top:0,behavior:'instant'});
-   await painted();
-   const start=badge.getBoundingClientRect();
-   scrollTo({top:1200,behavior:'instant'});
-   await painted();
-   const box=badge.getBoundingClientRect(), inset=box.height/2;
-   const shown=[box.left+inset,(box.left+box.right)/2,box.right-inset].every(x=>[box.top+2,(box.top+box.bottom)/2,box.bottom-2]
-    .every(y=>badge.contains(document.elementFromPoint(x,y))));
-   if(badge.hidden || scrollY!==1200 || box.top!==start.top || box.height===0 || !shown){
-    failures.push(width+' px: the paused badge must stay in place and in view when the page scrolls.');
-   }
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        self.assertEqual(firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
-
     def test_accounts_shows_the_configured_owner_and_names_the_route(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
+        _ = write_config_fixture(root / "review_links.conf")
         document = root / "production.md"
         showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
                                     current_session=staff.StaffId("session-showrunner"),
@@ -805,12 +877,13 @@ class PageStatusTests(unittest.TestCase):
         rows = staff.StaffSnapshot((unit, showrunner, producer))
         content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
         cases = (
-            ("unit", unit, rows, unit, showrunner, "role.unit-director"),
-            ("showrunner", showrunner, rows, showrunner, showrunner, "role.showrunner"),
-            ("producer", producer, rows, producer, producer, "role.producer"),
-            ("inactive unit", unit, replace(rows, pending_retire=(unit.id,)), showrunner, showrunner, "role.showrunner"),
+            ("unit", unit, rows, unit, showrunner, "role.unit-director", "New item for accounts"),
+            ("showrunner", showrunner, rows, showrunner, showrunner, "role.showrunner", "New item for natedev"),
+            ("producer", producer, rows, producer, producer, "role.producer", "New item for producer"),
+            ("inactive unit", unit, replace(rows, pending_retire=(unit.id,)), showrunner, showrunner,
+             "role.showrunner", "New item"),
         )
-        for case, configured, members, shown, route, color in cases:
+        for case, configured, members, shown, route, color, label in cases:
             with self.subTest(case=case):
                 _ = config.write_text(f"page.accounts.owner={configured.id}\n", encoding="utf-8")
                 settings = conf.read(config)
@@ -821,7 +894,6 @@ class PageStatusTests(unittest.TestCase):
                 self.assertIn('data-page-owner="accounts"', page)
                 self.assertRegex(page, r'<span class="page-owner-name"><span class="staff-name" ' +
                                  rf'data-color-text="{re.escape(color)}" [^>]+>{shown.name}</span></span>')
-                label = f"New item for {route.name}"
                 self.assertIn(f'aria-label="{label}" title="{label}"', page)
 
         _ = config.write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")
@@ -830,6 +902,33 @@ class PageStatusTests(unittest.TestCase):
             page = serve.owned_document(content, "accounts")
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
+
+    def test_accounts_moves_and_faults_actions_sit_between_the_owner_and_new_item(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(root / "review_links.conf")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("session-showrunner"),
+                                    doc=staff.LiveDoc("natedev", root / "production.md"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "accounts", staff.ReportsTo(showrunner.id),
+                              current_session=staff.StaffId("session-unit"), unit_type=staff.UnitDetails("direct"))
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        _ = (root / "console.conf").write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")
+        content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, showrunner, producer))),
+              patch.dict(os.environ, {"CONF_DIR": str(root)})):
+            page = serve.owned_document(content, "accounts", accounts_page.page_actions()).decode()
+        owner = page.index('class="page-owner-name"')
+        action = page.index('data-page-action="accounts-moves"')
+        faults = page.index('data-page-action="accounts-faults"')
+        self.assertLess(owner, action)
+        self.assertLess(action, faults)
+        self.assertLess(faults, page.index("data-owner-new"))
+        self.assertIn('aria-label="Moves" title="Moves" aria-haspopup="dialog" aria-controls="accounts-moves-dialog"', page)
+        self.assertIn('aria-label="Active faults" title="Active faults" aria-haspopup="dialog"'
+                      + ' aria-controls="accounts-faults-dialog"', page)
+        self.assertIn("lucide-arrow-right-left", page)
+        self.assertIn(page_frame.icon_svg("bug"), page)
 
     def test_each_page_uses_the_same_states_and_retains_the_last_good_read(self) -> None:
         for page, *_ in STATUS_PAGES:
@@ -862,6 +961,20 @@ class PageStatusTests(unittest.TestCase):
 '''
                 done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
+
+    def test_save_timeout_words_name_only_a_timeout(self) -> None:
+        source = "function pageRequestSeconds(){return 7;}\n" + page_frame.SAVE_TIMEOUT_SCRIPT + r"""
+const words='No answer in 7 s. The save can still finish.';
+const results=[
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'))===words,
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'),3)==='No answer in 3 s. The save can still finish.',
+ saveTimeoutWords(new TypeError('NetworkError when attempting to fetch resource.'))==='',
+ saveTimeoutWords(new DOMException('The operation was aborted.','AbortError'))===''];
+console.log(results.every(Boolean) ? 'PASS' : JSON.stringify(results));
+"""
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
 
     def test_invalid_initial_facts_report_failed_without_an_unhandled_rejection(self) -> None:
         markup = page_frame.title("AWS", "aws")
@@ -1001,23 +1114,6 @@ def without_frozen_top(page: bytes) -> bytes:
     return page.replace(b'</head>', style + b'</head>', 1)
 
 
-def firefox_screenshot(page: bytes, width: int, height: int) -> bytes:
-    """Load one page in a headless Firefox window and return its PNG."""
-    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary:
-        root = Path(temporary)
-        (root / "profile").mkdir()
-        document = root / "page.html"
-        _ = document.write_bytes(page)
-        run = run_process_group(["firefox", "--headless", "--no-remote", "--profile", str(root / "profile"),
-                                 "--window-size", f"{width},{height}", "--screenshot", str(root / "page.png"),
-                                 document.as_uri()],
-                                timeout=45,
-                                env={**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)})
-        if run.returncode:
-            raise AssertionError(run.stderr)
-        return (root / "page.png").read_bytes()
-
-
 def assert_component_states(case: unittest.TestCase, markup: str) -> None:
     """Check the states with the settings from a page's rendered header."""
     node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
@@ -1145,28 +1241,23 @@ async function newItemOver(under,description){
  check(under.open,description+' stays open under New item.');
  return captures.at(-1);
 }
+async function capturedDocument(capture){
+ const bytes=Uint8Array.from(atob(capture.document_gzip),char=>char.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return new DOMParser().parseFromString(await new Response(stream).text(),'text/html');
+}
 async function closeNewItem(under,description){
  newItem().querySelector('[data-cancel]').click();
  await painted();
  check(!newItem().open && under.open && under.contains(document.activeElement),
   'Closing New item leaves '+description+' open with the focus in it.');
 }
-// The screenshot service loads the address and takes the picture at the load event.
-async function opensAgain(place,ready,description){
- const frame=document.createElement('iframe');
- frame.style.cssText='border:0;width:'+innerWidth+'px;height:'+innerHeight+'px';
- const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
- frame.src=place;document.body.append(frame);
- await loaded;
- check(ready(frame.contentDocument),'The screenshot address opens '+description+' by the load event.');
- check(!frame.contentWindow.location.hash.includes('console-window'),'The page removes the window name from its address.');
- frame.remove();
-}
 async function report(){await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 '''
 
 
-def window_probe_results(documents: dict[str, bytes], start: str, browser: str) -> list[list[str]]:
+def window_probe_results(documents: dict[str, bytes], start: str, browser: str, *,
+                         wire_headers: dict[str, dict[str, str]] | None = None) -> list[list[str]]:
     """Serve the documents, show the start path in a 1100 x 700 frame and return the failure lists of the probe."""
     results: list[list[str]] = []
     complete = threading.Event()
@@ -1190,7 +1281,9 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
                 return
             self.send_response(200)
             self.send_header('Content-Type', kind)
-            self.send_header('Content-Length', str(len(body)))
+            headers = {'Content-Length': str(len(body)), **(wire_headers or {}).get(path, {})}
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.end_headers()
             _ = self.wfile.write(body)
 
@@ -1206,24 +1299,22 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory(prefix='page-window-') as temporary, \
-            ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 0), WindowProbe) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         thread.start()
         url = f'http://127.0.0.1:{server.server_port}/'
         try:
-            # Each browser takes its screenshot after the load event, and /complete holds that event for the results.
-            profile, shot = Path(temporary) / 'profile', Path(temporary) / 'page.png'
-            profile.mkdir()
-            command = (['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run',
-                        f'--user-data-dir={profile}', '--window-size=1440,900', f'--screenshot={shot}', url]
-                       if browser == 'chrome' else
-                       ['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                        '--window-size', '1440,900', '--screenshot', str(shot), url])
-            done = subprocess.run(command, capture_output=True, text=True, timeout=60)
-            if done.returncode or not complete.is_set():
-                raise AssertionError(f'{browser} did not report the window probe: {done.stderr}')
+            if browser == 'firefox':
+                # The shared Firefox keeps the tab open until the probe posts its results.
+                if not firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60):
+                    raise AssertionError('firefox did not report the window probe')
+            else:
+                # The module's Chrome returns after the load event, and /complete holds that event for the results.
+                _ = chrome_page_dom('google-chrome', url, (1440, 900))
+                if not complete.is_set():
+                    raise AssertionError(f'{browser} did not report the window probe')
         finally:
+            complete.set()
             server.shutdown()
             thread.join(TEST_HANG_GUARD_SECS)
     return results
@@ -1232,6 +1323,49 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
 PICTURE = (b'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">'
            + b'<rect width="400" height="300" fill="#c33"/></svg>')
 WINDOW_BROWSERS = tuple(name for name in ('chrome', 'firefox') if shutil.which('google-chrome' if name == 'chrome' else name))
+
+
+class DetailResponseTests(unittest.TestCase):
+    @unittest.skipUnless(WINDOW_BROWSERS, "Firefox or Chrome is required for browser checks")
+    def test_browsers_reject_short_detail_responses(self) -> None:
+        body = b'<p>A complete detail.</p>'
+        complete = page_frame.complete_detail(body)
+        compressed = gzip.compress(complete)
+        wire_headers = {
+            '/short-plain': {'Content-Length': str(len(complete))},
+            '/short-gzip': {'Content-Length': str(len(compressed)), 'Content-Encoding': 'gzip'},
+            '/short-text': {'Content-Encoding': 'gzip'},
+            '/complete-text': {'Content-Encoding': 'gzip'},
+        }
+        probe = ('<script>' + page_frame.DETAIL_END_SCRIPT + r'''
+(async()=>{
+ const failures=[];
+ for(const [path,expected] of [['/short-plain',SHORT_WIRE],['/short-gzip',SHORT_WIRE],['/short-text','text']]){
+  let result;
+  try{
+   const text=await (await fetch(path)).text();
+   result=hasDetailEnd(text) ? 'complete' : 'text';
+  }catch(_){result='reject';}
+  if(result!==expected) failures.push(path+' returned '+result+' instead of '+expected+'.');
+  try{
+   await readCompleteDetail(await fetch(path),'The item is unavailable.');
+   failures.push(path+' passed the detail check.');
+  }catch(_){}
+ }
+ try{
+  const text=await readCompleteDetail(await fetch('/complete-text'),'The item is unavailable.');
+  if(text!=='<p>A complete detail.</p>') failures.push('The complete gzip response lost its detail.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>''').encode()
+        for browser in WINDOW_BROWSERS:
+            with self.subTest(browser=browser):
+                short_wire = json.dumps('text' if browser == 'firefox' else 'reject').encode()
+                documents = {'/probe': probe.replace(b'SHORT_WIRE', short_wire), '/short-plain': body,
+                             '/short-gzip': compressed[:len(compressed) // 2], '/short-text': gzip.compress(body),
+                             '/complete-text': compressed}
+                self.assertEqual(window_probe_results(documents, '/probe', browser, wire_headers=wire_headers), [[]])
 
 
 def window_page(probe: str, actions: tuple[str, ...] = (), before_title: str = '', after_title: str = '') -> bytes:
@@ -1288,10 +1422,12 @@ class PageWindowTests(unittest.TestCase):
    'The copy in the window has no plate and no ring around its controls.');
   check(pressNewItem('over the picture')!==null,'The press reaches New item.');
   const capture=await newItemOver(picture,'the picture');
-  check(capture.place===location.pathname+'#console-window='+encodeURIComponent('/fixture/picture.svg'),
-   'The screenshot address names the open picture: '+capture.place);
+  const copy=await capturedDocument(capture);
+  const zoom=copy.querySelector('dialog[data-image-zoom-dialog][open][data-capture-modal]');
+  check(zoom?.querySelector('img').getAttribute('src')==='/fixture/picture.svg',
+   'The snapshot keeps the open picture.');
+  check(!copy.querySelector('#review-new-item,[data-new-item-draft]'),'The snapshot omits New item.');
   await closeNewItem(picture,'the picture');
-  await opensAgain(capture.place,doc=>doc.querySelector('[data-image-zoom-dialog]')?.open===true,'the picture');
  }catch(error){failures.push(String(error));}
  await report();
 })();''')
@@ -1306,7 +1442,8 @@ class PageWindowTests(unittest.TestCase):
   await until(()=>captures.length>0,'the first New item screenshot request');
   const dialog=newItem();
   check(dialog.open && onTop(dialog),'New item opens.');
-  check(captures[0].place===location.pathname,'With no other window open the screenshot address is the page.');
+  const snapshot=await capturedDocument(captures[0]);
+  check(!snapshot.querySelector('dialog[open]'),'The snapshot omits New item.');
   const copy=pressNewItem('over New item');
   check(copy!==null && dialog.contains(copy),'The New item button over New item belongs to its window.');
   await painted();

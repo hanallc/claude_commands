@@ -45,34 +45,18 @@ class GateResultUnknown(GatePlacementIncomplete):
 
 class SuiteMode(Enum):
     """Choose the step and whether the runner selects affected modules."""
-    # Callers outside scripts/production use the old names; chunk 6 removes these aliases.
     GATE = "gate"
-    MERGE_GATE = "gate"
     TARGETED = "test-affected"
-    TARGETED_TEST = "test-affected"
-
-    @classmethod
-    @override
-    def _missing_(cls, value: object) -> SuiteMode | None:
-        # Box requests and older checkouts name the steps merge-gate and targeted-test.
-        return {"merge-gate": cls.GATE, "targeted-test": cls.TARGETED}.get(str(value))
-
-    @property
-    def wire(self) -> str:
-        """Name the step on a box request with the value that old and new box code both read."""
-        return "merge-gate" if self is SuiteMode.GATE else "targeted-test"
-
-    @classmethod
-    def step(cls, value: str) -> str:
-        """Name a recorded step by its new value; a step that is not a suite mode keeps its name."""
-        mode = cls._missing_(value)
-        return mode.value if mode is not None else value
 
 
 class GateJobKind(Enum):
     TEST_MODULE = auto()
     TYPE_CHECK = auto()
     RUNNER_FAILURE = auto()
+    IMPORT_CHECK = auto()
+
+
+IMPORT_CHECK_JOB = ("imports", "python")
 
 
 @dataclass(frozen=True)
@@ -91,6 +75,18 @@ class TreeSelection:
     """Hold selected paths and the Git tree that the selection read."""
     paths: tuple[str, ...]
     tree: str
+    imports: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecordSelection:
+    """Name the selection that a guest run writes in its gate_run record, as a natedev run does (List 1006)."""
+    name: Literal["full", "affected"]
+
+
+@dataclass(frozen=True)
+class NoGateRecord:
+    """Write no gate_run record: a named run, or a run that starts no test module."""
 
 
 class ModuleCoverage(Enum):
@@ -138,6 +134,13 @@ class GateRun:
                 and not self.time_limit_report and all(job.returncode == 0 for job in self.jobs))
 
 
+def validate_import_job(run: GateRun, *, expected: bool) -> None:
+    """Require the import result when the request names imports."""
+    jobs = tuple((job.suite, job.module) for job in run.jobs if job.kind is GateJobKind.IMPORT_CHECK)
+    if jobs != ((IMPORT_CHECK_JOB,) if expected else ()):
+        raise ValueError("The result has a different Python import job list")
+
+
 @dataclass(frozen=True)
 class GuestGateBlocked:
     """The gate cannot authorize a replacement for this guest attempt."""
@@ -153,28 +156,3 @@ class CloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
                        assignment: placement.PlacementAssignment, selected: AllModules | TreeSelection,
                        gate_job: StepJob | GateJobNotRecorded) -> GateRun: ...
-
-
-@dataclass(frozen=True)
-class MacGateCancellation:
-    """The descriptor becomes readable when the caller cancels or exits."""
-    caller_fd: int
-
-
-@dataclass(frozen=True)
-class MacGateExcludeFileMissing:
-    """The checkout has no Mac gate exclude file."""
-
-
-@dataclass(frozen=True)
-class MacGateExclusions:
-    """The exclude file lists these test paths."""
-    paths: tuple[str, ...]
-
-
-class MacGateRoute(Protocol):
-    """Read the exclude list and run the modules that the Mac queue assigns."""
-    def read_modules(self, repo: Path) -> MacGateExclusions | MacGateExcludeFileMissing: ...
-
-    def route(self, repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
-              selected: TreeSelection, cancellation: MacGateCancellation) -> GateRun | str: ...

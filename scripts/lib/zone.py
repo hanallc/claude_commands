@@ -29,6 +29,8 @@ import shlex
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo, available_timezones
@@ -36,6 +38,7 @@ from zoneinfo import ZoneInfo, available_timezones
 from scripts.lib import conf as config, live_settings, mac_wake, main_publish, user_zone  # noqa: E402
 from scripts.lib.main_publish import Refusal as Refusal
 from scripts.lib.main_publish import checkout_of, first_line as _first_line, queue, read_queue
+from scripts.lib.waiting_rows import locked_journal
 
 MAC = "mac"
 SENDER = "zone"
@@ -101,8 +104,8 @@ def describe(zone: str) -> str:
 
 
 def stored(conf: Path) -> str:
-    """The file's zone= value, or the default when the file or the line is missing."""
-    return user_zone.stored_zone(str(conf)) or user_zone.DEFAULT_ZONE
+    """Read the file's zone or recover a committed zone."""
+    return user_zone.configured_zone_name(conf)
 
 
 def _ssh(remote: str) -> subprocess.CompletedProcess[str] | str:
@@ -114,10 +117,14 @@ def pull_mac(checkout: Path) -> main_publish.MacPulled | main_publish.MacPullFai
 
 
 def _counted(output: str) -> tuple[bool, str]:
-    """broadcast.py's recipient lines as counts, with each line that did not arrive."""
-    lines = output.splitlines()
-    sent = sum(1 for line in lines if re.search(r" - sent\b", line))
-    missed = [line for line in lines if "NOT sent" in line]
+    """Count deliveries and name the missed recipients."""
+    sent = 0
+    missed: list[str] = []
+    for line in output.splitlines():
+        if "NOT sent" in line or re.search(r" - skipped(?=: |$)", line):
+            missed.append(line)
+        elif re.search(r" - sent\b", line):
+            sent += 1
     return not missed, f"{sent} sent" + "".join(f"\n  {line}" for line in missed)
 
 
@@ -186,52 +193,89 @@ def drain(checkout: Path | None, *, pulled: PurePosixPath | None) -> list[str]:
     return [f"mac: took the {change.label} change queued at {change.since}; message {summary}"]
 
 
-def set_zone(name: str) -> int:
-    """Write the zone live on both machines and tell every session; the commit, push and Mac pull follow."""
+@dataclass(frozen=True)
+class ZoneChange:
+    """The active zone, the zone it replaced, and the notice result."""
+
+    current: str
+    previous: str
+    delivered: bool | None
+
+
+class ZoneChanged(Refusal):
+    """Another change replaced the zone before Undo."""
+
+
+type DeferDelivery = Callable[[Callable[[], bool]], None]
+
+
+def change_zone(name: str, *, report: Callable[[str], None], expected: str = "",
+                defer: DeferDelivery | None = None) -> ZoneChange:
+    """Save the zone locally. Deliver the change now or let the caller schedule delivery."""
     if platform.system() == "Darwin":
         raise Refusal("run /zone on natedev: the Mac pulls ~/.claude main from there")
     zone = resolve(name)
-    conf = Path(user_zone.CONF)
-    if conf.resolve() != config.path(STEM).resolve():
-        raise Refusal(f"{conf} is not the live settings file {config.path(STEM)}")
-    checkout = checkout_of(conf)
-    print(f"zone: {describe(zone)}")
-    delivered = True
+    checkout = checkout_of(config.path(STEM))
+    report(f"zone: {describe(zone)}")
     label = datetime.now(ZoneInfo(zone)).tzname() or zone
     message = f"{SUBJECT}{zone}): set with /zone ({label})"
-    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message))
+    def undo_message(current: str) -> str:
+        if current != expected:
+            raise ZoneChanged("The time zone changed again. Select a city to change it.")
+        return message
+
+    saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message),
+                                     describe=undo_message if expected else None)
+    before = saved.replaced_value if isinstance(saved, live_settings.StagedSave) else zone
     if isinstance(saved, live_settings.UnchangedSave):
-        print("was: the same; nothing to change")
+        report("was: the same; nothing to change")
     else:
-        before = saved.replaced_value
-        print(f"was: {before}")
-        print(f"live now: {KEY}={zone}")
-        mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
-        print(mac)
-        if not isinstance(mac, live_settings.MacWriteSuperseded):
-            text = notice(zone, before)
-            if mac.startswith("mac: live now"):
-                delivered, summary = broadcast(text, here=False)
-            else:
-                since = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M %Z")
-                queue(main_publish.PendingMacPull(label=zone, text=text, since=since, reason=mac))
-                _ = mac_wake.start()
-                delivered, summary = broadcast(text, here=True)
-            print(f"broadcast: {summary}")
-    try:
-        lines = live_settings.publish(checkout, wait=True) or []
-    except (Refusal, OSError) as error:
-        print(f"zone: {' '.join(str(error).split())}", file=sys.stderr)
-        print(f"zone: {zone} stays live; main does not have it; the notes timer tries again", file=sys.stderr)
-        return 2
-    for line in [*lines, *drain(checkout, pulled=None)]:
-        print(line)
-    return 0 if delivered else 1
+        report(f"was: {before}")
+        report(f"live now: {KEY}={zone}")
+
+    def current() -> bool:
+        if defer is None or isinstance(saved, live_settings.UnchangedSave):
+            return True
+        with locked_journal(live_settings.journal_path()) as pending:
+            return pending.order(STEM, KEY) == saved.order
+
+    def deliver() -> bool:
+        delivered = True
+        if isinstance(saved, live_settings.StagedSave):
+            if not current():
+                report(f"zone: a newer save replaced {zone} before delivery")
+                return True
+            mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
+            report(mac)
+            if not isinstance(mac, live_settings.MacWriteSuperseded) and current():
+                text = notice(zone, before)
+                if mac.startswith("mac: live now"):
+                    delivered, summary = broadcast(text, here=False)
+                else:
+                    since = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M %Z")
+                    queue(main_publish.PendingMacPull(label=zone, text=text, since=since, reason=mac))
+                    _ = mac_wake.start()
+                    delivered, summary = broadcast(text, here=True)
+                report(f"broadcast: {summary}")
+            report("main: waiting; the next merge or the notes timer adds this row")
+        for line in drain(checkout, pulled=None):
+            report(line)
+        return delivered
+
+    if defer is None:
+        return ZoneChange(zone, before, deliver())
+    defer(deliver)
+    return ZoneChange(zone, before, True if isinstance(saved, live_settings.UnchangedSave) else None)
+
+
+def set_zone(name: str) -> int:
+    """Save the zone and return the CLI status."""
+    return 0 if change_zone(name, report=print).delivered else 1
 
 
 def show() -> int:
     print(f"zone: {describe(user_zone.user_zone_name())}")
-    checkout = None if platform.system() == "Darwin" else checkout_of(Path(user_zone.CONF))
+    checkout = None if platform.system() == "Darwin" else checkout_of(config.path(STEM))
     for line in drain(checkout, pulled=None):
         print(line)
     return 0
@@ -245,7 +289,7 @@ def main(arguments: list[str]) -> int:
             case ["set", name]:
                 return set_zone(name)
             case ["drain"] | ["drain", "--pulled", _]:
-                checkout = None if platform.system() == "Darwin" else checkout_of(Path(user_zone.CONF))
+                checkout = None if platform.system() == "Darwin" else checkout_of(config.path(STEM))
                 pulled = PurePosixPath(arguments[2]) if len(arguments) == 3 else None
                 for line in drain(checkout, pulled=pulled):
                     print(line)

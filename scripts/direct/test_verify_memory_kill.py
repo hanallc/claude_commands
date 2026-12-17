@@ -150,6 +150,29 @@ class MemoryKillTests(unittest.TestCase):
             self.assertIn("signal: 9", (root / "run.log").read_text())
             self.assertIn("error: unused import", (root / "run.log").read_text())
 
+    def test_only_the_retry_after_a_memory_kill_asks_the_queue_as_a_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install_journal(root, "Memory cgroup out of memory\n")
+            script = "set -o pipefail\n" + classifier_functions() + "\n" + (
+                'route_compiling_step() { STEP_RAN_ON_MAC=0; STEP_RUNS_ON=natedev_only; '
+                'printf "%s\\n" "${RUN_MEMORY_KILL_RETRY:-unset}" >> "$ROUTES"; }; '
+                'run_once() { printf x >> "$ATTEMPTS"; if [[ $(wc -c < "$ATTEMPTS") == 1 ]]; '
+                'then echo "signal: 15"; return 143; fi; return 0; }; '
+                'run cargo test > /dev/null; printf "status=%s\\n" "$?"; '
+                'printf "after=%s\\n" "${RUN_MEMORY_KILL_RETRY:-unset}"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env={**WORKER_FREE_ENVIRONMENT, "PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": str(root),
+                     "ATTEMPTS": str(root / "attempts"), "ROUTES": str(root / "routes"),
+                     "MEM_KILL_FILE": str(root / "kills")},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["status=0", "after=unset"])
+            self.assertEqual((root / "routes").read_text().splitlines(), ["0", "1"])
+
     def test_memory_kill_retries_once_then_exits_137_on_second_kill(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

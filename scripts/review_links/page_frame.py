@@ -5,11 +5,16 @@ from __future__ import annotations
 import html
 import json
 import re
+import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
+from itertools import count
 from pathlib import Path
+
+from urllib.parse import urlencode
 
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
@@ -18,8 +23,108 @@ from scripts.review_links import send_hold, setting_controls
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
-OWNER_PAGES = frozenset(("accounts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
-                         "rebuilds", "review", "studio"))
+LIST_PAGE_PATH = "/console/list.html"
+STUDIO_PAGE_PATH = "/console/studio.html"
+
+# Lucide pencil from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
+EDIT_PENCIL = (
+    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
+    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+    ' aria-hidden="true" focusable="false">'
+    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
+    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
+)
+
+
+def list_row_toggle(number: str, label: str, **attributes: str) -> str:
+    """Render the button that opens and closes a List row."""
+    fields = "".join(f' {key.replace("_", "-")}="{html.escape(value, quote=True)}"'
+                     for key, value in attributes.items())
+    return ('<button type="button" class="list-toggle" aria-expanded="false"'
+            + f' aria-label="{html.escape(label, quote=True)}"{fields}>'
+            + '<span class="list-chevron" aria-hidden="true">›</span>'
+            + f'<span class="list-toggle-number">{html.escape(number)}</span></button>')
+
+
+LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
+ button.setAttribute('aria-expanded',String(expanded));
+ button.setAttribute('aria-label',label);
+}
+"""
+
+
+def counted_fold_html(panel_id: str, label: str, count: int, content: str) -> str:
+    """Render a closed fold with a count in its label."""
+    panel = html.escape(panel_id, quote=True)
+    return ('<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
+            + f' aria-controls="{panel}" id="{panel}-toggle"><span class="list-chevron" aria-hidden="true">›</span>'
+            + f'{html.escape(label)} <b>{count}</b></button>'
+            + f'<div class="list-log-fold" id="{panel}" hidden>{content}</div>')
+
+
+COUNTED_FOLD_STYLE = '''
+.list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
+ border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.list-log-toggle b{color:var(--ink-2);font-weight:600}
+.list-log-toggle .list-chevron{color:var(--ink-3)}
+.list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
+.list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+'''
+
+COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
+ const openFolds = new Set();
+ function show(button, open) {
+  const panel = button.nextElementSibling;
+  if (!panel?.matches('.list-log-fold')) return;
+  button.setAttribute('aria-expanded', String(open));
+  panel.hidden = !open;
+ }
+ return {
+  handleClick(event) {
+   if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return false;
+   const button = event.target.closest('[data-log-toggle]');
+   if (!button) return false;
+   const open = button.getAttribute('aria-expanded') !== 'true';
+   show(button, open);
+   const key = keyFor(button);
+   if (key) {
+    if (open) openFolds.add(key);
+    else openFolds.delete(key);
+   }
+   return true;
+  },
+  restore(root) {
+   for (const button of root.querySelectorAll('[data-log-toggle]')) {
+    if (openFolds.has(keyFor(button))) show(button, true);
+   }
+  }
+ };
+}
+'''
+
+
+def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
+    key = f"{keeper}/L{number}"
+    fields = {"item": key}
+    if only_item:
+        fields["key"] = key
+    return "#" + urlencode(fields)
+
+
+_snapshot_sequence = count(1)
+_snapshot_generation = secrets.token_hex(12)
+
+
+def next_snapshot_sequence() -> int:
+    return next(_snapshot_sequence)
+
+
+def snapshot_generation() -> str:
+    return _snapshot_generation
+
+
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
+                         "placement_disk", "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -35,6 +140,26 @@ class OwnerNewItem(StrEnum):
 @dataclass(frozen=True)
 class NoShownOwner:
     """There is no staff name to show in the page heading."""
+
+
+def console_owner(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.OwnerResolution:
+    """Resolve test ownership and keep the existing route for live rows."""
+    from scripts.production.development_roles import is_test_kind
+
+    row = members.by_id(identity)
+    if row is not None and not is_test_kind(row.kind):
+        return staff.LegacyOwner(row)
+    return staff.resolve_owner(members, identity)
+
+
+def owner_row(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | None:
+    """Find the staff row for a console label or document."""
+    owner = console_owner(members, identity)
+    if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)):
+        return owner.row
+    if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)):
+        return owner.owner.row
+    return members.by_id(identity)
 
 
 RESERVED_PAGE_ACTIONS = frozenset(("new-item", "owner"))
@@ -56,6 +181,7 @@ def owner_control(page: str, owner: staff.StaffRow | NoShownOwner, members: staf
 
     name = ""
     if isinstance(owner, staff.StaffRow):
+        owner = owner_row(members, owner.id) or owner
         rendered = staff_names.StaffNames(members).html(owner.id, owner.name)
         name = f'<span class="page-owner-name">{rendered}</span>'
     button = ""
@@ -80,7 +206,7 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
         return content
     control = owner_control(page, owner, members, recipient=recipient, actions=actions).encode()
     area = HEADING_ACTIONS.encode() + control + b'</div>'
-    heading = TITLE_ELEMENT.search(content, main.end())
+    heading = TITLE_ELEMENT.search(content, 0 if page == "jack_panel" else main.end())
     top = PAGE_TOP.encode()
     if heading is None:
         row = area + b'<div class="page-heading"></div>'
@@ -123,8 +249,10 @@ HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:c
 # Menus, tooltips and the Builds paused badge use 5 to 10. The Undo stack is above them.
 # Modal dialogs and the image zoom use the browser top layer.
 PAGE_TOP_STYLE = """
+@property --page-top-height{syntax:"*";inherits:false}
 :root{scroll-padding-top:var(--page-top-height,0px)}
-main:has(>.page-top>.page-status,>.page-top>.page-heading>h1):not(.page-wide){max-width:1124px}
+main:has(>.page-top>.page-status,>.page-top>.page-heading>h1,>div>.page-top>[data-page-top-controls]):not(.page-wide){
+max-width:1124px}
 .page-top{position:sticky;top:0;z-index:4;display:flow-root;flex:0 0 100%;min-width:0;
 margin-block:-8px 12px;padding-block:8px;background:var(--bg,Canvas)}
 .page-top>.page-status{position:relative;top:auto;z-index:auto;padding-block:0;margin:0}
@@ -142,7 +270,7 @@ OWNER_STYLE = """<style>
 .page-owner{display:flex;align-items:center;gap:8px;min-width:0;font:600 14px/1.4 system-ui,sans-serif}
 .page-owner-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .page-owner button{display:grid;place-items:center;flex:none;width:36px;height:36px;min-height:36px;
-margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border:1px solid var(--line,#34332f);border-radius:8px;cursor:pointer}
+margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border-radius:8px;cursor:pointer}
 .page-owner svg{width:18px;height:18px}
 [data-page-actions]{position:relative;flex:0 0 100%;display:flex;
 justify-content:flex-end;align-items:flex-start;gap:8px;max-width:100%;margin-bottom:8px;color:var(--ink,CanvasText)}
@@ -167,6 +295,8 @@ function pageActionsBox(area){
  return {top:home.top,left,right:home.right,bottom,width:home.right-left,height:bottom-home.top};
 }
 function stuckPageActionsBottom(){
+ // The resize observer can run after this read, so measure the frozen top first.
+ measurePageActions();
  const padding=getComputedStyle(document.documentElement).getPropertyValue('--page-top-height');
  return parseFloat(padding) || 0;
 }
@@ -195,6 +325,7 @@ function measurePageActions(){
  const frozen=phone ? heading : top;
  const height=frozen ? frozen.getBoundingClientRect().height+parseFloat(getComputedStyle(frozen).top) : 0;
  set(root,'--page-top-height',height);
+ for(const target of document.querySelectorAll('[data-page-top-offset]')) set(target,'--page-top-height',height);
  const panel=top.parentElement;
  if(panel.id==='panel') set(panel,'scroll-padding-top',height+parseFloat(getComputedStyle(panel).paddingTop));
 }
@@ -223,20 +354,6 @@ document.addEventListener('DOMContentLoaded',()=>{
 ACTIONS_SCRIPT = """<script>
 (()=>{
  const root=document.documentElement, windows=[];
- let clicked=null, reopen='', reopenClick=null;
- // Remove the window name from the address before the page reads it.
- const named=location.hash.match(/(?:^#|&)console-window=([^&]*)/);
- if(named){
-  try{reopen=decodeURIComponent(named[1]);}catch(_){}
-  const hash=location.hash.replace(named[0],named[0].startsWith('#') ? '#' : '').replace(/^#&/,'#');
-  history.replaceState(history.state,'',location.pathname+location.search+(hash==='#' ? '' : hash));
- }
- document.addEventListener('click',event=>{
-  clicked=event.target instanceof Element ? event.target : null;
-  setTimeout(()=>{clicked=null;});
- },true);
- // A link that opens no window must not move the page.
- addEventListener('click',event=>{if(event===reopenClick) event.preventDefault();});
  // A page action button opens its dialog. When the dialog closes, focus goes back to the button.
  // A press on the copy inside the open dialog moves the focus to the first control of the dialog.
  document.addEventListener('click',event=>{
@@ -253,13 +370,19 @@ ACTIONS_SCRIPT = """<script>
   dialog.addEventListener('close',()=>button.focus({preventScroll:true}),{once:true});
   dialog.showModal();
  });
- // A scroll does not change the left and right edges, so it only moves the copy and the value (measure=false).
+ let frozenBottom=0;
+ // On scroll, keep the last measured bottom of the frozen top and move the action copy.
  function place(measure=true){
   if(!windows.length) return;
   const home=pageActionsArea();
   if(!home) return;
   const box=home.getBoundingClientRect(), area=pageActionsBox(home);
   const top=Math.max(box.top,8);
+  if(measure){
+   const frozen=home.closest('.page-top:has(>[data-page-top-controls])');
+   frozenBottom=frozen?.getBoundingClientRect().bottom ?? 0;
+  }
+  const bottom=Math.max(top+area.height,frozenBottom);
   for(const entry of windows){
    const {dialog,copy}=entry;
    Object.assign(copy.style,{top:top+'px',left:box.left+'px',width:box.width+'px'});
@@ -275,7 +398,7 @@ ACTIONS_SCRIPT = """<script>
     entry.meets=meets() || (dialog.style.getPropertyValue('--page-window-top')!==''
      && (dialog.style.removeProperty('--page-window-top'),meets()));
    }
-   const value=entry.meets ? (top+area.height)+'px' : '';
+   const value=entry.meets ? bottom+'px' : '';
    if(dialog.style.getPropertyValue('--page-window-top')!==value) dialog.style.setProperty('--page-window-top',value);
   }
  }
@@ -288,9 +411,7 @@ ACTIONS_SCRIPT = """<script>
    const copy=home.cloneNode(true);
    copy.toggleAttribute('data-page-window-actions',true);
    copy.querySelectorAll('[id]').forEach(node=>node.removeAttribute('id'));
-   // The control that opened the window names it in a screenshot address.
-   const launcher=clicked?.closest('[data-window-place],a[href]');
-   windows.push({dialog,copy,place:launcher ? launcher.dataset.windowPlace ?? launcher.getAttribute('href') : ''});
+   windows.push({dialog,copy});
    // The copy comes last, so the window keeps its own first focus.
    dialog.append(copy);
    // The window has its box only after it opens. The measure runs before the browser shows it.
@@ -307,33 +428,7 @@ ACTIONS_SCRIPT = """<script>
  addEventListener('scroll',()=>place(false),{passive:true});
  // A picture in a window gets its width when it loads.
  document.addEventListener('load',()=>place(),true);
- window.pageCapturePlace=(except)=>{
-  const address=location.pathname+location.search+location.hash;
-  const shown=windows.filter(entry=>entry.dialog!==except && entry.dialog.open).at(-1)?.place;
-  return shown ? address+(location.hash ? '&' : '#')+'console-window='+encodeURIComponent(shown) : address;
- };
- function openNamed(){
-  if(!reopen) return true;
-  let launcher=null;
-  try{
-   launcher=document.querySelector('[data-window-place="'+CSS.escape(reopen)+'"]')
-    || document.querySelector('a[href="'+CSS.escape(reopen)+'"]');
-  }catch(_){reopen='';return true;}
-  if(!launcher) return false;
-  reopen='';
-  reopenClick=new MouseEvent('click',{bubbles:true,cancelable:true,button:0,view:window});
-  launcher.dispatchEvent(reopenClick);
-  reopenClick=null;
-  return true;
- }
- if(reopen){
-  // The page can add its controls after it loads its data. The screenshot waits only for the load event.
-  const watch=new MutationObserver(()=>{if(openNamed()) watch.disconnect();});
-  document.addEventListener('DOMContentLoaded',()=>{
-   if(!openNamed()) watch.observe(root,{childList:true,subtree:true});
-  },{once:true});
-  addEventListener('load',()=>{openNamed();watch.disconnect();reopen='';},{once:true});
- }
+ window.pageCaptureWindows=()=>windows.map(entry=>entry.dialog);
  addEventListener('page-top-resize',()=>place());
 })();
 </script>"""
@@ -359,40 +454,108 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 })();</script>"""
 
 
+# Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+                    "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
+                    "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
+
+NEW_MARK_STYLE = """
+.new-mark{display:grid;place-items:center;margin-left:auto;color:light-dark(#2849a3,#c2d4ff)}
+.new-mark svg{width:14px;height:14px;fill:currentColor}
+:root[data-theme="contrast"] .new-mark{color:#8cd2ff}
+"""
+
+
 def icon_svg(name: str) -> str:
-    """Read a vendored Lucide icon without a path outside the icon folder."""
+    """Read a Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):
         raise ValueError(f"unsupported console icon: {name}")
     source = (ICONS / f"{name}.svg").read_text(encoding="utf-8")
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, *, status_companion: str = "") -> str:
-    """Build the title and refresh status with an optional control."""
-    settings = conf.read_or_repository("console")
-    options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
-               "renderLimit": settings.number("status.render_limit_seconds"),
-               "readingDelay": settings.number("status.reading_delay_seconds"),
-               "ageLimit": settings.number(f"status.{page}.age_limit_seconds"), "zone": str(user_zone())}
+@dataclass(frozen=True)
+class ItemTypeArtwork:
+    reference: str
+    symbol: str
+
+
+@cache
+def _item_type_artwork(name: str) -> ItemTypeArtwork:
+    start, _, rest = icon_svg(name).partition(">")
+    shapes, _, _ = rest.partition("</svg>")
+    return ItemTypeArtwork(reference=f'{start}><use href="#item-type-{name}"/></svg>',
+                           symbol=f'<symbol id="item-type-{name}" viewBox="0 0 24 24">{shapes}</symbol>')
+
+
+def item_type_icon(name: str) -> str:
+    """Draw an icon from the page's item type symbols."""
+    return _item_type_artwork(name).reference
+
+
+def item_type_symbols() -> str:
+    """Define the icons for all item types, including rows loaded later."""
+    symbols = ''.join(_item_type_artwork(name).symbol for name, _ in ITEM_TYPE_STYLES.values())
+    return ('<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">'
+            + symbols + '</svg>')
+
+
+# Register the Console handler before the Review links appear.
+CONSOLE_LINK_SCRIPT = """<script>
+if (window.frameElement?.consoleLinkHandler) {
+ document.addEventListener('click', window.frameElement.consoleLinkHandler);
+}
+</script>"""
+
+
+def warning_box(words: str) -> str:
+    """The one warning box at the top of a console page; empty when there is no warning."""
+    if not words:
+        return ''
+    return f'<div class="page-warning" role="alert" data-page-warning><b>Warning</b><span>{html.escape(words)}</span></div>'
+
+
+def title(text: str, page: str, version: str = "", *, status_companion: str = "",
+          frozen_controls: str = "", status_options: Mapping[str, object] | None = None, warning: str = "") -> str:
+    """Build the warning box, the title, refresh status, and optional frozen controls."""
+    options = dict(status_options) if status_options is not None else {}
+    if status_options is None:
+        settings = conf.read_or_repository("console")
+        status_page = "list" if page == "studio" else page
+        options.update(roundTripLimit=settings.number("status.round_trip_limit_seconds"),
+                       renderLimit=settings.number("status.render_limit_seconds"),
+                       readingDelay=settings.number("status.reading_delay_seconds"),
+                       ageLimit=settings.number(f"status.{status_page}.age_limit_seconds"), zone=str(user_zone()))
+        if status_page in {"list", "review", "accounts", "images"}:
+            options["typingQuietSeconds"] = typing_quiet_seconds()
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
-    return (PAGE_TOP + heading
+    controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
+    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + warning_box(warning) + PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
-            + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" data-page-facts>'
+            + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
+            + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
             + '<span class="page-status-state">' + icons + '<span data-status-word>Reading…</span></span>'
             + '<span data-status-age hidden></span><span data-status-trip hidden></span>'
             + '<span data-status-render hidden></span><span data-status-reason hidden></span>'
             + '<span class="page-status-announcement" aria-live="polite" data-status-announcement></span></p>'
-            + status_companion + '</div>'
+            + status_companion + controls + '</div>'
             + PAGE_TOP_SCRIPT + HEADING_MEASURE)
 
 
-def rendered(content: bytes, started: float, read_at: float) -> bytes:
+def typing_quiet_seconds() -> float:
+    return conf.read_or_repository("review_links").value(
+        "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+
+
+def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:
     """Attach the measured server build time and the data read time."""
     facts = f'data-page-facts data-read-at="{read_at:.6f}" data-render-seconds="{time.perf_counter() - started:.6f}"'
+    if sequence:
+        facts += f' data-snapshot-sequence="{sequence}" data-snapshot-generation="{snapshot_generation()}"'
     return content.replace(b'data-page-facts', facts.encode(), 1)
 
 
@@ -424,11 +587,133 @@ CONSOLE_READY_SCRIPT = """(() => {
 })();"""
 
 
-REFRESH_SCRIPT = r'''function pageRefreshFacts(page=document){
+# A save that ends by its timeout can still finish on the server, so its words do not say that it failed.
+# The card frame has no refresh script, so it passes its own seconds.
+SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSeconds()){
+ return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
+}
+'''
+# The HTML parser discards an incomplete marker start tag.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+_DETAIL_END = STUDIO_DETAIL_END.encode()
+_DETAIL_BODY_START = b'<body>'
+_DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
+DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
+                     + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
+function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readCompleteDetail(response,unavailable){
+ const text=await response.text();
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
+ const suffix=text.endsWith(studioDetailSuffix) ? studioDetailSuffix : studioDetailEnd;
+ return text.slice(0,-suffix.length);
+}
+''')
+
+
+def complete_detail(content: bytes) -> bytes:
+    """Mark the end of a complete HTML response."""
+    if content.endswith(_DETAIL_SUFFIX):
+        return content
+    trimmed = content.rstrip(b' \t\r\n\f')
+    if trimmed.endswith(_DETAIL_END):
+        content = trimmed[:-len(_DETAIL_END)].removesuffix(_DETAIL_BODY_START) + content[len(trimmed):]
+    # A body start keeps the marker in the body of a title-only page.
+    return content + _DETAIL_SUFFIX
+
+
+TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
+ const quietTime=seconds*1000;
+ const textField=field=>field?.isContentEditable ||
+  (!field?.readOnly && !field?.disabled && (field?.tagName==='TEXTAREA' ||
+   field?.tagName==='INPUT' && /^(text|search|email|tel|url|password|number)$/.test(field.type)));
+ let lastLetter=-Infinity;
+ if(quietTime>0) document.addEventListener('input',event=>{
+  if(event.data && (event.inputType==='insertText' || event.inputType==='insertCompositionText') &&
+   textField(event.target)) lastLetter=performance.now();
+ },true);
+ const typingDelay=()=>textField(document.activeElement) ? quietTime-(performance.now()-lastLetter) : 0;
+ async function waitUntilQuiet(delay,current){
+  do{
+   await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
+   delay=typingDelay();
+  }while(delay>0 && current());
+ }
+ return (current=()=>true)=>{
+  const remaining=typingDelay();
+  if(remaining>0 && current()) return waitUntilQuiet(remaining,current);
+ };
+}
+'''
+
+
+REFRESH_SCRIPT = TYPING_QUIET_SCRIPT + r'''// Only what the user can see now holds a script reload: a field with unsaved text, an open dialog, menu or picker, or a selection.
+function pageHoldsInput(){
+ const shown=node=>node.checkVisibility ? node.checkVisibility() : node.getClientRects().length>0;
+ if([...document.querySelectorAll('dialog[open],[role=dialog],[role=menu]')].some(shown)) return true;
+ // A selection in a hidden row or a closed dialog has no client rects, so it does not hold the reload.
+ const selection=getSelection();
+ if(selection && !selection.isCollapsed && selection.rangeCount && selection.getRangeAt(0).getClientRects().length) return true;
+ // The address restores a [data-reload-safe] field after a short wait, so its text is a draft only while it has focus.
+ const draft=field=>!field.hasAttribute('data-reload-safe') || field===document.activeElement && document.hasFocus();
+ return [...document.querySelectorAll('textarea,input:is([type=text],[type=search],[type=url],[type=email],[type=number],:not([type]))')]
+  .some(field=>!field.readOnly && shown(field) && field.value!==field.defaultValue && draft(field));
+}
+// A fragment from a changed page script can need a newer script than this page runs.
+// Each page refresh calls this first, before any page early return.
+// `page` is the fetched page, or the script version that a JSON read names (none from an older server).
+// `held` is the page's own hold, such as a save in flight; pageHoldsInput always adds the visible edit.
+// Returns refresh facts when the fresh page has another script version, else null.
+// A held reload returns an empty busy reason, so the status shows no hold text and keeps its data time.
+// The page keeps the held reload and loads the newer page as soon as the hold ends.
+let pageReloadHeld=null,pageReloadListening=false;
+function reloadForNewScript(page,held=()=>false){
+ const version=root=>root.querySelector('[data-page-status]')?.dataset.scriptVersion;
+ const fresh=page instanceof Document ? version(page) : page,own=version(document);
+ if(!fresh || !own || fresh===own){pageReloadHeld=null;return null;}
+ if(held() || pageHoldsInput()){pageReloadHeld=held;listenForHoldEnd();return {busy:''};}
+ location.reload();
+ return pageRefreshFacts();
+}
+// The 1 s status clock, an edit, a dialog close, a selection change and each save end call this.
+function reloadWhenHoldEnds(){
+ if(pageReloadHeld && !pageReloadHeld() && !pageHoldsInput()){pageReloadHeld=null;location.reload();}
+}
+// The first held reload adds these listeners, so the script has no top-level page effects.
+// The bubble phase lets the page's own handlers run first. A close event does not bubble, so its check waits one task.
+function listenForHoldEnd(){
+ if(pageReloadListening) return;
+ pageReloadListening=true;
+ for(const name of ['input','change','selectionchange']) document.addEventListener(name,reloadWhenHoldEnds);
+ document.addEventListener('close',()=>setTimeout(reloadWhenHoldEnds,0),true);
+}
+function pageRequestSeconds(){
+ return Number(document.querySelector('[data-request-timeout-seconds]')?.dataset.requestTimeoutSeconds);
+}
+// A save fetch ends after the page_request_timeout_seconds that the page writes in data-request-timeout-seconds.
+// So a save in flight holds a script reload for a limited time.
+function pageRequestSignal(){
+ return AbortSignal.timeout(pageRequestSeconds()*1000);
+}
+''' + SAVE_TIMEOUT_SCRIPT + r'''function pageRefreshFacts(page=document){
  const line=page.querySelector('[data-page-status]');
  if(!line || !line.dataset.readAt) throw new Error('The page has no data time.');
  return {readAt:Number(line.dataset.readAt),renderSeconds:Number(line.dataset.renderSeconds),
-  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError};
+  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError,
+  sequence:Number(line.dataset.snapshotSequence),generation:line.dataset.snapshotGeneration};
+}
+function snapshotOrder(){
+ let {sequence:newest,generation}=pageRefreshFacts();
+ const retired=new Set();
+ return facts=>{
+  if(!facts?.generation || !Number.isSafeInteger(facts.sequence) || facts.sequence<1) return false;
+  if(facts.generation!==generation){
+   if(retired.has(facts.generation)) return false;
+   retired.add(generation);generation=facts.generation;newest=0;
+  }
+  if(facts.sequence<newest) return false;
+  newest=facts.sequence;
+  return true;
+ };
 }
 function restoreFocusAfterRefresh(){
  const {id,selectionStart,selectionEnd,selectionDirection}=document.activeElement || {};
@@ -445,25 +730,40 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const line=document.querySelector('[data-page-status]');
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
+ const hiddenAncestor=()=>{
+  for(let frame=window.frameElement?.ownerDocument?.defaultView?.frameElement;
+      frame;frame=frame.ownerDocument?.defaultView?.frameElement)
+   if(frame.hidden) return true;
+  return false;
+ };
+ const pageHidden=()=>hidden() || hiddenAncestor();
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- let last=null,failure='',reading=false,busy='';
+ const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
+ let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
- const held=()=>hidden() ? 'This page is hidden.' : hold();
+ const held=()=>pageHidden() ? 'This page is hidden.' : hold();
+ function setStatusLimits(value){
+  if(!line || !value || value===line.dataset.statusOptions) return;
+  const {roundTripLimit,renderLimit,readingDelay,ageLimit}=JSON.parse(value);
+  Object.assign(options,{roundTripLimit,renderLimit,readingDelay,ageLimit});
+  line.dataset.statusOptions=value;
+ }
  function draw(){
   if(!line) return;
   const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
   // An on-demand page can report a server answer separately from the data time.
   const unanswered=last ? Math.max(0,Math.floor(Date.now()/1000-(last.answeredAt ?? last.readAt))) : 0;
-  const next=reason ? 'Paused' : failure ? 'Failed' : last && unanswered>options.ageLimit ? 'Late' : busy || last?.busy ? 'Paused' : reading || !last ? 'Reading' : 'Live';
+  const next=reason ? 'Paused' : failure ? 'Failed' : last && unanswered>options.ageLimit ? 'Late'
+   : busy || last?.busy || heldBeforeData ? 'Paused' : reading || !last ? 'Reading' : 'Live';
   line.dataset.state=next;
   line.querySelectorAll('[data-status-icon]').forEach(icon=>icon.hidden=icon.dataset.statusIcon!==next);
   line.querySelector('[data-status-word]').textContent=next==='Reading' ? 'Reading…' : next;
   if(next!==state){line.querySelector('[data-status-announcement]').textContent=next;state=next;}
   const part=(key,text)=>{const node=line.querySelector('[data-status-'+key+']');node.hidden=!text;node.textContent=text;return node;};
   part('age',last ? age<60 ? age+' s ago' : Math.floor(age/60)+' min ago' : '');
-  const why=next==='Paused' ? reason || busy || last?.busy : next==='Failed' ? failure : next==='Late' ? 'The feed has stopped.' : '';
+  const why=next==='Paused' ? busy || last?.busy || heldBeforeData || reason : next==='Failed' ? failure : next==='Late' ? 'The feed has stopped.' : '';
   part('reason',why);
   const timings=last && !why;
   const round=part('trip',timings && trip!==null ? 'round trip '+duration(trip)+' s' : '');
@@ -475,26 +775,42 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  function failed(error,own){if(own===request){failure=error.message || 'The read failed.';reading=false;draw();}}
  async function present(value,began,own,initial=false){
   try{
+  // A busy answer without data keeps the shown data and counts as an answer now, as setStatus does.
+  // A page hold does not keep it back, because it has no new data. Before the first data, it shows only its reason.
+  const status=value.readAt===undefined;
+  if(status){
+   if(!last){heldBeforeData=value.busy;failure='';reading=false;draw();return;}
+   value={...last,busy:value.busy,answeredAt:Date.now()/1000};
+  }else heldBeforeData='';
   if(!Number.isFinite(value.readAt) || !Number.isFinite(value.renderSeconds)) throw new Error('The data has no render time.');
   if(initial){last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;failure=value.failure || '';draw();}
   await frame();if(own!==request) return;
-  if(held()){pending={value,began,own};draw();return;}
-  last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;
-  trip=(performance.now()-began)/1000;failure=value.failure || '';reading=false;pending=null;draw();
+  if(held() && !status){pending={value,began,own};draw();return;}
+  const {aroundStatusDraw,...facts}=value;
+  last=facts;if(line) line.dataset.renderSeconds=facts.renderSeconds;
+  trip=(performance.now()-began)/1000;failure=facts.failure || '';reading=false;pending=null;
+  if(aroundStatusDraw) aroundStatusDraw(draw); else draw();
   }catch(error){failed(error,own);}
  }
  async function refresh(supersede=false){
   if(hidden()){draw();return;}
+  if(hiddenAncestor()){draw();return;}
   if(active && !supersede) return;
-  const own=++request,began=performance.now();active=true;started=began;
-  clearTimeout(delay);if(!last) reading=true;
-  delay=setTimeout(()=>{if(own===request){reading=true;draw();}},options.readingDelay*1000);
-  draw();
+  const own=++request,current=()=>own===request;
+  const pauseForTyping=()=>typingPause(current);
+  active=true;clearTimeout(delay);
   try{
-   const value=await load(supersede,()=>own===request);
-   if(own===request && value) await present(value,began,own);
+   const pause=pauseForTyping();
+   if(pause) await pause;
+   if(!current() || pageHidden()) return;
+   const began=performance.now();started=began;
+   if(!last) reading=true;
+   delay=setTimeout(()=>{if(current()){reading=true;draw();}},options.readingDelay*1000);
+   draw();
+   const value=await load(supersede,current,pauseForTyping);
+   if(current() && value) await present(value,began,own);
   }catch(error){failed(error,own);}
-  finally{if(own===request){active=false;clearTimeout(delay);reading=false;draw();}}
+  finally{if(current()){active=false;clearTimeout(delay);reading=false;draw();}}
  }
  function abandon(){
   request++;active=false;clearTimeout(delay);reading=false;pending=null;draw();
@@ -505,6 +821,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   draw();
  }
  function changed(){
+  reloadWhenHoldEnds();
   if(pending && !held()){const value=pending;pending=null;void present(value.value,value.began,value.own);}
   draw();
  }
@@ -512,7 +829,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   clearInterval(timer);clearInterval(clock);
   const period=Number(seconds());nextAt=performance.now()+period*1000;
   clock=setInterval(changed,1000);
-  if(!hidden() && period>0) timer=setInterval(()=>{
+  if(!pageHidden() && period>0) timer=setInterval(()=>{
    if(performance.now()>=nextAt){nextAt=performance.now()+period*1000;void refresh();}
   },period*1000);
   draw();
@@ -527,24 +844,50 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
 }
 '''
 
-CODE_BLOCK = re.compile(r"(?m)^[ \t]*```[^`\n]*\n([\s\S]*?)\n[ \t]*```[ \t]*(?=\n|$)"
-                        + r"|^[ \t]*`([^`\n]+)`[ \t]*(?=\n|$)")
+CODE_FENCE_CLOSE = r"[ \t]*(?P=fence)[ \t]*\r?$"
+CODE_BLOCK = re.compile(
+    rf"(?m)^[ \t]*(?:(?P<fence>`{{3,}}+)[^`\n]*\n(?:(?!{CODE_FENCE_CLOSE})[^\n]*+\n)*+{CODE_FENCE_CLOSE}"
+    + r"|`([^`\n]+)`[ \t]*\r?$)"
+)
+
+
+def code_block_run(text: str) -> tuple[re.Match[str], ...]:
+    """Find consecutive code blocks when the text has no prose."""
+    blocks: list[re.Match[str]] = []
+    start = 0
+    for block in CODE_BLOCK.finditer(text):
+        if text[start:block.start()].strip():
+            return ()
+        blocks.append(block)
+        start = block.end()
+    return () if text[start:].strip() else tuple(blocks)
 
 
 def code_block_html(block: re.Match[str]) -> str:
     """Build a code block with the shared copy button."""
-    text = block[1] if block[1] is not None else block[2]
-    return copy_code_block(text)
+    if (inline := block[2]) is not None:
+        return copy_code_block(inline)
+    _, _, after_opening = block[0].partition("\n")
+    body, _, _ = after_opening.rpartition("\n")
+    return copy_code_block(body.removesuffix("\r"))
 
 
 def copy_code_block(text: str) -> str:
     """Show plain text with the shared copy button."""
     return ('<div class="code-block"><pre><code>' + html.escape(text)
             + '</code></pre>' + COPY_BUTTON + '</div>')
+
+
+def refused_command_detail(command: str, *, tool: str = "", reason: str = "") -> str:
+    """Keep a refused command, its tool and the permission check reason in one closed detail."""
+    label = f'<div class="refusal-tool">{html.escape(tool)}</div>' if tool else ''
+    words = f'<p class="refusal-reason">{reason}</p>' if reason else ''
+    return ('<details class="refusal-command"><summary>Refused command</summary><div class="refusal-code">'
+            + words + label + copy_code_block(command) + '</div></details>')
 
 
 def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
@@ -564,6 +907,7 @@ def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
 
 
 BUTTON_STATES = '''
+.page-owner button,.button-outline{border:1px solid color-mix(in srgb,var(--ink,CanvasText) 50%,var(--card,Canvas))}
 :where(button[aria-pressed=true]){--button-hover-tint:rgb(0 0 0 / 24%)}
 :where(:is(button:enabled,summary,th[aria-sort][tabindex="0"]):not([aria-disabled=true]):hover,
 label:hover>input:enabled+[data-button-face],tr[aria-expanded]:not([aria-disabled=true]):hover>:is(th,td)){
@@ -580,7 +924,7 @@ inset 0 0 0 100vmax light-dark(rgb(0 0 0 / 32%),rgb(0 0 0 / 64%))}
 # The heading row with its title also sets the column, so the action area script measures the final width.
 # A page that measures its layout uses the desktop gutter.
 STYLE = (BUTTON_STATES
-         + ':root{scrollbar-gutter:stable}'
+         + ':root{scrollbar-gutter:stable;scrollbar-color:var(--ink-3,CanvasText) var(--bg,Canvas)}'
          + 'body{background:var(--bg,Canvas);color:var(--ink,CanvasText)}'
          + 'main{box-sizing:border-box;margin:0 auto;padding:32px 32px 64px}'
          + '.page-title{font:700 26px/1.25 system-ui,sans-serif;letter-spacing:normal;margin:0 0 8px;color:var(--ink,CanvasText)}'
@@ -589,6 +933,10 @@ STYLE = (BUTTON_STATES
 .page-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;font:14px/1.5 system-ui,sans-serif;
 color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 .action-failure{color:var(--error);white-space:pre-line;overflow-wrap:anywhere}
+.page-warning{display:flex;align-items:baseline;gap:12px;margin:0 0 16px;padding:12px 16px;border-radius:10px;
+font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
+border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
+.page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 [data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
@@ -621,6 +969,85 @@ border-radius:8px;background:var(--card);color:var(--ink)}
 @media(max-width:560px){.review-actions{flex-direction:column;align-items:flex-start;flex-wrap:nowrap}}
 ''' + HEADING_STYLE + PAGE_TOP_STYLE)
 
+class VerdictAction(StrEnum):
+    WORKS = "works"
+    NOT_FIXED = "not works"
+
+
+class VerdictItemType(StrEnum):
+    CHANGE = "outcome"
+    LIST_REPAIR = "action"
+
+
+NEGATIVE_VERDICT_LABELS = {
+    VerdictItemType.CHANGE: "Does not work",
+    VerdictItemType.LIST_REPAIR: "Not fixed",
+}
+
+
+class SendWithoutName(StrEnum):
+    SAVE_ONLY = "save without a send"
+    UNAVAILABLE = "receiver name unavailable"
+
+
+@dataclass(frozen=True)
+class SendTo:
+    """The displayed name of the send destination."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("A send destination needs a name.")
+
+
+type SendReceiver = SendTo | SendWithoutName
+
+
+@dataclass(frozen=True)
+class SendControl:
+    label_html: str
+    attributes: str
+
+
+def send_control(label: str, receiver: SendReceiver, *, show_receiver: bool = False) -> SendControl:
+    """Use one receiver name for the control and its send message."""
+    if receiver is SendWithoutName.SAVE_ONLY:
+        return SendControl(html.escape(label), ' data-send-receiver=""')
+    if receiver is SendWithoutName.UNAVAILABLE:
+        return SendControl(html.escape(label), "")
+    receiver_html = html.escape(receiver.name, quote=True)
+    attributes = f' data-send-receiver="{receiver_html}"'
+    if show_receiver:
+        label = f"{label} {receiver.name}" if label else receiver.name
+    else:
+        attributes += f' aria-label="{html.escape(label, quote=True)}, {receiver_html}"'
+    return SendControl(html.escape(label), attributes)
+
+
+def send_button(label: str, receiver: SendReceiver, attributes: str, *, show_receiver: bool = False,
+                with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
+    control = send_control(label, receiver, show_receiver=show_receiver)
+    alternative = ""
+    if with_words is not SendWithoutName.UNAVAILABLE:
+        named = send_control("", with_words, show_receiver=True)
+        alternative = f'<template data-send-with-words{named.attributes}></template>'
+    return f'<button{control.attributes} {attributes}>{control.label_html}{alternative}</button>'
+
+
+def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
+                   primary: bool = False, selected: bool = False, suggested: bool = False,
+                   receiver: SendReceiver = SendWithoutName.UNAVAILABLE,
+                   with_words: SendReceiver = SendWithoutName.UNAVAILABLE) -> str:
+    """Render the verdict for a change or a List repair."""
+    label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
+    pressed = 'aria-pressed="true" ' if selected else ""
+    highlight = 'data-suggested ' if suggested else ""
+    style = ' class="primary"' if primary else ""
+    return send_button(label, receiver, f'{pressed}{highlight}name="{item_type}" value="{action}"{style}',
+                       with_words=with_words)
+
+
 def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
                    before_body: str = '', footer: str = '', form: bool = False, body_class: str = '') -> str:
     """Render a console dialog with its shared assets."""
@@ -637,7 +1064,7 @@ def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
 CONSOLE_DIALOG_STYLE = '''
 [data-console-dialog] {
  position: fixed; inset: 0; box-sizing: border-box; margin: auto; padding: 0;
- width: min(560px, calc(100vw - 32px)); max-width: none;
+ width: min(var(--console-dialog-width-limit, 560px), calc(100vw - 32px)); max-width: none;
  max-height: calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
  color: var(--ink, #f0efec); background: var(--card, #1a1a19); border: 1px solid var(--line, #34332f);
  border-radius: 12px; box-shadow: 0 20px 60px #0006; overflow: hidden;
@@ -653,7 +1080,7 @@ CONSOLE_DIALOG_STYLE = '''
  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 20px 16px;
 }
 .console-dialog-frame > header h2 { margin: 0; font-size: 22px; line-height: 1.2; }
-.console-dialog-frame > header [data-close] {
+.console-dialog-frame > header [data-close], .console-close {
  flex: none; min-height: 30px; margin: 0; padding: 0; cursor: pointer;
  border: 0; border-radius: 6px; background: transparent; width: 30px; height: 30px;
  color: var(--ink-2, #c3c2b7); font-size: 22px; line-height: 1;
@@ -669,7 +1096,25 @@ CONSOLE_DIALOG_STYLE = '''
 '''
 
 
-CONSOLE_DIALOG_SCRIPT = '''
+DIALOG_ROOT_SCRIPT = '''
+var openDialogsByRootAttribute=openDialogsByRootAttribute ?? new Map();
+function trackDialogRoot(dialog,attribute,match='[open]',attributes=['open']){
+ let open=openDialogsByRootAttribute.get(attribute);
+ if(!open){open=new Set();openDialogsByRootAttribute.set(attribute,open);}
+ const root=dialog.ownerDocument.documentElement;
+ const sync=()=>{
+  if(dialog.isConnected && dialog.matches(match)) open.add(dialog);
+  else open.delete(dialog);
+  root.toggleAttribute(attribute,open.size>0);
+ };
+ new MutationObserver(sync).observe(dialog,{attributes:true,attributeFilter:attributes});
+ sync();
+ return sync;
+}
+'''
+
+
+CONSOLE_DIALOG_SCRIPT = DIALOG_ROOT_SCRIPT + '''
 // A dialog takes one binding. A second call for the same dialog does nothing.
 function bindConsoleDialog(dialog,close){
  if(dialog.dataset.consoleDialogBound) return;
@@ -687,6 +1132,92 @@ function bindConsoleDialog(dialog,close){
 
 
 CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_DIALOG_SCRIPT}</script>'
+
+
+# A page outside the Studio shows one List item in the Studio's own item overlay (List 2626).
+# The frame holds the Studio page in its item-only mode, so the item has the Studio code and style.
+STUDIO_CARD_HOST = ('<style>iframe[data-studio-card-host]{position:fixed;inset:0;width:100%;height:100%;'
+                    + 'border:0;background:transparent;z-index:2147483647}'
+                    + 'iframe[data-studio-card-host]:not([data-open]){visibility:hidden;pointer-events:none}</style>'
+                    + '<script>' + r'''
+// prepare() loads the Studio once, so a later open() shows the item at once. release() removes the frame.
+var studioCard=studioCard ?? (()=>{
+ let frame=null,returnFocus=null,pending=null;
+ const ready=()=>frame?.contentWindow?.studioCardOnly;
+ const show=()=>{
+  if(!pending || !ready()) return;
+  frame.toggleAttribute('data-open',true);
+  frame.focus();
+  ready().open(pending);
+  pending=null;
+ };
+ function prepare(){
+  if(frame) return;
+  frame=document.createElement('iframe');
+  frame.setAttribute('data-studio-card-host','');
+  frame.title='List item';
+  frame.addEventListener('studio-card-ready',show);
+  frame.addEventListener('studio-card-closed',()=>{
+   frame.removeAttribute('data-open');
+   const target=returnFocus;returnFocus=null;
+   target?.focus({preventScroll:true});
+  });
+  frame.src=''' + json.dumps(STUDIO_PAGE_PATH) + r''';
+  document.body.append(frame);
+ }
+ // key is the List key "<keeper>/L<number>"; focus returns to returnTo when the item closes.
+ function open(key,returnTo){
+  prepare();
+  returnFocus=returnTo ?? document.activeElement;
+  pending=key;
+  show();
+ }
+ function release(){
+  frame?.remove();
+  frame=null;pending=null;returnFocus=null;
+ }
+ return {prepare,open,release};
+})();
+''' + '</script>')
+
+
+LIST_ITEM_DIALOG = (
+    CONSOLE_LINK_SCRIPT + '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
+    + '#review-bug-dialog .review-bug-content{display:flex;padding:0}'
+    + '#review-bug-dialog iframe{width:100%;height:72dvh;border:0}</style>'
+    + console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
+                     '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+
+LIST_ITEM_DIALOG_SCRIPT = r'''
+const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
+let bugOrigin;
+bindConsoleDialog(bugDialog,()=>bugDialog.close());
+bugDialog.addEventListener('close',()=>{
+ bugFrame.removeAttribute('src');
+ const {link,key}=bugOrigin ?? {};
+ let target=link;
+ if(key && !link.isConnected){
+  const card=document.querySelector('[data-list-item-focus="'+CSS.escape(key)+'"]');
+  const selector='a[data-review-item-link][href="'+CSS.escape(link.getAttribute('href'))+'"]';
+  target=card?.querySelector(selector) ?? card;
+ }
+ target?.focus({preventScroll:true});
+ bugOrigin=null;
+});
+bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
+ if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
+  !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
+}));
+document.addEventListener('click',event=>{
+ const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
+ if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
+  event.shiftKey || event.altKey) return;
+ event.preventDefault();
+ bugOrigin={link,key:link.closest('[data-list-item-focus]')?.dataset.listItemFocus};
+ bugFrame.src=link.href;
+ bugDialog.showModal();
+});
+'''
 
 
 def review_action_groups(closing_buttons: str, returning_buttons: str, later_controls: str = "", *,
@@ -710,14 +1241,15 @@ def action_select(name: str, label: str, options: str) -> str:
             + f'<select name="{html.escape(name, quote=True)}">{options}</select></label>')
 
 
-COPY_BUTTON = '''<button type="button" data-copy-code aria-label="Copy code" title="Copy">
+COPY_ICONS = '''
 <svg data-copy-icon width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>
 <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
 <svg data-copied-icon hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-<path d="M20 6 9 17l-5-5"/></svg></button>'''
+<path d="M20 6 9 17l-5-5"/></svg>'''
+COPY_BUTTON = '<button type="button" data-copy-code aria-label="Copy code" title="Copy">' + COPY_ICONS + '</button>'
 
 COPY_STYLE = '''
 .code-block{position:relative;margin:16px 0}
@@ -733,8 +1265,12 @@ background:transparent;color:inherit;opacity:.55;cursor:pointer;user-select:none
 COPY_SCRIPT = r'''(() => {
 const resultMs=2000, states=new WeakMap();
 function show(button,copied,failed=false){
- button.setAttribute('aria-label',failed ? 'Copy failed' : 'Copy code');
- button.title=failed ? 'Copy failed' : 'Copy';
+ const label=button.querySelector('[data-copy-label]');
+ if(label) label.textContent=failed ? 'Copy failed' : copied ? 'Copied' : 'Copy';
+ else{
+  button.setAttribute('aria-label',failed ? 'Copy failed' : 'Copy code');
+  button.title=failed ? 'Copy failed' : 'Copy';
+ }
  button.querySelector('[data-copy-icon]').toggleAttribute('hidden',copied);
  button.querySelector('[data-copied-icon]').toggleAttribute('hidden',!copied);
 }
@@ -754,16 +1290,17 @@ function copyText(text){
  }
 }
 document.addEventListener('click',async event=>{
- const button=event.target instanceof Element ? event.target.closest('[data-copy-code]') : null;
+ const button=event.target instanceof Element ? event.target.closest('[data-copy-code],[data-copy-text]') : null;
  if(!button) return;
- const code=button.closest('.code-block')?.querySelector('pre code');
- if(!code) return;
+ const source=button.hasAttribute('data-copy-text') ? document.getElementById(button.dataset.copyText)
+  : button.closest('.code-block')?.querySelector('pre code');
+ if(!source) return;
  const state=states.get(button) || {timer:0,request:0};states.set(button,state);
  clearTimeout(state.timer);const request=++state.request;
  let copied=false;
  try{
-  if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(code.textContent);
-  else copyText(code.textContent);
+  if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(source.textContent);
+  else copyText(source.textContent);
   copied=true;
  }catch{}
  if(request!==state.request) return;
@@ -771,7 +1308,12 @@ document.addEventListener('click',async event=>{
 });
 })();'''
 
-# A plain click on a data-image-zoom link shows its image over the page; Escape returns focus to that link.
+# A plain click on a data-image-zoom link opens its image in a panel over the page (item 707).
+# The panel spans the area of the image, such as the item with its log, so more of the image shows.
+# It starts at Fit. The + and - tools and keys, or a click on the image, step it from Fit up to 4x.
+# A click keeps the point under the pointer in place. A click at 4x returns to Fit.
+# A mouse drags an image larger than the panel, with a hand cursor; touch and trackpads scroll it.
+# Escape, the close tool or a click outside the panel closes it and returns focus to the link.
 # A click with a modifier key, or any other button, keeps the browser's link action.
 # In a data-image-zoom-group, the left and right arrow keys and the arrow buttons show the previous
 # and next image, and a badge names the shown image (Before or After for a pair).
@@ -779,58 +1321,118 @@ document.addEventListener('click',async event=>{
 # A touch screen has no hover, so a tap only moves and never shows a tip that names a key.
 # The zoom keeps hrefs, not link nodes, so a page refresh while it is open changes nothing.
 ZOOM_STYLE = '''
-:root:has([data-image-zoom-dialog][open]){overflow:hidden;scrollbar-gutter:stable}
+:root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
 [data-image-zoom-dialog]{position:fixed;inset:0;box-sizing:border-box;width:100vw;height:100dvh;
-max-width:none;max-height:none;margin:0;padding:16px;border:0;background:#000d;outline:none;overflow:hidden}
-[data-image-zoom-dialog][open]{display:grid;place-items:center;align-content:center;gap:8px}
-[data-image-zoom-dialog] [data-image-zoom-badge]{padding:4px 12px;border-radius:8px;background:#000c;color:#fff;
-font:600 14px/20px system-ui,sans-serif}
-[data-image-zoom-dialog]:has([data-image-zoom-badge]:not([hidden])) img{max-height:calc(100dvh - 68px)}
+max-width:none;max-height:none;margin:0;padding:0;border:0;background:#0006;outline:none;overflow:hidden}
+[data-image-zoom-dialog][open]{display:block}
 [data-image-zoom-dialog]::backdrop{background:transparent}
-[data-image-zoom-step]{position:fixed;top:50%;transform:translateY(-50%);width:48px;height:48px;padding:0;
-display:grid;place-items:center;border:1px solid #fff4;border-radius:24px;background:#000c;color:#fff;cursor:pointer}
-[data-image-zoom-step]:not([disabled]):is(:hover,:focus-visible){background:#222;border-color:#fff8}
-[data-image-zoom-step][disabled]{opacity:.3;cursor:default}
+[data-image-zoom-panel]{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;
+border:1px solid var(--line,#34332f);border-radius:8px;background:var(--card,#1a1a19);color:var(--ink,#f0efec);
+box-shadow:0 8px 32px #0008;overflow:hidden}
+[data-image-zoom-tools]{display:flex;flex:none;align-items:center;gap:4px;padding:6px 8px;
+border-bottom:1px solid var(--line,#34332f)}
+[data-image-zoom-dialog] [data-image-zoom-badge]{min-width:0;padding:2px 8px;border-radius:6px;background:var(--hover,#242422);
+font:600 13px/20px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-image-zoom-gap]{flex:1}
+[data-image-zoom-tool],[data-image-zoom-step]{position:relative;display:grid;flex:none;place-items:center;box-sizing:border-box;
+width:28px;height:28px;margin:0;padding:0;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer}
+:is([data-image-zoom-tool],[data-image-zoom-step]):not([disabled]):is(:hover,:focus-visible){background:var(--hover,#242422)}
+:is([data-image-zoom-tool],[data-image-zoom-step])[disabled]{opacity:.3;cursor:default}
 [data-image-zoom-step][hidden]{display:none}
-[data-image-zoom-step] svg{width:24px;height:24px}
-[data-image-zoom-step="-1"]{left:24px}
-[data-image-zoom-step="1"]{right:24px}
-[data-image-zoom-tip]{position:absolute;top:calc(100% + 10px);padding:7px 11px;border-radius:6px;background:#e8e8e8;
-color:#111;font:500 13px/18px system-ui,sans-serif;white-space:nowrap;box-shadow:0 3px 12px #0006;pointer-events:none;
-visibility:hidden}
-[data-image-zoom-step="-1"] [data-image-zoom-tip]{left:0}
-[data-image-zoom-step="1"] [data-image-zoom-tip]{right:0}
+:is([data-image-zoom-tool],[data-image-zoom-step]) svg{width:18px;height:18px}
+[data-image-zoom-level]{min-width:40px;text-align:center;font:600 13px/20px system-ui,sans-serif;
+font-variant-numeric:tabular-nums}
+[data-image-zoom-tip]{position:absolute;top:calc(100% + 10px);left:0;z-index:1;padding:7px 11px;border-radius:6px;
+background:#e8e8e8;color:#111;font:500 13px/18px system-ui,sans-serif;white-space:nowrap;box-shadow:0 3px 12px #0006;
+pointer-events:none;visibility:hidden}
 [data-image-zoom-step]:not([disabled]):focus-visible [data-image-zoom-tip]{visibility:visible}
 @media (hover:hover){[data-image-zoom-step]:not([disabled]):hover [data-image-zoom-tip]{visibility:visible}}
 [data-image-zoom-tip] kbd{display:inline-block;min-width:18px;margin:0 2px;padding:0 4px;border:1px solid #999;
 border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px system-ui,sans-serif;text-align:center}
-[data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;
-max-height:calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
-border:0;border-radius:0;cursor:zoom-out}
+[data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
+[data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
+border:0;border-radius:0;cursor:zoom-in;user-select:none}
+[data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
+[data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
+[data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
 '''
 
-ZOOM_SCRIPT = r'''(() => {
-const dialog=document.createElement('dialog'), image=document.createElement('img'), badge=document.createElement('div');
-dialog.dataset.imageZoomDialog='';dialog.setAttribute('role','dialog');
-dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
-badge.dataset.imageZoomBadge='';badge.setAttribute('aria-live','polite');badge.hidden=true;
+ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
+const make=(tag,name)=>{const part=document.createElement(tag);if(name) part.setAttribute(name,'');return part;};
+const dialog=make('dialog','data-image-zoom-dialog'), panel=make('div','data-image-zoom-panel');
+const tools=make('div','data-image-zoom-tools'), frame=make('div','data-image-zoom-frame'), image=make('img');
+image.draggable=false;
+const badge=make('div','data-image-zoom-badge'), level=make('span','data-image-zoom-level'), gap=make('span','data-image-zoom-gap');
+dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
+badge.setAttribute('aria-live','polite');badge.hidden=true;level.setAttribute('aria-live','polite');
 const mac=/Mac/.test(navigator.userAgentData?.platform || navigator.platform);
-const arrow=paths=>'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+const icon=paths=>'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
  +'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
  +paths.map(path=>'<path d="'+path+'"/>').join('')+'</svg>';
 const steps=[[-1,mac ? '◀' : '←','ArrowLeft',['m12 19-7-7 7-7','M19 12H5'],'previous'],
  [1,mac ? '▶' : '→','ArrowRight',['M5 12h14','m12 5 7 7-7 7'],'next']].map(([step,key,shortcut,paths,place])=>{
- const button=document.createElement('button'), tip=document.createElement('span'), kbd=document.createElement('kbd');
+ const button=make('button'), tip=make('span','data-image-zoom-tip'), kbd=make('kbd');
  const name=document.createTextNode('');
  button.type='button';button.dataset.imageZoomStep=String(step);button.hidden=true;
- button.setAttribute('aria-keyshortcuts',shortcut);button.innerHTML=arrow(paths);
- kbd.textContent=key;tip.dataset.imageZoomTip='';tip.setAttribute('aria-hidden','true');
+ button.setAttribute('aria-keyshortcuts',shortcut);button.innerHTML=icon(paths);
+ kbd.textContent=key;tip.setAttribute('aria-hidden','true');
  tip.append('Press ',kbd,' to show ',name);button.append(tip);return {step,place,button,name};
 });
-dialog.append(badge,image,...steps.map(item=>item.button));document.body.append(dialog);
-let opener='', shown='', position=[0,0];
+const tool=(name,text,paths,tag='button')=>{
+ const control=make(tag);control.dataset.imageZoomTool=name;control.innerHTML=icon(paths);
+ control.setAttribute('aria-label',text);control.title=text;
+ if(tag==='button') control.type='button';
+ return control;
+};
+const smaller=tool('smaller','Make smaller',['M5 12h14']), larger=tool('larger','Magnify',['M5 12h14','M12 5v14']);
+const newTab=tool('open','Open in a new tab',['M14 4h6v6','M20 4l-9 9','M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],'a');
+const closer=tool('close','Close',['M6 6l12 12','M18 6 6 18']);
+newTab.target='_blank';newTab.rel='noopener';
+tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,newTab,closer);
+frame.append(image);panel.append(tools,frame);dialog.append(panel);document.body.append(dialog);
+const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
+// Fit, then each magnify step as a multiple of Fit.
+const LEVELS=[1,1.5,2,3,4];
+let opener='', shown='', position=[0,0], bounds={left:16,width:480,top:16}, at=0;
 const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
+// The panel spans the area of the image: the item with its log, a dialog, or the page column.
+function measure(link){
+ const own=link.getBoundingClientRect(), area=link.closest('[data-image-zoom-area], .list-panel, dialog, main') || document.body;
+ const box=area.getBoundingClientRect(), view=document.documentElement.clientWidth;
+ const left=Math.max(16,Math.min(box.left,own.left)), right=Math.min(view-16,Math.max(box.right,own.right));
+ const width=Math.min(view-32,Math.max(right-left,480));
+ bounds={left:Math.max(16,Math.min(left,view-16-width)),width,top:own.top};
+}
+function layout(){
+ const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
+ const most=innerHeight-top-16;
+ panel.style.left=bounds.left+'px';panel.style.width=bounds.width+'px';panel.style.maxHeight=most+'px';
+ const [wide,high]=[image.naturalWidth,image.naturalHeight];
+ if(wide && high){
+  // Fit shows the whole image in the panel and never makes it larger than its own size.
+  const fit=Math.min(wide,bounds.width-2,wide*(most-tools.offsetHeight-2)/high);
+  image.style.width=fit*LEVELS[at]+'px';image.style.maxWidth='none';
+ }
+ panel.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-panel.offsetHeight))+'px';
+ level.textContent=at ? LEVELS[at]+'×' : 'Fit';
+ smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
+ dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
+ dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
+}
+// The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
+function zoomTo(next,x,y){
+ next=Math.max(0,Math.min(LEVELS.length-1,next));
+ if(next===at) return;
+ const view=frame.getBoundingClientRect(), box=image.getBoundingClientRect();
+ if(x===undefined){x=view.left+view.width/2;y=view.top+view.height/2;}
+ const across=box.width ? (x-box.left)/box.width : .5, down=box.height ? (y-box.top)/box.height : .5;
+ const [inside,below]=[x-view.left,y-view.top];
+ at=next;layout();
+ const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect();
+ frame.scrollLeft+=grown.left+across*grown.width-(moved.left+inside);
+ frame.scrollTop+=grown.top+down*grown.height-(moved.top+below);
+}
 function neighbor(step){
  const current=live(shown), group=current?.closest('[data-image-zoom-group]');
  const links=group ? [...group.querySelectorAll('a[data-image-zoom]')].filter(item=>item.querySelector('img')) : [];
@@ -845,10 +1447,11 @@ function syncSteps(){
 }
 function show(link){
  const thumbnail=link.querySelector('img');
- shown=link.getAttribute('href');image.alt=thumbnail.alt;image.src=link.href;
+ shown=link.getAttribute('href');at=0;image.style.width=image.style.maxWidth='';
+ image.alt=thumbnail.alt;image.src=link.href;newTab.href=link.href;
  badge.textContent=link.dataset.imageZoomLabel || '';badge.hidden=!badge.textContent;
  dialog.setAttribute('aria-label',thumbnail.alt || 'Image');
- syncSteps();
+ syncSteps();layout();frame.scrollTo(0,0);
 }
 function move(step){
  const {next}=neighbor(step);
@@ -858,32 +1461,81 @@ function move(step){
 function close(){
  if(!dialog.open) return;
  dialog.close();image.removeAttribute('src');
+ syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
  window.scrollTo(...position);opener=shown='';
 }
+image.addEventListener('load',()=>{if(dialog.open) layout();});
+addEventListener('resize',()=>{
+ const link=live(opener);
+ if(!dialog.open || !link) return;
+ measure(link);layout();
+});
 dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
 dialog.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();close();return;}
+ if(event.altKey || event.ctrlKey || event.metaKey) return;
+ const change={'+':1,'=':1,'-':-1,'_':-1}[event.key];
+ if(change){event.preventDefault();zoomTo(at+change);return;}
  const step={ArrowLeft:-1,ArrowRight:1}[event.key];
- if(!step || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+ if(!step || event.shiftKey) return;
  if(move(step)) event.preventDefault();
 });
-// A button that turns off at the end of the group hands focus back to the large view, so the keys keep working.
-for(const {step,button} of steps) button.addEventListener('click',()=>{
- move(step);
- if(button.disabled) dialog.focus({preventScroll:true});
+// A control that turns off hands focus back to the panel, so the keys keep working.
+const keepKeys=control=>{if(control.disabled) dialog.focus({preventScroll:true});};
+for(const {step,button} of steps) button.addEventListener('click',()=>{move(step);keepKeys(button);});
+smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
+larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
+closer.addEventListener('click',close);
+// A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
+let drag=null, dragged=false;
+image.addEventListener('pointerdown',event=>{
+ if(drag) return;
+ dragged=false;
+ if(event.pointerType!=='mouse' || event.button!==0) return;
+ drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:frame.scrollLeft,top:frame.scrollTop};
+ image.setPointerCapture(event.pointerId);
+});
+image.addEventListener('pointermove',event=>{
+ if(drag?.id!==event.pointerId) return;
+ const across=event.clientX-drag.x, down=event.clientY-drag.y;
+ if(!dragged && Math.hypot(across,down)<4) return;
+ dragged=true;
+ if(!dialog.hasAttribute('data-image-zoom-moves')) return;
+ dialog.toggleAttribute('data-image-zoom-moving',true);
+ frame.scrollLeft=drag.left-across;frame.scrollTop=drag.top-down;
+});
+const stopDrag=event=>{
+ if(drag?.id!==event.pointerId) return;
+ drag=null;dialog.removeAttribute('data-image-zoom-moving');
+};
+for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopDrag);
+image.addEventListener('click',event=>{
+ if(dragged){dragged=false;return;}
+ zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
 });
 document.addEventListener('click',event=>{
- if(dialog.open && (event.target===dialog || event.target===image)){close();return;}
+ if(dialog.open && event.target===dialog){close();return;}
  if(event.defaultPrevented || event.button!==0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
  const link=event.target instanceof Element ? event.target.closest('a[data-image-zoom]') : null;
  const thumbnail=link?.querySelector('img');
  if(!thumbnail) return;
  event.preventDefault();position=[window.scrollX,window.scrollY];
- opener=link.getAttribute('href');show(link);
- dialog.showModal();dialog.focus({preventScroll:true});
+ opener=link.getAttribute('href');measure(link);
+ dialog.showModal();syncZoomOpen();show(link);
+ dialog.focus({preventScroll:true});
 });
 })();'''
+
+
+def with_zoom(content: bytes) -> bytes:
+    """Add the shared image zoom to a served console document that lacks it, so every image link zooms."""
+    head, body = content.find(b"</head>"), content.rfind(b"</body>")
+    if b"data-image-zoom-panel" in content or head < 0 or body < head:
+        return content
+    script = ("<script>" + ZOOM_SCRIPT + "</script>").encode()
+    content = content[:body] + script + content[body:]
+    return content[:head] + ("<style>" + ZOOM_STYLE + "</style>").encode() + content[head:]
 
 
 # The server holds a marked send for undo_seconds (send_hold.py).
@@ -891,15 +1543,7 @@ document.addEventListener('click',event=>{
 # Undo throws SendUndone. After the hold, heldFetch returns the response of the real send.
 # New item and linked Review callers close their dialogs before the hold and reopen them on Undo or failure.
 # The card and dialog scripts share one definition of heldFetch and SendUndone in each frame.
-HELD_SEND_STYLE = '''
-[data-send-undo-space]{padding-bottom:var(--send-undo-space);scroll-padding-bottom:var(--send-undo-space)}
-[data-send-undo-stack]{--undo-gutter:24px;position:fixed;right:var(--undo-gutter);bottom:24px;z-index:2147483647;
-display:grid;justify-items:end;gap:8px;margin:0;width:max-content;
-max-width:min(var(--undo-width,100%),calc(100% - 2 * var(--undo-gutter)));
-max-height:min(calc(100dvh - 48px),max(var(--send-undo-min,0px),
-calc(100dvh - var(--send-undo-top,56px) - 72px - 24px)));overflow-y:auto}
-@media (max-width:640px){[data-send-undo-stack]{--undo-width:280px}}
-@media (max-width:560px){[data-send-undo-stack]{--undo-gutter:16px}}
+UNDO_TOAST_STYLE = '''
 [data-send-undo]{position:relative;display:flex;align-items:center;gap:16px;padding:10px 10px 12px 16px;
 border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#141b28);color:var(--text,#e4eaf4);
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
@@ -908,6 +1552,17 @@ box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hid
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
 [data-send-undo] button:is(:hover,:focus-visible){background:#fff2}
+'''
+
+HELD_SEND_STYLE = UNDO_TOAST_STYLE + '''
+[data-send-undo-space]{padding-bottom:var(--send-undo-space);scroll-padding-bottom:var(--send-undo-space)}
+[data-send-undo-stack]{--undo-gutter:24px;position:fixed;right:var(--undo-gutter);bottom:24px;z-index:2147483647;
+display:grid;justify-items:end;gap:8px;margin:0;width:max-content;
+max-width:min(var(--undo-width,100%),calc(100% - 2 * var(--undo-gutter)));
+max-height:min(calc(100dvh - 48px),max(var(--send-undo-min,0px),
+calc(100dvh - var(--send-undo-top,56px) - 72px - 24px)));overflow-y:auto}
+@media (max-width:640px){[data-send-undo-stack]{--undo-width:280px}}
+@media (max-width:560px){[data-send-undo-stack]{--undo-gutter:16px}}
 [data-send-undo-bar]{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--accent,#c2d4ff);
 transform-origin:left}
 '''
@@ -1028,18 +1683,29 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 
 HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
+                    f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
+                    f'REPLAY_TIMEOUT_SECONDS={send_hold.REPLAY_TIMEOUT_SECONDS},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
 function sendUndoHost(){
  try{ return window.top.document; }catch{ return document; }
 }
-const pause=(ms,view=window)=>new Promise(resolve=>view.setTimeout(resolve,ms));
+const pause=(ms,view=window,signal)=>new Promise((resolve,reject)=>{
+ signal?.throwIfAborted();
+ const abort=()=>{view.clearTimeout(timer);reject(signal.reason);};
+ const timer=view.setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve();},ms);
+ signal?.addEventListener('abort',abort,{once:true});
+});
+const undoRequestSignal=()=>AbortSignal.timeout(30000);
+const releaseGraceEndsAt=()=>performance.now()+RELEASE_GRACE_SECONDS*1000;
+const COUNTDOWN_CLOCK_SLACK_MS=100;
 const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
-function trackHeldRequest(key){
+const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
+ byte=>byte.toString(16).padStart(2,'0')).join('');
+function trackHeldRequest(key,id,releaseOnPageHide){
  const view=sendUndoHost().defaultView || window;
- const id=Array.from(crypto.getRandomValues(new Uint8Array(12)),byte=>byte.toString(16).padStart(2,'0')).join('');
  const started=Date.now(),elapsed=performance.now();
  const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
  const request={id,hold:id,expired,closed:false,closeToast:null,finish};
@@ -1052,7 +1718,7 @@ function trackHeldRequest(key){
   if(request.closed) return;
   request.closed=true;
   request.closeToast?.();
-  fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
+  if(releaseOnPageHide) fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
    {method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true}).catch(()=>{});
  }
  view.addEventListener('pagehide',close);
@@ -1060,30 +1726,64 @@ function trackHeldRequest(key){
  heldRequests.set(key,request);
  return request;
 }
-function showSendUndo(request,seconds,receiver){
- const {hold}=request,host=sendUndoHost();
- const view=host.defaultView;
+function createSendToast(){
+ const host=sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){
   // Install the observer in the top window so it stays active after a frame closes.
   const script=host.createElement('script');script.textContent=SEND_UNDO_STACK_SCRIPT;
   host.head.append(script);script.remove();
  }
- const stack=view.getSendUndoStack();
- const toast=host.createElement('div'),text=host.createElement('span'),button=host.createElement('button');
- const bar=host.createElement('div');
+ const toast=host.createElement('div'),text=host.createElement('span');
+ toast.dataset.sendUndo='';toast.append(text);view.getSendUndoStack().append(toast);
+ return {host,view,toast,text};
+}
+// The countdown starts now. A busy page can otherwise start it at an older frame time, so it ends early.
+function startSendCountdown(animation,view){
+ animation.startTime=view.performance.now();
+ return animation;
+}
+function fadeSendToast(toast,duration){
+ const view=toast.ownerDocument.defaultView;
+ return startSendCountdown(toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,easing:'linear',fill:'forwards'}),view);
+}
+function filedReceiptText(response,result,filedReceipt){
+ return response?.ok && result && !result.send_failure && filedReceipt?.(result);
+}
+function showFiledReceipt(toast,text,message,remove){
+ toast.dataset.reportReceipt='';
+ text.textContent=message;toast.hidden=false;
+ fadeSendToast(toast,3000).finished.then(remove,remove);
+}
+async function showImmediateReceipt(response,filedReceipt,isCurrent){
+ if(!filedReceipt || !response.ok || !isCurrent()) return;
+ const result=await response.clone().json().catch(()=>null);
+ const message=filedReceiptText(response,result,filedReceipt);
+ if(!message || !isCurrent()) return;
+ const {toast,text}=createSendToast();
+ showFiledReceipt(toast,text,message,()=>toast.remove());
+}
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,undoLabel}={}){
+ const {hold}=request,{host,view,toast,text}=createSendToast();
+ const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
- toast.dataset.sendUndo='';text.textContent=receiver || receiver===null ? sent : 'Sending.';
+ text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
+ if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
- bar.dataset.sendUndoBar='';toast.append(text,button,bar);stack.append(toast);
- // The Undo stays clear for the first half of the time, then fades out until the send leaves.
+ if(undoLabel) button.setAttribute('aria-label',undoLabel);
+ const canUndo=!saved || Boolean(hold);
+ if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
- const fade=toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],timing);
- const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
- return new Promise(resolve=>{
+ const countdown=fadeSendToast(toast,timing.duration);
+ const removeUndo=()=>{
+  button.remove();bar.remove();
+  const ended=onEnd;onEnd=undefined;ended?.();
+ };
+ return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
   const remove=()=>{
    view.clearTimeout(removalTimer);
    window.removeEventListener('pagehide',close);
+   removeUndo();
    toast.remove();
   };
   const finish=undone=>{
@@ -1093,16 +1793,26 @@ function showSendUndo(request,seconds,receiver){
   const reportResult=async(response,late=false,warning)=>{
    const result=await response?.clone().json().catch(()=>null);
    if(request.closed || !toast.parentNode) return;
+   const message=filedReceiptText(response,result,filedReceipt);
+   if(message){
+    removeUndo();
+    countdown.cancel();
+    showFiledReceipt(toast,text,(late ? 'Too late to undo. ' : '')+message,remove);
+    return;
+   }
    if(!late && !result?.send_failure && (!warning || response?.ok)){
     if(warning) warning.then(remove);
     else remove();
     return;
    }
-   const summary=response?.ok && result && !result.send_failure
-    ? (result.no_message ? 'Saved.' : sent)
-    : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
+   const repair=result?.not_fixed_receipt;
+   const summary=repair?.state==='accepted' && !result.send_failure
+    ? (result.delivery_pending ? 'Saved. Delivery is pending.' : 'Saved. The sender has not confirmed delivery.')
+    : response?.ok && result && !result.send_failure
+     ? (result.no_message ? 'Saved.' : sent)
+     : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
-   fade.cancel();toast.hidden=false;
+   countdown.cancel();toast.hidden=false;
    removalTimer=view.setTimeout(remove,3000);
   };
   const close=()=>{
@@ -1111,90 +1821,209 @@ function showSendUndo(request,seconds,receiver){
   };
   request.closeToast=close;
   window.addEventListener('pagehide',close);
-  fade.finished.then(()=>{
+  countdown.finished.then(()=>{
    if(done) return;
+   if(saved){finish(false);return;}
    done=true;
-   button.remove();bar.remove();toast.hidden=true;
+   removeUndo();toast.hidden=true;
+   onExpiry?.();
    resolve(reportResult);
   },()=>{});
+  if(!canUndo) return;
+  const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
   button.addEventListener('click',async()=>{
-   button.disabled=true;fade.pause();shrink.pause();
+   button.disabled=true;countdown.pause();shrink.pause();
+   const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
-   for(let tries=0;tries<2 && !answer;tries++){
-    try{ answer=await fetch(SEND_HOLD_PATH+'/'+hold+'/undo',{method:'POST'}); }catch{ await pause(500); }
+   for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
+    try{ answer=await fetch(SEND_HOLD_PATH+'/'+hold+'/undo',{method:'POST',signal}); }
+    catch{ if(!signal?.aborted) await pause(500); }
    }
-   if(answer?.ok){finish(true);return;}
+   const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
+   if(answer?.ok && (!(saved || resumable) || result?.outcome==='undone')){finish(true);return;}
    if(request.closed) return;
+   if(saved){
+    done=true;remove();
+    reject(Object.assign(new Error(result?.reason || 'The Undo time could not be restored.'),
+     {undone:result?.outcome==='undone'}));
+    return;
+   }
+   if(signal?.aborted){
+    done=true;remove();
+    reject(new Error('The Undo response timed out. The send can still leave.'));
+    return;
+   }
    done=true;
-   button.remove();bar.remove();fade.cancel();
+   removeUndo();countdown.cancel();
    if(answer?.status===409){
     text.textContent='Too late to undo. Checking the result…';
-    resolve(response=>reportResult(response,true));
+    resolve((response,pending)=>{
+     if(pending){
+      if(!request.closed && toast.parentNode) text.textContent='Too late to undo. Saved. Delivery is pending.';
+      return;
+     }
+     return reportResult(response,true);
+    });
     return;
    }
    const failed='Undo failed. The send can still leave.';
    text.textContent=failed;
    const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
-   resolve(response=>reportResult(response,false,warning));
+   resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   });
  });
 }
-async function heldFetch(url,init={},receiver,onHold){
- const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
+                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,...init}={},
+                          receiver,onHold,holdId,onUndoEnd){
+ const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
+ const headers=new Headers(init.headers);
+ if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
- const key=JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
- const request=heldRequests.get(key) || trackHeldRequest(key);
+ const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
+ const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
+ onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
   if(request.expired()) throw new Error('The retry time ended. The send may have left.');
-  return fetch(url,{...init,headers,keepalive});
+  postSignal?.throwIfAborted();
+  return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
  const first=await post(keepalive).catch(error=>{
   if(!keepalive) throw error;
   return post(false);
  });
- if(first.headers.get('X-Send-Hold')!=='held'){
-  if(!(first.status>=500)) request.finish();
+ const holdStatus=first.headers.get('X-Send-Hold');
+ if(holdStatus!=='held'){
+  if(first.status<500 || holdStatus==='refused') request.finish();
+  if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
   return first;
  }
  const {hold,seconds}=await first.json();
+ const resumable=Boolean(holdId);
+ if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
+ request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
+ let undoExpired=false;
  request.hold=hold;
  let undo=false;
+ if(joinHold && (request.closed || seconds<=0)) onHold?.(hold);
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver);
-  onHold?.();
+  // undoText names the action in the toast in place of the send words.
+  const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
+  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+   undoExpired=true;
+   // The countdown runs on the animation clock, which can end a frame before the wall clock.
+   // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
+   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
+  }});
+  onHold?.(hold);
+  if(joinHold){
+   const result=readHeldResult(hold,request,false,true,{requestTimeoutSeconds});
+   try{
+    return await Promise.race([result,shown.then(undone=>{
+     if(undone===true) throw new SendUndone();
+     return result;
+    })]);
+   }finally{request.closeToast?.();request.finish();}
+  }
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
- // A server restart drops the connection; the held send waits in its file, so read its result again.
- for(let failures=0;;){
-  try{
-   const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store'});
-   if(response.headers.get('X-Send-Hold')!=='pending'){
-    if(response.status!==404 || !request.expired()) request.finish();
+ const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
+ if(filedReceipt && !undo) await showImmediateReceipt(result,filedReceipt,()=>!request.closed);
+ return result;
+}
+async function readHeldResult(hold,request,undo,resumable,
+                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
+ let signal=resumable ? undoRequestSignal() : undefined,nextRead;
+ if(requestTimeoutSeconds!==undefined){
+  // A pending result does not give the remaining Undo time.
+  const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
+  const remainingReleaseMs=request?.closed ? 0 : Math.max(0,Math.ceil(releaseDueAt-performance.now()));
+  // Read at once if Undo was uncertain or the hold had no Undo time.
+  // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
+  if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
+  const releaseMs=undoExpired ? 0 : remainingReleaseMs;
+  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
+  // A pending answer shows that the server still sends. The next read gets a new time limit until the replay limit.
+  const replayEnds=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000+releaseMs);
+  nextRead=()=>AbortSignal.any([AbortSignal.timeout(requestTimeoutSeconds*1000),replayEnds]);
+ }
+ try{
+  for(let failures=0;;){
+   signal?.throwIfAborted();
+   try{
+    const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
+    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal,headers});
+    if(response.headers.get('X-Send-Hold')==='pending'){
+     if(onPending && onPending(await response.json())){
+      onPending=undefined;
+      signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
+      nextRead=undefined;
+      if(typeof undo==='function') await undo(response,true);
+     }else if(nextRead) signal=nextRead();
+     continue;
+    }
+    if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){
+     request?.closeToast?.();
+     request?.finish();
+     throw new SendUndone();
+    }
+    if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
     return response;
+   }catch(error){
+    if(error instanceof SendUndone || ++failures>=30) throw error;
+    await pause(1000,window,signal);
    }
-  }catch(error){
-   if(++failures>=30){
-    if(typeof undo==='function') await undo();
-    throw error;
-   }
-   await pause(1000);
   }
+ }catch(error){
+  if(!(error instanceof SendUndone) && typeof undo==='function') await undo();
+  throw error;
  }
 }
-function sendActionReceiver(form,data){
- const action=data.get('outcome');
- const verdict=action==='works' && data.get('feedback')?.trim() ? 'works-with-words' : action;
+heldFetch.newId=newHoldId;
+heldFetch.showReceipt=showImmediateReceipt;
+heldFetch.resume=(id,limits)=>{
+ const request=heldRequests.get(id);
+ return readHeldResult(request?.hold ?? id,request,false,true,limits);
+};
+heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
+ const request={hold,closed:false};
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
+ return {done,close(){request.closed=true;request.closeToast();}};
+};
+function sendReceiver(control){
+ const form=control?.form;
+ const assignee=control?.hasAttribute('data-send-assignee') && form?.elements.assignee;
+ const withWords=control?.querySelector('[data-send-with-words]');
+ if(assignee?.value) control=assignee.selectedOptions[0];
+ else if(withWords && form?.elements.feedback?.value.trim()) control=withWords;
+ const receiver=control?.getAttribute('data-send-receiver');
+ return receiver==='' ? null : receiver ?? undefined;
+}
+function sendActionReceiver(form,data,button){
+ const changeAction=data.get('action');
+ if(changeAction==='works') return null;
+ if(changeAction==='not works') return form.dataset.repairReceiver;
+ if(button?.hasAttribute('data-send-receiver')) return sendReceiver(button);
+ const action=data.get('outcome') ?? changeAction;
  if(action==='approve' && data.get('assignee')){
   const option=form.elements.assignee?.selectedOptions[0];
   return option?.value===data.get('assignee') ? option.dataset.sendReceiver : undefined;
  }
- return JSON.parse(form.dataset.sendLabels || '{}')[verdict];
+ const labels=JSON.parse(form.dataset.sendLabels || '{}');
+ const withWords=action+'-with-words';
+ return labels[data.get('feedback')?.trim() && Object.hasOwn(labels,withWords) ? withWords : action];
 }
-window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendActionReceiver=sendActionReceiver;
+function updateSendLabel(button){
+ const receiver=sendReceiver(button);
+ if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
+ else button.removeAttribute('aria-label');
+}
+window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
+window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();
 '''
 
@@ -1205,9 +2034,9 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  let held=false,motion;
- function setHeld(value){
+ function setHeld(value,undoEnded=false){
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -1217,11 +2046,13 @@ function holdCard(card,changed){
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held);
+  changed?.(held,undoEnded);
   return true;
  }
  return {
-  post:(url,init,receiver)=>heldFetch(url,init,receiver,()=>setHeld(true)),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };
 }

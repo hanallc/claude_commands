@@ -59,6 +59,8 @@ class ForkChildrenTests(unittest.TestCase):
                     _ = os.waitpid(pids[0], os.WNOHANG)
             finally:
                 for pid in pids:
+                    if pid <= 0:
+                        continue
                     try:
                         waited, _ = os.waitpid(pid, os.WNOHANG)
                     except ChildProcessError:

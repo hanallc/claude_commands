@@ -4,7 +4,8 @@ from dataclasses import dataclass
 import shlex
 from pathlib import Path
 
-from scripts.lib.checkout_test_support import fixture_shim_source, python_tool_source
+from scripts.lib.checkout_test_support import SOURCE, fixture_shim_source, python_tool_source
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 
 JSON_SHELL = r'''
@@ -17,23 +18,33 @@ json_string() {
     value=${value//$'\t'/\\t}
     value=${value//$'\b'/\\b}
     value=${value//$'\f'/\\f}
-    printf '"%s"' "$value"
+    printf -v "$2" '"%s"' "$value"
 }
-json_args() {
-    local separator='' argument
-    printf '['
+format_json_args() {
+    local separator='' argument quoted
+    arguments_json='['
     for argument in "$@"; do
-        printf '%s' "$separator"
-        json_string "$argument"
+        json_string "$argument" quoted
+        arguments_json+=$separator$quoted
         separator=,
     done
-    printf ']'
+    arguments_json+=']'
+}
+json_args() {
+    local arguments_json
+    format_json_args "$@"
+    printf '%s' "$arguments_json"
+}
+format_command() {
+    local command_json arguments_json
+    json_string "${0##*/}" command_json
+    format_json_args "$@"
+    printf -v event '{"command":%s,"args":%s' "$command_json" "$arguments_json"
 }
 record_command() {
-    printf '{"command":'
-    json_string "${0##*/}"
-    printf ',"args":'
-    json_args "$@"
+    local event
+    format_command "$@"
+    printf '%s' "$event"
 }
 '''
 
@@ -123,6 +134,20 @@ def install_nextest_log_writer(home: Path) -> Path:
     return shim
 
 
+def install_saved_folder_recovery(home: Path) -> None:
+    """Give the SSH fixture access to the saved folder recovery code."""
+    shim = home / ".claude/scripts/lib/py"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    runtime = shlex.quote(str(SOURCE / "scripts/lib/py"))
+    # The fixture has no Mac process table, so the run token kill finds no process.
+    # A test can put a response in run-token.sh.
+    token_kill = ('if [ "$1" = -c ]; then case "$2" in *scripts.mac_test.run_token*)\n'
+                  '    if [ -f "${MAC_TEST_STUB_DIR:-}/run-token.sh" ]; then . "$MAC_TEST_STUB_DIR/run-token.sh"; fi\n'
+                  '    exit 0 ;;\nesac; fi\n')
+    _ = shim.write_text(f'#!/bin/sh\n{token_kill}exec {runtime} "$@"\n')
+    shim.chmod(0o755)
+
+
 COMMAND_STUB = r'''
 root=$MAC_TEST_STUB_DIR
 source "$root/fixture.sh"
@@ -141,26 +166,29 @@ for saved in "$MAC_TEST_STATE_DIR/run.json" "$MAC_TEST_STATE_DIR"/claims/*.json;
     fi
     claim_file=$saved
 done
+if [[ -n $claim_file ]]; then
+    IFS= read -r -d '' claim_json < "$claim_file" || :
+fi
 {
-    record_command "$@"
+    flock -x 1 || exit $?
+    format_command "$@"
     if [[ -n $claim_file ]]; then
-        IFS= read -r -d '' claim < "$claim_file" || :
-        printf ',"claimed":true,"claim":%s' "${claim//$'\n'/}"
+        event+=',"claimed":true,"claim":'${claim_json//$'\n'/}
     else
-        printf ',"claimed":false'
+        event+=',"claimed":false'
     fi
     if [[ $command == rsync ]]; then
         for argument in "$@"; do
             if [[ $argument == --exclude-from=* ]]; then
-                IFS= read -r -d '' exclude < "${argument#*=}" || :
-                printf ',"exclude":'
-                json_string "$exclude"
+                IFS= read -r -d '' exclude_contents < "${argument#*=}" || :
+                json_string "$exclude_contents" exclude_json
+                event+=',"exclude":'$exclude_json
                 break
             fi
         done
     fi
-    printf '}\n'
-} >> "$root/events.jsonl"
+    printf '%s}\n' "$event"
+} >> "$root/events.jsonl" || exit $?
 
 await_release() {
     # Open both ends so timeout covers the read, including a missing writer.
@@ -184,23 +212,35 @@ if [[ $command != ssh ]]; then
     exit 99
 fi
 remote=${!#}
+report_verdict() {
+    local verdict=$1 key=${2:-}
+    if [[ -n $key ]]; then printf 'dispatch_mac_verdict=%s %s\n' "$key" "$verdict"; fi
+    printf '%s\n' "$verdict"
+}
 if [[ $remote == *dispatch_start_settled=* && $remote == *"printf 'leftovers=0"* &&
       $remote != *'select_leftovers()'* ]]; then
     /bin/bash -c "$remote"
     exit $?
 fi
 if [[ $remote == *sweep.sweep_workspace* && $remote != *'~/.claude/scripts/lint/lint '* ]]; then
-    printf 'mac_exit=0\n%s\n' "$run_cleanup_line"
+    if [[ $remote =~ dispatch_mac_verdict=([a-f0-9]{64})[[:space:]]mac_exit=([0-9]+) ]]; then
+        report_verdict "mac_exit=${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+    else
+        report_verdict mac_exit=0
+    fi
+    printf '%s\n' "$run_cleanup_line"
     exit 0
 fi
-if [[ $remote == *'sweep.py --floor-only --host mac' ]]; then
+if [[ $remote == *'sweep.py --floor-only --host mac'* ]]; then
     printf 'called\n' >> "$root/sweeps"
     if [[ -p $root/continue-sweep ]]; then await_release continue-sweep; fi
     if [[ -f $root/sweep-failure ]]; then
         cat "$root/sweep-failure" >&2
-        exit 7
+        printf 'rc=7\n'
+        exit 0
     fi
     printf 'done\n' > "$root/sweep-finished"
+    printf 'rc=0\n'
     exit 0
 fi
 if [[ $remote == *fetch_kib=* ]]; then
@@ -234,30 +274,44 @@ if [[ $remote == *'select_leftovers()'* && $remote == *lsof* ]]; then
     for line in "${cleanup_lines[@]}"; do printf '%s\n' "$line"; done
     exit "$cleanup_status"
 fi
-if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* ||
+if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* || $remote == *'lint build'* ||
       $remote == *'lint mend-check'* || $remote == *'lint doc'* ]]; then
+    exec 3>&2
+    if [[ $remote == $'(\n'* && $remote == *$'\n) 2>&1' ]]; then
+        exec 2>&1
+    fi
+    key=
+    if [[ $remote =~ /dispatch-fences/[^[:space:]]+[[:space:]]([a-f0-9]{64})[[:space:]] ]]; then
+        key=${BASH_REMATCH[1]}
+    fi
     if (( hold_run )); then
-        printf 'mac_exit=0\nfixture acknowledgement\n'
+        report_verdict mac_exit=0 "$key"
+        printf 'fixture acknowledgement\n'
         printf 'started\n' > "$root/run-started"
         await_release finish-run
     else
         printf 'started\n' > "$root/run-started"
     fi
     for index in "${!run_lines[@]}"; do
-        if [[ ${run_streams[index]} == stdout ]]; then
-            printf '%s\n' "${run_lines[index]}"
-        else
-            printf '%s\n' "${run_lines[index]}" >&2
-        fi
+        case ${run_streams[index]} in
+            stdout) printf '%s\n' "${run_lines[index]}";;
+            stderr) printf '%s\n' "${run_lines[index]}" >&2;;
+            ssh_stderr) printf '%s\n' "${run_lines[index]}" >&3;;
+        esac
         if (( index == 0 && hold_after_first_line )); then
             printf 'sent\n' > "$root/first-line-sent"
             await_release continue-run
         fi
     done
     if (( run_status_reported )); then
-        printf '%s\n' "$run_status_line"
+        verdict=${run_status_line##*$'\n'}
+        if [[ $run_status_line == *$'\n'* ]]; then printf '%s\n' "${run_status_line%$'\n'*}"; fi
+        report_verdict "$verdict" "$key"
         if [[ -n $run_cleanup_line ]]; then printf '%s\n' "$run_cleanup_line"; fi
-        python3 - "$claim_file" <<'SETTLE_FENCE'
+        # The fixed folder holder retires its fence.
+        if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
+        # The startup hook gives the settle start the dataclass code cache, as scripts/lib/py does.
+        PYTHONPATH=''' + shlex.quote(startup_pythonpath("")) + r''' python3 - "$claim_file" <<'SETTLE_FENCE'
 ''' + python_tool_source(r'''
 from pathlib import Path
 import subprocess
@@ -278,6 +332,10 @@ SETTLE_FENCE
     exit "$run_ssh_status"
 fi
 printf 'started\n' > "$root/probe-started"
+if [[ $remote == printf*'.build-target-script-commit'* ]]; then
+    /bin/bash -c "$remote"
+    exit 0
+fi
 if (( hold_probe )); then await_release continue-probe; fi
 if [[ -n $probe_error ]]; then printf '%s\n' "$probe_error" >&2; fi
 if [[ -f $root/sweep-finished && -f $root/free-after-sweep ]]; then

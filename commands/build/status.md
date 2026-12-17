@@ -13,7 +13,7 @@ The first line is `MAC IDLE` when no natedev build or test runs on the Mac for t
 - `running`: let the named job finish. The Mac lists each repository claim with its job and start time. `/build:mac status` shows remote work that remains after its owner exits. Confirm that the remote work ended. Read the identity fields from the claim record. Run `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py release --pid <pid> --claim-id <claim_id> --episode <episode> --attempt <attempt>`.
   Claims and holds with a known holder session add ` (showrunner <name>, unit <name>)` after `since <time>`. Missing relationships show `—`; an unknown holder or failed lookup keeps the original line.
 - `held`: wait for the named holder or release your own with `/build:hold release`. A Mac hold past expiry remains until its block file is removed; use `/build:mac unblock`, after `github-warmup` if CI restore failed.
-  A natedev hold past its release time shows `release overdue since HH:MM <zone>` and stays in force.
+  A natedev hold ends by itself at its release time. If its enforcer does not run, it shows `release overdue since HH:MM <zone>`.
 - `unreachable`: run `/build:status --probe` to check the connection, then restore access before retrying Mac work.
 - `state unreadable`: inspect the named path. Repair your natedev record with `/build:hold clear <why> --release-eta HH:MM --zone <IANA zone>`, or release it.
   `/build:hold release` sets a damaged release record aside.

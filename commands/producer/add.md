@@ -1,11 +1,11 @@
 ---
 description: Add a producer.
-argument-hint: 'NAME [--model MODEL] [--effort EFFORT] [--job TEXT]'
+argument-hint: 'NAME [--job TEXT]'
 ---
 
 If the user gives no name, ask “What is the producer’s name and job?” and stop.
 
-1. Run `agents add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]` with the supplied arguments.
+1. Run `agents add-producer NAME [--job TEXT]` with the supplied arguments.
 2. Show the output. Success prints the producer name, staff ID, account, and tab.
 3. After success, tell morty the name, staff ID, and job. Replace the three placeholders below. Use “No job supplied” if the user gave no job. The key and window stop a second notice when a repeat finds the producer already made.
 

@@ -46,8 +46,9 @@ class VerifyMacResultPathsTests(VerifyMacOffloadFixture):
                 arguments = (["bash", "-c", 'set -euo pipefail; source "$1"; run_once printf "step ran\\n"',
                               "temp-root-test", str(lint / entry)] if entry == "invoke.sh" else
                              ["bash", str(lint / entry), "fmt", "--all", "--check"])
+                # The new TMPDIR has no sweep stamp, so each step would start a sweep of the real disk.
                 result = subprocess.run(arguments, cwd=self.root,
-                    env={**self.environment, "TMPDIR": str(missing)}, capture_output=True,
+                    env={**self.environment, "TMPDIR": str(missing), "LINT_SKIP_SWEEP": "1"}, capture_output=True,
                     text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(missing.is_dir())

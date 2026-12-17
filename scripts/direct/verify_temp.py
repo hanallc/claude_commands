@@ -27,6 +27,29 @@ def stop_verify_temp(signum: int, _frame: FrameType | None) -> None:
     raise SystemExit(128 + signum)
 
 
+def restore_output(source: Path) -> bool:
+    """Make a removed build folder again when the checkout's record still names it."""
+    target = source / "target"
+    if not target.is_symlink() or target.exists():
+        return False
+    # worktrees costs most of a start, and only a removed folder needs it.
+    from scripts.worktree import worktrees
+    layout = worktrees.worktree_output(source)
+    if not isinstance(layout, worktrees.RecordedWorktreeOutput):
+        return False
+    output = worktrees.checked_output(layout)
+    if target.readlink() != output:
+        return False
+    names = build_folders.checkout_publication_names(source, output)
+    with build_folders.hold_publication_names(names):
+        if worktrees.worktree_output(source) != layout:
+            raise ValueError(f"{source}: the Verify assignment changed during publication lock acquisition")
+        if not target.is_symlink() or target.readlink() != output or target.exists():
+            return False
+        worktrees.ensure_target_link(source, output)
+    return True
+
+
 def allocate(source: Path) -> int:
     """Hold the new folder until Verify takes its own lock."""
     _ = signal.signal(signal.SIGTERM, stop_verify_temp)
@@ -36,6 +59,8 @@ def allocate(source: Path) -> int:
         try:
             source = source.resolve(strict=True)
             target = source / "target"
+            # The folder can be removed while the step waits in the queue.
+            _ = restore_output(source)
             if isinstance(build_folders.parse_form(source), build_folders.BuildCopy):
                 lease = held.enter_context(build_folders.numbered_copy_use_lease(source))
                 if isinstance(lease, build_folders.NumberedCopyUseRefused):
@@ -70,8 +95,12 @@ def claim(path: Path) -> None:
 
 def remove(path: Path) -> None:
     """Release Verify's flock and remove the folder when its locks are free."""
-    fcntl.flock(0, fcntl.LOCK_UN)
-    _ = build_folders.remove_build_folder(path, wait=False, repair_access=True)
+    with build_folders.authorized_removal_parent(path) as parent:
+        if not build_folder_lock.lock_current(path, parent.directory, 0):
+            raise ValueError(f"{path}: the temporary folder lock changed")
+        expected = parent.check_entry(path.name)
+        fcntl.flock(0, fcntl.LOCK_UN)
+        _ = build_folders.remove_build_folder(path, parent=parent, expected=expected, wait=False, repair_access=True)
 
 
 def wait_step_group(group: int) -> None:
@@ -98,6 +127,9 @@ def main(words: list[str]) -> int:
         match words:
             case ["allocate", checkout]:
                 return allocate(Path(checkout))
+            case ["restore-output", checkout]:
+                if restore_output(Path(checkout).resolve()):
+                    print(f"verify.sh: made the removed build folder again for {checkout}", file=sys.stderr)
             case ["claim", folder]:
                 claim(Path(folder))
             case ["remove", folder]:

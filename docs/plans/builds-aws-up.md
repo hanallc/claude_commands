@@ -5,7 +5,7 @@ The former twelve-stage builder deployment no longer exists.
 Builder startup, bootstrap, idle shutdown, Tailscale enrollment, activation, and routing proof code have been removed.
 
 `deploy.py up --approve-resources` now deploys temporary gate resources only.
-The optional `--workload merge-gates` argument selects the same path.
+The optional `--workload gates` argument selects the same path.
 This command requires the saved foundation ownership record.
 It does not register an AWS SSH build target.
 

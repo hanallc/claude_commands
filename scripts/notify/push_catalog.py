@@ -1,7 +1,11 @@
 """Script phone texts and named cases reviewed before delivery."""
+import json
 import re
+import shlex
 from functools import partial
+from typing import cast
 
+from scripts.lib.display_text import display_field
 from scripts.notify.gpu_xid import XID_MEANINGS
 from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
                                        TemplateValues, decision_values, display_values)
@@ -20,6 +24,11 @@ def waiting_tests(count: int) -> str:
     return "1 test waits" if count == 1 else f"{count} tests wait"
 
 
+def mac_lock_values(given: dict[str, str]) -> TemplateValues:
+    """Use one line for the owner."""
+    return display_values(given | {"owner": display_field(given.get("owner", "")) or "unknown"})
+
+
 def mac_idle_unreachable_values(given: dict[str, str]) -> TemplateValues:
     """Preserve the elapsed time in the values that reach send.py."""
     if "minutes" not in given:
@@ -36,6 +45,85 @@ def nightly_result_values(given: dict[str, str]) -> TemplateValues:
         raise ValueError(f"nightly.result: missing values {sorted(required - given.keys())}, "
                          + f"extra values {sorted(given.keys() - required)}")
     return TemplateValues({"outcome": given["outcome"]}, dict(given))
+
+
+def regional_read_refusal(read: str, regions: list[str]) -> str:
+    """Name the regions where AWS refused the same read."""
+    if len(regions) == 1:
+        return f"AWS refused the {read} read in {regions[0]}, because our AWS setup does not allow it yet."
+    region_list = ", ".join(regions[:-1]) + " and " + regions[-1]
+    return f"AWS refused the {read} reads in {region_list}, because our AWS setup does not allow them yet."
+
+
+def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
+    """Group the refused reads and add the link when available."""
+    if "failures" not in given or given.keys() - {"failures", "for_you_url"}:
+        raise ValueError("aws.snapshot_failed: supply failures and the For you URL when available")
+    records = cast(object, json.loads(given["failures"]))
+    if not isinstance(records, list) or not records:
+        raise ValueError("aws.snapshot_failed: supply at least one refused read")
+    reads = cast(list[object], records)
+    regions_by_read: dict[str, list[str]] = {}
+    for record in reads:
+        if not isinstance(record, dict):
+            raise ValueError("aws.snapshot_failed: each refused read needs a region and a read name")
+        fields = cast(dict[str, object], record)
+        region, read = fields.get("region"), fields.get("read")
+        if not isinstance(region, str) or not region or not isinstance(read, str) or not read:
+            raise ValueError("aws.snapshot_failed: each refused read needs a region and a read name")
+        regions_by_read.setdefault(read, []).append(region)
+    if len(reads) == 1:
+        (read, regions), = regions_by_read.items()
+        read_summary = f"a {read} read"
+        sentences = f"AWS refused the {regions[0]} {read} read, because our AWS setup does not allow it yet."
+        consequence = "After 2 hours without the read, test runs on AWS can pick a region that costs more."
+    else:
+        read_summary = f"{len(reads)} reads"
+        sentences = " ".join(regional_read_refusal(read, regions) for read, regions in regions_by_read.items())
+        consequence = "After 2 hours without the reads, test runs on AWS can pick a region that costs more."
+    url = given.get("for_you_url", "").strip()
+    return TemplateValues({"read_summary": read_summary, "refusals": sentences, "consequence": consequence,
+                           "for_you_line": f"\nFor you: {url}" if url else ""}, dict(given))
+
+
+RESTART_FAILED_TEXT_ID = "shutdown.restart_failed"
+_RESTART_FAILED_SUFFIX = " did not start on "
+
+
+def restart_failed_values(given: dict[str, str]) -> TemplateValues:
+    """Fit the session name in the title and keep the full resume argument."""
+    required = {"session", "identity", "account"}
+    extra = given.keys() - required - {"reference"}
+    missing = required - given.keys()
+    if missing or extra:
+        raise ValueError(f"{RESTART_FAILED_TEXT_ID}: missing values {sorted(missing)}, extra values {sorted(extra)}")
+    account = given["account"]
+    session = given["session"]
+    reference = given.get("reference") or session or given["identity"]
+    if not reference.strip() or not account.strip():
+        raise ValueError(f"{RESTART_FAILED_TEXT_ID}: the resume reference and account are required")
+    title_session = session or "A session"
+    width = 44 - len(_RESTART_FAILED_SUFFIX)
+    account_room = width - min(len(title_session), len("A session"))
+    title_account = account if len(account) <= account_room else account[:account_room - 1] + "…"
+    title_room = width - len(title_account)
+    if len(title_session) > title_room:
+        title_session = title_session[:title_room - 1].rstrip(" -_./:\t–—") + "…"
+    target = [f"--to={account}"] if account.startswith("-") else ["--to", account]
+    command = [*target, "--", reference] if reference.startswith("-") else [reference, *target]
+    return TemplateValues({"session": title_session, "account": title_account,
+                           "resume_arguments": shlex.join(command)}, dict(given))
+
+
+def account_roles_values(given: dict[str, str]) -> TemplateValues:
+    """Show the account with its roles as the Accounts page names them, such as claude4 (units, producers)."""
+    missing = sorted({"account", "roles"} - given.keys())
+    if missing:
+        raise ValueError(f"missing values {missing}")
+    displayed = {field: value for field, value in given.items() if field != "roles"}
+    if given["roles"]:
+        displayed["account"] = f"{given['account']} ({given['roles']})"
+    return TemplateValues(displayed, dict(given))
 
 
 def hide_sender_values(given: dict[str, str], *, hidden: tuple[str, ...]) -> TemplateValues:
@@ -229,39 +317,39 @@ def silence_auto_off_values(given: dict[str, str]) -> TemplateValues:
 
 
 NATE_ADHOC_TEXT_ID = "nate.adhoc"
+NEEDS_GO_TEXT = "session.needs_go"
+NEEDS_GO_ASK = ('~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask "L{item}"'
+                + ' --kind go --target "<staff id>" --what "<change>" --why "<reason>"')
 ENTRIES = (
-    PushText("accounts.login_sitting", "accounts", "note", "Claude logins will expire", NoActionNeeded(),
-        "You asked for early login reminders.\nWithout renewal, Claude work stops at these login end dates:\n{accounts}\nFor each account:\n"
+    PushText("accounts.login_sitting", "accounts", "note", "Your Claude work stops if logins expire", NoActionNeeded(),
+        "You asked for early login reminders. Renew these logins to keep your Claude work running on natedev.\n\n"
+        + "Claude login end dates in your time zone\n{accounts}\n\n"
+        + "For each account, use the browser that opens the login link for steps 1 and 2.\n"
         + "1. Sign out of claude.ai in the browser.\n2. Sign in as that account.\n"
-        + "3. On each named machine, run /login in a Claude session on that account.",
-        (PushExample("weekly", {"accounts": "claude1: Mac Sat 11-28, natedev Fri 12-11\n"
-            + "claude2: Mac Sun 11-29, natedev Sat 12-12\nclaude3: Mac Mon 11-30, natedev Sun 12-13\n"
-            + "claude4: Mac Tue 12-01, natedev Mon 12-14\nclaude5: Mac Wed 12-02, natedev Tue 12-15"}),
-         PushExample("safety", {"accounts": "claude4: Mac Sat 11-28"})),
+        + "3. On natedev, run /login in a Claude session on that account.",
+        (PushExample("weekly", {"accounts": "claude1: Fri 12-25\nclaude2: Sat 12-26\nclaude3: Sun 12-27\n"
+            + "claude4: Mon 12-28\nclaude5: Tue 12-29"}),
+         PushExample("safety", {"accounts": "claude4: Fri 12-18"})),
         purpose="The weekly sitting or safety margin requires a preventive Claude login.", header=False),
-    # These examples use regional permission errors.
-    PushText("aws.snapshot_failed", "buildlog", "note", "Cloud gates use old AWS prices",
-        ActionTemplate("To allow AWS reads, in a terminal on natedev, run ~/.claude/scripts/lib/py "
-                       + "~/.claude/scripts/aws_target/deploy.py up --approve-resources"),
-        "Cloud gates run merge tests on AWS and pick a region from hourly AWS reads.\n{failures}\n"
-        + "With old data, a gate can pick a region that costs more or is full.\n"
-        + "The command only allows these reads and costs nothing. Then the hourly refresh works. "
-        + "It needs your AWS admin passphrase.",
+    PushText("aws.snapshot_failed", "buildlog", "note", "AWS refused {read_summary}",
+        ActionTemplate("Do the step under For you on the console."),
+        "{refusals} The step adds the permission. {consequence}{for_you_line}",
         (PushExample("permission", {
-            "failures": "AWS refused the us-east-2 price read."}),
+            "failures": json.dumps([{"region": "us-east-2", "read": "price"}]),
+            "for_you_url": "http://console.example:8765/console/?page=for-you"}),
          PushExample("regional_permissions", {
-            "failures": "AWS refused the us-east-2 price read.\nAWS refused the us-west-2 Standard quota read."})),
-        purpose="AWS denied a regional read that the gate deployment can repair."),
-    PushText("nightly.assigned", "sdlc", "note", "Nightly check {outcome}", NoActionNeeded(),
-        "Fix assigned to: {unit}.",
-        (PushExample("tests_failed", {"branch": "main", "time": "03:00 EST", "outcome": "failed",
-            "types": "passed", "tests": "failed in production/test_staff.py", "received": "03:00 EST",
-            "unit": "staff", "assigned": "03:05 EST"}),
-         PushExample("types_failed", {"branch": "main", "time": "03:00 EST", "outcome": "failed",
-            "types": "failed with 3 errors, 0 warnings, 0 notes", "tests": "passed", "received": "03:00 EST",
-            "unit": "types", "assigned": "03:05 EST"})),
-        purpose="sdlc assigned the failed nightly check to a unit director.", header=False,
-        expand_values=partial(hide_sender_values, hidden=("branch", "time", "types", "tests", "received", "assigned"))),
+            "failures": json.dumps([{"region": "us-east-2", "read": "price"},
+                                    {"region": "us-west-2", "read": "Standard quota"}]),
+            "for_you_url": "http://console.example:8765/console/?page=for-you"})),
+        purpose="AWS denied a regional read that the gate deployment can repair.",
+        expand_values=snapshot_failure_values),
+    PushText("nightly.unassigned", "nightly", "note", "Nightly check failed: no fix assigned", NoActionNeeded(),
+        "No unit took the fix in {minutes} minutes.\nType check: {types}.\nTests: {tests}.",
+        (PushExample("types_failed", {"minutes": "30", "types": "failed with 3 errors, 0 warnings, 0 notes",
+                                      "tests": "passed"}),
+         PushExample("tests_failed", {"minutes": "30", "types": "passed", "tests": "failed in production/test_staff.py"})),
+        purpose="A failed nightly check has no assigned fix after the window.", header=False),
+    # Silence uses this template to deliver pushes saved before the upgrade.
     PushText("nightly.result", "nightly", "note", "Nightly check {outcome}", NoActionNeeded(),
         "",
         (PushExample("passed", {"branch": "main", "time": "03:53 EST", "outcome": "passed",
@@ -300,6 +388,12 @@ ENTRIES = (
             "recommendation_reason": "The small fix removes the stall without resuming the rest of the held cable work."}),),
         purpose="A decision with structured choices and a recommendation.", session=SessionTemplate("{session}"),
         agent_written=True, expand_values=decision_values),
+    PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Mac lock blocks a Hana app screenshot",
+        ActionTemplate("Unlock the Mac or log in. This clears the alert."),
+        "This session needs a screenshot of the Hana app to continue its work.",
+        (PushExample("typical", {"owner": "phases"}),),
+        purpose="A locked Mac blocks a session's Hana app screenshot.",
+        session=SessionTemplate("{owner}"), expand_values=mac_lock_values),
     PushText("mac_idle.unreachable", "Mac idle watch", "blocked", "Mac does not answer; {tests}",
         ActionTemplate("Wake the Mac or check its network."),
         "",
@@ -313,17 +407,6 @@ ENTRIES = (
         + "Until {machine} answers again, its build steps wait or run more slowly on natedev instead.",
         (PushExample("guest", {"machine": "mac-linux", "minutes": "60"}),),
         purpose="Builds cannot connect to a machine in use."),
-    PushText("nix_heal.failed", "nix-heal", "blocked", "{session} builds will fail: no nix shell",
-        ActionTemplate("On {machine}, fix the nix shell in {cwd}, then restart {session}"),
-        "The nix shell for {session}'s worktree did not load, so its builds will fail. "
-        + "{cause}\n\n"
-        + "The session's worktree changes stay on disk. This alert clears when the session has a nix shell.",
-        (PushExample("refused", {"session": "handler", "machine": "natedev", "cwd": "/home/natepiano/worktrees/handler",
-            "cause": "The automatic restart could not fix it. The .envrc file loaded, but no nix shell started."}),
-         PushExample("still_broken", {"session": "handler", "machine": "Mac", "cwd": "/Users/nate/worktrees/handler",
-            "cause": "An automatic restart did not fix it."})),
-        purpose="A session has no nix shell and automatic recovery failed.",
-        session=SessionTemplate("{session}")),
     # Stall-watch examples are the real prompts of 2026-10-23: a Bash call reads "run <command>" (cut to 89
     # characters and "…"), an edit "edit <file>", as stall_watch.prompt_request words them from the pending call.
     PushText("stall_watch.permission_prompt", "stall-watch", "blocked", "{title}",
@@ -335,29 +418,44 @@ ENTRIES = (
             "request": "edit send.py"})),
         purpose="A session waits for you to answer its permission prompt.",
         session=SessionTemplate("{unit}"), expand_values=permission_prompt_values),
-    PushText("shutdown.restart_failed", "shutdown", "decision", "Claude coding work remains stopped",
-        ActionTemplate('In the Claude session named natedev on the natedev computer, run /agents restart {account}.'),
-        "After your restart request, {stopped} on Claude account {account} did not restart on {machine}. "
-        + "Coding work stays stopped until the restart succeeds.\n\n"
-        + "The restart gave this error: {cause}.\n\n"
-        + "The command retries only stopped sessions. Running sessions keep their work.",
-        (PushExample("typical", {"account": 'claude2', "machine": "natedev", "stopped": "5 sessions",
-             "cause": "window failed to open"}),
-         PushExample("one_long_name", {"account": 'claude3', "machine": "Mac",
-             "stopped": "1 session",
-             "cause": "restart prompt not submitted"})),
-        purpose="One restart problem sends one push with the failed session count."),
+    PushText("stall_watch.top_priority_refused", "stall-watch", "note", "{agent}: top priority change refused",
+        NoActionNeeded(),
+        "{agent} tried to change its top priority item while you were away. The change was refused. "
+        + "{agent} is not stuck at the permission prompt. It continues to work.",
+        (PushExample("typical", {"agent": "bob"}),),
+        purpose="An unattended permission prompt refused a top priority change."),
+    PushText("stall_watch.delegate_refused", "stall-watch", "note", "Delegate refused",
+        NoActionNeeded(),
+        "{producer} tried to type your words to {agent} while you were away. The prompt was refused. "
+        + "{producer} is not stuck at the permission prompt. It continues to work.",
+        (PushExample("typical", {"producer": "bob", "agent": "builds"}),),
+        purpose="An unattended permission prompt refused a delegate call."),
+    PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
+        ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
+        "",
+        (PushExample("typical", {"session": "trunk", "identity": "019b3a40-4250-7000-8000-000000000101",
+             "account": "claude4"}),
+         PushExample("one_long_name", {"session": "account-migration-verification", "identity": "019b3a40-4250-7000-8000-000000000102",
+             "account": "claude3"}),
+         PushExample("unnamed", {"session": "", "identity": "019b3a40-4250-7000-8000-000000000103",
+             "account": "codex2"})),
+        purpose="A session resume failed and needs a retry.",
+        expand_values=restart_failed_values),
     PushText("quota.claude_next_move", "quota_alert", "note", "{account} has {remaining} left with no move",
-        ActionTemplate("In the natedev session, type /agents move <group> <account>."),
+        ActionTemplate("Move it on the Accounts page."),
         "",
-        (PushExample("uncovered_low", {"account": "claude3", "remaining": "2%"}),
-         PushExample("uncovered_empty", {"account": "claude4", "remaining": "0%"})),
-        purpose="A Claude account runs low, and no move is set up for it."),
+        (PushExample("uncovered_low", {"account": "claude3", "roles": "units", "remaining": "2%"}),
+         PushExample("uncovered_empty", {"account": "claude4", "roles": "units", "remaining": "0%"})),
+        purpose="A Claude account runs low, and no move is set up for it.",
+        expand_values=account_roles_values),
     PushText("quota.claude_expiry", "quota_alert", "note", "{account} runs out {empty_at}",
-        ActionTemplate("In the natedev session, type /agents move <role> <account>"),
+        ActionTemplate("Move it on the Accounts page."),
         "",
-        (PushExample("forecast", {"account": "claude3", "empty_at": "Sun 11-22 07:00 EST"}),),
-        purpose="A Claude account is expected to run out soon and has no scheduled move."),
+        (PushExample("forecast", {"account": "claude1", "roles": "units", "empty_at": "Mon 18:59"}),
+         PushExample("today", {"account": "claude4", "roles": "units", "empty_at": "18:59"}),
+         PushExample("two_roles", {"account": "claude4", "roles": "units, producers", "empty_at": "18:59"})),
+        purpose="A Claude account is expected to run out soon and has no scheduled move.",
+        expand_values=account_roles_values),
     PushText("quota.token_expiry", "quota_alert", "note", "{token} expires {date}",
         ActionTemplate("Read the Accounts page."),
         "",
@@ -387,9 +485,9 @@ ENTRIES = (
     PushText("quota.codex_workers_stay", "quota_alert", "note", "{account} is empty; {outcome}",
         NoActionNeeded(),
         "",
-        (PushExample("no_room", {"account": "codex1", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("failed_move", {"account": "codex2", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"})),
+        (PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
+         PushExample("waiting", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
+         PushExample("manual_no_workers", {"account": "codex1", "outcome": "Codex workers are paused."})),
         purpose="A Codex account ran out; its workers wait or their work moves.", one_line=True),
     PushText("quota.codex_credits_forecast", "quota_alert", "note", "{account} is running on paid credits",
         NoActionNeeded(),
@@ -412,9 +510,9 @@ ENTRIES = (
             "forecast": "No credit balance; the run-out time is unknown.",
             "destination": "When credits run out, workers move to codex2 (97% weekly usage left).",
             "horizon": "run-out unknown"}),
-         PushExample("unknown_use", {"account": "codex2",
+         PushExample("waiting", {"account": "codex2",
             "forecast": "2,114 credits left; the run-out time is unknown.",
-            "destination": "When they run out, Codex work moves to Claude, the other coding assistant, until Tue 2026-10-20 00:58 AST.",
+            "destination": "When credits run out, workers wait for Codex capacity.",
             "horizon": "run-out unknown"}),
          PushExample("queued", {"account": "codex1",
             "forecast": "6,370 credits left; they run out about Fri 13:05.",
@@ -425,11 +523,10 @@ ENTRIES = (
     PushText("quota.codex_refused", "quota_alert", "decision", "Codex work stopped for lack of usage",
         ActionTemplate("At chatgpt.com/codex/settings/usage, add credits for account {account}."),
         "Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
-        + "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused. "
-        + "Adding credits lets Codex accept jobs again.",
-        (PushExample("typical", {"account": "codex1"}),
-         PushExample("long_account", {"account": "codex999"})),
-        purpose="Codex stopped work for lack of usage, and Claude could not take it."),
+        + "{outcome} Adding credits lets Codex accept jobs again.",
+        (PushExample("waiting", {"account": "codex1", "outcome": "The affected work is waiting."}),
+         PushExample("manual_no_workers", {"account": "codex2", "outcome": "Codex workers are paused."})),
+        purpose="Reports a Codex quota refusal and the state of the affected work."),
     PushText("rust.passed", "rust_release", "decision", "{result}",
         ActionTemplate("In the hana session, reply upgrade (recommended) or wait."),
         "",
@@ -462,13 +559,6 @@ ENTRIES = (
         purpose="A new Rust compiler breaks the build repair tool. Upgrade or wait.",
         expand_values=partial(rust_result_values, hidden=("pin",),
             title="Rust {version} breaks the build repair tool", short_title="Rust {version} breaks build repair")),
-    PushText("codex.reset_ready", "codex-winddown", "decision", "Codex is ready for your reset",
-        ActionTemplate("At chatgpt.com/codex/settings/usage, redeem your limit reset."),
-        "All Codex coding agents on {machine}, your computer, have stopped. Redeeming your usage reset now will not interrupt any work. "
-        + "New Codex work stays paused until you give the all clear: in a Claude session on {machine}, run /codex_winddown clear.",
-        (PushExample("typical", {"machine": "natedev"}),
-         PushExample("long_machine", {"machine": "macbook-workstation"})),
-        purpose="All Codex agents stopped. You can redeem your usage reset now."),
     PushText("sweep.disk_floor", "disk_floor", "decision", "{machine} disk is low; {machine} tests can fail",
         ActionTemplate("{folder_action}"),
         "{machine} has {free} free, below the {floor} alert line, so {machine} test builds can fail. {recommendation}",
@@ -588,39 +678,6 @@ ENTRIES = (
             "count": "1", "noun": "command"})),
         purpose="Auto mode refused a session's commands. The commands wait for you.",
         session=SessionTemplate("{session}"), expand_values=auto_mode_refused_values),
-    # Permission root cause (user ask, 2026-10-23): rca.py sends these when the owner of a case starts it
-    # (`rca.py start`) and when its fix merges (`rca.py fixed`), with --key rca-<case id>. sender is the
-    # session's production, or messaging when it has none. rca.py fills time (silence.shown) and stop from the case.
-    # It removes a final period from cause and fix. Only the started push has the alert's waits_line.
-    # No owner, file, command or commit (user, 2026-10-23 19:20). Examples: the demo and handler cases of 2026-10-23.
-    PushText("permission.rca_started", "{sender}", "note", "{sender}: finding why {session} hit a check",
-        NoActionNeeded(),
-        "At {time} in the {session} session, {stop}.{waits_line} "
-        + "A session now finds the cause and fixes it, so this does not happen again. "
-        + "A second push comes when the fix is in.",
-        (PushExample("typical", {"sender": "hana", "session": "demo", "time": "14:23 AST",
-            "stop": "auto mode refused a file change", "waits_line": " The demo build waits for it."}),
-         PushExample("prompt", {"sender": "cargo-liner", "session": "handler", "time": "09:01 AST",
-            "stop": "the session asked you to allow a shell command", "waits_line": ""})),
-        purpose="Someone starts to find the cause of a session's permission check."),
-    PushText("permission.rca_fixed", "{sender}", "note", "{sender}: fixed why {session} hit a check",
-        NoActionNeeded(),
-        "At {time} in the {session} session, {stop}.\nWhy: {cause}.\nNow: {fix}.",
-        (PushExample("typical", {"sender": "hana", "session": "demo", "time": "14:23 AST",
-            "stop": "auto mode refused a file change",
-            "cause": "the steps told the session to write a progress file by hand, which auto mode does not allow",
-            "fix": "a script writes that file, so the session never has to"}),
-         PushExample("prompt", {"sender": "cargo-liner", "session": "handler", "time": "09:01 AST",
-            "stop": "the session asked you to allow a shell command",
-            "cause": "a helper ran a build command that needs your permission",
-            "fix": "helpers use the build command that is always allowed"})),
-        purpose="The fix merged: that check no longer stops or refuses the session."),
-    # rca.py fixed sends this when the push review refused the fixed text twice: the reviewer's own rewrite.
-    PushText("permission.rca_fixed_rewritten", "{sender}", "note", "{title}", NoActionNeeded(), "{body}",
-        (PushExample("typical", {"sender": "hana", "title": "hana: fixed why demo hit a check",
-            "body": "At 14:23 AST in the demo session, auto mode refused a file change.\n"
-            + "Why: its steps told it to write a progress file by hand.\nNow: a script writes that file."}),),
-        purpose="The fix merged; the push review wrote this text after two refusals."),
     # send.py fills the sender from the session or the script name.
     PushText("quota.paid_credits", "{sender}", "decision", "{title}",
         ActionTemplate(PAID_CREDIT_ACTION_PREFIX + "{credit_accounts}"),
@@ -640,22 +697,14 @@ ENTRIES = (
             "credits": "25,345", "refill": "Tue 10-27 02:33 AST", "credit_accounts": "none"}),),
         purpose="An account now spends paid credits, and you queued a workers move.",
         expand_values=partial(paid_credits_text_values, queued=True)),
-    # A session waits for a go (user approved 2026-10-21): sent with send.py --text-id session.needs_go.
-    # send.py fills sender from the session's own name. Examples: the trunk push the user approved, and the
-    # herdr-panes worktree left after herdr-unit took over herdr work (2026-10-18).
-    PushText("session.needs_go", "{sender}", "decision", "{sender}: {session} waits for your go",
-        ActionTemplate("On {machine}, in the {session} pane, type: {go}"),
-        "{why}.\nYour go {does}.",
-        (PushExample("typical", {"sender": "natedev", "session": "trunk", "machine": "natedev",
-            "go": "Go: remove arrange_jacks/ from phases/130/files; 140 owns it",
-            "why": "Steps 130 and 140 both claim the arrange_jacks folder, and your permission check refused the fix",
-            "does": "removes it from step 130, and trunk goes on"}),
-         PushExample("delete_worktree", {"sender": "build-followups", "session": "herdr", "machine": "natedev",
-            "go": "Go: delete the herdr-panes worktree and its branch",
-            "why": "The herdr session tried to delete the old herdr-panes worktree, and your permission check refused it. "
-            + "The main branch has all its work",
-            "does": "deletes them, and herdr starts its next phase"})),
-        purpose="A session waits for your go before it does one step.",
+    # The user approved this layout on 2026-11-24. send.py supplies the sender for the footer.
+    PushText(NEEDS_GO_TEXT, "{sender}", "decision", "{session} waits for your go",
+        ActionTemplate("Press Go on List item {item}: {what}"), "",
+        (PushExample("typical", {"sender": "natedev", "session": "trunk", "item": "412",
+            "what": "remove arrange_jacks/ from phases/130/files; 140 owns it"}),
+         PushExample("delete_worktree", {"sender": "build-followups", "session": "herdr", "item": "413",
+            "what": "delete the herdr-panes worktree and its branch"})),
+        purpose="A session waits for your Go on a List item.",
         session=SessionTemplate("{session}")),
     # Auto silence (user spec, 2026-10-20: "a very compact format"): auto_silence.py sends one when the
     # user goes idle, before silence starts, and one when their next prompt ends it.

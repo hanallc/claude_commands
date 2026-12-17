@@ -8,16 +8,17 @@ except FileNotFoundError:
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import json
 import os
 import sys
 from typing import cast
 
-from scripts.production import staff
-from scripts.message import sessions
-from scripts.agents import pane_record
+from scripts.agents import pane_record, remote
 from scripts.herdr import pane_launch
+from scripts.message import sessions
+from scripts.production import staff
 
 
 @dataclass(frozen=True)
@@ -135,13 +136,25 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
+        from scripts.message import review_hold
+
+        owner = record.by_current_session(proof.old_id)
+        recorded = (owner is None or proof.old_id == proof.new_id
+                    or review_hold.remember_legacy_hold_owner(owner.id, proof.old_id))
         try:
-            _ = staff.update_current_session(proof.old_id, proof.new_id)
+            if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
+                start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
+                current_owner = staff.update_current_session(proof.old_id, proof.new_id,
+                                                             expected_owner=owner, owner_start=start)
+            else:
+                current_owner = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:
                 return ClearIdentityResult.UNSTAFFED
             raise
+        if not recorded:
+            review_hold.release_after_unrecorded_clear(current_owner, proof.old_id)
     return ClearIdentityResult.STAFFED
 
 

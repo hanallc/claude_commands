@@ -7,18 +7,23 @@ except FileNotFoundError:
 
 import json
 import os
-import subprocess
 import sys
 import time
-from contextlib import redirect_stderr, redirect_stdout, suppress
+from contextlib import suppress
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
+
+from scripts.production.development_roles import is_test_kind
+from scripts.statusline import render_cache
+from scripts.statusline.render_cache import NO_READ_DEADLINE
 
 if TYPE_CHECKING:
     from scripts.production import staff
 
-NO_READ_DEADLINE = 2**63 - 1
+# The Codex footer names its account home here; statusline.sh keys the saved rows on it.
+CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
 
 
 class RenderSources:
@@ -65,6 +70,8 @@ def assignment(record: staff.StaffSnapshot, session_id: str) -> tuple[str, str]:
     row = record.by_current_session(session_id)
     if row is None:
         return "unassigned", "unassigned"
+    if is_test_kind(row.kind):
+        return f"{row.name} {row.kind}", row.kind
     if row.kind == "showrunner":
         return f"{row.name} showrunner", "showrunner"
     if row.kind == "worker":
@@ -108,16 +115,22 @@ def read_staff(path: Path) -> RenderRead[staff.StaffSnapshot]:
 
 def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[str]:
     sources = RenderSources()
-    return RenderRead(current_branch(payload, pwd, sources) if role == "unit-director" else "", sources)
+    return RenderRead(current_branch(payload, pwd, sources) if role in ("unit-director", "test_unit") else "", sources)
 
 
-def read_adhoc(session_id: str) -> RenderRead[str]:
+def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
+    """The review count of the session, named by the staff id in the record this render already read."""
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
         from scripts.statusline import adhoc_items
 
-        path = Path.home() / ".local/state/adhoc_review" / session_id
+        row = members.by_current_session(session_id)
+        try:
+            path = adhoc_items.count_file(session_id if row is None else str(row.id))
+        except ValueError:
+            sources.complete = False
+            return RenderRead(value, sources)
         sources.watch(path)
         try:
             value = adhoc_items.read_row(path)
@@ -144,7 +157,8 @@ def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources 
             if resolved.is_dir():
                 for parent in (resolved, *resolved.parents):
                     marker = parent / ".git"
-                    sources.watch(marker)
+                    # A Git folder changes its time at each index or ref write; its HEAD changes only with the branch.
+                    sources.watch(marker / "HEAD" if marker.is_dir() and not marker.is_symlink() else marker)
                     if marker.exists() or marker.is_symlink():
                         break
         checkout = git_files.locate(path)
@@ -156,7 +170,7 @@ def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources 
                     try:
                         text = git_files._read_entry(metadata)  # pyright: ignore[reportPrivateUsage]
                         target = text.strip().removeprefix(prefix).strip()
-                        sources.watch(metadata.parent / target)
+                        sources.watch(metadata.parent / target / "HEAD")
                     except (OSError, git_files.GitFilesError):
                         sources.complete = False
             sources.watch(checkout.git_dir / "HEAD")
@@ -188,107 +202,6 @@ def file_stamp(path: Path) -> str:
             return "missing"
 
 
-def state_directory() -> Path:
-    return Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
-
-
-def cached_review_row(cache: Path, source: str, sources: RenderSources) -> str | None:
-    """Read the Review row with its existing cache rules."""
-    try:
-        with cache.open(encoding="utf-8") as stored:
-            observed = os.fstat(stored.fileno())
-            lines = stored.read().splitlines()
-    except (OSError, UnicodeError):
-        return None
-    due = lines[1] if len(lines) > 1 else ""
-    if due:
-        try:
-            if not due.isascii() or not due.isdecimal():
-                return None
-            deadline = int(due)
-        except ValueError:
-            return None
-    else:
-        deadline = NO_READ_DEADLINE
-    cached_source = ""
-    for path in lines[2:]:
-        if path.startswith("source="):
-            cached_source = path
-            continue
-        try:
-            status = Path(path).stat()
-            if status.st_mtime_ns > observed.st_mtime_ns:
-                return None
-            sources.record(Path(path), stat_stamp(status))
-        except FileNotFoundError:
-            sources.record(Path(path), "missing")
-        except OSError:
-            sources.complete = False
-    if not lines or cached_source != source or time.time() >= deadline:
-        return None
-    sources.record(cache, stat_stamp(observed))
-    sources.deadline = min(sources.deadline, deadline)
-    return lines[0]
-
-
-def read_counts(record: staff.StaffSnapshot, session_id: str) -> RenderRead[str]:
-    """Read the current unit's counts or the showrunner targets' counts."""
-    sources = RenderSources()
-    row = record.by_current_session(session_id)
-    owner = row.id if row is not None and row.kind in ("unit", "producer") else None
-    owners = (owner,) if owner is not None else tuple(row.id for row in record.rows if row.kind == "showrunner")
-    notifier = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
-    state = state_directory()
-    lines: list[str] = []
-    for identity in owners:
-        instance = notifier / f"showrunner-{identity}"
-        source = f"source=unit:{identity}" if owner is not None else ""
-        if owner is not None:
-            target = session_id
-        else:
-            sources.watch(instance / "conf")
-            try:
-                with (instance / "conf").open(encoding="utf-8") as configured:
-                    setting = configured.readline().strip()
-            except FileNotFoundError:
-                sources.record(instance / "conf", "missing")
-                continue
-            except (OSError, UnicodeError):
-                sources.complete = False
-                continue
-            prefix = "TARGET=session:"
-            if not setting.startswith(prefix) or len(setting) == len(prefix):
-                continue
-            target = setting[len(prefix):]
-        cache = state / "counts" / identity
-        candidate = RenderSources()
-        line = cached_review_row(cache, source, candidate)
-        if line is None:
-            try:
-                with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
-                    from scripts.statusline import counts_row
-
-                    if owner is not None:
-                        _ = counts_row.write_unit(identity)
-                    else:
-                        _ = counts_row.write(instance)
-            except Exception:
-                # Keep the fallback output when the refresh fails.
-                sources.complete = False
-                if owner is not None:
-                    continue
-            with suppress(OSError, UnicodeError), cache.open(encoding="utf-8") as stored:
-                line = stored.readline()
-            candidate = RenderSources()
-            clean = cached_review_row(cache, source, candidate)
-            if clean is None or clean != (line or "").rstrip("\n"):
-                candidate.complete = False
-        sources.merge(candidate)
-        if line and (line := line.strip()):
-            lines.append(f"{target} {line}\n")
-    return RenderRead("".join(lines), sources)
-
-
 @dataclass(frozen=True)
 class ActionFields:
     other_count: str
@@ -296,45 +209,69 @@ class ActionFields:
     refresh_due: bool
 
 
+class FooterMode(Enum):
+    LOCAL_READ_ONLY = auto()
+    LOCAL_REFRESH = auto()
+    REMOTE_REFRESH = auto()
+
+
 def read_actions(*, remote: bool) -> RenderRead[ActionFields]:
+    """Read the action fields for the Claude refresh callers."""
+    return _read_actions(FooterMode.REMOTE_REFRESH if remote else FooterMode.LOCAL_REFRESH)
+
+
+def _read_actions(mode: FooterMode, *, members: staff.StaffSnapshot | None = None) -> RenderRead[ActionFields]:
+    from scripts.lib import conf
     from scripts.statusline import rebuild_row
 
     sources = RenderSources()
-    config = rebuild_row.DEFAULT_CONFIG
+    config = conf.path("statusline")
     actions_count, waiting_rebuilds = "unavailable", ""
     refresh_due, deadline = False, 0
     try:
         from scripts.review_links import for_you
 
-        if remote:
+        if mode is FooterMode.REMOTE_REFRESH:
             actions = for_you.console_status_line_actions()
             sources.complete = isinstance(actions.other_count, int)
         else:
-            snapshot = for_you.read_for_status_line(config, include_reasons=True, watch=sources)
+            if mode is FooterMode.LOCAL_READ_ONLY:
+                snapshot = for_you.read_for_status_line(config, include_reasons=True, members=members, read_only=True)
+            else:
+                snapshot = for_you.read_for_status_line(config, include_reasons=True, watch=sources)
             actions = snapshot.status_line_actions()
             deadline = snapshot.comparison_deadline
-            sources.complete &= not snapshot.unavailable and deadline > 0
-            sources.deadline = deadline
             refresh_due = snapshot.comparison_refresh_due or 0 < deadline <= time.time()
+            if mode is FooterMode.LOCAL_REFRESH:
+                sources.complete &= not snapshot.unavailable and deadline > 0
+                sources.deadline = deadline
         waiting_rebuilds = actions.rebuild_text()
         actions_count = f"{actions.other_count}+" if actions.partial else str(actions.other_count)
     except Exception:
         sources.complete = False
-    if remote or not deadline:
+    if mode is not FooterMode.LOCAL_READ_ONLY and not deadline:
         refresh_due = refresh_due or rebuild_row._read_cache(config, time.time).refresh_due  # pyright: ignore[reportPrivateUsage]
-    if refresh_due and not remote:
+    if refresh_due and mode is FooterMode.LOCAL_REFRESH and sources.complete and 0 < deadline <= time.time():
+        # One refresh runs; until it writes the comparison, each read keeps the count of the last comparison.
+        with suppress(OSError, ValueError, KeyError):
+            interval = rebuild_row.RebuildSettings.read(config).interval
+            if rebuild_row.start_refresh(config):
+                sources.deadline = int(time.time()) + interval
+                return RenderRead(ActionFields(actions_count, waiting_rebuilds, False), sources)
+    if refresh_due and mode is not FooterMode.REMOTE_REFRESH:
         actions_count = "unavailable"
         sources.complete = False
-    return RenderRead(ActionFields(actions_count, waiting_rebuilds, refresh_due), sources)
+    return RenderRead(ActionFields(actions_count, waiting_rebuilds, refresh_due and mode is not FooterMode.LOCAL_READ_ONLY),
+                      sources)
 
 
 def watch_implementation(sources: RenderSources) -> None:
     scripts = Path(__file__).absolute().parents[1]
     for name in (
         "statusline/statusline.sh", "statusline/statusline.jq", "statusline/assignment.py",
-        "statusline/rebuild_row.py", "statusline/adhoc_items.py", "statusline/counts_row.py",
+        "statusline/rebuild_row.py", "statusline/adhoc_items.py",
         "review_links/for_you.py", "for_you/action.py", "rebuild/need.py", "production/staff.py",
-        "direct/recorder_state.py", "message/review_hold.py", "lib/conf_reads.py", "lib/git_files.py",
+        "direct/recorder_state.py", "lib/conf_reads.py", "lib/git_files.py",
         "lib/conf.py", "lib/user_zone.py", "lib/package_root.py",
     ):
         path = scripts / name
@@ -347,13 +284,7 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
     if (not sources.complete or not sources.stamps or not time.time() < sources.deadline < NO_READ_DEADLINE
             or any("\0" in value for value in fields.values())):
         return
-    from datetime import datetime, timezone
     from scripts.lib import atomic_file
-
-    def stat_time(nanoseconds: str) -> str:
-        seconds, fraction = divmod(int(nanoseconds), 10**9)
-        moment = datetime.fromtimestamp(seconds, timezone.utc)
-        return f"{moment:%Y-%m-%d %H:%M:%S}.{fraction:09} +0000"
 
     rows: list[str] = []
     for path, stamp in sources.stamps.items():
@@ -361,7 +292,7 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
             return
         if stamp != "missing":
             device, inode, modified, changed = stamp.split(":")
-            stamp = f"{device}:{inode}:{stat_time(modified)}:{stat_time(changed)}"
+            stamp = f"{device}:{inode}:{render_cache.stat_time(int(modified))}:{render_cache.stat_time(int(changed))}"
         rows.append(f"{path}\t{stamp}")
     content = "\n".join((key, str(sources.deadline), str(len(rows)), json.dumps(fields), *rows, ""))
     with atomic_file.prepared_replacement(target, content, mode=0o600) as temporary:
@@ -369,51 +300,83 @@ def publish_render(target: Path, key: str, fields: dict[str, str], sources: Rend
             _ = temporary.replace(target)
 
 
-def render_status(*, remote: bool) -> None:
+@dataclass(frozen=True)
+class SessionFooter:
+    fields: dict[str, str]
+    sources: RenderSources
+    rebuild_refresh_due: bool
+
+
+def read_codex_account(home: Path) -> RenderRead[str]:
+    """The account label of a Codex home, with the files that decide it."""
+    from scripts.lib import conf
+    from scripts.whoami import note_file
+    from scripts.whoami.agent_accounts import codex_home_role_label
+
+    sources = RenderSources()
+    sources.watch(home / "auth.json")
+    sources.watch(conf.path("accounts"))
+    try:
+        notes = note_file.notes_dir()
+        sources.watch(notes)
+        for path in notes.glob("*.md"):
+            sources.watch(path)
+    except (OSError, ValueError, conf.Unusable):
+        sources.mark_incomplete()
+    return RenderRead(codex_home_role_label(home), sources)
+
+
+def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: FooterMode) -> SessionFooter:
+    session_id = str(payload.get("session_id", ""))
+    members = read_staff(file)
+    label, role = assignment(members.value, session_id)
+    branch = read_branch(payload, pwd, role)
+    adhoc = read_adhoc(session_id, members.value)
+    actions = _read_actions(mode, members=members.value)
+    fields = dict(assignment=label, role=role, branch=branch.value, adhoc=adhoc.value,
+                  for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
+    sources = members.sources
+    for read_sources in (branch.sources, adhoc.sources, actions.sources):
+        sources.merge(read_sources)
+    if codex_home := os.environ.get(CODEX_HOME_VARIABLE, ""):
+        account = read_codex_account(Path(codex_home))
+        fields["codex_account"] = account.value
+        sources.merge(account.sources)
+    return SessionFooter(fields, sources, actions.value.refresh_due)
+
+
+def render_cache_file(session_id: str) -> Path | None:
+    """Give the cache file for a session ID that fits a file name."""
+    return render_cache.cache_file(session_id)
+
+
+def render_status(*, mode: FooterMode) -> None:
     payload = cast(dict[str, object], json.load(sys.stdin))
     file = Path(os.environ["STAFF_FILE"])
     session_id = str(payload.get("session_id", ""))
     key = os.environ.get("STATUSLINE_RENDER_KEY", "")
-    safe_session = len(session_id) <= 128 and all(
-        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
     sources = RenderSources()
-    cacheable = bool(key and safe_session and not remote)
-    # Save renders below counts to preserve the watched state directory's modification time.
-    target = state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}"
-    if cacheable:
+    target = render_cache_file(session_id) if key and mode is FooterMode.LOCAL_REFRESH else None
+    if target is not None:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             watch_implementation(sources)
         except OSError:
             sources.complete = False
-    members = read_staff(file)
-    label, role = assignment(members.value, session_id)
     pwd = next((value for option, name, value in zip(sys.argv, sys.argv[1:], sys.argv[2:])
                 if option == "--arg" and name == "pwd"), os.getcwd())
-    branch = read_branch(payload, pwd, role)
-    adhoc = read_adhoc(session_id)
-    actions = read_actions(remote=remote)
-    if actions.value.refresh_due:
+    footer = read_footer(payload, pwd, file, mode=mode)
+    if footer.rebuild_refresh_due:
         from scripts.statusline import rebuild_row
 
-        try:
-            _ = subprocess.Popen(
-                [sys.executable, "-I", str(Path(rebuild_row.__file__).resolve()), "refresh", "--config", str(rebuild_row.DEFAULT_CONFIG)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError:
-            pass
-    if cacheable:
-        from scripts.lib import user_zone
+        _ = rebuild_row.start_refresh(rebuild_row.DEFAULT_CONFIG)
+    if target is not None:
+        from scripts.lib import conf
 
-        sources.watch(Path(user_zone.CONF))
-    counts = read_counts(members.value, session_id)
-    fields = dict(assignment=label, role=role, counts=counts.value, branch=branch.value,
-                  adhoc=adhoc.value, for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
-    if cacheable:
-        for read in (members, branch, adhoc, actions, counts):
-            sources.merge(read.sources)
+        sources.watch(conf.path("user_zone"))
+    fields = footer.fields
+    if target is not None:
+        sources.merge(footer.sources)
         with suppress(OSError, ValueError, OverflowError):
             publish_render(target, key, fields, sources)
     arguments = [argument for name, value in fields.items() for argument in ("--arg", name, value)]
@@ -421,7 +384,8 @@ def render_status(*, remote: bool) -> None:
 
 
 def main() -> None:
-    render_status(remote=(os.environ.get("STATUSLINE_SYSTEM") or os.uname().sysname) == "Darwin")
+    system = os.environ.get("STATUSLINE_SYSTEM") or os.uname().sysname
+    render_status(mode=FooterMode.REMOTE_REFRESH if system == "Darwin" else FooterMode.LOCAL_REFRESH)
 
 
 if __name__ == "__main__":

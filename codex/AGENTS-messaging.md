@@ -4,6 +4,12 @@ List sessions on both machines: `~/.claude/scripts/lib/py ~/.claude/scripts/mess
 
 Send one: `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to <address> --from "<your session name>" --text "<message>"`. Addresses are `session:<id>` (Claude), `worker:<run id>/<worker name>` (Codex worker), and `codex:<thread id>` (Codex daemon session); a unique roster name also works. Resolution tries this machine first, then the other; `--machine HOST` selects that host. A `uds:<path>` always refers to this machine's socket.
 
+1. Only the showrunner sends a fact to a producer. A unit does not also send it to the producer.
+2. Reply only with a new fact, a question, or a refusal. Skip replies that only say "recorded", "accepted", "relayed", or "thanks".
+3. Skip messages about time changes under 30 minutes unless they affect a producer's top priority item.
+
+Send faults, blocks, and nate's own words at once.
+
 Send groups: `~/.claude/scripts/lib/py ~/.claude/scripts/production/broadcast.py --from "<your session name>" --all "<message>"`. Groups are `--showrunners`, `--units` (unit directors), `--agents` (workers and freestanding Claude/Codex sessions), `--workers`, `--top-level` (Claude sessions except workers and unit directors under a showrunner), and `--all` (every role). Put `--of <unit, director name, or session: address>` before `--workers` for one unit. Each recipient gets the last selecting flag's text once. The sender is excluded by `CODEX_THREAD_ID`, else `CLAUDE_CODE_SESSION_ID`.
 
 Message the user with `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id ID --value KEY=VALUE`. Use `decision.choices` for choices, `alert.blocked` for emergencies, and `nate.adhoc` for notes without an action. Each template supplies its need and action. Emergency pushes also need `--clears-when "<check>"`. A decision uses normal priority unless its explicit-offset `--due` falls inside the configured window. Use a specific registered template when one fits. Run `review.py show ID` for its values. For `decision.choices`, pass `choices` as a JSON list of objects with `label` and `effect`. Also supply `sender`, `title`, `session`, `machine`, `situation`, `recommended_choice`, and `recommendation_reason`.

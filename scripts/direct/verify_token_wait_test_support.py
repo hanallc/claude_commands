@@ -1,10 +1,13 @@
 """Independent tools, state and process cleanup for verify token tests."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
+
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+from contextlib import AbstractContextManager, suppress
 from dataclasses import replace
 
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -27,12 +30,14 @@ import unittest
 from unittest import mock
 from pathlib import Path
 from typing import ClassVar, cast, override
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import fixture_process_cleanup, send_process_group
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.production import staff
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_runtime_id
-from scripts.direct.verify_mac_offload_test_support import RUSTC_STUB, stub_build_tool_path
+from scripts.direct.verify_mac_offload_test_support import (
+    RUSTC_STUB, fake_mac_berth_install, start_berth_install_on_fake_mac_answer, stub_build_tool_path,
+)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 
@@ -45,11 +50,6 @@ BOARD = VERIFY.with_name("board.sh")
 
 
 Record = dict[str, object]
-
-
-def restore_sigint() -> None:
-    _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
-
 
 
 class VerifyTokenWaitFixture(unittest.TestCase):
@@ -85,14 +85,18 @@ class VerifyTokenWaitFixture(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         _ = shutil.copytree(self.fixture_snapshot, self.root, symlinks=True)
         self.environment = self.fixture_environment.copy()
+        fake_mac_berth_install(self)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)
         _ = caller_provider_controls(self, admission)
+        start_berth_install_on_fake_mac_answer(admission.server)
 
     def build_fixture(self) -> None:
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.fixture=99\nlanes.natedev.{self.root.name.lower()}=99\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         home = self.root / "home"
         home.mkdir()
         _ = copy_helpers(home, *VERIFY_HELPERS)
@@ -247,7 +251,7 @@ esac
             "MAC_IDLE_STATE_DIR": str(self.root / "mac-idle"),
             "VERIFY_MAC_RUNNER": str(self.root / "no-mac-runner"),
             "LINT_CONFIG_READER": str(reader),
-            "LINT_CONFIG_FILE": str(reader), **config_environment(self.root),
+            **config_environment(self.root),
             "UNIT_SESSION_DIR": str(self.root / "session"),
             "TEST_RUNNING": str(self.root / "running"),
             "TEST_RELEASE": str(self.root / "release"),
@@ -292,12 +296,16 @@ esac
                                 env=verify_test_environment(), capture_output=True, text=True, check=True)
         for line in result.stdout.splitlines():
             parts = line.split()
-            if len(parts) != 3 or parts[2].startswith("Z"):
+            # A zombie shows Z, then X for a short time while its parent reaps it. Neither runs.
+            if len(parts) != 3 or parts[2][:1] in ("Z", "X"):
                 continue
             pid = int(parts[0])
             if int(parts[1]) == group or self.session_of(pid) == group:
                 found.append(pid)
         return found
+
+    def live_owned_processes(self, process: ManagedProcess[str] | ManagedProcess[bytes]) -> list[int]:
+        return [pid for pid in self.live_group_processes(process.session_id) if pid != process.session_id]
 
     @staticmethod
     def session_of(pid: int) -> int | None:
@@ -307,17 +315,15 @@ esac
             return None
 
     def end_group(self, group: int) -> None:
-        try:
-            send_process_group(group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while pids := self.live_group_processes(group):
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
+            try:
+                with fixture_process_cleanup(pids):
                     pass
+            except AttributeError:
+                # Without pidfd, signal the group. Its guardian keeps the leader PID until the leader is reaped.
+                with suppress(ProcessLookupError):
+                    send_process_group(group, signal.SIGKILL)
             descriptors: list[int] = []
             poll_pids = False
             try:
@@ -375,14 +381,38 @@ esac
     def verify(self, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
         script = (Path(environment["HOME"]) / ".claude/scripts/direct/verify.sh"
                   if environment["HOME"] != self.environment["HOME"] else VERIFY)
-        return subprocess.run(["bash", str(script), "check", "sample"], cwd=self.root,
-                              env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        command = ["bash", str(script), "check", "sample"]
+        with launch(command, cwd=self.root, env=environment, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True) as process:
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            return subprocess.CompletedProcess(command, process.wait(), output, errors)
 
-    def wait_for_running(self, path: Path, process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+    def wait_for_running(self, path: Path, process: ManagedProcess[str] | ManagedProcess[bytes]) -> None:
         wait_until(lambda: path.exists() or process.poll() is not None, path.parent, processes=(process,))
         self.assertTrue(path.exists(), "verify never reached its expected state")
 
-    def start_memory_waiter(self, environment: dict[str, str], errors: Path) -> subprocess.Popen[bytes]:
+    def blocked_step_environment(self, board: Path) -> dict[str, str]:
+        """Publish readiness from the blocking child before capturing process handles."""
+        waiting = self.root / "step-waiting"
+        wait_helper = self.root / "blocked-step-wait.py"
+        _ = wait_helper.write_text(
+            "from pathlib import Path\n"
+            + "import runpy\n"
+            + f"Path({str(waiting)!r}).touch()\n"
+            + f"runpy.run_path({self.environment['TEST_WAIT_HELPER']!r}, run_name='__main__')\n")
+        return {**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "first",
+                "TEST_BLOCK": "1", "TEST_WAIT_HELPER": str(wait_helper)}
+
+    def owned_step_group(self, board: Path) -> int:
+        record = cast(Record, json.loads((board / "locks" / "cargo.d" / "owned").read_text()))
+        return cast(int, record["group"])
+
+    def verified_step_cleanup(self, wrapper_pid: int, step_group: int) -> AbstractContextManager[None]:
+        """Capture verified handles while the processes in both sessions are descendants."""
+        members = (*self.live_group_processes(wrapper_pid), *self.live_group_processes(step_group))
+        return fixture_process_cleanup(members)
+
+    def start_memory_waiter(self, environment: dict[str, str], errors: Path) -> ManagedProcess[bytes]:
         """Start a verify that waits on the held meminfo without the token.
 
         verify.sh tees its step output to stdout, so both streams go to `errors`.
@@ -400,15 +430,14 @@ esac
             if not admission.server.reservations and not admission.server.slots:
                 _ = admission.occupy_host()
         with errors.open("wb") as stream:
-            process = subprocess.Popen(["bash", str(VERIFY), "check", "sample", "--no-cache"],
+            process = self.enterContext(launch(["bash", str(VERIFY), "check", "sample", "--no-cache"],
                                        cwd=self.root, env=environment, stdout=stream,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
-        self.started_groups.add(process.pid)
+                                       stderr=subprocess.STDOUT))
         self.wait_for_output(errors, "waiting for memory", process)
         self.assertIsNone(process.poll(), errors.read_text(errors="replace"))
         return process
 
-    def wait_for_output(self, path: Path, text: str, process: subprocess.Popen[bytes]) -> None:
+    def wait_for_output(self, path: Path, text: str, process: ManagedProcess[bytes]) -> None:
         wait_until(lambda: text in path.read_text(errors="replace") or process.poll() is not None,
                    path.parent, processes=(process,), watch_writes=True)
         self.assertIn(text, path.read_text(errors="replace"))
@@ -449,10 +478,12 @@ esac
         original_provider = admission.server.host_probe
         if wait_status == 75:
             _ = (self.root / "build_targets.conf").write_text(
-                "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\n" + UNREACHABLE_WAIT_FIXTURE)
+                "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+                + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac-settings\nenabled.mac=on\n"
+                + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
+                + "lanes.natedev.fixture=99\n" + UNREACHABLE_WAIT_FIXTURE)
             _ = write_config_fixture(self.root / "mac-settings",
-                f"offload=on\nlinux_only.{self.root.name}=\n", template="mac_test")
+                f"linux_only.{self.root.name}=\n", template="mac_test")
             from scripts.direct.verify_step_routes_test_support import RUNNER
 
             runner = self.root / "held-mac-runner.py"
@@ -493,16 +524,15 @@ esac
         return {**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl",
                 "BUILD_TARGETS_POLL_S": "0.5"}
 
-    def start_hold_waiter(self, environment: dict[str, str], output: Path) -> subprocess.Popen[bytes]:
+    def start_hold_waiter(self, environment: dict[str, str], output: Path) -> ManagedProcess[bytes]:
         with output.open("wb") as stream:
-            process = subprocess.Popen(["bash", str(VERIFY), "check", "sample", "--no-cache"],
+            process = self.enterContext(launch(["bash", str(VERIFY), "check", "sample", "--no-cache"],
                                        cwd=self.root, env=environment, stdout=stream,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
-        self.started_groups.add(process.pid)
+                                       stderr=subprocess.STDOUT))
         self.wait_for_running(self.root / "hold-waiting", process)
         return process
 
-    def start_owned_step(self, environment: dict[str, str]) -> subprocess.Popen[str]:
+    def start_owned_step(self, environment: dict[str, str]) -> ManagedProcess[str]:
         """Run the real command guard and renewer with a real board lease."""
         source = VERIFY.read_text()
         start = source.index("STEP_OWNER_PY='\n")
@@ -527,22 +557,19 @@ buildlog_exec cargo check > "$HOLD_WAIT_DIR/command-output" 2>&1 || status=$?
 cat -- "$HOLD_WAIT_DIR/command-output"
 exit "$status"
 ''')
-        process = subprocess.Popen(["bash", str(script), str(VERIFY.parent.parent / "lint/invoke.sh")],
+        process = self.enterContext(launch(["bash", str(script), str(VERIFY.parent.parent / "lint/invoke.sh")],
             cwd=self.root, env={**environment, "TEST_BOARD_HELPER": str(BOARD),
                 "TEST_STEP_RECORD_SCRIPT": str(VERIFY.with_name("step_record.py")),
                 "TEST_REAL_PYTHON": sys.executable, "TEST_HOLD_DIRECTORY": str(self.root / "owned-step-hold")},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        self.started_groups.add(process.pid)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         return process
 
-    def start_check(self, environment: dict[str, str]) -> subprocess.Popen[str]:
-        process = subprocess.Popen(["bash", str(Path(environment["HOME"]) / ".claude/scripts/direct/verify.sh"), "check", "sample"], cwd=self.root, env=environment,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
-        self.started_groups.add(process.pid)
+    def start_check(self, environment: dict[str, str]) -> ManagedProcess[str]:
+        process = self.enterContext(launch(["bash", str(Path(environment["HOME"]) / ".claude/scripts/direct/verify.sh"), "check", "sample"], cwd=self.root, env=environment,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         return process
 
-    def wait_for_waiter(self, board: Path, process: subprocess.Popen[str]) -> None:
+    def wait_for_waiter(self, board: Path, process: ManagedProcess[str]) -> None:
         """Waits until the call's own file is in the board's token waiter list."""
         waiters = board / "token_waiters"
         waiters.mkdir(parents=True, exist_ok=True)
@@ -558,11 +585,9 @@ exit "$status"
                              "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1"}
         second_environment = {**self.environment, "UNIT_RUN_DIR": str(board),
                               "UNIT_TEAM_ROLE": "second", "TEST_RECLAIM_CHECK": "1"}
-        first = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+        first = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
                                  env=first_environment, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True,
-                                 preexec_fn=restore_sigint)
-        self.started_groups.add(first.pid)
+                                 stderr=subprocess.DEVNULL))
         try:
             self.wait_for_running((self.root / "running"), first)
             self.assertTrue((self.root / "running").exists())

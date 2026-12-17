@@ -68,6 +68,24 @@ def shown(item: QueuedItem) -> str:
     return f"{item.text} (after {item.after})" if item.after else item.text
 
 
+def rename_dependencies(identity: staff.StaffId, old: str, new: str) -> bool:
+    """Update phase references in every unit queue under its write lock."""
+    changed = False
+    for path in sorted(state_path(identity).parent.glob("*.json")):
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            items = read_items(staff.StaffId(path.stem))
+            updated: list[QueuedItem] = []
+            for item in items:
+                unit, slash, phase = item.after.partition("/")
+                if unit == old and slash and phase and "/" not in phase:
+                    item = QueuedItem(item.text, f"{new}/{phase}")
+                updated.append(item)
+            if updated != items:
+                atomic_file.write_text_atomic(path, json.dumps([stored(item) for item in updated], ensure_ascii=False) + "\n")
+                changed = True
+    return changed
+
+
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)

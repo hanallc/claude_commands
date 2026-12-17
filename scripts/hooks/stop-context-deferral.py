@@ -40,21 +40,21 @@ class DeferralRules:
 
 
 def read_rules() -> DeferralRules:
+    with conf.diagnostics(report=False):
+        window = conf.read("context_deferral").whole("window")
+    pattern_file = conf.directory() / "context_deferral_patterns.txt"
     groups: dict[str, list[str]] = {}
-    for line in conf.path("context_deferral").read_text(encoding="utf-8").splitlines():
+    for line in pattern_file.read_text(encoding="utf-8").splitlines():
         line = line.partition("#")[0].strip()
         if not line:
             continue
         kind, separator, value = line.partition(":")
         value = value.strip()
-        if not separator or kind not in ("window", "action", "marker", "state", "later", "exclude") or not value:
+        if not separator or kind not in ("action", "marker", "state", "later", "exclude") or not value:
             raise ValueError("Invalid context deferral entry")
         groups.setdefault(kind, []).append(value)
-    if any(kind not in groups for kind in ("window", "action", "exclude")) or len(groups["window"]) != 1:
-        raise ValueError("Missing or repeated context deferral setting")
-    window = int(groups.pop("window")[0])
-    if window <= 0:
-        raise ValueError("The context deferral window must be positive")
+    if any(kind not in groups for kind in ("action", "exclude")):
+        raise ValueError("Missing context deferral pattern")
     return DeferralRules(window, {
         kind: re.compile("|".join(f"(?:{value})" for value in values), re.IGNORECASE)
         for kind, values in groups.items()

@@ -10,6 +10,8 @@ from unittest import mock
 from scripts.issue_score.test_config import ConfiguredTestCase
 from scripts.feature_log import feature_log
 from scripts.issue_score import vault
+from scripts.production import session_staff
+from scripts.production.production_doc import Refusal
 
 
 class VaultTests(ConfiguredTestCase):
@@ -246,6 +248,24 @@ class VaultTests(ConfiguredTestCase):
             vault.RuleSummary(reference, "Document a shortcut alongside its action."),
         ), "new-url-member", 3))
         self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_showrunner_checkout_is_a_rule_root_and_an_unreadable_one_is_left_out(self) -> None:
+        missing = self.root / "missing-checkout"
+        owner = self.root / "showrunner-checkout"
+        owner.mkdir()
+        document = owner / "owner-production.md"
+        _ = document.write_text("# Owner production\n")
+        registry = {"staff-owner": feature_log.ProjectSpec("fixture/staff-owner", frozenset({"staff-member"}), frozenset(),
+                                                         (missing, feature_log.StaffShowrunnerCheckout("owner")))}
+        with (mock.patch.dict(feature_log.PROJECTS, registry, clear=True),
+              mock.patch.object(session_staff, "showrunner_folder", return_value=owner) as folder,
+              mock.patch.object(session_staff, "local_showrunner_document", return_value=document) as locate):
+            self.assertEqual(vault.project_rule_roots("staff-member"), (missing, owner))
+        locate.assert_called_once_with("owner")
+        folder.assert_called_once_with(document)
+        with (mock.patch.dict(feature_log.PROJECTS, registry, clear=True),
+              mock.patch.object(session_staff, "local_showrunner_document", side_effect=Refusal("no showrunner row"))):
+            self.assertEqual(vault.project_rule_roots("staff-owner"), (missing,))
 
     def test_area_vocabulary_normalizes_deduplicates_and_excludes_style(self) -> None:
         _ = self.issue("Rendering")

@@ -1,9 +1,18 @@
-"""Find the folders that build_folders.tool_folder gives tool runs."""
+"""Build folder fixtures: private build root settings and the folders that tool runs get."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import cast
+
+from scripts.lib import conf, removal_guard
+
+
+def worktree_build_root_settings(root: Path) -> str:
+    """Set a private build root and its removal templates for the current host."""
+    host = conf.local_host_key_name()
+    templates = " ".join(str(root.joinpath(*form.value)) for form in removal_guard.Form)
+    return f"roots.build.{host}={root}\nremoval.path_templates.{host}={templates}\n"
 
 
 def _tool_name(name: str, tool: str) -> bool:

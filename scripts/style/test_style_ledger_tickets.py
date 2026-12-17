@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
-from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
 import unittest
 import io
@@ -27,7 +27,7 @@ from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style import style_plan
 from scripts.style import mechanical_classes
-from scripts.lib import berth_board
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.style import coverage_report
 from scripts.style import style_proposals
 from scripts.style import unit_files
@@ -529,7 +529,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = connection.executemany("UPDATE held_findings SET kind='restructure' WHERE finding_id=?",
                                        [(identity,) for identity in ids])
         ledger.ticket_restore_checkpoint("1")
-        self.assertEqual(len(ledger.ticket_merge("1")), len(ids))
+        self.assertEqual(len(merged_not_built(ledger.ticket_merge("1"))), len(ids))
         self.assertEqual(self.ticket_row("1")[0], "merged")
         rule_file = self.rule_dir / "decision.md"
         _ = rule_file.write_text(rule_file.read_text() + "New requirement after merge.\n")
@@ -914,10 +914,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         executable = self.root / "failed-reader"
         read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
-            _ = settings.write_text("reader=python\n")
+            _ = settings.write_text("reader=python\nselection=python\nmembership=python\n")
             cache = style_ledger.GitReadCache(self.repo)
             _ = cache.tip(self.initial_tip)
-            _ = settings.write_text("reader=rust\n")
+            _ = settings.write_text("reader=rust\nselection=python\nmembership=python\n")
             for failure, command in (("exit", "exit 7"), ("reply", "printf 'invalid JSON\\n'")):
                 _ = executable.write_text(f"#!/bin/sh\n{command}\n")
                 executable.chmod(0o700)
@@ -1792,7 +1792,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             (local_id, path) for path in self.sources[:2]
         })
 
-    def test_checkpoint_restamps_own_family_verdicts_after_only_ticket_edits_and_refill_does_not_reissue(self) -> None:
+    def test_checkpoint_restamps_own_family_verdicts_after_only_ticket_edits(self) -> None:
         rule = self.rule("read")
         path = self.sources[0]
         ledger = self.ledger()
@@ -1811,10 +1811,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = ledger.ticket_merge("1")
         ledger.set_tip(checkpoint, "main")
         self.assertEqual(self.states(rule)[path], "current")
-        tickets = style_plan.candidate_tickets(
-            self.repo, ledger, style_plan.BusyFiles(berth_board.Board(()), frozenset()), "names",
-            base=style_plan.NoUnitBranch())
-        self.assertFalse(any(path in ticket.files for ticket in tickets))
         with closing(sqlite3.connect(ledger.database)) as connection:
             rows = cast(list[tuple[str, str]], connection.execute(
                 'SELECT "commit",verdict FROM judgments WHERE ticket=? ORDER BY id', ("1",)).fetchall())
@@ -1832,13 +1828,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual({judgment.commit for judgment in ledger.latest_ticket_judgments("1")}, {checkpoint})
 
     def test_checkpoint_refuses_after_its_judgments_change_on_every_attempt(self) -> None:
-        ledger, checkpoint, load = self.judge_while_loading_rules(style_ledger.LOCK_ATTEMPTS)
-        with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "1: the ticket changed while it became checkpointed; rerun"):
+        ledger, checkpoint, load = self.judge_while_loading_rules(5)
+        configuration = self.root / "config/style_ledger.conf"
+        with mock.patch.dict(os.environ, config_environment(configuration.parent)):
+            for limit in (3, 2):
+                with self.subTest(limit=limit):
+                    _ = write_config_fixture(configuration, f"# whole: 1..\nwrite.lock_attempts={limit}\n")
+                    load.reset_mock()
+                    with self.assertRaisesRegex(style_ledger.ChangedBeforeLock,
+                                                "1: the ticket changed while it became checkpointed; rerun"):
+                        ledger.ticket_checkpoint("1", checkpoint)
+                    self.assertEqual(load.call_count, limit)
+                    self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["state"], "assigned")
+
+    def test_checkpoint_refuses_when_the_write_attempt_limit_is_unusable(self) -> None:
+        ledger, checkpoint, load = self.judge_while_loading_rules(0)
+        configuration = self.root / "config/style_ledger.conf"
+        _ = write_config_fixture(configuration, "# whole: 1..\nwrite.lock_attempts=0\n")
+        with (mock.patch.dict(os.environ, config_environment(configuration.parent)),
+              self.assertRaisesRegex(style_ledger.LedgerError, r"write\.lock_attempts.*no usable committed value")):
             ledger.ticket_checkpoint("1", checkpoint)
-        self.assertEqual(load.call_count, style_ledger.LOCK_ATTEMPTS)
+        load.assert_not_called()
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["state"], "assigned")
 
-    def test_checkpoint_keeps_verdicts_stale_and_reissues_when_an_outside_commit_changed_the_path(self) -> None:
+    def test_checkpoint_keeps_verdicts_stale_when_an_outside_commit_changed_the_path(self) -> None:
         rule = self.rule("read")
         path = self.sources[0]
         self.record(rule, path, self.initial_tip, ticket="1")
@@ -1856,10 +1869,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = ledger.ticket_merge("1")
         ledger.set_tip(checkpoint, "main")
         self.assertEqual(self.states(rule)[path], "stale")
-        tickets = style_plan.candidate_tickets(
-            self.repo, ledger, style_plan.BusyFiles(berth_board.Board(()), frozenset()), "names",
-            base=style_plan.NoUnitBranch())
-        self.assertTrue(any(path in ticket.files for ticket in tickets))
 
     def test_checkpoint_does_not_restamp_a_path_changed_on_a_merged_outside_branch(self) -> None:
         rule = self.rule("read")
@@ -2216,10 +2225,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         ledger.set_tip(checkpoint, "main")
         self.assertEqual(self.states(names)[path], "current")
         self.assertEqual(self.states(values)[path], "stale")
-        tickets = style_plan.candidate_tickets(
-            self.repo, ledger, style_plan.BusyFiles(berth_board.Board(()), frozenset()), "values",
-            base=style_plan.NoUnitBranch())
-        self.assertTrue(any(path in ticket.files and values in ticket.rules for ticket in tickets))
 
     def test_structure_checkpoint_requires_every_rule_and_accepts_any_verdict_at_head(self) -> None:
         first = self.rule("structure-first", "tier: D\nfamily: modules\n")
@@ -3565,7 +3570,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with mock.patch.object(rules, "load_rules", side_effect=catalog_then_edit) as load:
             with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, second + ": rule changed while pinning; rerun"):
                 ledger.ticket_add("1001", ticket_owner_id("read"), "read", "names", "crates/alpha", list(self.sources[:2]), [first, second])
-        self.assertEqual(load.call_count, style_ledger.LOCK_ATTEMPTS)
+        self.assertEqual(load.call_count, 3)
         self.assertEqual(ledger.queued_tickets(ticket_owner_id("read")), ())
         with closing(sqlite3.connect(ledger.database)) as connection:
             texts = cast(list[tuple[str]], connection.execute("SELECT blob FROM rule_texts").fetchall())

@@ -32,7 +32,7 @@ from scripts.agents import remote
 from scripts.lib import unit_runs  # noqa: E402
 
 if TYPE_CHECKING:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
 USAGE = "usage: unit_lookup.py list <production name> | pane <production name> <unit>"
 
@@ -70,19 +70,20 @@ from scripts.production.session_staff import (
     retained_session_labels,
     session_staff_and_directors as session_staff_and_directors,
 )
+from scripts.production.development_roles import base_kind
 
 
 def doc_owner(doc: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
     """The showrunner row whose staff `doc` is this local production document."""
     owner = record.by_doc(remote.local_machine(), doc.resolve())
-    if owner is None or owner.kind != "showrunner":
+    if owner is None or base_kind(owner.kind) != "showrunner":
         raise staff.StaffUnreadable(f"{doc}: no showrunner staff row")
     return owner
 
 
 def doc_units(doc: Path, record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
     """The production's unit rows in staff.json row order; a retired row has a RemovedWorktree."""
-    return tuple(record.find(kind="unit", parent=doc_owner(doc, record).id))
+    return tuple(record.children(doc_owner(doc, record).id, "unit"))
 
 
 def local_worktree(selected: MemberFound | NoSuchMember) -> staff.PresentWorktree | staff.RemovedWorktree:
@@ -183,7 +184,7 @@ def unit_row(unit: str, record: staff.StaffSnapshot, *,
 def row_production(row: staff.StaffRow, record: staff.StaffSnapshot) -> UnitProduction:
     """Resolve a unit's current parent from the caller's owner snapshot."""
     parent = record.parent_of(row)
-    if parent is not None and parent.kind == "showrunner" and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)):
+    if parent is not None and base_kind(parent.kind) == "showrunner" and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)):
         return UnitProduction(parent.name, str(parent.doc.path))
     raise staff.StaffUnreadable(f"{row.name}: no showrunner parent document")
 
@@ -204,7 +205,7 @@ def session_showrunner(session_id: str, *, record: staff.StaffSnapshot,
     if not launches:
         return NoSessionShowrunner()
     while row is not None:
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             return MemberFound(row)
         row = record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
     return NoSessionShowrunner()
@@ -324,8 +325,8 @@ def read_run_states(*, record: staff.StaffSnapshot | None = None) -> RunStates:
             first = _event(handle.readline().decode("utf-8"))
         if first is None or first.get("event_type") != "run_started":
             continue
-        row = unit_runs.run_owner(first, record)
-        if isinstance(row, unit_runs.RunOwnerUnrecorded) or isinstance(row.worktree, staff.WorktreeUnfilled):
+        row = unit_runs.recorded_run_owner(first, record)
+        if not isinstance(row, staff.StaffRow) or isinstance(row.worktree, staff.WorktreeUnfilled):
             continue
         worktree = str(row.worktree.path.resolve())
         started = first.get("run_started_at")
@@ -360,15 +361,15 @@ class RecordsPartlyUnread(NamedTuple):
     reason: str
 
 
-def _place_of(pid: int, places: dict[int, HerdrPlace]) -> herdr.ProcessPlacement:
-    from scripts.herdr import herdr
+def _place_of(pid: int, places: dict[int, HerdrPlace]) -> pane_reader.ProcessPlacement:
+    from scripts.herdr import pane_reader
 
     place = places.get(pid)
     if place is not None:
         return place
     # A live registry PID may be absent from the snapshot because its
     # working directory was deleted. Placement needs no cwd.
-    return herdr.process_placement(pid)
+    return pane_reader.process_placement(pid)
 
 
 @dataclass(frozen=True)
@@ -397,6 +398,11 @@ class ClaudeOwnerMismatch(SocketUnavailable):
 
 
 @dataclass(frozen=True)
+class ClaudeSocketPeerMismatch(ClaudeOwnerMismatch):
+    """The connected socket belongs to a different process."""
+
+
+@dataclass(frozen=True)
 class ClaudeSocketAbsent(SocketUnavailable):
     """The connection did not reach any listener."""
 
@@ -416,7 +422,7 @@ class ProvedClaudeOwner:
     pid: int
     recorded_start: str
     conversation: str
-    placement: HerdrPlace | herdr.NotInHerdr
+    placement: HerdrPlace | pane_reader.NotInHerdr
     address: RegisteredSocketPath | SocketUnavailable
     name: str
     activity: str
@@ -476,8 +482,11 @@ class CheckedSocketOwner:
 def validate_claude_connection(connection: socket.socket, pid: int, started: str) -> CheckedSocketOwner | SocketUnavailable:
     """Validate the peer PID and process start on an existing connection."""
     try:
-        if _peer_pid(connection) != pid:
-            return ClaudeOwnerMismatch("the messaging socket peer is not the Claude owner")
+        peer = _peer_pid(connection)
+        if peer <= 0:
+            return SocketUnavailable("the messaging socket peer PID is unreadable")
+        if peer != pid:
+            return ClaudeSocketPeerMismatch("the messaging socket peer is not the Claude owner")
         observed_start = sessions.process_start(pid)
         if not observed_start:
             return SocketUnavailable("the Claude owner process start is unreadable")
@@ -529,8 +538,8 @@ def _check_claude_address(path: str, pid: int, started: str) -> ClaudeAddress:
     return CheckedSocket(path)
 
 
-def _validate_claude_owner(record: SessionRecord, placement: HerdrPlace | herdr.NotInHerdr,
-                           read_native: Callable[[], herdr.NativeAgentProcess]) -> ProvedClaudeOwner | UnknownClaudeOwner:
+def _validate_claude_owner(record: SessionRecord, placement: HerdrPlace | pane_reader.NotInHerdr,
+                           read_native: Callable[[], pane_reader.NativeAgentProcess]) -> ProvedClaudeOwner | UnknownClaudeOwner:
     pid = record["pid"]
     started = record.get("procStart", "")
     if not started:
@@ -555,7 +564,7 @@ def _claudes(processes: list[herdr.HerdrProcess], *,
              running: Sequence[SessionRecord] | None = None, registry: sessions.RegistryRead | None = None
              ) -> tuple[dict[HerdrPlace, dict[int, list[SessionRecord]]], ClaudeRegistryEvidence]:
     """Collect live registry candidates by pane and PID, newest first."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     places = {process.pid: process.place for process in processes}
     entries: Iterable[SessionRecord]
@@ -597,11 +606,11 @@ def _claudes(processes: list[herdr.HerdrProcess], *,
         place = _place_of(pid, places)
         if isinstance(place, HerdrPlace):
             placed.setdefault(place, {}).setdefault(pid, []).append(record)
-        elif isinstance(place, herdr.UnprovedHerdrPlacement):
+        elif isinstance(place, pane_reader.UnprovedHerdrPlacement):
             _ = session_staff.collect_anomaly(place.reason, pid=pid, check_identity=False)
             _ = unknowns.setdefault(identity, UnknownUnit(place.reason))
         else:
-            checked = _validate_claude_owner(record, place, lambda: herdr.native_process(pid, "claude"))
+            checked = _validate_claude_owner(record, place, lambda: pane_reader.native_process(pid, "claude"))
             if isinstance(checked, ProvedClaudeOwner):
                 standalone.append(checked)
             else:
@@ -613,14 +622,14 @@ def _unproved_pane(place: HerdrPlace, processes: list[herdr.HerdrProcess], claud
                    reason: str, pane: Mapping[str, object], *,
                    registry_problem: str = "", native_identity: str = "") -> LabeledSession:
     """Retain possible unit identities for an unknown result."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     candidates = {process.marks[key] for process in processes
                   for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID") if process.marks.get(key)}
     candidates.update(record["sessionId"] for records in claudes.values() for record in records)
     if native_identity:
         candidates.add(native_identity)
-    if reported := herdr.pane_session(pane):
+    if reported := pane_reader.pane_session(pane):
         candidates.add(reported)
     # Keep a PID for the diagnostic. It does not identify the pane owner.
     agent = next((process for process in processes if process.command in ("codex", "node", "nodejs", "claude")), None)
@@ -662,7 +671,7 @@ def _holder_reason(blocking: Mapping[int, str], observed: Mapping[int, herdr.Her
 def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], evidence: ClaudeRegistryEvidence,
                    processes: list[herdr.HerdrProcess]) -> Iterable[PaneObservation]:
     """Join each pane's proved owner to its current conversation."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     clients = {session["name"]: herdr.Herdr(session["name"]) for session in herdr.live_sessions()}
     panes: dict[HerdrPlace, dict[str, object]] = {}
@@ -671,7 +680,7 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
         try:
             listed: dict[HerdrPlace, dict[str, object]] = {}
             for row in client.listed("pane"):
-                pane_id = herdr.json_text(row.get("pane_id"), "unit pane id")
+                pane_id = pane_reader.json_text(row.get("pane_id"), "unit pane id")
                 listed[HerdrPlace(name, pane_id)] = row
             panes.update(listed)
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -697,12 +706,12 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                                  pane, registry_problem=problem)
             continue
         try:
-            info = herdr.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
+            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
                                      "unit pane process info")
-            owner = herdr.pane_foreground(place, info)
-            if isinstance(owner, (herdr.ObservedEmpty, herdr.PaneWithNonAgentForeground, herdr.PaneShellNotProvedIdle)):
+            owner = pane_reader.pane_foreground(place, info)
+            if isinstance(owner, (pane_reader.ObservedEmpty, pane_reader.PaneWithNonAgentForeground, pane_reader.PaneShellNotProvedIdle)):
                 foreground = ({process.pid: process.command for process in owner.processes}
-                              if isinstance(owner, herdr.PaneWithNonAgentForeground) else {})
+                              if isinstance(owner, pane_reader.PaneWithNonAgentForeground) else {})
                 possible_holders = [process for process in holders if process.pid in foreground
                                     or not process.ancestry.is_detached_from_shell(process.pid, owner.shell_pid)]
                 blocking = {process.pid: process.command for process in possible_holders if process.pid != owner.shell_pid}
@@ -710,7 +719,7 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                 reason = problem or "no foreground agent"
                 if blocking and not problem:
                     reason = _holder_reason(blocking, {process.pid: process for process in possible_holders}, owner.shell_pid)
-                if isinstance(owner, herdr.PaneShellNotProvedIdle):
+                if isinstance(owner, pane_reader.PaneShellNotProvedIdle):
                     yield _unproved_pane(place, holders, claudes, reason, pane, registry_problem=problem)
                     continue
                 holders = possible_holders
@@ -721,7 +730,7 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                     if blocking and not (problem or claudes or agent_holds_pane):
                         label = replace(label, claude=session_staff.PaneHeldByNonAgents(reason))
                     yield label
-                elif isinstance(owner, herdr.PaneWithNonAgentForeground):
+                elif isinstance(owner, pane_reader.PaneWithNonAgentForeground):
                     yield _unproved_pane(place, holders, claudes, owner.reason, pane)
                 elif holders and (identity := holders[0].marks.get("CLAUDE_CODE_SESSION_ID")):
                     shell = holders[0]
@@ -733,9 +742,9 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                 else:
                     yield LabeledSession("", ClaudeNotRunning(), place, empty=owner)
                 continue
-            if isinstance(owner, herdr.UnknownPaneOwner):
+            if isinstance(owner, pane_reader.UnknownPaneOwner):
                 label = _unproved_pane(place, holders, claudes, problem or owner.reason, pane, registry_problem=problem)
-                if isinstance(owner, herdr.ClaudePaneWithoutArgv) and not problem and place in panes:
+                if isinstance(owner, pane_reader.ClaudePaneWithoutArgv) and not problem and place in panes:
                     registered = claudes.get(owner.pid, ())
                     if len(registered) == 1:
                         conversation = registered[0]["sessionId"]
@@ -744,9 +753,9 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
                             label = replace(label, process=_RegisteredClaudeWithoutArgv(owner.pid, "claude", conversation))
                 yield label
                 continue
-            native = herdr.read_foreground_pane_owner(owner, pane)
+            native = pane_reader.read_foreground_pane_owner(owner, pane)
             identity = LiveSession(native.current_identity)
-            if isinstance(owner, herdr.ProvedClaudeForeground):
+            if isinstance(owner, pane_reader.ProvedClaudeForeground):
                 reason = problem
                 for record in claudes.get(owner.pid, ()):
                     checked = _validate_claude_owner(record, place, lambda: native)
@@ -910,9 +919,15 @@ def every_labeled_session(*, record: staff.StaffSnapshot | None = None,
 
 
 def labeled_sessions(production_name: str, *, record: staff.StaffSnapshot | None = None,
-                 sources: MemberSources | None = None) -> dict[str, LabeledSession]:
+                 sources: MemberSources | None = None,
+                 test_showrunner: staff.StaffRow | None = None) -> dict[str, LabeledSession]:
     """Return the selected process state for each unit."""
-    found = every_labeled_session(record=record, sources=sources)
+    if test_showrunner is None:
+        found = every_labeled_session(record=record, sources=sources)
+    else:
+        record = record if record is not None else staff.snapshot()
+        found = group_labeled_sessions(observed_session_labels(record=record), record=record, sources=sources,
+                                       test_showrunner=test_showrunner)
     panes = found.status_units(production_name)
     for name in panes.keys() | set(found.members.get(production_name, ())):
         owner = found.checked_unit(production_name, name)
@@ -925,24 +940,27 @@ def labeled_sessions(production_name: str, *, record: staff.StaffSnapshot | None
 
 def _selected_unit(production_name: str, name: str, *, record: staff.StaffSnapshot | None = None,
                    sources: MemberSources | None = None,
-                   running: Sequence[SessionRecord] | None = None) -> tuple[LabeledProductions, str]:
+                   running: Sequence[SessionRecord] | None = None,
+                   registry: sessions.RegistryRead | None = None) -> tuple[LabeledProductions, str]:
     record = record if record is not None else staff.snapshot()
     sources = sources if sources is not None else member_sources()
     selected = sources.member(UnitMember(production_name, name), record)
-    marked = observed_session_labels(record=record, running=running)
+    marked = (observed_session_labels(record=record, running=running) if registry is None
+              else observed_session_labels(record=record, running=running, registry=registry))
     if isinstance(selected, MemberFound):
         found = retained_session_labels(marked, selected.row, production_name, record=record, sources=sources)
         return found, selected.row.name
     return group_labeled_sessions(marked, record=record, sources=sources), name
 
 
-def checked_unit(production_name: str, name: str, *, record: staff.StaffSnapshot | None = None) -> UnitOwner:
+def checked_unit(production_name: str, name: str, *, record: staff.StaffSnapshot | None = None,
+                 registry: sessions.RegistryRead | None = None) -> UnitOwner:
     """Read the selected unit with fresh owner evidence."""
     from scripts.herdr import herdr
 
     try:
         with herdr.process_action():
-            found, label = _selected_unit(production_name, name, record=record)
+            found, label = _selected_unit(production_name, name, record=record, registry=registry)
     except OSError as error:
         return UnknownUnit(str(error))
     return found.checked_unit(production_name, label)

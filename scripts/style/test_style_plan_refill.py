@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import io
-import os
+import shutil
 import sqlite3
 import subprocess
 import traceback
@@ -16,39 +16,71 @@ from typing import cast, final
 from unittest import mock
 
 
+from scripts.direct import phase_reservation
 from scripts.style import style_plan
-from scripts.style import rules
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
-from scripts.style import coverage_report
+from scripts.style import rules
+from scripts.style.unit_plans import AllCrates
 from scripts.style import style_ledger
 
 from scripts.production import staff
-from scripts.production.issues import frontmatter
 
 from scripts.style.style_plan_test_support import StylePlanFixture
-from scripts.style.unit_plans import AllCrates
 
 
 @final
 class StylePlanTests(StylePlanFixture):
-    def test_restored_rule_body_returns_the_unchanged_held_cell_to_refill(self) -> None:
-        rule = self.rule("read")
-        self.sync()
-        _ = self.held_proposal(rule, self.sources[0])
-        rule_file = self.rule_dir / "read.md"
-        original = rule_file.read_text()
-        with self.ledger() as ledger:
-            _ = rule_file.write_text(original + "Changed body.\n")
-            _ = ledger.withdraw_superseded({item.rule_id: item for item in rules.load_rules(self.repo)})
-        _ = rule_file.write_text(original)
-        for path in self.sources[1:]:
-            self.record(rule, path, self.tip)
-        self.assertEqual(self.candidates(), (style_plan.TicketSelection("read", "names", "crates/alpha",
-                                                                       (self.sources[0],), (rule,)),))
+    def test_ticket_worker_starts_with_enrollment_and_phase_files(self) -> None:
+        run = self.root / "run"
+        phase = phase_reservation.phase_directory(run, "7")
+        _ = self.plan.write_text("## Phases\n\n### Phase 7 — 7 · status: todo\nEdit the assigned source.\n")
+        authorized = tuple(self.sources[:2])
 
-    def test_refill_uses_the_planners_catalog_snapshot(self) -> None:
+        def command(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[0] == "bash":
+                self.assertEqual(phase_reservation.read_state(phase).get("kind"),
+                                 phase_reservation.AWAITING_FIRST_TOUCH)
+                self.assertEqual((phase / phase_reservation.FILES_FILE).read_text().splitlines(), list(authorized))
+                self.assertEqual(Path(args[args.index("--paths") + 1]).read_text().splitlines(), list(authorized))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=command) as run_command,
+              mock.patch.object(shutil, "which", return_value="/fixture/bin/cargo-berth"),
+              mock.patch.object(berth_board, "read_board", return_value=self.board()),
+              mock.patch("scripts.whoami.quota_state.no_worker_mode", return_value=False)):
+            style_plan.restore_ticket_worker(run, self.unit, self.plan, "7", authorized)
+        self.assertEqual(run_command.call_args.args[0][:2], ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")])
+
+    def test_ticket_phase_requires_berth_if_the_main_worktree_configures_it(self) -> None:
+        with mock.patch.object(shutil, "which", return_value=None):
+            self.assertEqual(style_plan.ticket_phase_board(self.unit, "7"), "unconfigured")
+            self.write(".claude/config/berth.toml", 'trunk = "main"\n')
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cargo-berth is required"):
+                _ = style_plan.ticket_phase_board(self.unit, "7")
+
+    def test_rule_change_replaces_a_held_file_ticket_before_resume(self) -> None:
+        read = self.rule("read")
+        self.sync()
+        _ = self.held_proposal(read, self.sources[0])
+        ledger = self.ledger()
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [read])
+        ledger.ticket_assign("1", "demo-style-names")
+        rule_file = self.rule_dir / "read.md"
+        _ = rule_file.write_text(rule_file.read_text() + "Changed body.\n")
+        # No source edit: the old open-proposal shortcut must not hide this cell.
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
+        result, output, errors = self.run_next()
+        self.assertEqual(result, 0, output + errors)
+        self.assertNotIn("resumed 1", output)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT state FROM tickets WHERE id='1'").fetchone(), ("dropped",))
+        self.assertIsInstance(ledger.held_findings(style_ledger.AllHeldFindings())[0].state, style_ledger.Withdrawn)
+        self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["files"], [self.sources[0]])
+
+    def test_planner_reuses_its_catalog_snapshot_and_refreshes_after_writes(self) -> None:
         _ = self.rule("read")
         self.sync()
         with self.ledger() as ledger, ledger.finding_reads():
@@ -111,98 +143,6 @@ class StylePlanTests(StylePlanFixture):
             result, output, errors = self.run_next()
         self.assertEqual(result, 0, output + errors)
 
-    def test_rule_body_change_refills_unchanged_held_files_before_resuming(self) -> None:
-        read = self.rule("read")
-        self.sync()
-        _ = self.held_proposal(read, self.sources[0])
-        ledger = self.ledger()
-        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [read])
-        ledger.ticket_assign("1", "demo-style-names")
-        rule_file = self.rule_dir / "read.md"
-        _ = rule_file.write_text(rule_file.read_text() + "Changed body.\n")
-        # No source edit: the old open-proposal shortcut must not hide this cell.
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-        candidates = self.candidates()
-        self.assertEqual(candidates, (style_plan.TicketSelection("read", "names", "crates/alpha",
-                                                               (self.sources[0],), (read,)),))
-        result, output, errors = self.run_next()
-        self.assertEqual(result, 0, output + errors)
-        self.assertNotIn("resumed 1", output)
-        with closing(sqlite3.connect(ledger.database)) as connection:
-            self.assertEqual(connection.execute("SELECT state FROM tickets WHERE id='1'").fetchone(), ("dropped",))
-        self.assertIsInstance(ledger.held_findings(style_ledger.AllHeldFindings())[0].state, style_ledger.Withdrawn)
-        self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["files"], [self.sources[0]])
-
-    def test_old_held_judgment_does_not_hide_a_current_body_finding(self) -> None:
-        read = self.rule("read")
-        self.sync()
-        issue = self.held_proposal(read, self.sources[0])
-        with self.ledger() as ledger, ledger.finding_reads():
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-            more = ledger.hold(read, self.sources[0], 3, "another held defect", "rename", "before_more", "after_more",
-                               definitions[read].blob, "outside")
-            ledger.file_held(more.finding_id, issue)
-            context = style_plan.RefillContext(ledger)
-            cells = (style_ledger.Cell(read, self.sources[0], "crates/alpha", "C", "names", "stale"),
-                     style_ledger.Cell(read, self.sources[1], "crates/alpha", "C", "names", "open"),
-                     style_ledger.Cell(read, self.sources[2], "crates/beta", "C", "names", "open"))
-            scopes: dict[rules.Family, AllCrates] = {family: AllCrates() for family in style_plan.FAMILIES}
-            busy = style_plan.BusyFiles(self.board(), frozenset())
-            with (mock.patch.object(style_plan, "held_site_cells", wraps=style_plan.held_site_cells) as filtered,
-                  mock.patch.object(style_plan, "frontmatter", wraps=frontmatter) as parsed,
-                  mock.patch.object(ledger, "newest_held_judgment", wraps=ledger.newest_held_judgment) as newest,
-                  mock.patch.object(style_ledger, "rule_changed_since_judged",
-                                    wraps=style_ledger.rule_changed_since_judged) as changed,
-                  mock.patch.object(rules, "judged_text_unchanged", wraps=rules.judged_text_unchanged) as matched,
-                  mock.patch.object(context.reader, "blob", wraps=context.reader.blob) as blobs):
-                first = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, style_plan.FAMILIES, AllCrates(), scopes, style_plan.NoUnitBranch(),
-                    frozenset(), definitions, cells, context=context)
-                self.assertTrue(first)
-                self.assertTrue(all(self.sources[0] not in ticket.files for ticket in first))
-                second = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, style_plan.FAMILIES, AllCrates(), scopes, style_plan.NoUnitBranch(),
-                    frozenset(), definitions, cells, context=context)
-                self.assertEqual(second, first)
-                self.assertEqual((filtered.call_count, parsed.call_count, newest.call_count, changed.call_count,
-                                  matched.call_count, blobs.call_count), (1, 1, 1, 1, 1, 1))
-                original = issue.read_text()
-                _ = issue.write_text(original.replace("status: open", "status: closed"))
-                after_close = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, style_plan.FAMILIES, AllCrates(), scopes, style_plan.NoUnitBranch(),
-                    frozenset(), definitions, cells, context=context)
-                self.assertTrue(any(self.sources[0] in ticket.files for ticket in after_close))
-                self.assertEqual((filtered.call_count, parsed.call_count), (2, 2))
-                self.assertEqual((newest.call_count, changed.call_count, matched.call_count, blobs.call_count),
-                                 (1, 1, 1, 1))
-                ledger.finding_need(more.finding_id, self.sources[1])
-                after_write = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, style_plan.FAMILIES, AllCrates(), scopes, style_plan.NoUnitBranch(),
-                    frozenset(), definitions, cells, context=context)
-                self.assertEqual(after_write, after_close)
-                self.assertEqual((filtered.call_count, parsed.call_count), (3, 2))
-                self.assertEqual((newest.call_count, changed.call_count, matched.call_count), (2, 2, 2))
-                _ = issue.write_text(original)
-                restored = style_plan.ranked_candidates(
-                    self.repo, ledger, busy, style_plan.FAMILIES, AllCrates(), scopes, style_plan.NoUnitBranch(),
-                    frozenset(), definitions, cells, context=context)
-                self.assertEqual(restored, first)
-                self.assertEqual((filtered.call_count, parsed.call_count), (4, 3))
-                self.assertEqual(len(context.proposal_statuses), 1)
-        rule_file = self.rule_dir / "read.md"
-        _ = rule_file.write_text(rule_file.read_text() + "Changed body.\n")
-        ledger = self.ledger()
-        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        _ = ledger.withdraw_superseded(definitions)
-        finding = ledger.hold(read, self.sources[0], 2, "current-body finding", "rename", "old", "new",
-                              definitions[read].blob, "outside")
-        ledger.file_held(finding.finding_id, issue)
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-        self.assertEqual(self.candidates(), (style_plan.TicketSelection("read", "names", "crates/alpha",
-                                                                       (self.sources[0],), (read,)),))
-
     def test_repair_first_does_not_read_the_board_or_change_the_plan(self) -> None:
         text = self.plan.read_text() + "\n### Phase 3 — repair round 1 · status: todo\nFix a review finding.\n"
         _ = self.plan.write_text(text)
@@ -261,35 +201,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual((ticket["files"], ticket["base"]), (list(self.sources[:2]), self.tip))
         self.assertEqual(self.sync_wait_rows(), [])
 
-    def test_ticket_sync_check_ignores_lockfile_changes_for_rust_files(self) -> None:
-        changes = style_plan.MainChanges(self.tip, frozenset({"Cargo.lock"}))
-        self.assertEqual(style_plan.ticket_sync_check(changes, self.sources[:2]), style_plan.SyncNotNeeded())
-
-    def test_ticket_sync_check_ignores_crate_manifest_and_build_script_changes_for_rust_files(self) -> None:
-        changes = style_plan.MainChanges(self.tip, frozenset({"crates/alpha/Cargo.toml", "crates/alpha/build.rs"}))
-        self.assertEqual(style_plan.ticket_sync_check(changes, self.sources[:2]), style_plan.SyncNotNeeded())
-
-    def test_ticket_sync_check_waits_for_explicitly_listed_build_inputs(self) -> None:
-        for path in ("Cargo.toml", "Cargo.lock", "crates/alpha/Cargo.toml", "crates/alpha/build.rs"):
-            with self.subTest(path=path):
-                changes = style_plan.MainChanges(self.tip, frozenset({path}))
-                self.assertEqual(style_plan.ticket_sync_check(changes, (path,)),
-                                 style_plan.SyncNeeded(f"main touched {path}"))
-
-    def test_ticket_sync_check_waits_for_a_listed_rust_file_without_crate_metadata(self) -> None:
-        path = self.sources[0]
-        changes = style_plan.MainChanges(self.tip, frozenset({path}))
-        self.assertEqual(style_plan.ticket_sync_check(changes, self.sources[:2]),
-                         style_plan.SyncNeeded(f"main touched {path}"))
-
-    def test_main_changes_does_not_read_the_workspace_for_touched_paths(self) -> None:
-        self.write("README.md", "Main changed an unrelated file.\n")
-        main = self.commit()
-        ledger = self.ledger()
-        with mock.patch.object(coverage_report, "workspace", side_effect=AssertionError("workspace read")):
-            self.assertEqual(style_plan.main_changes(ledger, "main", self.tip),
-                             style_plan.MainChanges(main, frozenset({"README.md"})))
-
     def test_refill_starts_after_a_rename_in_another_crate(self) -> None:
         _ = self.rule("read")
         self.sync()
@@ -307,63 +218,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.run_next(), (0, "phase written: 1\n", ""))
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["base"], self.tip)
         self.assertEqual(self.sync_wait_rows(), [])
-
-    def test_main_changes_reads_a_weak_copy_as_an_added_path(self) -> None:
-        source = self.sources[2]
-        shared = "".join(f"pub fn shared_{index:02d}() {{}}\n" for index in range(10))
-        self.write(source, shared)
-        self.commit_to_every_checkout()
-        copied = "crates/beta/src/copied.rs"
-        self.write(copied, shared + "".join(f"pub fn added_{index:02d}() {{}}\n" for index in range(8)))
-        main = self.commit()
-        detected = self.git("log", "--format=", "--name-status", "-M", "-C", "--find-copies-harder",
-                            f"{self.tip}..{main}")
-        self.assertRegex(detected, rf"^C0[56]\d\t{source}\t{copied}$")
-        self.assertEqual(style_plan.main_changes(self.ledger(), "main", self.tip),
-                         style_plan.MainChanges(main, frozenset({copied})))
-
-    def test_main_changes_reads_both_rename_paths(self) -> None:
-        old, new = self.sources[2], "crates/beta/src/moved.rs"
-        _ = self.git("mv", old, new)
-        main = self.commit()
-        self.assertEqual(style_plan.main_changes(self.ledger(), "main", self.tip),
-                         style_plan.MainChanges(main, frozenset({old, new})))
-
-    def test_ticket_sync_check_uses_only_the_copy_destination(self) -> None:
-        source, copied = self.sources[2], "crates/beta/src/copied.rs"
-        self.write(copied, (self.repo / source).read_text())
-        _ = self.commit()
-        changes = style_plan.main_changes(self.ledger(), "main", self.tip)
-        for path in (source, self.sources[0], copied):
-            with self.subTest(path=path):
-                expected = style_plan.SyncNeeded(f"main touched {copied}") if path == copied else style_plan.SyncNotNeeded()
-                self.assertEqual(style_plan.ticket_sync_check(changes, (path,)), expected)
-
-    def test_ticket_sync_check_uses_both_rename_paths(self) -> None:
-        old, new = self.sources[2], "crates/beta/src/moved.rs"
-        _ = self.git("mv", old, new)
-        _ = self.commit()
-        changes = style_plan.main_changes(self.ledger(), "main", self.tip)
-        for path in (old, new, self.sources[0], self.sources[3]):
-            with self.subTest(path=path):
-                expected = style_plan.SyncNeeded(f"main touched {path}") if path in (old, new) else style_plan.SyncNotNeeded()
-                self.assertEqual(style_plan.ticket_sync_check(changes, (path,)), expected)
-
-    def test_ticket_sync_check_ignores_unlisted_build_inputs_after_copies_and_renames(self) -> None:
-        ledger = self.ledger()
-        for operation, path in (("copy", "Cargo.lock"), ("copy", "crates/alpha/build.rs"),
-                                ("rename", "Cargo.toml"), ("rename", "crates/alpha/Cargo.toml")):
-            with self.subTest(operation=operation, path=path):
-                _ = self.git("reset", "--hard", self.tip)
-                if operation == "copy":
-                    self.write(path, (self.repo / self.sources[2]).read_text())
-                else:
-                    _ = self.git("mv", path, path + ".old")
-                _ = self.commit()
-                changes = style_plan.main_changes(ledger, "main", self.tip)
-                self.assertEqual(style_plan.ticket_sync_check(changes, self.sources[:1]), style_plan.SyncNotNeeded())
-                self.assertEqual(style_plan.ticket_sync_check(changes, (path,)),
-                                 style_plan.SyncNeeded(f"main touched {path}"))
 
     def test_refill_holds_when_the_synced_tip_is_missing(self) -> None:
         _ = self.rule("read")
@@ -445,7 +299,6 @@ class StylePlanTests(StylePlanFixture):
                         edits = style_plan.EditedFiles(case.repo, ledger, style_plan.NoUnitBranch())
                         footprint = edits.of(finding)
                         self.assertEqual((footprint[0], footprint[-1], footprint.count(finding.path)), (finding.path, need, 1))
-                        self.assertIn(need, edits.of_ticket(ledger.ticket_get("7001")))
                         ledger.ticket_drop("7001")
                         self.assertEqual(ledger.finding_needs(finding.finding_id), tuple(sorted((finding.path, need))))
                         ledger.record(rule=rule, path=finding.path, commit=case.tip, verdict="held", detail="",
@@ -510,26 +363,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual([ticket["id"] for ticket in ledger.queued_tickets(ticket_owner_id("names"))], ["1"])
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names")), ())
 
-    def test_refill_holds_when_the_selected_footprint_at_main_cannot_be_read(self) -> None:
-        rule = self.rule("read")
-        _ = self.file_rename_decision(rule, (("crates/alpha/src/probe.rs", "Rename probe.rs to frame_log.rs"),))
-        self.write(self.sources[2], "pub fn unrelated() {}\n")
-        main = self.commit()
-        original = style_plan.EditedFiles.of
-
-        def footprint(edits: style_plan.EditedFiles, finding: style_ledger.HeldFinding) -> tuple[str, ...]:
-            if edits.base == style_plan.UnitBranchTip(main):
-                raise style_ledger.CheckCouldNotRun("main footprint unavailable")
-            return original(edits, finding)
-
-        with (mock.patch.object(style_plan.EditedFiles, "of", footprint),
-              mock.patch.object(style_proposals, "proposal_command") as start):
-            self.assertEqual(self.run_next(), (
-                3, f"waiting for sync: proposal crates/alpha {rule}: touched set unknown: "
-                + "cannot read selected footprint at main: main footprint unavailable\n", ""))
-        start.assert_not_called()
-        self.assertEqual(self.count_tickets(), 0)
-
     def test_refill_holds_when_main_touches_a_filename_with_a_carriage_return(self) -> None:
         rule = self.rule("read")
         path = "crates/alpha/src/line\rbreak.rs"
@@ -543,12 +376,6 @@ class StylePlanTests(StylePlanFixture):
             3, f"waiting for sync: read crates/alpha: main touched {path}\n", ""))
         self.assertEqual([ticket["id"] for ticket in ledger.queued_tickets(ticket_owner_id("names"))], ["1"])
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names")), ())
-
-    def test_main_changes_refuses_a_path_that_cannot_cross_the_ledger_text_boundary(self) -> None:
-        path = os.fsdecode(b"crates/alpha/src/non_utf8_\xff.rs")
-        self.write(path, "pub fn new_file() {}\n")
-        _ = self.commit()
-        self.assertIsInstance(style_plan.main_changes(self.ledger(), "main", self.tip), style_plan.UnknownMainChanges)
 
     def test_refill_selects_work_despite_an_unpushed_local_branch_point_merge(self) -> None:
         _ = self.rule("read")

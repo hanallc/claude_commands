@@ -232,21 +232,19 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(row["zram"], {"state": "absent"})
         self.assertEqual(row["mem_used_bytes"], 12 * 1024)
 
-    def test_default_filesystem_uses_resolved_intermediate_root(self) -> None:
+    def test_default_filesystem_is_the_build_root_and_runs_no_cargo(self) -> None:
         from scripts.buildlog import filesystem
-        from scripts.lib.cargo_output import CargoOutputRoots
+        from scripts.lib import build_folders
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            output = root / "intermediates"
-            output.mkdir()
-            roots = CargoOutputRoots(root, root / "target", output)
             with patch.dict(os.environ, {}, clear=True), \
-                 patch.object(sample, "read_cargo_output_roots", return_value=roots), \
+                 patch.object(build_folders, "build_root", return_value=root), \
+                 patch.object(subprocess, "run", side_effect=AssertionError("a sample pass runs no cargo")), \
                  patch.object(filesystem, "filesystem_usage", return_value=filesystem.FilesystemUsage(20, 80, 100, "2:1")) as usage:
                 result = sample.filesystem_reading()
             self.assertEqual(result["state"], "measured")
-            usage.assert_called_once_with(str(output))
+            usage.assert_called_once_with(str(root))
 
     def test_filesystem_reading_does_not_import_disk_or_sweep(self) -> None:
         command = (
@@ -267,12 +265,12 @@ class SampleTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_failed_output_mapping_reports_unavailable(self) -> None:
+    def test_an_unreadable_build_root_reports_unavailable(self) -> None:
         from scripts.buildlog import filesystem
-        from scripts.lib.cargo_output import CargoOutputUnavailable
+        from scripts.lib import build_folders
 
         with patch.dict(os.environ, {}, clear=True), \
-             patch.object(sample, "read_cargo_output_roots", return_value=CargoOutputUnavailable("no metadata")), \
+             patch.object(build_folders, "build_root", side_effect=ValueError("roots.build: fixture")), \
              patch.object(filesystem, "filesystem_usage") as usage:
             self.assertEqual(sample.filesystem_reading(), {"state": "unavailable"})
         usage.assert_not_called()
@@ -342,8 +340,11 @@ class SampleTests(unittest.TestCase):
                 self.assertEqual(reads.get(scope / name), 1, str(scope / name))
 
     def test_cpu_ticks_uses_aggregate_and_excludes_guest_fields(self) -> None:
-        ticks = sample.parse_cpu_ticks("cpu0 9 9 9 9 9 9 9 9\ncpu 100 20 30 400 50 6 7 8 900 100\n")
-        self.assertEqual((ticks.idle, ticks.iowait, ticks.total), (400, 50, 621))
+        for guest_fields in ("", " 900 100"):
+            with self.subTest(guest_fields=guest_fields):
+                ticks = sample.parse_cpu_ticks("cpu0 9 9 9 9 9 9 9 9\ncpu 100 20 30 400 50 6 7 8" + guest_fields + "\n")
+                self.assertEqual((ticks.idle, ticks.iowait, ticks.total), (400, 50, 621))
+                self.assertEqual(tuple(ticks), (100, 20, 30, 400, 50, 6, 7, 8))
 
     def test_cpu_ticks_rejects_missing_short_and_malformed_aggregate(self) -> None:
         for text in ("cpu0 1 2 3 4 5 6 7 8\n", "cpu 1 2 3 4 5 6 7\n", "cpu 1 2 bad 4 5 6 7 8\n"):
@@ -354,9 +355,9 @@ class SampleTests(unittest.TestCase):
         reads: dict[Path, int] = {}
         original_read = Path.read_text
 
-        def read_text(path: Path) -> str:
+        def read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
             reads[path] = reads.get(path, 0) + 1
-            return original_read(path)
+            return original_read(path, encoding, errors)
 
         with patch.object(Path, "read_text", read_text):
             record = self.power_profile_sample(self.root / "missing.ini")
@@ -620,7 +621,8 @@ class SampleTests(unittest.TestCase):
             "stack.enter_context(patch.object(sample, 'IO_PRESSURE', proc / 'io_pressure')); "
             "stack.enter_context(patch.object(sample, 'STAT', proc / 'stat')); "
             "stack.enter_context(patch.object(sample, 'POWER_PROFILE_STATE', proc / 'absent-profile')); "
-            "from scripts.buildlog import machine_facts; "
+            "from scripts.buildlog import ci, machine_facts; "
+            "stack.enter_context(patch.object(ci, 'check_runner_losses')); "
             "stack.enter_context(patch.object(machine_facts, 'sample_once')); "
             "sys.exit(cli.main(['sample']))"
         )

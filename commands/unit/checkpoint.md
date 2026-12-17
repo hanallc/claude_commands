@@ -68,7 +68,7 @@ Loop/verbose only:
    `/unit:direct` <BerthDecisions/>:
 
    ```sh
-   cargo-berth drift --full --reservation <recorded-reservation-id> --json
+   phase_reservation.py drift --session-dir "${SESSION_DIR}" --phase <phase id> --reservation <recorded-reservation-id>
    ```
 
    Name the reservation: each open phase holds its own, so a drift that picks
@@ -168,11 +168,13 @@ Loop/verbose only:
    `Change-Review: The Units table shows each unit's phase | In a showrunner session on natedev, type /showrunner:units | Each row has a Phase column | image <id>`.
    A line without all three parts is refused.
    Add ` | after <step>` as a fourth field when the change needs a rebuild, restart or deploy.
+   Place ` | item L123` after any ` | after <step>` field and before the image. Use `Change-Review-Item: L123` as the checkpoint default.
+   One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
    Before the checkpoint, attach one image. Every change review carries one.
    Use one dark mode screenshot at desktop width, or `change_review.py image --output <text file>` for a terminal change.
    Register a screenshot with `change_review.py image --image <png>`.
-   Add ` | image <id>` last, after ` | after <step>` when present.
-   Use a change image id or an Images page id. A pair supplies its after image.
+   Add ` | image <id>` last.
+   Use a change image id or a Mockups page id. A pair supplies its after image.
    The commit hook refuses a visible line without an image.
    The integrate job requires the image for commits dated at or after 2026-11-16 00:00 EST. It uses the Git committer time.
    Example: `Change-Review: The service shows review links | Open the review page | The links appear | after restart | image <id>`.
@@ -199,12 +201,12 @@ Loop/verbose only:
    phase_reservation.py committed --session-dir "${SESSION_DIR}" --phase <phase id> --commit <captured commit>
    ```
 
-   `--commit` takes any name of the commit, and the record keeps its full id;
-   a name that is no commit is refused with exit `2`. Then read the new record back. Never write the record by hand. That durable transition
-   must succeed before release is invoked, and its value comes only from the
-   commit that just succeeded, never from conversation or a later reading of `HEAD`. If capture, atomic replacement, or read-back fails, do not invoke
-   release and apply <RetainPhaseReservation/> to whichever valid
-   durable state remains.
+   `--commit` takes any name that resolves to the checkpoint commit. The record keeps its full ID.
+   An invalid commit name exits `2`. Read the new record back.
+   Never write the record by hand.
+   If `committed` did not finish, use the checkpoint event for this open phase instance to recover the full ID.
+   The unbound `release` writes Pending before calling Berth when the event names `HEAD` and `Active` names the requested reservation.
+   Keep the valid record and apply <RetainPhaseReservation/> if you cannot confirm the checkpoint.
 7. Read and validate the durable record again.
 
    | State | Action |
@@ -212,20 +214,27 @@ Loop/verbose only:
    | `CheckpointCommittedAwaitingReleaseConfirmation` naming `held_for_ticket` | Apply <StyleCheckpoint/> in `docs/direct/style_unit.md`. |
    | `CheckpointCommittedAwaitingReleaseConfirmation` | Read its reservation id and `checkpoint_commit` from the read-back `CheckpointReleaseConfirmationPending`, then invoke `/sync release` exactly once. |
    | No record, and `reservation_released` names the checkpoint | Release is confirmed; invoke no release. |
-   | `Active` | Step 6's durable transition did not complete: do not invoke release; apply <RetainPhaseReservation/>. |
+   | `Active` | Recover the checkpoint from its event. For an unbound release, use the recorded reservation if the event's commit matches `HEAD`. For a bound release, run `committed` first. Apply <RetainPhaseReservation/> if you cannot confirm the checkpoint. |
    | Either inactive state | Invoke no release. |
 
+   If `UNIT_BERTH_BOUND=1` and the release is pending, use the bound release.
+
    ```sh
-   cargo-berth release <recorded-reservation-id> --json
+   phase_reservation.py release-checkpoint --phase <phase id> --commit <read-back checkpoint_commit>
    ```
 
-   Do not pass a commit: `release` snapshots the invoking worktree's current
-   HEAD. **First-attempt assertions**, not weakened by recovery: exit `0`,
-   envelope status `outstanding`, release payload status `checkpointed`, the
-   requested reservation id, and `payload.data.protected_tip` equal to the
-   durable record's read-back `checkpoint_commit`. Also require its
-   `payload.data.session_mapping_publication`; report its `unavailable`
-   diagnostic without treating the journalled checkpoint as absent.
+   On success, continue to step 8. On failure, apply <RetainPhaseReservation/>.
+   For a session without the binding, use the release below.
+
+   ```sh
+   phase_reservation.py release --session-dir "${SESSION_DIR}" --phase <phase id> --reservation <recorded-reservation-id>
+   ```
+
+   `release` takes its snapshot at the invoking checkout's `HEAD`.
+   Read back the Pending record after the call if release wrote it.
+   Require exit `0`, envelope status `outstanding`, and release payload status `checkpointed` on the first attempt.
+   Require the requested reservation ID and a `payload.data.protected_tip` equal to the saved `checkpoint_commit`.
+   Require `payload.data.session_mapping_publication`. Report its `unavailable` diagnostic and keep the journalled checkpoint.
 
    A resumed session obtains `checkpoint_commit` by reading the durable record,
    never by re-deriving it from current `HEAD`. `HEAD` is not proof: a later
@@ -285,10 +294,19 @@ Loop/verbose only:
    <RetainPhaseReservation/>. The checkpoint commit exists, but the
    phase does not complete until a later invocation confirms either the normal
    first-attempt reply or the matching already-journalled checkpoint above.
-8. Run <PushCheckpoint/>. Outside a production, report
+8. Release the unit's ad hoc edits in the checkout where step 6 made the commit.
+
+   ```sh
+   phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
+   ```
+
+   If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
+   Continue with step 9 when the command lists these files.
+   If release fails, retain the record and retry this step on recovery.
+9. Run <PushCheckpoint/>. Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
-9. In a production unit, run
+10. In a production unit, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id>`.
    Keep the line for <ProductionUnit/> item 3's checkpoint notice.
 </CheckpointCommit>

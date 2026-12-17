@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.agents import remote
 
 import hashlib
 import json
 import os
 import subprocess
+import threading
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from errno import EAGAIN
 from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
 
-from scripts.production import proposal_issue, proposals_folder, staff
-from scripts.review_links import new_item_dialog, reply_tokens
+from scripts.lib import file_lock
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import proposal_issue, proposals_folder, record_store, refused_actions, staff, the_list
+from scripts.message import send
+from scripts.notify import push_reference, question_pushes, silence
+from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs, reply_tokens
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
@@ -36,6 +43,8 @@ class RegistrationTests(RegistrationFixture):
         config = self.root / "title-config"
         config.mkdir()
         _ = (config / "production.conf").write_text("# whole: 20..\nquestion_title_max_chars=100\n")
+        _ = write_config_fixture(config / "notify.conf")
+        _ = write_config_fixture(config / "models.conf")
         self.env["CONF_DIR"] = str(config)
         self.env["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
         self.env["XDG_STATE_HOME"] = str(self.root / "key-state")
@@ -44,15 +53,237 @@ class RegistrationTests(RegistrationFixture):
             "CONF_DIR": str(config), "REVIEW_LINKS_ROOT": self.env["REVIEW_LINKS_ROOT"],
             "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
 
+    def test_retry_waits_for_an_unreadable_legacy_refusal(self) -> None:
+        self.assert_retry_waits_for_legacy_refusal("fixture-refusal", "aabbccddeeff4455aa11223344556677")
+
+    def test_retry_waits_for_an_unreadable_legacy_refusal_hash(self) -> None:
+        identity = "fixture-refusal-2"
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        self.assertEqual(digest[12], "8")
+        self.assert_retry_waits_for_legacy_refusal(identity, digest)
+
+    def assert_retry_waits_for_legacy_refusal(self, identity: str, suffix: str) -> None:
+        members = staff.snapshot()
+        asker = members.by_id(self.owner_id)
+        assert asker is not None
+        draft = registration.RefusalQuestion(identity, "Archive the draft", "mv draft archive",
+                                             "The command needs approval.", "Keep the draft.", (),
+                                             "Where should the draft go?")
+        moment = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        folder = record_store.default_question_folder(self.owner_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        legacy = folder / f"question-{asker.id}-refusal-{suffix}.md"
+        item = registration.OutstandingItem(since="2026-12-05T00:00", text=draft.action, question=draft.why,
+                                            asked_by=asker.id, permission_refusals=[draft.identity])
+        registration.write_question_record(registration.QuestionRecord(legacy, asker.id, asker.id, item, "open"))
+        read_question = registration.read_question_record
+
+        def read(path: Path, owner: staff.StaffId) -> registration.QuestionRecord:
+            if path == legacy:
+                raise PermissionError("The legacy question is temporarily unreadable.")
+            return read_question(path, owner)
+
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(the_list, "refusal_needs_filing", return_value=True),
+              mock.patch.object(answer_sources, "file_saved_question") as file,
+              mock.patch.object(registration, "read_question_record", side_effect=read)):
+            failure = ""
+            try:
+                _ = registration.file_refusal_question(asker, moment, draft)
+            except OSError as error:
+                failure = str(error)
+            self.assertEqual(list(folder.glob("question-*.md")), [legacy])
+            self.assertIn("An older question could not be read", failure)
+            file.assert_not_called()
+
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(the_list, "refusal_needs_filing", return_value=True),
+              mock.patch.object(answer_sources, "file_saved_question") as file):
+            saved = registration.file_refusal_question(asker, moment, draft)
+            self.assertEqual(saved.path, legacy)
+            self.assertEqual(list(folder.glob("question-*.md")), [legacy])
+            file.assert_called_once_with(saved, members, required=True)
+
+    def test_studio_filing_distinguishes_the_list_write_lock(self) -> None:
+        busy = BlockingIOError(EAGAIN, "The lock is busy.")
+        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", list_records.ListError)
+        with mock.patch.object(record_store, "exclusive", side_effect=busy), self.assertRaises(OSError) as held:
+            with store.locked():
+                self.fail("The List lock must fail before the write.")
+        self.assertEqual(registration.studio_filing_reason(held.exception), "Another process has locked the List file.")
+        for name in ("question.lock", "question-numbers.lock"):
+            with self.subTest(lock=name):
+                with self.assertRaises(OSError) as wrapped, store.locked():
+                    cause = BlockingIOError(EAGAIN, "The lock is busy.", str(self.root / name))
+                    raise OSError("Studio filing failed.") from cause
+                self.assertEqual(registration.studio_filing_reason(wrapped.exception), "Another process holds a lock.")
+
+    def test_question_link_shows_the_studio_filing_error(self) -> None:
+        error = BlockingIOError(EAGAIN, "The number lock is busy.", str(self.root / "question-numbers.lock"))
+        row = for_you.ForYouRow("question/fixture", "action", "Archive the draft", "", "", "", "", "", "", "",
+                              "open", "automatic", "", studio_filing_error=registration.studio_filing_reason(error))
+        record = registration.QuestionRecord(self.root / "question.md", self.owner_id, self.owner_id,
+            registration.OutstandingItem(since="2026-12-05T00:00", text=row.title, asked_by=self.owner_id,
+                                         question="Where should the draft go?", permission_refusals=["fixture"],
+                                         studio_filing_error="The List file is locked by another writer."), "open")
+        registration.write_question_record(record)
+        stored = registration.read_question_record(record.path, record.owner).item.get("studio_filing_error", "")
+        with (mock.patch.object(refused_actions, "retry_minutes", return_value=1),
+              mock.patch.object(refused_actions, "filing_failure_limit", return_value=3)):
+            expected = ('<p role="status">Studio could not add this question. ' +
+                        'Another process holds a lock. It is tried again each minute.</p>')
+            self.assertEqual(for_you_page.question_link(row), expected)
+            saved = replace(row, studio_filing_error=registration.StudioFilingReason(stored))
+            self.assertEqual(for_you_page.question_link(saved), expected)
+
+    def test_a_filed_refusal_clears_its_fault_after_a_busy_question_lock(self) -> None:
+        members = staff.snapshot()
+        folder = record_store.default_question_folder(self.owner_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        record = registration.QuestionRecord(
+            folder / f"question-{self.owner_id}-refusal-fixture.md", self.owner_id, self.owner_id,
+            registration.OutstandingItem(since="2026-12-05T00:00", text="Archive the draft", asked_by=self.owner_id,
+                                         question="Where should the draft go?", permission_refusals=["fixture"],
+                                         studio_filing_error="The List file could not be read."), "open")
+        registration.write_question_record(record)
+        lock = registration.outstanding_path_for_owner(self.owner_id).with_suffix(".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        held, release = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with file_lock.exclusive(lock):
+                held.set()
+                _ = release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(10))
+        timer = threading.Timer(0.2, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with staff.supplied_snapshot(members), mock.patch.object(the_list, "refusal_needs_filing", return_value=False):
+            registration.file_open_refusal_in_studio(record, members)
+        self.assertNotIn("studio_filing_error", record.item)
+        stored = registration.read_question_record(record.path, record.owner)
+        self.assertNotIn("studio_filing_error", stored.item)
+
+    def isolate_pushes(self) -> None:
+        _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "send.conf")
+        self.env["NOTIFY_STATE_DIR"] = str(self.root / "notify")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": self.env["NOTIFY_STATE_DIR"]})))
+        _ = self.enterContext(mock.patch.object(send, "STATE", self.root / "message"))
+
+    def bind_push(self, record: registration.QuestionRecord) -> question_pushes.Binding:
+        reference = push_reference.admission_reference("decision.choices", str(record.path))
+        assert reference["kind"] == "question"
+        with silence.locked():
+            return question_pushes.bind_locked(push_reference.PushIdentity("Override sender", "custom key", reference), emergency=True)
+
+    def test_question_push_retirement_follows_terminal_writes(self) -> None:
+        self.isolate_pushes()
+        identities = registration.QuestionStaff.read()
+        scope = registration.question_scope(self.owner_id, identities.record)
+        for route in ("answer", "feedback", "cli", "accepted reply", "unbound"):
+            with self.subTest(route=route), mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel:
+                title = "Choose the layout " + route
+                if route == "accepted reply":
+                    token = reply_tokens.RawReplyToken("r" + "b" * 42)
+                    request = f"r1-{'b' * 32}-question-{self.owner_id}"
+                    details = new_item_dialog.ReviewSubmission(
+                        request, "a" * 64, new_item_dialog.NoEvidence(), (),
+                        reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+                    parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
+                    record = registration.ask(scope, title, parts, "", registration.Ranking(), identities=identities,
+                        outgoing=registration.QuestionFromReview(title, "The owner answers.", details, lambda _id, _path: None))
+                else:
+                    _ = self.run_ask(title, "Which layout should we use?")
+                    record = registration.read_question_record(self.question_record_path(title), self.owner_id)
+                binding = None if route == "unbound" else self.bind_push(record)
+                if route == "accepted reply":
+                    registration.record_followup_reply(record.item, "Use the desktop layout.", record.owner)
+                    registration.write_question_record(record)
+                    cancel.assert_not_called()
+                    done = self.run_command("answer", "--key", registration.open_item_key(record))
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                elif route == "cli":
+                    for _attempt in range(2):
+                        done = self.run_command("answer", "--item", title)
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                else:
+                    selected = change_browser.WaitingQuestion(change_browser.question_key(record), "example", record,
+                                                               self.doc, record.owner, record.asker)
+                    change_browser.save_question_record(scope, selected, "feedback" if route == "feedback" else "answer",
+                        "Use the desktop layout.", change_browser.SelectedQuestionSave(), before_write=lambda: None)
+                self.assertEqual(push_reference.read_question(record.path).status, "closed")
+                question_pushes.answer_saved(record.path)
+                if binding is None:
+                    cancel.assert_not_called()
+                else:
+                    cancel.assert_called_once_with(binding.identity)
+                    self.assertFalse(question_pushes.binding_path(binding.identity.sender, binding.identity.key).exists())
+
+    def test_failed_question_push_retirement_keeps_the_saved_answer_and_retries(self) -> None:
+        self.isolate_pushes()
+        title = "Choose the layout"
+        _ = self.run_ask(title, "Which layout should we use?")
+        path = self.question_record_path(title)
+        record = registration.read_question_record(path, self.owner_id)
+        binding = self.bind_push(record)
+        with mock.patch.object(send, "cancel_user_push", side_effect=[(3, "fixture cancellation failed"), (0, "cancelled")]) as cancel:
+            with (mock.patch.object(registration, "write_text_atomic", side_effect=OSError("write refused")),
+                  self.assertRaises(OSError)):
+                registration.write_question_record(replace(record, status="closed"))
+            cancel.assert_not_called()
+            self.assertEqual(push_reference.read_question(path).status, "open")
+            done = self.run_command("answer", "--item", title)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(push_reference.read_question(path).status, "closed")
+            self.assertIsNotNone(question_pushes.read_binding(question_pushes.binding_path(binding.identity.sender, binding.identity.key)))
+            self.assertIn("Answer saved. Push retirement pending", (self.state / "notifier/notifier.log").read_text())
+            self.assertEqual(question_pushes.drain(), 0)
+            self.assertEqual(question_pushes.drain(), 0)
+        self.assertEqual(cancel.call_count, 2)
+
+    def test_question_push_survives_rollback_after_the_notifier_reads(self) -> None:
+        self.isolate_pushes()
+        title = "Choose the layout"
+        _ = self.run_ask(title, "Which layout should we use?")
+        path = self.question_record_path(title)
+        record = registration.read_question_record(path, self.owner_id)
+        binding = self.bind_push(record)
+        binding_file = question_pushes.binding_path(binding.identity.sender, binding.identity.key)
+        identities = registration.QuestionStaff.read()
+        scope = registration.question_scope(self.owner_id, identities.record)
+
+        def refuse_list_write() -> None:
+            self.assertIn("\nstatus: closed\n", path.read_text())
+            self.assertEqual(question_pushes.drain(), 0)
+            raise OSError("list write refused")
+
+        with mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel:
+            with self.assertRaisesRegex(OSError, "list write refused"):
+                registration.store_questions(scope, [], identities, write_list=refuse_list_write)
+            self.assertEqual(push_reference.read_question(path).status, "open")
+            self.assertEqual(question_pushes.read_binding(binding_file), binding)
+            cancel.assert_not_called()
+            registration.store_questions(scope, [], identities)
+            cancel.assert_called_once_with(binding.identity)
+            self.assertEqual(push_reference.read_question(path).status, "closed")
+            self.assertFalse(binding_file.exists())
+
     def test_f079_new_question_keeps_the_answer_at_a_late_collision(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
-        token = "r" + "b" * 42
+        token = reply_tokens.RawReplyToken("r" + "b" * 42)
+        proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(token))
 
         def file(title: str, before_write: Callable[[str, Path], None]) -> registration.QuestionRecord:
             nonce = hashlib.sha256(title.encode()).hexdigest()[:32]
             request = f"r1-{nonce}-question-{self.owner_id}"
-            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), (), token)
+            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), (),
+                                                       reply_proof=proof)
             parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
             return registration.ask(
                 scope, title, parts, "", registration.Ranking(), identities=identities,
@@ -71,19 +302,23 @@ class RegistrationTests(RegistrationFixture):
 
         saved = file("Second question", sync_answer)
         collision, = occupied
-        self.assertEqual(collision.read_bytes(), original)
+        self.assertTrue(collision.read_bytes() == original)
         self.assertEqual(saved.path, collision.with_stem(collision.stem + "-2"))
         self.assertEqual(saved.item.get("review_id"), "Q2")
         note = saved.path.read_text(encoding="utf-8")
-        self.assertNotIn(token, note)
-        self.assertIn(reply_tokens.digest(token), note)
+        self.assertFalse(token in note)
+        self.assertFalse(proof.sha256 in note)
+        self.assertFalse(any(field in note for field in reply_proofs.SUBMISSION_FIELDS))
+        details = new_item_dialog.read_submission(saved.item.get("review_submission"))
+        identity = reply_proofs.SubmissionIdentity("Q2", details.request_id)
+        self.assertTrue(reply_proofs.read(identity).reply == proof)
 
     def test_f072_question_numbering_scans_the_former_folder(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
 
-        def file(title: str, token: str) -> registration.QuestionRecord:
-            details = new_item_dialog.ReviewSubmission(token, "a" * 64, new_item_dialog.NoEvidence(), (), "a" * 43)
+        def file(title: str, request_id: str) -> registration.QuestionRecord:
+            details = new_item_dialog.ReviewSubmission(request_id, "a" * 64, new_item_dialog.NoEvidence(), ())
             parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
             _ = registration.ask(scope, title, parts, "", registration.Ranking(), identities=identities,
                                  outgoing=registration.QuestionFromReview(title, "The owner answers.", details, lambda _id, _path: None))
@@ -742,7 +977,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertIn("questions: failed", result.stdout)
         self.assertEqual(outstanding.read_bytes(), before)
 
-    def test_a_stored_item_with_plumbing_is_named_and_a_new_one_is_refused(self) -> None:
+    def test_title_words_do_not_block_questions_or_the_model_review(self) -> None:
         outstanding = self.outstanding()
         _ = outstanding.write_text('[{"since":"2026-10-01T08:00","text":"free the cargo-berth on the Mac"}]\n',
                                    encoding="utf-8")
@@ -751,17 +986,73 @@ class RegistrationTests(RegistrationFixture):
                              encoding="utf-8")
         kept = self.run_command("questions", "--state", str(state))
         self.assertEqual(kept.returncode, 0, kept.stdout + kept.stderr)
-        self.assertIn("questions: reword — free the cargo-berth on the Mac: 'berth' is the production's own plumbing",
-                      kept.stdout)
+        self.assertNotIn("questions: reword", kept.stdout)
         entries = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
         self.assertEqual([entry["text"] for entry in entries], ["free the cargo-berth on the Mac", "review colors"])
-        before = outstanding.read_bytes()
         _ = state.write_text(json.dumps({"open_for_user": ["review colors", "release the writers"]}), encoding="utf-8")
-        refused = self.run_command("questions", "--state", str(state))
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn("questions: failed — release the writers: 'writers' is the production's own plumbing",
-                      refused.stdout)
-        self.assertEqual(outstanding.read_bytes(), before)
+        replaced = self.run_command("questions", "--state", str(state))
+        self.assertEqual(replaced.returncode, 0, replaced.stdout + replaced.stderr)
+        entries = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
+        self.assertEqual([entry["text"] for entry in entries], ["review colors", "release the writers"])
+
+        title = "Do writers see the new button?"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(title)) as reviewer:
+            filed = self.run_command("ask", "--ask", title)
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        reviewer.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), title,
+                                         console_kind="question")
+
+    def assert_staff_question_review(self, selection: tuple[str, str], asker: staff.StaffId) -> None:
+        title = "Show the new layout?"
+        context = "The current layout hides the date."
+        recommendation = "Show the date next to the title so it is easy to see."
+        yes = "Yes: Show the date next to the title."
+        no = "No: Keep the date in the details."
+        args = ["ask", *selection, "--ask", title, "--context", context, "--recommend", recommendation,
+                "--choice", yes, "--choice", no]
+        verdict = review.QuestionAwaitingFacts("", ("Where does the date appear now?",))
+        with mock.patch.object(review, "review_question", return_value=verdict) as reader:
+            result = invoke_cli(registration, registration.main, args, self.env, self.checkout, production_state=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Where does the date appear now?", result.stdout)
+        self.assertEqual(self.open_rows(), [])
+        words = f"{title}\n\n{context}\n\nRecommended: {recommendation}\n\nChoices:\n- {yes}\n- {no}"
+        reader.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), words,
+                                       console_kind="question")
+
+        with mock.patch.object(review, "review_question") as repeated:
+            result = invoke_cli(registration, registration.main, args, self.env, self.checkout, production_state=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        repeated.assert_not_called()
+        saved, = self.open_rows()
+        self.assertEqual(saved["asked_by"], asker)
+
+    def test_unit_question_reaches_the_model(self) -> None:
+        unit = self.fixture_staff_id("model-check-unit")
+        self.assert_staff_question_review(("--unit", unit), unit)
+
+    def test_showrunner_question_reaches_the_model(self) -> None:
+        self.assert_staff_question_review(("--production", self.fixture_owner_name()), self.owner_id)
+
+    def test_questions_uses_the_console_check_before_filing_a_new_question(self) -> None:
+        title = "Keep the layout?"
+        body = "Read ../notes/proof. Keep the layout?"
+        state = self.question_state([{"text": title, "question": body}])
+        with mock.patch.object(review, "review_question") as reader:
+            result = self.run_command("questions", "--state", str(state))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("omit-file-path: ../notes/proof", result.stdout)
+            reader.assert_not_called()
+        self.assertEqual(self.open_rows(), [])
+
+        body = "The labels stay visible. Keep the layout?"
+        state = self.question_state([{"text": title, "question": body}])
+        draft = f"## {title}\n\n{body}"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(draft)) as reader:
+            result = self.run_command("questions", "--state", str(state))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reader.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), draft, console_kind="question")
+        self.assertEqual(self.open_rows()[0]["question"], body)
 
     def test_questions_store_what_waits_on_the_user_and_print_one_line(self) -> None:
         outstanding = self.outstanding()

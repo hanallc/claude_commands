@@ -1,6 +1,7 @@
 """The shared owner/Mac staff fixture, source builders and real fake-SSH transport."""
 from __future__ import annotations
 
+import atexit
 import fcntl
 import io
 import json
@@ -13,14 +14,14 @@ import shutil
 import signal
 import socket
 import subprocess
-from subprocess import Popen as start_staff_owner
 from subprocess import run as run_fixture_git
 import sys
 import tempfile
 import time
 import traceback
+import types
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase
@@ -28,23 +29,28 @@ from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
+from types import CodeType
 from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
-from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import process_group
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
+from scripts.lib.test_models_registry import write_registry
+from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.agents import pane_record, remote
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.agents import member_launch, pane_record, remote, staff_record
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production.development_roles import base_kind, staff_kind
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-_FIXTURE_ACCOUNTS = tempfile.TemporaryDirectory(prefix="staff-test-accounts-")
+# A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
+# stderr that the test reads, so the folder is removed at exit instead (List 2840).
+_FIXTURE_ACCOUNTS = Path(tempfile.mkdtemp(prefix="staff-test-accounts-"))
+_ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 
 
@@ -70,7 +76,7 @@ def fixture_account_home(home: Path) -> Path:
     """Keep fixture sessions outside the login user's real account folders."""
     for candidate, login in ((Path(os.path.abspath(home)), _LOGIN_HOME), (home.resolve(), _LOGIN_HOME.resolve())):
         if candidate.parent == login and candidate.name.startswith((".claude", ".codex")):
-            return Path(_FIXTURE_ACCOUNTS.name) / candidate.name
+            return _FIXTURE_ACCOUNTS / candidate.name
     return home
 
 
@@ -93,6 +99,140 @@ FixtureMachine = Literal["natedev", "mac"]
 UNFILLED_WORKTREE = staff.WorktreeUnfilled()
 UNFILLED_DOC = staff.DocUnfilled()
 CLAUDE_BACKEND = staff.ClaudeBackend()
+DEFAULT_SHOWRUNNER_LOG = Path("production.log")
+
+
+# These excerpts come from origin/main at 81e02e3ef661bc56228e0a62a426d8b276105ba2.
+_PREVIOUS_MAIN_GUARD = '''GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows"))
+
+
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
+                                   "design_workers", "sealed_design_starts"))
+
+
+def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner | GuardMembership:
+    if fields.keys() - GUARD_ENROLLMENT_FIELDS - GUARD_UNRELATED_FIELDS:
+        return GuardMembership.NEEDS_AUTHORITY
+    rows = fields.get("rows")
+    if not isinstance(rows, list):
+        return GuardMembership.NEEDS_AUTHORITY
+
+    def classify(value: object) -> MatchingShowrunner | GuardMembership | OtherMatchingMember:
+        try:
+            fields = staff_row_fields(value)
+        except ValueError:
+            return GuardMembership.NEEDS_AUTHORITY
+        row = cast(dict[str, object], value)
+        if fields.get("current_session", fields["id"]) != session:
+            return GuardMembership.UNENROLLED
+        return MatchingShowrunner(row) if fields["kind"] == "showrunner" else OtherMatchingMember.MATCH
+
+    relevant = filter(lambda member: member is not GuardMembership.UNENROLLED,
+                      map(classify, cast(list[object], rows)))
+    first = next(relevant, GuardMembership.UNENROLLED)
+    if first is GuardMembership.NEEDS_AUTHORITY or next(relevant, None) is not None:
+        return GuardMembership.NEEDS_AUTHORITY
+    return GuardMembership.UNENROLLED if first is OtherMatchingMember.MATCH else first
+'''
+
+_PREVIOUS_MAIN_WRITER = r'''def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,
+           before_replace: Callable[[], None] | None = None) -> None:
+    from scripts.lib import atomic_file
+
+    retained = cast(dict[str, object], _decode(_file().read_text(encoding="utf-8"))) if _file().exists() else {}
+    unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
+    _validate(rows, unknown)
+    # Keep the design link when a staff transaction removes the worker row.
+    design_workers = _retain_design_workers(previous.design_workers, rows)
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
+                                   **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    if pending:
+        document["pending_retire"] = sorted(pending)
+    if previous.retirement_cleanup:
+        document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
+    if previous.priority_request_proofs:
+        document["priority_request_proofs"] = {key.value: outcome
+                                               for key, outcome in previous.priority_request_proofs.items()}
+    content = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    if before_replace is None:
+        atomic_file.write_text_atomic(_file(), content)
+    else:
+        atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
+    _copy_to_mac()
+'''
+
+_PREVIOUS_MAIN_SHOW_PARSER = '''def _parser() -> argparse.ArgumentParser:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    show = verbs.add_parser("show", help="show the production staff")
+    _ = show.add_argument("--kind", choices=_KINDS)
+    _ = show.add_argument("--live", action="store_true", help="show live member identities")
+    _ = show.add_argument("--under", help="parent staff id or path")
+    _ = show.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--json", action="store_true")
+    return parser
+'''
+
+
+def previous_main_guard_member(fields: dict[str, object], session: str) -> object:
+    namespace = vars(staff_record).copy()
+    exec(compile(_PREVIOUS_MAIN_GUARD, "<previous main guard>", "exec"), namespace)
+    classify = cast(Callable[[dict[str, object], str], object], namespace["guard_member"])
+    return classify(fields, session)
+
+
+def previous_main_staff_store(path: Path, rows: list[staff.StaffRow], snapshot: staff.StaffSnapshot) -> None:
+    namespace = {**vars(staff), "_file": lambda: path, "_copy_to_mac": lambda: None}
+    exec(compile(_PREVIOUS_MAIN_WRITER, "<previous main staff writer>", "exec"), namespace)
+    store = cast(Callable[[list[staff.StaffRow], set[staff.StaffId], staff.StaffSnapshot], None], namespace["_store"])
+    store(rows, set(snapshot.pending_retire), snapshot)
+
+
+def previous_main_show(arguments: list[str]) -> int:
+    import argparse
+
+    namespace = vars(staff).copy()
+    exec(compile(_PREVIOUS_MAIN_SHOW_PARSER, "<previous main show parser>", "exec"), namespace)
+    build_parser = cast(Callable[[], argparse.ArgumentParser], namespace["_parser"])
+    _ = build_parser().parse_args(arguments)
+    return 0
+
+
+def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: str = "codex1") -> None:
+    """Supply numbered selections for a test with a private home."""
+    legacy = worker_names.legacy_accounts_state(home).file
+    accounts = worker_names.migrated_accounts_state(home).file
+    groups = checked_groups_file(accounts.with_name("groups.json"))
+    if home.resolve() == _LOGIN_HOME.resolve() or any(
+        not path.resolve().is_relative_to(home.resolve()) for path in (legacy, accounts, groups)
+    ):
+        raise AssertionError(f"staff launch fixture needs a private home: {home}")
+    if not groups.exists():
+        write_text_atomic(groups, json.dumps(dict.fromkeys(("units", "showrunners", "producers"), claude)) + "\n")
+    if not accounts.exists() and not legacy.exists():
+        write_text_atomic(accounts, json.dumps({"workers": codex}) + "\n")
+
+
+def create_staff_launch_claude_account(label: str, login: str) -> None:
+    """Give a private launch fixture the base file and the numbered Claude account."""
+    from scripts.whoami import note_file
+    from scripts.whoami.account_test_support import create_claude_account
+
+    home = Path.home().resolve()
+    source = home / ".claude.json"
+    if home == _LOGIN_HOME.resolve():
+        raise AssertionError(f"staff launch fixture needs a private home: {home}")
+    destinations = (source, home / f".{label}", note_file.note_path(label))
+    for path in destinations:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(home):
+            raise AssertionError(f"staff launch fixture path {path} resolves to {resolved} outside {home}")
+    if not source.exists():
+        write_text_atomic(source, "{}\n")
+    create_claude_account(label, login)
 
 
 @contextmanager
@@ -110,6 +250,12 @@ def production_staff_record() -> Generator[None, None, None]:
 def fixture_runtime_id(label: str) -> str:
     """A fake backend returns one repeatable native id for this fixture label."""
     return str(uuid5(NAMESPACE_URL, "staff-test-backend:" + label))
+
+
+def duty_holder_fixture(duty: staff.Duty, name: str = "duty-holder") -> staff.StaffRow:
+    """Make a duty holder for a private staff snapshot."""
+    return staff.StaffRow(staff.StaffId(fixture_runtime_id(name)), "producer", name, staff.StaffRoot(),
+                          current_session=staff.StaffId(fixture_runtime_id(name + "-session")), duties=(duty,))
 
 
 def build_fixture_sessions(fallback: str) -> dict[str, str]:
@@ -143,7 +289,7 @@ def _prepare_fixture_session(identity: str, backend: staff.ClaudeBackend | staff
 
 def fixture_session(identity: str, backend: staff.ClaudeBackend | staff.CodexBackend) -> None:
     """Create the private session file that supplies the worker family."""
-    path = _prepare_fixture_session(identity, backend)
+    path =_prepare_fixture_session(identity, backend)
     path.touch(exist_ok=True)
     if isinstance(backend, staff.CodexBackend):
         home = fixture_account_home(backend.codex_home)
@@ -265,7 +411,7 @@ with patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(row.curr
 def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     """Seed an old unit name in the private staff file."""
     configured = os.environ.get("STAFF_FILE") or os.environ.get("STAFF_TEST_OWNER_FILE")
-    if row.kind != "unit" or not configured:
+    if base_kind(row.kind) != "unit" or not configured:
         raise AssertionError("A saved unit name requires a private staff fixture.")
     path = Path(configured).resolve()
     temporary_roots = (Path(tempfile.gettempdir()), Path("/tmp"))
@@ -280,13 +426,31 @@ def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     return replace(row, name=name)
 
 
+def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.StaffRow:
+    """Write a producer mark in the old fixture format."""
+    path = staff.record_path()
+    record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    for row in cast(list[dict[str, object]], record["rows"]):
+        if row["id"] == identity:
+            assert row["kind"] in ("producer", "test_producer")
+            if profile:
+                row[staff.LEGACY_PRODUCER_MARK] = profile
+            else:
+                _ = row.pop(staff.LEGACY_PRODUCER_MARK, None)
+            write_text_atomic(path, json.dumps(record))
+            return staff.StaffRow.from_json(row)
+    raise AssertionError(f"no fixture producer {identity}")
+
+
 def fixture_member(kind: staff.Kind, *, name: str,
                    parent: staff.StaffId | staff.ReportsTo | staff.StaffRoot | None = None,
                    worktree: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled = UNFILLED_WORKTREE,
                    doc: staff.LiveDoc | staff.WrappedDoc | staff.DocUnfilled = UNFILLED_DOC,
+                   showrunner_log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
                    runtime_id: str = "",
                    backend: staff.ClaudeBackend | staff.CodexBackend = CLAUDE_BACKEND) -> staff.StaffRow:
     """Publish the identity returned by the private fixture backend, never live evidence."""
+    kind = staff.admission_kind(kind, name)
     relationship = (parent if isinstance(parent, (staff.ReportsTo, staff.StaffRoot)) else
                     staff.ReportsTo(parent) if parent is not None else staff.StaffRoot())
     parent_id = relationship.id if isinstance(relationship, staff.ReportsTo) else None
@@ -294,13 +458,17 @@ def fixture_member(kind: staff.Kind, *, name: str,
                 if row.name == name and row.parent == relationship]
     identity = runtime_id or (existing[0].current_session if len(existing) == 1 else
                               fixture_runtime_id(f"{kind}:{parent_id or ''}:{name}"))
-    if kind == "worker":
+    if (base_kind(kind) == "showrunner" and not isinstance(doc, staff.DocUnfilled)
+            and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
+            and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
+        showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
+    if base_kind(kind) == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
         row = staff.ensure_worker(staff.native_id(identity), name, parent_id)
         fixture_session(identity, backend)
         return staff.by_id(row.id) or row
-    if kind == "unit" and not existing:
+    if base_kind(kind) == "unit" and not existing:
         try:
             staff.validate_unit_name_for_write(name)
         except staff.StaffRefused:
@@ -309,7 +477,30 @@ def fixture_member(kind: staff.Kind, *, name: str,
                                worktree=worktree, doc=doc, runtime_id=identity)
             return fixture_unit_saved_name(row, name)
     return staff.ensure(kind, name=name, parent=relationship,
-                        worktree=worktree, doc=doc, runtime_id=identity)
+                        worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
+
+
+def use_test_tree(root: staff.StaffRow) -> staff.StaffRow:
+    """Mark one private fixture tree with test kinds."""
+    path = staff.record_path()
+    if (private := _PRIVATE_STAFF_FILE.get()) is None or path.resolve() != private:
+        raise AssertionError("a test tree must use the private staff fixture")
+    record = staff.initial_snapshot()
+    members = {root.id}
+    row = root
+    while (parent := record.parent_of(row)) is not None:
+        members.add(parent.id)
+        row = parent
+    while descendants := {row.id for row in record.rows if isinstance(row.parent, staff.ReportsTo)
+                          and row.parent.id in members and row.id not in members}:
+        members.update(descendants)
+    changed = replace(record, rows=tuple(
+        replace(row, kind=staff_kind(base_kind(row.kind), test=True)) if row.id in members else row
+        for row in record.rows))
+    write_text_atomic(path, changed.encode())
+    result = changed.by_id(root.id)
+    assert result is not None
+    return result
 
 
 def fixture_worker(name: str, parent: staff.StaffId, *, runtime_id: str = "",
@@ -400,10 +591,11 @@ class ClaudeBackendFixture:
 
     def launch(self, name: str, space: str, title: str, cwd: str, environment: dict[str, str],
                kind: str, agent_arguments: list[str], opening: object, timeout_ms: int, *,
-               agent: str) -> object:
+               agent: str, configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+               member_launch.LAUNCH_WITHOUT_STAFF) -> object:
         from scripts.herdr import herdr
 
-        del name, space, title, cwd, kind, timeout_ms, agent
+        del name, space, title, cwd, kind, timeout_ms, agent, configured
         if not isinstance(opening, herdr.OpeningPrompt):
             raise AssertionError("new Claude admission needs an opening prompt")
         self.arguments = list(agent_arguments)
@@ -415,7 +607,27 @@ class ClaudeBackendFixture:
 
 
 @contextmanager
-def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[None]:
+def private_publication_peer(root: Path) -> Generator[None]:
+    """Answer peer checks when a fixture uses a different SSH transport."""
+    from scripts.production.fake_ssh import publication_reply
+
+    send = cast(Callable[..., object], getattr(staff, "_remote"))
+
+    def route(arguments: list[str], *, input_text: str | None = None, machine: str = staff.OWNER_MACHINE) -> object:
+        if arguments[0] != "publication-unmanaged":
+            options = {} if input_text is None else {"input_text": input_text}
+            return send(arguments, machine=machine, **options)
+        reply = publication_reply([*arguments, "--json"], machine, root)
+        if reply.status:
+            raise staff.StaffRefused(reply.stderr.strip().removeprefix("StaffRefused: "))
+        return cast(object, json.loads(reply.stdout))
+
+    with mock.patch.object(staff, "_remote", side_effect=route):
+        yield
+
+
+@contextmanager
+def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False) -> Generator[None]:
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)
     if "XDG_CONFIG_HOME" not in environment or environment["XDG_CONFIG_HOME"] == os.environ.get("XDG_CONFIG_HOME"):
@@ -432,12 +644,30 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
         _ = environment.setdefault(key, str(path.parent / folder))
     # A row removal edits the restart record; a fixture never edits the live one.
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
-    environment["STAFF_CONFIG"] = os.environ.get("STAFF_CONFIG", str(CHECKOUT / "config/staff.conf"))
     with ExitStack() as contexts:
-        if Path(environment["STAFF_CONFIG"]) == CHECKOUT / "config/staff.conf":
-            configuration = Path(contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))) / "staff.conf"
+        configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
+        if private_model_config or configured is None:
+            configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
+            folder = Path(configured)
+            if private_model_config:
+                _ = write_registry(folder / "models.conf")
+                _ = (folder / "cli.conf").write_text(APPROVED_CLI_CHOICES, encoding="utf-8")
+                _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(
+                    os.environ, {"MODELS_CONFIG_FILE": str(folder / "models.conf")})))
+            _ = config_environment(folder)
+        configuration = Path(configured) / "staff.conf"
+        models = configuration.with_name("models.conf")
+        if not models.exists():
+            _ = write_registry(models)
+        if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
-            environment["STAFF_CONFIG"] = str(configuration)
+            build_settings = configuration.with_name("build_folders.conf")
+            if not build_settings.exists():
+                from scripts.lint.memory_test_support import write_private_build_roots
+
+                _ = write_config_fixture(build_settings)
+                write_private_build_roots(build_settings, configuration.parent / "build")
+        environment["CONF_DIR"] = configured
         _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "STAFF_FILE": str(path),
             "CLAUDE_CONFIG_DIR": environment["CLAUDE_CONFIG_DIR"],
@@ -449,7 +679,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
             "SESSION_TEMP_ROOT": environment["SESSION_TEMP_ROOT"],
             "SHUTDOWN_STATE_DIR": environment["SHUTDOWN_STATE_DIR"],
             "CODEX_HOME": environment.get("CODEX_HOME", os.environ.get("CODEX_HOME", "")),
-            "STAFF_CONFIG": environment["STAFF_CONFIG"],
+            "CONF_DIR": environment["CONF_DIR"],
         })))
         for name in ("showrunners", "scripts.production.showrunners"):
             module = sys.modules.get(name)
@@ -469,7 +699,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
 def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
     """Find fixture identities by their short names, then set the desired edge."""
     with staff.operation():
-        rows = {row.name: row for row in staff.initial_snapshot().find(kind="showrunner")}
+        rows = {row.name: row for row in staff.initial_snapshot().rows if base_kind(row.kind) == "showrunner"}
 
         def intended_row(short_name: str) -> staff.StaffRow:
             if short_name not in rows:
@@ -481,12 +711,17 @@ def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
         return staff.move(child.id, destination) if child.parent != destination else child
 
 
-def recorded_showrunner(name: str, doc: Path, parent: str = "") -> staff.StaffRow:
+def recorded_showrunner(name: str, doc: Path, parent: str = "", *,
+                        log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
     """Record the document that identifies one private production owner."""
-    rows = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == name]
+    rows = [row for row in staff.initial_snapshot().find(kind=staff.admission_kind("showrunner", name)) if row.name == name]
     row = rows[0] if rows and not parent else showrunner_relationship(name, parent)
     location = staff.LiveDoc(remote.local_machine(), doc)
-    return row if row.doc == location else staff.set_doc(row.id, location)
+    if row.doc != location:
+        row = staff.set_doc(row.id, location)
+    if isinstance(row.showrunner_log, staff.ShowrunnerLog):
+        return row
+    return staff.ensure("showrunner", name=row.name, parent=row.parent, showrunner_log=staff.ShowrunnerLog(log))
 
 
 def fixture_unit_location(owner: staff.StaffRow, unit: str, location: Path) -> staff.StaffRow:
@@ -519,7 +754,7 @@ def recorded_unit(showrunner: str, unit: str, worktree: Path, doc: Path, *,
 
 def showrunner_launch(row: staff.StaffRow, session_id: str, environment: dict[str, str]) -> None:
     """Pin timer identities when several fixture timers share one production doc."""
-    launch = pane_record.launch(f"fixture:{session_id}", session_id, str(CHECKOUT), {}, ["claude", "-n", row.name])
+    launch =pane_record.launch(f"fixture:{session_id}", session_id, str(CHECKOUT), {}, ["claude", "-n", row.name])
     with mock.patch.object(pane_record, "RECORD_DIR", Path(environment["HERDR_PANE_RECORD_DIR"])):
         pane_record.write("agents", launch)
 
@@ -528,7 +763,7 @@ def unit_membership(showrunner: str, unit: str) -> staff.StaffRow:
     """Add an intended fixture member using its displayed short name."""
     from scripts.production import unit_names
 
-    parents = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == showrunner]
+    parents = [row for row in staff.initial_snapshot().find(kind=staff.admission_kind("showrunner", showrunner)) if row.name == showrunner]
     parent = parents[0] if parents else fixture_member("showrunner", name=showrunner)
     return fixture_member("unit", name=unit_names.name(unit), parent=parent.id)
 
@@ -600,6 +835,20 @@ def observe_operation_lock() -> None:
 
 
 @contextmanager
+def stop_at_staff_write(verb: Literal["rename", "move"], *, after: bool) -> Generator[None]:
+    """Stop one writer just before or just after its real staff transaction."""
+    original = cast(Callable[..., staff.StaffRow], getattr(staff, verb))
+
+    def stop(*args: object, **kwargs: object) -> staff.StaffRow:
+        if after:
+            _ = original(*args, **kwargs)
+        raise OSError("stopped at staff step")
+
+    with mock.patch.object(staff, verb, side_effect=stop):
+        yield
+
+
+@contextmanager
 def isolated_source_readers() -> Generator[None]:
     """Redirect import-bound source paths and prevent live session discovery."""
     from scripts.lib import unit_runs
@@ -633,48 +882,24 @@ def isolated_source_readers() -> Generator[None]:
 
 # Execute the real CLI against a different temp file: this is the owner, not a
 # canned response, so remote reads, writes, and error mapping must all agree.
-FAKE_SSH = """import json, os, runpy, shlex, sys
+FAKE_SSH = """import os, runpy, socket, sys
 from pathlib import Path
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
 from scripts.lib import process_group
-from scripts.lib.atomic_file import write_text_atomic
-arguments = sys.argv[1:]
-log = Path(os.environ['STAFF_TEST_SSH_LOG'])
-previous = log.read_text() if log.exists() else ''
-write_text_atomic(log, previous + json.dumps(arguments) + '\\n')
-if os.environ.get('STAFF_TEST_SSH_FAIL'):
-    reason = os.environ.get('STAFF_TEST_SSH_REASON', 'ssh: connection refused')
-    if reason:
-        print(reason, file=sys.stderr)
-    raise SystemExit(int(os.environ.get('STAFF_TEST_SSH_EXIT', '255')))
-if len(arguments) < 4 or arguments[:3] != ['-o', 'BatchMode=yes', 'natedev']:
-    raise SystemExit('unexpected SSH target or options')
-command = arguments[3:]
-if len(command) == 1:
-    command = shlex.split(command[0])
-if command[:2] != ['~/.claude/scripts/lib/py', '~/.claude/scripts/production/staff.py']:
-    raise SystemExit('unexpected remote Python or staff script')
-if '--json' not in command[2:]:
-    raise SystemExit('remote staff call requires --json')
-if os.environ.get('STAFF_TEST_OWNER_PORT') and not os.environ.get('STAFF_TEST_LOCK_NOTICE'):
-    import socket
-    request = dict(arguments=[os.environ['STAFF_TEST_SCRIPT'], *command[2:]], environment=dict(os.environ),
-                   directory=os.getcwd(), stdin=sys.stdin.read())
-    with socket.create_connection(('127.0.0.1', int(os.environ['STAFF_TEST_OWNER_PORT']))) as connection:
-        with connection.makefile('rwb') as channel:
-            channel.write(json.dumps(request).encode() + b'\\n')
-            channel.flush()
-            result = json.loads(channel.readline())
-    sys.stdout.write(result['stdout'])
-    sys.stderr.write(result['stderr'])
-    raise SystemExit(result['status'])
+from scripts.production.fake_ssh import ColdOwnerCall, answer
+reply = answer(sys.argv[1:], os.environ, os.getcwd(), sys.stdin.read)
+if not isinstance(reply, ColdOwnerCall):
+    sys.stdout.write(reply.stdout)
+    sys.stderr.write(reply.stderr)
+    raise SystemExit(reply.status)
+socket.gethostname = lambda: 'natedev'
 from scripts.production.staff_test_support import source_environment
 os.environ['STAFF_FILE'] = os.environ['STAFF_TEST_OWNER_FILE']
 source = Path(os.environ['STAFF_TEST_OWNER_SOURCE'])
 os.environ.update(source_environment(source))
 sys.platform = 'linux'
-sys.argv = [os.environ['STAFF_TEST_SCRIPT'], *command[2:]]
+sys.argv = [os.environ['STAFF_TEST_SCRIPT'], *reply.arguments]
 from scripts.production.staff_test_support import isolated_source_readers, observe_operation_lock
 from scripts.production import staff_sources
 observe_operation_lock()
@@ -702,8 +927,49 @@ class StaffOwnerRequest(TypedDict):
     stdin: str
 
 
-def run_staff_owner_request(connection: socket.socket, request: StaffOwnerRequest) -> None:
-    """Run one CLI request in its own child of the warm owner."""
+@dataclass(frozen=True)
+class CompiledScript:
+    """A script that the warm owner compiles once, and the file state at that read."""
+
+    path: str
+    state: tuple[int, int, int, int]
+    code: CodeType
+
+
+def script_state(path: str) -> tuple[int, int, int, int]:
+    """Identify one version of a file. A write to the file sets a new change time."""
+    status = os.stat(path)
+    return (status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+
+def compile_script(path: str) -> CompiledScript:
+    """Compile a script as runpy.run_path does, so that each request child does not compile it again."""
+    absolute = os.path.abspath(path)
+    state = script_state(absolute)
+    with io.open_code(absolute) as source:
+        return CompiledScript(absolute, state, compile(source.read(), absolute, "exec"))
+
+
+def run_compiled_main(script: CompiledScript) -> None:
+    """Run a compiled script as __main__ with the module fields that runpy.run_path sets."""
+    module = types.ModuleType("__main__")
+    module.__dict__.update(__file__=script.path, __cached__=None, __loader__=None, __package__="", __spec__=None)
+    previous_main, previous_name = sys.modules.get("__main__"), sys.argv[0]
+    sys.modules["__main__"], sys.argv[0] = module, script.path
+    try:
+        exec(script.code, module.__dict__)
+    finally:
+        sys.argv[0] = previous_name
+        if previous_main is not None:
+            sys.modules["__main__"] = previous_main
+
+
+def run_staff_owner_request(connection: socket.socket, request: StaffOwnerRequest,
+                            compiled: CompiledScript | None = None) -> None:
+    """Run one CLI request in its own child of the warm owner.
+
+    A request for the compiled script runs that code while the file keeps the compiled state.
+    """
     environment = request["environment"]
     environment["STAFF_FILE"] = environment["STAFF_TEST_OWNER_FILE"]
     environment.update(source_environment(Path(environment["STAFF_TEST_OWNER_SOURCE"])))
@@ -716,10 +982,15 @@ def run_staff_owner_request(connection: socket.socket, request: StaffOwnerReques
     sys.platform = "linux"
     output, errors = io.StringIO(), io.StringIO()
     status = 0
-    with redirect_stdout(output), redirect_stderr(errors), isolated_source_readers():
+    with (redirect_stdout(output), redirect_stderr(errors), isolated_source_readers(),
+          mock.patch.object(socket, "gethostname", return_value=staff.OWNER_MACHINE)):
         observe_operation_lock()
         try:
-            _ = runpy.run_path(sys.argv[0], run_name="__main__")
+            if (compiled is not None and os.path.abspath(sys.argv[0]) == compiled.path
+                    and script_state(compiled.path) == compiled.state):
+                run_compiled_main(compiled)
+            else:
+                _ = runpy.run_path(sys.argv[0], run_name="__main__")
         except SystemExit as result:
             status = result.code if isinstance(result.code, int) else 0 if result.code is None else 1
             if isinstance(result.code, str):
@@ -742,14 +1013,16 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-parent_pid = int(sys.argv[1])
-if os.getppid() != parent_pid:
-    raise SystemExit
+# The launch guardian is the parent. It ends this server when the test ends, and the server stops when it is gone.
+parent_pid = os.getppid()
 close_token = os.environ.pop('STAFF_TEST_OWNER_CLOSE_TOKEN')
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.production.staff_test_support import STAFF_OWNER_PARENT_CHECK_SECONDS, run_staff_owner_request
+from scripts.production.staff_test_support import STAFF_OWNER_PARENT_CHECK_SECONDS, compile_script, run_staff_owner_request
 from scripts.production import staff_sources
+
+# Each request child runs this code and does not compile the staff script again.
+compiled = compile_script(os.environ['STAFF_TEST_SCRIPT']) if os.environ.get('STAFF_TEST_SCRIPT') else None
 
 # Report a matching close request through the request child's exit status.
 STOP_REQUEST_EXIT_STATUS = 75
@@ -773,7 +1046,7 @@ def fork_request(listener, connection, notices, wake):
             if request == {'close': close_token}:
                 status = STOP_REQUEST_EXIT_STATUS
             elif isinstance(request, dict) and 'close' not in request:
-                run_staff_owner_request(connection, request)
+                run_staff_owner_request(connection, request, compiled)
     finally:
         connection.close()
         os._exit(status)
@@ -826,6 +1099,33 @@ with notices, wake:
 '''
 
 
+def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProcess[str]]) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Answer an owner call of the fake ssh in this process when the warm owner takes it; start each other command.
+
+    The answer is the one that the fake ssh program gives. The warm owner still runs the staff command in its own child.
+    """
+    from scripts.production import fake_ssh
+
+    def route(args: object, *positional: object, **options: object) -> subprocess.CompletedProcess[str]:
+        stdin = options.get("stdin")
+        text = options.get("input")
+        if (not positional and isinstance(args, list) and args[:1] == ["ssh"]
+                and options.get("capture_output") is True and options.get("text") is True and not options.get("check")
+                and options.get("env") is None and options.get("cwd") is None
+                and (isinstance(text, str) or (text is None and stdin == subprocess.DEVNULL))
+                and fake_ssh.owner_forwarded(os.environ) and shutil.which("ssh") == str(fake)):
+            command = [str(item) for item in cast(list[object], args)]
+            timeout = options.get("timeout")
+            reply = fake_ssh.answer(command[1:], os.environ, os.getcwd(), lambda: text if isinstance(text, str) else "",
+                                    float(timeout) if isinstance(timeout, (int, float)) else None)
+            if isinstance(reply, fake_ssh.ColdOwnerCall):
+                raise AssertionError("the warm owner takes every forwarded call")
+            return subprocess.CompletedProcess(command, reply.status, reply.stdout, reply.stderr)
+        return run(args, *positional, **options)
+
+    return route
+
+
 class SharedStaffOwner:
     """Own one lazy import cache and all request children for a test."""
 
@@ -836,20 +1136,23 @@ class SharedStaffOwner:
 
     @cached_property
     def port(self) -> str:
+        from scripts.lib.process_supervisor import launch as start_staff_owner
+
         close_token = secrets.token_hex()
         script = self.root / "fake-staff-owner.py"
         write_text_atomic(script, STAFF_OWNER_SERVER)
         errors = self.lifetime.enter_context((self.root / "fake-staff-owner.log").open("w"))
         process = self.lifetime.enter_context(start_staff_owner(
-            [sys.executable, str(script), str(os.getpid())], cwd=self.root,
+            [sys.executable, str(script)], cwd=self.root,
             env={**os.environ, "TMPDIR": str(self.root), "STAFF_TEST_OWNER_CLOSE_TOKEN": close_token},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
-            start_new_session=True,
         ))
         self.pid = process.pid
         port = ""
 
         def stop() -> None:
+            from scripts.lib import process_group
+
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             try:
                 if port:
@@ -875,6 +1178,7 @@ class SharedStaffOwner:
 
 
 class StaffTestCase(unittest.TestCase):
+    private_model_config: bool = False
     root: Path = Path()
     staff_file: Path = Path()
     mac_file: Path = Path()
@@ -896,9 +1200,14 @@ class StaffTestCase(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.lib.git_test_support import fixture_git_environment
+        from scripts.lib.py_floor_test_support import interpreter_cache_environment
+        from scripts.lib.testing_folders import run_environment
+
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_staff_launch_accounts(self.root / "home")
         self.staff_file = self.root / "owner" / "staff.json"
         self.mac_file = self.root / "mac" / ".local/state/staff/staff.json"
         self.ssh_log = self.root / "ssh.jsonl"
@@ -908,6 +1217,8 @@ class StaffTestCase(unittest.TestCase):
         write_text_atomic(ssh, f"#!{sys.executable}\n{FAKE_SSH}")
         ssh.chmod(0o755)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+            # The run marker and private roots keep staff children off the live state.
+            **run_environment(),
             **fixture_git_environment(self.root),
             "HOME": str(self.root / "home"),
             **interpreter_cache_environment(self.root / "cache"),
@@ -923,11 +1234,11 @@ class StaffTestCase(unittest.TestCase):
             "STAFF_TEST_OWNER_SOURCE": str(self.root / "natedev-sources"),
             "STAFF_TEST_LOCK_NOTICE": "",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "STAFF_CONFIG": str(CHECKOUT / "config/staff.conf"),
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
-        _ = self.enterContext(isolated_staff_file(self.staff_file, {}))
+        _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
         _ = self.enterContext(self.machine("natedev"))
+        _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
     @property
     def source_root(self) -> Path:
@@ -960,7 +1271,9 @@ class StaffTestCase(unittest.TestCase):
             _ = contexts.enter_context(isolated_source_readers())
             if machine == "mac":
                 _ = os.environ.pop("STAFF_FILE", None)
-                os.environ["HOME"] = str(self.root / "mac")
+                home = self.root / "mac"
+                write_staff_launch_accounts(home)
+                os.environ["HOME"] = str(home)
             yield
 
     def tree(self) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow]:
@@ -988,14 +1301,13 @@ class StaffTestCase(unittest.TestCase):
     def staff_config(self, *, lock_seconds: float = 0.2,
                      remote_seconds: float = 2.0) -> Path:
         """Write private limits that the staff writer reads at each use."""
-        path = self.root / "staff.conf"
-        write_text_atomic(path, "".join(
+        path = Path(os.environ["CONF_DIR"]) / "staff.conf"
+        _ = write_config_fixture(path, "".join(
             f"# range: 5e-324..\n{key}={value}\n" for key, value in (
                 ("operation_lock_seconds", lock_seconds),
                 ("remote_seconds", remote_seconds),
             )
         ))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STAFF_CONFIG": str(path)})))
         return path
 
     def forget_rows(self, *identities: staff.StaffId) -> None:
@@ -1040,9 +1352,9 @@ class StaffTestCase(unittest.TestCase):
         identity = row.id
         write_text_atomic(timer, f"TARGET=session:{identity}\nCHECK=zsh /fixture/production_check.sh {row.id}\n")
 
-    def record_production(self, production_name: str, doc: Path) -> staff.StaffRow:
+    def record_production(self, production_name: str, doc: Path, *, log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
         """Register the timer and record its private owner document."""
-        row = recorded_showrunner(production_name, doc)
+        row = recorded_showrunner(production_name, doc, log=log)
         self.register_production(production_name, doc, name=row.name)
         return row
 
@@ -1088,9 +1400,8 @@ class StaffTestCase(unittest.TestCase):
             _ = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), self.source_root / "worktrees" / unit),
                                    expected=row.worktree)
         # Do not import the checkout's real showrunner registry into the fill.
-        registry = self.source_root / "showrunners.json"
-        self.write_json(registry, {"always": []})
-        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {"SHOWRUNNERS_CONFIG": str(registry)})))
+        registry = Path(os.environ["CONF_DIR"]) / "showrunners.conf"
+        _ = write_config_fixture(registry, "always=quota-notices\n")
         return doc
 
     def row_production(self) -> RowProductionFixture:
@@ -1126,14 +1437,9 @@ class StaffTestCase(unittest.TestCase):
         return RowProductionFixture(runner, unit, worker, doc, folder, runner.name)
 
     def separated_unit_folders(self) -> RowProductionFixture:
-        """Give the production doc its checkout fields beside the unit's own folder."""
+        """Add a log path to the document in the showrunner checkout."""
         fixture = self.row_production()
-        repository = fixture.doc.parents[1]
-        text = fixture.doc.read_text().replace("# Production\n", "# Production\n"
-                            + f"- **Repository:** `{repository}`\n"
-                            + f"- **Showrunner checkout:** `{repository}`\n"
-                            + "- **Merge branch:** `merge-from-git`\n"
-                            + "- **Log:** `production.log`\n")
+        text = fixture.doc.read_text().replace("# Production\n", "# Production\n")
         _ = fixture.doc.write_text(text)
         return fixture
 
@@ -1149,9 +1455,9 @@ class StaffTestCase(unittest.TestCase):
 
     def session_transcript(self, session_id: str, folder: Path, *, home: Path | None = None) -> Path:
         """Write one interactive transcript under its actual project directory."""
-        from scripts.production import unit_move
+        from scripts.worktree import worktree_links
 
-        path = (home or Path.home()) / ".claude/projects" / unit_move.project_folder(str(folder)) / f"{session_id}.jsonl"
+        path = (home or Path.home()) / ".claude/projects" / worktree_links.project_folder(folder) / f"{session_id}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps({"cwd": str(folder), "entrypoint": "cli"}) + "\n")
         return path
@@ -1176,12 +1482,12 @@ class StaffTestCase(unittest.TestCase):
         record = staff.local_snapshot()
         owner = record.by_current_session(director)
         if owner is None:
-            owner = next(row for row in record.find(kind="unit") if row.name == unit)
+            owner = next(row for row in record.find(kind=staff.admission_kind("unit", unit)) if row.name == unit)
         participants: dict[str, object] = {}
         for passed in passes:
             reference = passed.get("worker_id")
             member = (record.by_id(staff.StaffId(reference)) if isinstance(reference, str) else
-                      next((row for row in record.find(kind="worker", parent=owner.id)
+                      next((row for row in record.children(owner.id, "worker")
                             if row.name == passed.get("worker_name")), None))
             if member is not None and member.parent == staff.ReportsTo(owner.id):
                 participants[str(passed.get("team_slot") or member.id)] = {
@@ -1198,6 +1504,8 @@ class StaffTestCase(unittest.TestCase):
 
     @contextmanager
     def lock_notice(self, lock: Path) -> Generator[socket.socket]:
+        from scripts.lib.socket_test_support import short_socket_directory
+
         with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / "operation-notice.sock"
             listener.bind(str(path))

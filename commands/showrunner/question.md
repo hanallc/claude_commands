@@ -49,6 +49,7 @@ A follow-up from the Questions page comes to the asker with a `reply` command. R
 ```
 
 The question then returns to the user with the follow-up and the reply.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 
 ## Question form
 

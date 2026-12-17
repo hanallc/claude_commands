@@ -4,21 +4,22 @@ from __future__ import annotations
 import fcntl
 import os
 from collections.abc import Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import cached_property
 import io
 import json
 from pathlib import Path, PurePosixPath
+import platform
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import final, override
+from typing import cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.lib import land_main, main_publish, main_sync, waiting_rows, zone
+from scripts.lib import land_main, live_settings, main_publish, main_sync, tune, waiting_rows, zone
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.main_push_lock_test_support import publish_after_contender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -109,10 +110,48 @@ class PublicationTestCase(unittest.TestCase):
 
 
 class MainPublishTests(PublicationTestCase):
+    def test_aws_page_reader_uses_the_private_notice_route(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(platform, 'system', return_value='Linux'),
+              mock.patch.dict(os.environ, {'HOME': str(home), 'XDG_STATE_HOME': str(home / 'state')}),
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run):
+            main_publish.launch_reader('aws-page')
+        argv, = cast(tuple[list[str]], run.call_args.args)
+        self.assertEqual(argv[0], 'systemd-run')
+        self.assertIn(f'--setenv=XDG_STATE_HOME={home / "state"}', argv)
+        self.assertEqual(argv[-3:], ['publish', '--quiet', '--notice-route=private'])
+
 
     @override
     def setUp(self) -> None:
         self.enterContext(mock.patch.dict(os.environ, self.repository.env, clear=True))
+
+    def test_tune_starts_the_agent_scope_update_in_a_transient_service(self) -> None:
+        repo = self.repository
+        settings = repo.config.with_name("codex_daemon.conf")
+        _ = settings.write_text("# range: 0.5..\nagent_memory.high_gib=6\n")
+        scripts = Path(main_publish.__file__).resolve().parents[1]
+        _ = shutil.copyfile(scripts.parent / "config/live_settings.conf", repo.config.with_name("live_settings.conf"))
+        _ = repo.git(repo.checkout, "add", "config")
+        _ = repo.git(repo.checkout, "commit", "-qm", "Add the agent memory settings")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+        launcher = repo.programs / "systemd-run"
+        record = repo.root / "systemd-run.log"
+        _ = launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$SYSTEMD_RUN_LOG"\n'
+                                + 'cat "$CONF_DIR/codex_daemon.conf" >> "$SYSTEMD_RUN_LOG"\n')
+        launcher.chmod(0o755)
+        with (mock.patch.dict(os.environ, {"SYSTEMD_RUN_LOG": str(record)}),
+              mock.patch.object(platform, "system", return_value="Linux"),
+              redirect_stdout(io.StringIO()) as output):
+            status = tune.main(["codex_daemon", "agent_memory.high_gib", "10",
+                                "--why", "Set the agent memory limit", "--user-words", "yes"])
+        self.assertEqual(status, 0, output.getvalue())
+        self.assertIn("started now: the agent scope update", output.getvalue())
+        lines = record.read_text().splitlines()
+        self.assertEqual(lines[:4], ["--user", "--collect", "--quiet", "--service-type=exec"])
+        self.assertEqual(lines[lines.index("--") + 1:],
+                         [str(scripts / "lib/py"), str(scripts / "lib/agent_scope.py"), "apply",
+                          "# range: 0.5..", "agent_memory.high_gib=10"])
 
     def test_publish_reports_only_completed_or_failed_hooks(self) -> None:
         repo = self.repository
@@ -176,6 +215,36 @@ class MainPublishTests(PublicationTestCase):
                     capture_output=True, text=True, check=False, timeout=min(TEST_HANG_GUARD_SECS, 15),
                 )
                 self.assertEqual(child.returncode, 23, child.stdout + child.stderr)
+
+    def test_push_direct_uses_the_supplied_commit_without_reading_head(self) -> None:
+        repo = self.repository
+        real_git = shutil.which("git")
+        if real_git is None:
+            self.fail("Git is required for the publication fixture")
+        _ = repo.change()
+        _ = repo.git(repo.checkout, "commit", "-qam", "tune(example): amount 2 -> 3")
+        selected = repo.head()
+        _ = repo.git(repo.checkout, "commit", "--allow-empty", "-qm", "Unrelated work")
+        git = repo.programs / "git"
+        _ = git.write_text(
+            '#!/bin/sh\nif [ "$#" -eq 2 ] && [ "$1" = rev-parse ] && [ "$2" = HEAD ]; then exit 94; fi\n'
+            + f'exec {shlex.quote(real_git)} "$@"\n',
+        )
+        git.chmod(0o755)
+        gh = repo.programs / "gh"
+        _ = gh.write_text("#!/bin/sh\nprintf '%s\\n' '123 2026-01-01T00:00:00Z'\n")
+        gh.chmod(0o755)
+        script = Path(__file__).resolve().parents[1] / "validate_and_push/push_direct.sh"
+        environment = {**repo.env, "PUSH_TARGET_BRANCH": "main", "CI_PUSH_REPO": "github.com/fixture/example"}
+        command = ["bash", str(script)]
+        for arguments in (("--publish-only", selected), ("--follow-published", selected, "pushed")):
+            with self.subTest(mode=arguments[0]):
+                result = subprocess.run([*command, *arguments], cwd=repo.checkout, env=environment,
+                                        capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(repo.remote_tip(), selected)
+                if arguments[0] == "--follow-published":
+                    self.assertIn(f"sha:     {selected}", result.stdout.splitlines())
 
     def test_push_refuses_to_publish_unrelated_local_commits(self) -> None:
         repo = self.repository
@@ -360,13 +429,31 @@ class MainPublishTests(PublicationTestCase):
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual((repo.checkout / "remote.txt").read_text(), "remote work\n")
 
+        with self.subTest(change="live configuration"):
+            _ = (clone / "config/live_settings.conf").write_text("readers=cloud_gate:aws-page\n")
+            _ = (clone / "config/cloud_gate.conf").write_text("enabled=off\n")
+            _ = repo.git(clone, "add", "config")
+            _ = repo.git(clone, "commit", "-qm", "Change the cloud gate settings")
+            _ = repo.git(clone, "push", "-q", "origin", "main")
+            tip = repo.remote_tip()
+
+            def launch(reader: str) -> None:
+                self.assertEqual(reader, "aws-page")
+                self.assertEqual(repo.head(), tip)
+                self.assertEqual((repo.checkout / "config/cloud_gate.conf").read_text(), "enabled=off\n")
+
+            with mock.patch.object(main_publish, "launch_reader", create=True, side_effect=launch) as start:
+                main_publish.ready(repo.checkout)
+            self.assertEqual(repo.head(), tip)
+            start.assert_called_once_with("aws-page")
+
     def test_ready_refuses_a_target_computed_before_claude_sync_advances_head(self) -> None:
         repo = self.repository
         peer = self.other_writer()
         _ = repo.git(peer, "commit", "--allow-empty", "-qm", "First peer commit")
         stale = repo.git(peer, "rev-parse", "HEAD")
         _ = repo.git(peer, "push", "-q", "origin", "main")
-        move_to = waiting_rows.move_to
+        move_to = main_publish.install_live_checkout
 
         def advance(checkout: Path, target: str, *, fast_forward: bool = False, expected_head: str = "") -> None:
             self.assertEqual(target, stale)
@@ -375,7 +462,7 @@ class MainPublishTests(PublicationTestCase):
             self.assertEqual(main_sync.sync(checkout).state, main_sync.ADVANCED)
             move_to(checkout, target, fast_forward=fast_forward, expected_head=expected_head)
 
-        with mock.patch.object(waiting_rows, "move_to", advance):
+        with mock.patch.object(main_publish, "install_live_checkout", advance):
             with self.assertRaisesRegex(main_publish.Refusal, "HEAD changed while the publisher prepared the move"):
                 main_publish.ready(repo.checkout)
         self.assertEqual(repo.head(), repo.remote_tip())
@@ -419,15 +506,26 @@ class MainPublishTests(PublicationTestCase):
             check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 
+    def publish(self) -> subprocess.CompletedProcess[str]:
+        """Publish the waiting rows the way the next merge or the notes timer does after a Save."""
+        with mock.patch.dict(os.environ, self.repository.env, clear=True):
+            try:
+                lines = live_settings.publish(self.repository.checkout, wait=True) or []
+            except (main_publish.Refusal, OSError) as error:
+                return subprocess.CompletedProcess(["publish"], 2, "", f"publish: {' '.join(str(error).split())}\n")
+        return subprocess.CompletedProcess(["publish"], 0, "".join(f"{line}\n" for line in lines), "")
+
     def rejected_tune(self) -> str:
         repo = self.repository
         hook = repo.origin / "hooks/pre-receive"
         _ = hook.write_text("#!/bin/sh\necho fixture-rejected >&2\nexit 1\n")
         hook.chmod(0o755)
-        first = self.retry_tune()
+        saved = self.retry_tune()
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        first = self.publish()
         self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
         self.assertIn("not pushed", first.stderr)
-        self.assertIn("amount=3 stays live", first.stderr)
+        self.assertIn("amount=3", repo.config.read_text())
         self.assertNotEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.mac_pulls(), 0)
         hook.unlink()
@@ -442,6 +540,8 @@ class MainPublishTests(PublicationTestCase):
 
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.git(repo.checkout, "rev-parse", "HEAD^"), advanced)
         self.assertEqual(repo.git(repo.checkout, "rev-list", "--count", f"{advanced}..HEAD"), "1")
@@ -472,6 +572,8 @@ class MainPublishTests(PublicationTestCase):
 
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual((repo.head(), repo.remote_tip()), (advanced, advanced))
         self.assertEqual(repo.git(repo.checkout, "rev-list", "--count", "HEAD"), count)
         self.assertEqual(repo.git(repo.checkout, "status", "--porcelain=v1"), "")
@@ -490,6 +592,8 @@ class MainPublishTests(PublicationTestCase):
 
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.git(repo.checkout, "rev-parse", "HEAD^"), advanced)
         self.assertEqual(repo.git(repo.checkout, "diff", "--name-only", advanced, "HEAD"), waiting_rows.ORDER_PATH)
@@ -654,12 +758,14 @@ class MainPublishTests(PublicationTestCase):
 
     def test_remote_git_failure_returns_a_named_failure_after_a_successful_ssh_connection(self) -> None:
         repo = self.repository
-        _ = repo.ssh.write_text('#!/bin/sh\necho "pull refused" >&2\nprintf "rc=1\\n"\n')
-        outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
-        self.assertIsInstance(outcome, main_publish.MacPullFailed)
-        if not isinstance(outcome, main_publish.MacPullFailed):
-            self.fail("a failed remote Git pull was treated as a completed pull")
-        self.assertIn("pull refused", outcome.reason)
+        for answer in ("rc=1\\n", "diagnostic\\rrc=0\\n", "rc=0\\nunexpected output\\n"):
+            with self.subTest(answer=answer):
+                _ = repo.ssh.write_text(f'#!/bin/sh\necho "pull refused" >&2\nprintf "{answer}"\n')
+                outcome = main_publish.pull_mac(repo.checkout, ssh_program=str(repo.ssh))
+                self.assertIsInstance(outcome, main_publish.MacPullFailed)
+                if not isinstance(outcome, main_publish.MacPullFailed):
+                    self.fail("a failed remote Git pull was treated as a completed pull")
+                self.assertIn("pull refused", outcome.reason)
 
     def test_stalled_mac_pull_returns_a_failure_with_both_output_streams(self) -> None:
         repo = self.repository

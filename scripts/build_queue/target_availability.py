@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING, TypedDict, final
 
 from scripts.build_queue.admission_records import PackageNotRecorded, RunningStep, WaitingStep
 from scripts.build_targets import build_targets, targets
-from scripts.build_targets.target_config import ConfigError, ExcludedTarget, SshTarget, StepRoute, LocalRequired, PinnedTarget, MacOnly
+from scripts.build_targets.target_config import ConfigError, ExcludedTarget, SshTarget, Target, StepRoute, LocalRequired, PinnedTarget, MacOnly
 from scripts.direct import step_record
+from scripts.lib import conf
 from scripts.message import unit_labels
+from scripts.production import hold_words
 
 if TYPE_CHECKING:
     from scripts.mac_test import mac_test
@@ -85,20 +87,40 @@ def availability_rows(snapshots: Snapshots, labels: Mapping[str, unit_labels.Uni
             if isinstance(state, targets.Held):
                 identity = holder_labels(state, labels)
                 rows.append({"target": name, "state": "Blocked" if isinstance(snapshot.target, SshTarget) else "Held",
-                             "reason": state.reason, "holder": state.holder, "unit": identity.unit,
+                             "reason": " | ".join(part for part in (state.reason, hold_words.words_line(state.words)) if part),
+                             "holder": state.holder, "unit": identity.unit,
                              "showrunner": identity.showrunner,
                              "since": targets.start_text(state.since, zone), "until": targets.end_text(state.end, zone)})
             elif isinstance(state, (targets.Unreachable, targets.StateUnreadable)):
                 rows.append(unavailable_row(name, state.reason))
             for kept in kept_claims(state):
+                reason = kept_claim_text(kept, snapshot.target)
                 session = kept.holder_session
                 identity = (labels.get(session.session_id) if isinstance(session, targets.HolderSession) else None)
                 # The reason names the repository, so a claim with no known session shows no holder.
-                rows.append({"target": name, "state": "Kept", "reason": f"Kept for cleanup: {kept.repository} {kept.what}",
+                rows.append({"target": name, "state": "Kept", "reason": reason,
                              "holder": identity.session if identity else "",
                              "unit": identity.unit if identity else "", "showrunner": identity.showrunner if identity else "",
                              "since": "since " + targets.kept_since_text(kept.since, zone), "until": ""})
     return rows
+
+
+def kept_claim_text(kept: targets.KeptClaim, target: Target) -> str:
+    """Say what the kept claim holds and when it goes, in the words nate approved (List 439)."""
+    text = (f'Leftover files of the Mac run "{kept.what}" hold one {kept.repository} place on the Mac. '
+            + f"The next {kept.repository} run there removes them")
+    minutes = claim_idle_minutes(target)
+    return text + "." if minutes is None else text + f", or they go after {minutes:g} minutes with no run on the Mac."
+
+
+def claim_idle_minutes(target: Target) -> float | None:
+    """The claim watcher releases a kept claim only on a macOS target, after its configured idle time."""
+    if not isinstance(target, SshTarget) or target.platform != "macos":
+        return None
+    try:
+        return conf.read(target.settings).number("claim_idle_minutes")
+    except (OSError, ValueError):
+        return None
 
 
 def unavailable_row(target: str, reason: str) -> TargetRow:
@@ -251,7 +273,8 @@ class MacRoutes:
         if isinstance(state, targets.Held):
             # The user, 2026-11-15: a block is a build hold that a unit put on the Mac, so say so.
             text = f"build hold by {self.owner(state)} {targets.end_text(state.end, self.zone)}"
-            return text + (f" — {state.reason}" if state.reason else "")
+            detail = f" — {state.reason}" if state.reason else ""
+            return text + detail + " | " + hold_words.words_line(state.words)
         fit = self.state_fit(mac)
         return fit.note if isinstance(fit, Allowed) else ""
 
@@ -278,9 +301,12 @@ class MacRoutes:
     def state_fit(self, mac: targets.TargetSnapshot) -> TargetFit:
         state = mac.states[0]
         if isinstance(state, targets.Held):
-            return Allowed(f"blocked by {self.owner(state)} {targets.end_text(state.end, self.zone)}")
+            return Allowed(f"blocked by {self.owner(state)} {targets.end_text(state.end, self.zone)}"
+                           + " | " + hold_words.words_line(state.words))
         if isinstance(state, targets.Unreachable):
             return Allowed("unreachable, " + state.reason)
+        if isinstance(state, targets.SwitchedOff):
+            return Allowed("off")
         if isinstance(state, targets.StateUnreadable):
             return FitUnreadable("Mac state unreadable, " + state.reason)
         # The Mac state leaves out guest claims, so the note reads the claim folder, as repository_jobs does.

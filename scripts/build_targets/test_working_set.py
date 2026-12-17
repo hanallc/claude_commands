@@ -243,13 +243,13 @@ class WorkingSetTests(unittest.TestCase):
 
     def test_owner_snapshot_loads_ordered_rules_and_rejects_bad_files(self) -> None:
         path = self.root / "owners.json"
-        payload = {"generated_on": "2026-10-29", "sources": ["docs/plans/builds-production.md"],
+        payload = {"generated_on": "2026-10-29",
                    "rules": [{"path": "scripts/a.py", "owner": "a"},
                              {"path": "scripts/", "owner": "default"}]}
         _ = path.write_text(json.dumps(payload))
         self.assertEqual(working_set.load_owners(path),
                          (("scripts/a.py", "a"), ("scripts/", "default")))
-        for content in ("{", "[]", "{}", '{"generated_on": "today", "sources": [], "rules": []}',
+        for content in ("{", "[]", "{}", '{"generated_on": "today", "rules": []}',
                         json.dumps({**payload, "rules": [{"path": "scripts/a.py", "owner": 3}]})):
             with self.subTest(content=content):
                 _ = path.write_text(content)
@@ -258,6 +258,11 @@ class WorkingSetTests(unittest.TestCase):
         path.unlink()
         with self.assertRaisesRegex(ValueError, str(path)):
             _ = working_set.load_owners(path)
+
+    def test_owner_snapshot_loads_with_only_a_date_and_rules(self) -> None:
+        path = self.root / "owners.json"
+        _ = path.write_text('{"generated_on": "2026-10-29", "rules": [{"path": "scripts/a.py", "owner": "a"}]}')
+        self.assertEqual(working_set.load_owners(path), (("scripts/a.py", "a"),))
 
     def test_node_options_do_not_hide_the_entry_script(self) -> None:
         claude = "/opt/@anthropic-ai/claude-code/cli.js"

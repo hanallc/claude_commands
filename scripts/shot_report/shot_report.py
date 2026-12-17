@@ -36,6 +36,7 @@ from scripts.shot_report.transcripts import (AttemptCountInferredFromImages, Exa
                           UnavailableTimingSource, scan_calls, survey_counts)
 
 from scripts.lib.user_zone import user_zone, user_zone_name  # noqa: E402
+from scripts.mac_test import mac_transport
 
 STATE_DIR = Path.home() / ".local/state/screenshot-analysis"
 CLAUDE_ROOT = Path.home() / ".claude/projects"
@@ -247,8 +248,10 @@ def _mac_evidence(state_dir: Path) -> MacEvidence:
                 )
             except (OSError, subprocess.TimeoutExpired) as error:
                 return MacEvidenceUnavailable(str(error))
-        if result.returncode != 0 or f"rc={result.returncode}".encode() not in result.stderr:
-            return MacEvidenceUnavailable(result.stderr.decode(errors="replace").strip() or "Mac SSH failed")
+        errors = result.stderr.decode(errors="replace")
+        receipt = mac_transport.read_mac_status(result.returncode, errors, "")
+        if not isinstance(receipt, mac_transport.MacCommandExited) or receipt.status != 0:
+            return MacEvidenceUnavailable(errors.strip() or "Mac SSH failed")
         announced: dict[str, InProgressMacFileTransfer] = {}
         included = False
         progress: MacReadProgress | None = None

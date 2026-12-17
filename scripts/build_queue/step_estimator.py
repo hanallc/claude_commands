@@ -16,6 +16,7 @@ from typing import Callable, Literal, cast
 from pathlib import Path
 
 
+from scripts.aws_target import config as aws_config
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue.admission_records import (
@@ -55,6 +56,14 @@ from scripts.lint.build_shape import (BuildShape, NoBuildShape, CompileCountUnkn
 from scripts.lib.test_phase import TEST_STEPS
 from scripts.buildlog import parse, record, repository, store
 from scripts.buildlog import index as file_marks
+from scripts.lib import conf
+from scripts.production import land_runs
+
+NIGHTLY_TYPE_DIRS = ("scripts",)
+TYPE_PEAKS_FILE = "types_peak_mib.json"
+MEMORY_PEAK_MARGIN = 1.2
+# Node adds 192 MiB outside old space and starts with about 44 MiB of RSS.
+TYPE_CHECK_OVERHEAD_MIB = 256
 
 # 111 natedev filtered single-test runs with no recompilation in the 14 days
 # to 2026-10-29 had anon p90 0.671 GiB and p95 0.784 GiB.
@@ -295,15 +304,62 @@ def anonymous_history_rows(path: Path, window: HistoryWindow | AllHistoryRows = 
     names = tuple(json.dumps(name).encode() for name in window.names)
     exact = window.host.isascii() and all(name.isascii() for name in window.names)
 
-    def may_match(line: bytearray) -> bool:
+    def may_match(line: bytes) -> bool:
         return not exact or (host in line and any(name in line for name in names))
 
     return store.locked_rows_in_order(path, reached, may_match)
 
 
+@dataclass(frozen=True)
+class AllFolders:
+    """The program history holds rows of every folder."""
+
+
+ALL_FOLDERS = AllFolders()
+
+
+def program_history_folder(profile: ProgramProfile) -> Path | AllFolders:
+    """A GPU trial build reads only the builds of GPU trials, never the Cargo builds of a repository."""
+    trial = aws_config.gpu_trial_root()
+    return trial if Path(profile.worktree).is_relative_to(trial) else ALL_FOLDERS
+
+
+def read_measures(path: Path) -> dict[str, float]:
+    try:
+        value = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {key: float(measure) for key, measure in cast(dict[object, object], value).items()
+            if isinstance(key, str) and isinstance(measure, (int, float)) and measure >= 0}
+
+
+def type_check_reservation_mib(heap_mib: int, recorded_mib: float) -> float:
+    """Reserve the configured heap with overhead or the recorded peak with margin."""
+    return max(float(heap_mib + TYPE_CHECK_OVERHEAD_MIB), recorded_mib * MEMORY_PEAK_MARGIN)
+
+
+def gate_type_reservation_bytes(argv: list[str]) -> int:
+    """Read the type reservation for a gate that declares type directories."""
+    if "--type-dirs" not in argv:
+        return 0
+    directories: list[str] = []
+    for directory in argv[argv.index("--type-dirs") + 1:]:
+        if directory.startswith("-"):
+            break
+        directories.append(directory)
+    if not directories:
+        return 0
+    heap_mib = conf.read("gate").whole("type_checker_heap_mib")
+    peaks = read_measures(land_runs.state_dir() / TYPE_PEAKS_FILE)
+    return math.ceil(type_check_reservation_mib(heap_mib, peaks.get(" ".join(directories), 0.0)) * (GIB // 1024))
+
+
 def program_peak_estimate(program: str, host: str, now: datetime, root: Path,
                           first_peak_bytes: int, *,
-                          share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE
+                          share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE,
+                          folder: Path | AllFolders = ALL_FOLDERS
                           ) -> MeasuredProgramPeak | FirstProgramPeak:
     """Read one program's peak history, without using cargo estimates."""
     cutoff = now - timedelta(days=HISTORY_DAYS)
@@ -312,6 +368,9 @@ def program_peak_estimate(program: str, host: str, now: datetime, root: Path,
                                       window=HistoryWindow(host, (program,), cutoff)):
         try:
             if row.get("host") != host or row.get("step") != program:
+                continue
+            worktree = row.get("worktree")
+            if isinstance(folder, Path) and not (isinstance(worktree, str) and Path(worktree).is_relative_to(folder)):
                 continue
             peak, ended = row.get("anon_peak_bytes"), row.get("ended_at")
             if not isinstance(peak, int) or peak <= 0 or not isinstance(ended, str):
@@ -497,12 +556,14 @@ def read_estimate_history(root: Path, host: str, steps: tuple[str, ...], now: da
     return EstimateHistory(root, host, now, steps, include_current_end, rows)
 
 
-def compiling_history(history: EstimateHistory) -> dict[str, list[tuple[dict[str, object], StepEvidence]]]:
+def compiling_history(history: EstimateHistory, *, include_build_arguments: bool = False
+                      ) -> dict[str, list[tuple[dict[str, object], StepEvidence]]]:
     """Join the requested steps once and exclude only known zero-compile peaks."""
     call_ids = tuple({call_id for step in history.steps for item in history.rows.get(step, [])
                       if isinstance(call_id := item.get("call_id"), str) and call_id})
     evidence = index_step_evidence(file_marks.index_path_in(history.root), history.host,
-                                   history.steps, call_ids, history.now)
+                                   history.steps, call_ids, history.now,
+                                   include_build_arguments=include_build_arguments)
     peaks: dict[str, list[tuple[dict[str, object], StepEvidence]]] = {step: [] for step in history.steps}
     for step in history.steps:
         for item in history.rows.get(step, []):
@@ -630,15 +691,22 @@ def filtered_steps(step: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((step, "check", "build")))
 
 
+def compile_history_selection(recorded_package: object, arguments: Sequence[str]) -> HistorySelection:
+    """Use the recorded compile package or recover it from the arguments."""
+    package = (recorded_package if isinstance(recorded_package, str) and recorded_package
+               else test_selection(arguments).package)
+    return HistorySelection(package, "full", ())
+
+
 def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, now: datetime,
                           root: Path, width: int | None, filters: tuple[str, ...],
                           package: str, history: EstimateHistory, *,
                           share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE) -> ExpectedPeak:
     """Use the larger exact-filter and package ranked anonymous peak.
 
-    Recorded selection fields take priority. The shared resolver reads indexed
-    test arguments only when a field is missing. Indexed test peaks, then
-    check and build peaks, cover missing anonymous history.
+    Recorded selection fields take priority. Indexed arguments supply missing
+    selection fields. Indexed peaks cover missing filtered history.
+    Nextest can then use workspace history.
     """
     cutoff = store.utc_iso((now - timedelta(days=HISTORY_DAYS)).timestamp())
     before = store.utc_iso(now.timestamp())
@@ -646,7 +714,9 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     exact: list[int] = []
     compile_peaks: list[int] = []
     compile_index: list[int] = []
-    histories = compiling_history(history)
+    repository_peaks: dict[str, list[int]] = {}
+    repository_index: dict[str, list[int]] = {}
+    histories = compiling_history(history, include_build_arguments=True)
     for sample_step, samples in histories.items():
         selected = repository_history([entry[0] for entry in samples], repository)
         selected_ids = {id(item) for item in selected}
@@ -654,12 +724,15 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
             if id(item) not in selected_ids:
                 continue
             peak = cast(int, item["anon_peak_bytes"])
-            selection = history_selection(item, evidence) if sample_step in TEST_STEPS else HistorySelection(
-                cast(str, item.get("package", "")), "full", ())
+            selection = (history_selection(item, evidence) if sample_step in TEST_STEPS
+                         else compile_history_selection(item.get("package"), evidence.arguments))
             sample_package = selection.package
+            workspace_requested = "--workspace" in evidence.arguments
+            if not sample_package or workspace_requested:
+                repository_peaks.setdefault(sample_step, []).append(peak)
             if (sample_step in ("check", "build")
-                    and (sample_package == package
-                         or (not sample_package and package == repository.name))):
+                    and (step != "nextest" or not workspace_requested)
+                    and sample_package == package):
                 compile_peaks.append(peak)
             if (sample_step != step or selection.scope != "filtered"
                     or sample_package != package
@@ -675,24 +748,33 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
         return ExpectedPeak(package_peak, "measured", len(measured))
     indexed: list[int] = []
     indexed_exact: list[int] = []
-    if repository.legacy_name:
+    if repository.legacy_name or step == "nextest":
         try:
             with step_index(file_marks.index_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
+                repository_clause = "repo = ? AND repo != ''"
+                repository_parameters: tuple[str, ...] = (repository.legacy_name,)
+                if step == "nextest" and "repo_identity" in columns:
+                    repository_clause = (f"(repo_identity = ? OR ({repository_clause} "
+                                         + "AND (repo_identity IS NULL OR repo_identity IN ('', ?))))")
+                    repository_parameters = (repository.key, repository.legacy_name, store.UNKNOWN_IDENTITY)
                 rows = cast(list[tuple[int, str | None, str]], connection.execute(
                     f"SELECT peak_mem_bytes, {argv_column}, step FROM steps "
-                    + "WHERE host = ? AND repo = ? AND step IN (?, 'check', 'build') "
+                    + f"WHERE host = ? AND {repository_clause} AND step IN (?, 'check', 'build') "
                     + "AND started_at >= ? AND started_at < ? AND peak_mem_bytes > 0" + compile_clause,
-                    (host, repository.legacy_name, step, cutoff, before),
+                    (host, *repository_parameters, step, cutoff, before),
                 ).fetchall())
                 for value, raw_argv, sample_step in rows:
                     arguments = history_arguments(raw_argv)
                     selection = test_selection(arguments)
                     sample_package = selection.package
+                    workspace_requested = "--workspace" in arguments
+                    if not sample_package or workspace_requested:
+                        repository_index.setdefault(sample_step, []).append(value)
                     if sample_step in ("check", "build"):
-                        if (sample_package == package
-                                or (not sample_package and package == repository.name)):
+                        if ((step != "nextest" or not workspace_requested)
+                                and sample_package == package):
                             compile_index.append(int(value))
                     elif (sample_package == package and selection.scope == "filtered"
                           and (width is None or test_threads(arguments) == width)):
@@ -709,7 +791,16 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     if compile_index:
         return ExpectedPeak(int(percentile(compile_index, share_percent=share_percent) * ANON_SHARE),
                             "buildlog", len(compile_index))
-    return ExpectedPeak(FILTERED_FLOOR, "fallback", 0)
+    floor = ExpectedPeak(FILTERED_FLOOR, "fallback", 0)
+    if step != "nextest":
+        return floor
+    peaks = [ExpectedPeak(percentile(values, share_percent=share_percent), "measured", len(values))
+             for values in repository_peaks.values()]
+    peaks.extend(ExpectedPeak(int(percentile(values, share_percent=share_percent) * ANON_SHARE),
+                              "buildlog", len(values))
+                 for sample_step, values in repository_index.items() if sample_step not in repository_peaks)
+    peaks.append(floor)
+    return max(peaks, key=lambda peak: peak.bytes)
 
 
 def current_worktree_steps(root: Path, host: str, worktree: str,
@@ -973,9 +1064,12 @@ def step_estimate(argv: list[str], cwd: str, profile: InferFromArgv | StepProfil
     if isinstance(profile, ProgramProfile):
         sizing = profile.sizing
         if not sizing.estimated_at or estimate_time.timestamp() - sizing.estimated_at >= policy.timing.estimate_refresh_seconds:
+            peak = program_peak_estimate(profile.program, store.host_name(), estimate_time, root,
+                                         sizing.first_peak_bytes, share_percent=share_percent,
+                                         folder=program_history_folder(profile))
+            type_bytes = gate_type_reservation_bytes(argv) if profile.program == "gate" else 0
             profile = replace(profile, sizing=replace(sizing,
-                estimate=program_peak_estimate(profile.program, store.host_name(), estimate_time, root,
-                                               sizing.first_peak_bytes, share_percent=share_percent),
+                estimate=FirstProgramPeak(type_bytes) if type_bytes > peak.bytes else peak,
                 estimated_at=estimate_time.timestamp()))
     elif isinstance(profile, StepProfile) and profile.estimated_at and estimate_time.timestamp() - profile.estimated_at >= policy.timing.estimate_refresh_seconds:
         profile = InferFromArgv()

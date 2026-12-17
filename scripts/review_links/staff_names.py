@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, TypedDict
 
-from scripts.accounts import accounts
+from scripts.accounts import account_colors
 from scripts.build_queue.snapshot_codec import public_queue_text, row_text, select_queue_name
 from scripts.production import staff
+from scripts.production.development_roles import base_kind, is_test_kind
 
 
 @dataclass(frozen=True)
@@ -91,9 +92,9 @@ def for_page(names: StaffNames | NameReading, members: staff.StaffSnapshot) -> S
 class StaffNames:
     """One staff snapshot and one color reading for a page render."""
 
-    def __init__(self, members: staff.StaffSnapshot) -> None:
+    def __init__(self, members: staff.StaffSnapshot, *, read_colors: bool = True) -> None:
         self.members: staff.StaffSnapshot = members
-        self.colors: dict[str, str] = accounts.role_colors()
+        self.colors: dict[str, str] = account_colors.role_colors() if read_colors else {}
         candidates: dict[str, list[staff.StaffRow]] = {}
         for member in members.rows:
             parent = members.parent_of(member)
@@ -109,8 +110,8 @@ class StaffNames:
         member = self.rows.get(reference)
         if member is None:
             return ""
-        color = accounts.staff_role_color(member, self.colors)
-        return f' style="color:{color.css}"' if isinstance(color, accounts.StaffRoleColor) else ""
+        color = self._member_color(member)
+        return f' style="color:{color.css}"' if isinstance(color, account_colors.StaffRoleColor) else ""
 
     def html(self, reference: str, text: str = "") -> str:
         """Render one staff name, or escape a name that has no staff record."""
@@ -118,33 +119,46 @@ class StaffNames:
         member = self.rows.get(reference)
         if member is None:
             return label
-        color = accounts.staff_role_color(member, self.colors)
-        if not isinstance(color, accounts.StaffRoleColor):
+        color = self._member_color(member)
+        if not isinstance(color, account_colors.StaffRoleColor):
             return label
         return _role_span_open(color) + label + "</span>"
 
-    def label_color(self, role: str) -> accounts.StaffRoleColor | accounts.NoAccountColor:
+    def _member_color(self, member: staff.StaffRow) -> account_colors.StaffRoleColor | account_colors.NoAccountColor:
+        if is_test_kind(member.kind):
+            return self.label_color(base_kind(member.kind))
+        return account_colors.staff_role_color(member, self.colors)
+
+    def label_color(self, role: str) -> account_colors.StaffRoleColor | account_colors.NoAccountColor:
         """Resolve the configured color for an explicit role label."""
         group = ROLE_GROUPS.get(role)
-        return accounts.NoAccountColor() if group is None else accounts.role_color(group, self.colors)
+        return account_colors.NoAccountColor() if group is None else account_colors.role_color(group, self.colors)
 
     def role_label(self, role: str, text: str) -> str:
         """Render a role label with escaped text."""
         label = html.escape(text)
         color = self.label_color(role)
-        return _role_span_open(color) + label + "</span>" if isinstance(color, accounts.StaffRoleColor) else label
+        return _role_span_open(color) + label + "</span>" if isinstance(color, account_colors.StaffRoleColor) else label
+
+    def showrunner_kind(self, recipients: tuple[staff.StaffId, ...]) -> Literal["showrunner", "test_showrunner"]:
+        """Name the role of a change's showrunner."""
+        if len(recipients) == 1:
+            row = self.members.by_id(recipients[0])
+            if row is not None and row.kind == "test_showrunner":
+                return row.kind
+        return "showrunner"
 
     def role_labels(self) -> dict[str, RoleLabel]:
         """Supply validated label colors and spans to JavaScript."""
         return {role: {"opening": _role_span_open(color), "css": color.css}
-                for role in ROLE_GROUPS if isinstance(color := self.label_color(role), accounts.StaffRoleColor)}
+                for role in ROLE_GROUPS if isinstance(color := self.label_color(role), account_colors.StaffRoleColor)}
 
     def source(self, identity: staff.StaffId) -> str:
         """Keep a unit's parent and name separate, with their own role colors."""
         member = self.members.by_id(identity)
         if member is None:
             return html.escape(identity)
-        parent = self.members.parent_of(member) if member.kind == "unit" else None
+        parent = self.members.parent_of(member) if base_kind(member.kind) == "unit" else None
         lead = self.html(parent.id, parent.name) + " · " if parent is not None else ""
         return lead + self.html(member.id, member.name)
 
@@ -153,15 +167,15 @@ class StaffNames:
 
         A page shows a unit in the unit color with this span also when the unit has no staff entry.
         """
-        color = accounts.role_color("units", self.colors)
-        return _role_span_open(color) if isinstance(color, accounts.StaffRoleColor) else ""
+        color = account_colors.role_color("units", self.colors)
+        return _role_span_open(color) if isinstance(color, account_colors.StaffRoleColor) else ""
 
     def registry(self) -> dict[str, str]:
         """Supply the same escaped name spans to pages that render in JavaScript."""
         return {alias: self.html(member.id, alias) for alias, member in self.rows.items()}
 
 
-def _role_span_open(color: accounts.StaffRoleColor) -> str:
+def _role_span_open(color: account_colors.StaffRoleColor) -> str:
     """Open a span in the role color."""
     return f'<span class="staff-name" data-color-text="{color.key}" style="color:{color.css}">'
 

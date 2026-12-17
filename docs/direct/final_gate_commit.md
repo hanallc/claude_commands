@@ -8,17 +8,22 @@ Read at the point of use from `/unit:direct`. Defines `<FinalGateCommit/>`,
 <FinalGate>
 Loop/verbose only after plan exhaustion:
 
-1. Launch one final gate under <BackgroundVerificationContract/>. With a root
-   `Cargo.toml`, run `verify.sh final` for the workspace all-targets check and
-   full tests. Without a root `Cargo.toml`, run the repository's unit gate.
+1. Launch one final gate.
+   With a root `Cargo.toml`, run `verify.sh final` under <BackgroundVerificationContract/>.
+   It checks all workspace targets and runs the full tests.
+   Without a root `Cargo.toml`, run the repository's unit gate.
    For `claude_commands`, run this command from the unit worktree root.
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+   ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+     --session-dir "${SESSION_DIR}" --kind python-tests --label "Final affected gate" -- \
+     ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
      --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
    ```
 
-   Add `--apply-uncommitted .` before `--` if the worktree has uncommitted changes.
+   If the worktree has uncommitted changes, add `--apply-uncommitted .` before the `--` for `copies.py run`.
+   After the launch, end the turn. The result message tells you if the gate passed.
+   See [Targeted tests](../as-built/merge-gate-and-test-speed.md#targeted-tests).
 2. If either gate fails, create a synthetic phase `final` / `Final verification` once:
    capture a new baseline, run `start-phase`, reset review and smoke state, open
    the concrete failures in the ledger, then use its gate plus <FixDispatch/>.

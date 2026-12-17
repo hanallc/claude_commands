@@ -1,8 +1,10 @@
 """A copy run waits for memory before it holds a numbered copy."""
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
+from contextvars import Context
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,26 +19,33 @@ import tempfile
 from textwrap import dedent
 import threading
 import time
-from typing import ClassVar, NotRequired, TypedDict, cast, override
+from typing import ClassVar, NotRequired, TextIO, TypedDict, cast, override
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 import unittest
 from unittest import mock
+import warnings
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
-from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
+from scripts.build_queue import admission_records, admission_service, first_step, named_machines, placement, queue_place
 from scripts.buildlog import repository, treekey
 from scripts.build_queue.admission_test_support import AdmissionFixture, private_caller_provider
 from scripts.build_targets import target_config
 from scripts.copies import copies
-from scripts.copies.copies_test_support import AdmissionWaitReached, copies_environment, stop_before_copy
+from scripts.copies.copies_test_support import (
+    CALLER_RUN_VARIABLES, AdmissionWaitReached, copies_environment, copy_folders, stop_before_copy,
+)
 from scripts.build_queue import step_estimator
 from scripts.mac_test import eligibility, offload
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, reap
+from scripts.direct.verify_machine_pin_test_support import machine_pin, pinned_command
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
+from scripts.lib.fork_test_support import STARTUP_WARNING_FILTERS, ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import (
@@ -50,12 +59,123 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
+type Launcher = subprocess.Popen[str] | ForkedLauncher
+CHILD_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2)
+
+
+def run_forked_launcher(argv: list[str], since_age: float, streams: tuple[int, int, int]) -> int:
+    """Run the copies launcher in a fork child as a new interpreter runs it with three pipes."""
+    for target, descriptor in enumerate(streams):
+        _ = os.dup2(descriptor, target)
+    keep = {0, 1, 2, sys.stdout.fileno(), sys.stderr.fileno()}
+    for name in os.listdir("/dev/fd"):
+        if int(name) not in keep:
+            with suppress(OSError):
+                os.close(int(name))
+    # The admission fixture patches os.environ.clear and update in this process; a new interpreter has neither patch.
+    for name in ("clear", "update"):
+        if name in vars(os.environ):
+            delattr(os.environ, name)
+    # A new interpreter starts with the default handlers, not the handlers of the test runner.
+    for number in CHILD_SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:
+            _ = signal.signal(number, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+    sys.stdin = open(0, encoding="utf-8", closefd=False)
+    sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+    sys.stderr = open(2, "w", buffering=1, encoding="utf-8", closefd=False)
+    tempfile.tempdir = None
+    warnings.resetwarnings()
+    # The filters are a list at run time; the type stubs give a Sequence.
+    cast(list[object], warnings.filters).extend(STARTUP_WARNING_FILTERS)
+    os.chdir(CHECKOUT)
+    sys.argv = ["copies", *argv]
+    code = 1
+    try:
+        # Closing descriptors does not clear the lock records inherited by fork.
+        with (mock.patch.object(build_folders, "_locks", dict[int, Path]()),
+              mock.patch.object(build_folders, "_lock_owners", dict[int, threading.Thread]())):
+            if since_age:
+                clock = SimpleNamespace(time=lambda: time.time() - since_age)
+                with mock.patch.object(first_step, "time", clock):
+                    code = Context().run(copies.main, argv)
+            else:
+                code = Context().run(copies.main, argv)
+    except SystemExit as stop:
+        code = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
+        if isinstance(stop.code, str):
+            print(stop.code, file=sys.stderr)
+    finally:
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread() and not thread.daemon:
+                thread.join()
+        with suppress(OSError, ValueError):
+            _ = sys.stdout.flush()
+            _ = sys.stderr.flush()
+    return code
+
+
+class ForkedLauncher:
+    """A forked copies launcher with the pipes and Popen calls these tests use."""
+
+    def __init__(self, child: ForkChild, stdin: int, stdout: int, stderr: int) -> None:
+        self.child: ForkChild = child
+        self.pid: int = child.pid
+        self.stdin: TextIO = open(stdin, "w", encoding="utf-8")
+        self.stdout: TextIO = open(stdout, encoding="utf-8")
+        self.stderr: TextIO = open(stderr, encoding="utf-8")
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is None and not self.child.is_alive():
+            self.returncode = self.child.result(0).returncode
+        return self.returncode
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def send_signal(self, number: int) -> None:
+        if self.poll() is None:
+            os.kill(self.pid, number)
+
+    def communicate(self, timeout: float = TEST_HANG_GUARD_SECS) -> tuple[str, str]:
+        """Close the input, read both outputs to their end and wait, as Popen.communicate does."""
+        if not self.stdin.closed:
+            with suppress(BrokenPipeError):
+                self.stdin.close()
+        read = {stream.fileno(): bytearray() for stream in (self.stdout, self.stderr) if not stream.closed}
+        open_streams = set(read)
+        deadline = time.monotonic() + timeout
+        while open_streams:
+            ready = select.select(list(open_streams), [], [], max(0.0, deadline - time.monotonic()))[0]
+            if not ready:
+                raise subprocess.TimeoutExpired(["copies"], timeout)
+            for descriptor in ready:
+                block = os.read(descriptor, 65536)
+                read[descriptor] += block
+                if not block:
+                    open_streams.remove(descriptor)
+        try:
+            self.returncode = self.child.result(max(0.0, deadline - time.monotonic())).returncode
+        except TimeoutError:
+            raise subprocess.TimeoutExpired(["copies"], timeout) from None
+        # Text mode Popen gives universal newlines.
+        output, errors = ((read.get(stream.fileno(), bytearray()).decode() if not stream.closed else "")
+                          .replace("\r\n", "\n").replace("\r", "\n") for stream in (self.stdout, self.stderr))
+        self.stdout.close()
+        self.stderr.close()
+        return output, errors
 GATE_COMMAND = """from pathlib import Path
 import json, os, sys, time
 sys.path.insert(0, os.environ['COPY_ORDER_CHECKOUT'])
 from scripts.build_queue.queue_place import queue_place
 
 for phase in range(2):
+    os.environ["BUILDLOG_STEP_PLAN"] = f"{phase + 1}/2"
     with queue_place('gate', Path.cwd()):
         print(json.dumps({'phase': phase, 'cwd': str(Path.cwd()), 'run': os.environ.get('BUILDLOG_RUN', ''), 'at': time.monotonic()}), flush=True)
         if not sys.stdin.buffer.read(1):
@@ -78,7 +198,7 @@ os.chdir(source)
 assignment = Path(os.environ["TMPDIR"]) / "assignment.json"
 status = client.main(["place-step", "--pid", str(os.getpid()), "--episode", f"capacity-{os.getpid()}",
     "--since", str(time.time()), "--repo-root", str(source), "--source-key", source_key,
-    "--kind", "test", "--package", "sample", "--local-only", "--assignment-file", str(assignment),
+    "--kind", "test", "--package", "sample", "--needs", "linux-only", "--assignment-file", str(assignment),
     "--", "cargo", "nextest", "run"])
 if status:
     raise SystemExit(status)
@@ -121,7 +241,8 @@ class CopyOrderTests(unittest.TestCase):
     owner: str = ""
     build_sessions: dict[str, str] = {}
     queue: AdmissionFixture = cast(AdmissionFixture, cast(object, None))
-    processes: list[subprocess.Popen[str]] = []
+    processes: list[Launcher] = []
+    children: ForkChildren = ForkChildren()
     requests: list[wire.Request] = []
     request_times: list[tuple[wire.Request, float]] = []
     replies: list[wire.Reply] = []
@@ -145,6 +266,9 @@ class CopyOrderTests(unittest.TestCase):
         # Reuse child imports in a private cache outside the checkout.
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        # Clear the run variables of an outer run, so that each launcher asks for its own admission.
+        for key in CALLER_RUN_VARIABLES:
+            _ = os.environ.pop(key, None)
         self.queue = self.enterContext(AdmissionFixture(root=Path(environment["CONF_DIR"])))
         server = self.queue.server
         provider_probe = server.host_probe
@@ -193,6 +317,7 @@ class CopyOrderTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(self.queue.server, "handle_request", new=observe_request))
         _ = self.enterContext(mock.patch.object(self.queue.server, "reply_filter", new=observe_reply))
         _ = self.enterContext(self.queue.serving())
+        self.children = self.enterContext(ForkChildren())
         self.addCleanup(self.stop_processes)
 
     def stop_processes(self) -> None:
@@ -202,22 +327,38 @@ class CopyOrderTests(unittest.TestCase):
             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def start(self, command: tuple[str, ...], *options: str, since_age: float = 0,
-              separate_command: bool = True) -> subprocess.Popen[str]:
-        launcher = [sys.executable, "-m", "scripts.copies.copies"]
-        if since_age:
-            program = ("import sys,time; from types import SimpleNamespace; from unittest.mock import patch; "
-                + "from scripts.copies import copies; from scripts.build_queue import first_step; "
-                + f"clock=SimpleNamespace(time=lambda: time.time()-{since_age!r})\n"
-                + "with patch.object(first_step, 'time', clock): raise SystemExit(copies.main(sys.argv[1:]))\n")
-            launcher = [sys.executable, "-c", program]
+              separate_command: bool = True, real: bool = False, exec_gap: str = "") -> Launcher:
+        """Fork the copies launcher from this process; it needs no new Python with its imports.
+
+        real=True starts the real command line `python3 -m scripts.copies.copies` with its three pipes.
+        """
         separator = ["--"] if separate_command else []
-        process = subprocess.Popen([*launcher, "run", "--repo", str(self.source),
-            "--commit", "HEAD", *options, *separator, *command], cwd=CHECKOUT, env=dict(os.environ),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        argv = ["run", "--repo", str(self.source), "--commit", "HEAD", *options, *separator, *command]
+        if real:
+            assert not since_age, "the real launcher has no clock patch"
+            entry = ["-c", exec_gap] if exec_gap else ["-m", "scripts.copies.copies"]
+            launched = subprocess.Popen([sys.executable, *entry, *argv], cwd=CHECKOUT,
+                env=dict(os.environ), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.processes.append(launched)
+            return launched
+        (stdin_read, stdin_write), (stdout_read, stdout_write), (stderr_read, stderr_write) = (
+            os.pipe(), os.pipe(), os.pipe())
+        child_ends = (stdin_read, stdout_write, stderr_write)
+        try:
+            # The private admission loop waits at its turn, so it holds no lock at the fork, and the
+            # warning about a fork with threads names no risk here.
+            with self.queue.loop_turn(), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
+                child = self.children.start(lambda: run_forked_launcher(argv, since_age, child_ends),
+                                            close_fds=(stdin_write, stdout_read, stderr_read))
+        finally:
+            for descriptor in child_ends:
+                os.close(descriptor)
+        process = ForkedLauncher(child, stdin_write, stdout_read, stderr_read)
         self.processes.append(process)
         return process
 
-    def next_step(self, process: subprocess.Popen[str]) -> StartedStep:
+    def next_step(self, process: Launcher) -> StartedStep:
         assert process.stdout is not None
         self.assertTrue(select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)[0],
             "the command did not reach its admitted step")
@@ -227,16 +368,16 @@ class CopyOrderTests(unittest.TestCase):
             self.fail("the command exited before its admitted step: " + output + errors)
         return cast(StartedStep, json.loads(line))
 
-    def finish_step(self, process: subprocess.Popen[str]) -> None:
+    def finish_step(self, process: Launcher) -> None:
         assert process.stdin is not None
         _ = process.stdin.write("x")
         process.stdin.flush()
 
-    def finish(self, process: subprocess.Popen[str]) -> None:
+    def finish(self, process: Launcher) -> None:
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
 
-    def start_shell_cargo(self, runtime: Path) -> subprocess.Popen[str]:
+    def start_shell_cargo(self, runtime: Path) -> Launcher:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         _ = config.write_text(config.read_text().replace("folders.check=report", "folders.check=enforce"))
         self.assertEqual(conf.read("build_folders").text("folders.check"), "enforce")
@@ -278,7 +419,7 @@ class CopyOrderTests(unittest.TestCase):
             return self.start(("bash", "-c", 'cargo build --manifest-path "$PWD/Cargo.toml" && ./target/debug/app'),
                               "--publish", "target/debug/app")
 
-    def assert_shell_cargo_finishes(self, process: subprocess.Popen[str], checkout: Path) -> None:
+    def assert_shell_cargo_finishes(self, process: Launcher, checkout: Path) -> None:
         self.finish_step(process)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
@@ -377,7 +518,9 @@ class CopyOrderTests(unittest.TestCase):
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.{tools.root.name.lower()}=99\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"
         _ = manifest.write_text(manifest.read_text().replace('name = "sample"', 'name = "renamed"'))
@@ -394,12 +537,20 @@ class CopyOrderTests(unittest.TestCase):
         path = self.root / "bump.json"
         checkpoint_gate.save_record(path, record)
         self.queue.hold_starts()
+
+        def observe(reply: wire.Wait, *, since: float | None = None) -> None:
+            self.assertIsNotNone(since)
+            self.assertGreater(reply.snapshot.peak.bytes, 0)
+            self.assertEqual(copy_folders(self.copy_root), [], "the waiting caller created a copy")
+            raise AdmissionWaitReached("the private admission wait has no copy")
+
         with (mock.patch.dict(os.environ, {**environment, "MERGE_CHECKPOINT_VERIFY": str(CHECKOUT / "scripts/direct/verify.sh")}),
               mock.patch.object(bump_gate, "run_checkpoint_test_steps",
                   side_effect=AssertionError("the bump command started before admission")),
               mock.patch.object(bump_gate, "complete_gate",
                   side_effect=AssertionError("the pending bump gate sent a result")),
-              self.assertRaises(AdmissionWaitReached), stop_before_copy(self, self.copy_root)):
+              self.assertRaises(AdmissionWaitReached),
+              mock.patch.object(client.WaitOutput, "__call__", new=staticmethod(observe))):
             _ = bump_gate.run_gate(path)
         request = next(request for request in self.requests if isinstance(request, wire.PlacementRequest))
         self.assertEqual(request.constraints.package, "sample")
@@ -431,7 +582,7 @@ class CopyOrderTests(unittest.TestCase):
         gate = str(self.source / "gate.py")
         for command, expected in (
             ((sys.executable, gate, "--affected", "--full"), "test-affected"),
-            ((sys.executable, str(self.source / "targeted_test.py")), "test-affected"),
+            ((sys.executable, gate, "--affected"), "test-affected"),
             ((sys.executable, "-X", "--affected", gate, "--tests-only"), "gate"),
         ):
             with self.subTest(command=command):
@@ -505,12 +656,47 @@ placement_once
             assert isinstance(reply, wire.ViewReply)
             waiting, = reply.reading.view.waiting
             self.assertEqual(waiting.job, StepJob("test-all"))
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertEqual(list(build_folders.held_folder_leases()), [])
         process.kill()
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+
+    def test_term_ends_a_waiting_run_and_it_leaves_the_queue(self) -> None:
+        # nate, List 1010: every waiting run is killable; TERM ends the wait, not only a SIGKILL.
+        self.queue.hold_starts()
+        process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
+                             separate_command=False)
+        self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS), "the copy run did not enter the memory queue")
+        process.terminate()
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
+        self.assertIn("stopped by TERM", errors)
+        _ = self.queue.run_pass()
+        with self.queue.loop_turn():
+            self.assertEqual(self.queue.server.waiters, {})
+        self.assertEqual(copy_folders(self.copy_root), [])
+        self.assertEqual(list(build_folders.held_folder_leases()), [])
+
+    def test_term_stops_the_command_child_before_the_run_frees_its_copy(self) -> None:
+        # nate, List 1010: TERM reaches the gate child first; the run ends only after the child exits.
+        self.queue.hold_starts()
+        process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
+                             separate_command=False, real=True)
+        self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS), "the copy run did not enter the memory queue")
+        write_pressure_reading(self.queue.readings.pressure_path)
+        self.queue.server.wake_loop()
+        checkout = Path(self.next_step(process)["cwd"])
+        self.assertEqual(build_folders.build_folder_state(checkout), "held")
+        process.terminate()
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
+        self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertEqual(list(build_folders.held_folder_leases()), [])
+        self.assertTrue(self.queue.callers_released())
 
     def test_first_step_and_later_steps_reuse_the_run_and_keep_its_copy(self) -> None:
         occupied = self.queue.occupy_host()
@@ -537,11 +723,12 @@ placement_once
             + "fi\n"
             + f'exec {shlex.quote(binary)} "$@"\n')
         wrapper.chmod(0o755)
-        with mock.patch.dict(os.environ, {"PATH": str(scripts) + os.pathsep + os.environ["PATH"]}):
+        with mock.patch.dict(os.environ, {"PATH": str(scripts) + os.pathsep + os.environ["PATH"],
+                                          "BUILDLOG_STEP_PLAN": "1/2"}):
             process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
                 "--apply-uncommitted", str(self.source))
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS))
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         with self.queue.loop_turn():
             write_pressure_reading(self.queue.readings.pressure_path)
             self.queue.server.wake_loop()
@@ -608,9 +795,12 @@ placement_once
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         errors = notice.decode(errors="replace") + errors
         self.assertEqual(process.returncode, 75, output + errors)
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
         with self.queue.loop_turn():
+            # The launcher itself waited in the queue. Read the disconnect its exit left first:
+            # a forked launcher exits at once after it closes its socket.
+            self.queue.server.run_once(0)
             self.assertFalse(self.queue.server.waiters)
             self.assertFalse(self.queue.caller_reservations())
 
@@ -623,7 +813,6 @@ placement_once
         self.queue.allow_next_start()
         request_offset = len(self.requests)
         granted, deliver = threading.Event(), threading.Event()
-        self.addCleanup(deliver.set)
         observe_reply = self.queue.server.reply_filter
 
         def pause_grant(reply: wire.Reply) -> wire.Reply:
@@ -633,7 +822,10 @@ placement_once
                     raise AssertionError("the test did not release the admission reply")
             return observe_reply(reply)
 
-        with mock.patch.object(self.queue.server, "reply_filter", side_effect=pause_grant):
+        # A failure before the release must not leave the admission loop in pause_grant: the next
+        # subtest waits for a loop turn, and a held loop hangs it to the hang guard.
+        with ExitStack() as release, mock.patch.object(self.queue.server, "reply_filter", side_effect=pause_grant):
+            _ = release.callback(deliver.set)
             started_at = time.time()
             process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"), since_age=since_age)
             self.assertTrue(granted.wait(TEST_HANG_GUARD_SECS))
@@ -666,6 +858,7 @@ placement_once
         gate = self.root / "gate.py"
         _ = gate.write_text(GATE_COMMAND)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        environment.update(machine_pin(("--local", "fixture"))[1])
         with locked_environment({**os.environ, **environment}, self.queue.loop_access):
             gate_process = self.start((sys.executable, str(gate), "--tests-only"))
             gate_copy = Path(self.next_step(gate_process)["cwd"])
@@ -674,7 +867,7 @@ placement_once
             _ = self.queue.run_pass()
             first_request = len(self.requests)
             first_reply = len(self.replies)
-            step = self.start(("bash", verify, "check", "sample", "--local", "fixture"))
+            step = self.start(("bash", verify, "check", "sample"))
             wait_until(lambda: step.poll() is not None or any(memory_pressure_wait(reply)
                        or isinstance(reply, wire.LocalPlacementGranted) for reply in self.replies[first_reply:]),
                        self.root, processes=(step,))
@@ -707,7 +900,8 @@ placement_once
     def test_other_commands_use_a_numbered_copy_without_a_queue_request(self) -> None:
         self.queue.hold_starts()
         program = "import json,os,sys; print(json.dumps({'phase':0,'cwd':os.getcwd(),'run':os.environ.get('BUILDLOG_RUN','')}),flush=True); sys.stdin.read(1)"
-        process = self.start((sys.executable, "-c", program))
+        # This test starts the real command line, so one test proves the launcher start with its pipes.
+        process = self.start((sys.executable, "-c", program), real=True)
         started = self.next_step(process)
         checkout = Path(started["cwd"])
         self.assertEqual(checkout, self.copy_root / "origin/copy-order/1")
@@ -715,13 +909,119 @@ placement_once
         self.assertEqual(self.requests, [])
         self.finish(process)
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
         self.assertEqual(self.requests, [])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
+    def test_copy_wait_preserves_failure_and_stop_statuses(self) -> None:
+        program = ("import json, os, sys; print(json.dumps({'cwd': os.getcwd()}), flush=True); "
+                   "sys.stdin.read(1); raise SystemExit(23)")
+        for signum, expected in ((None, 23), (signal.SIGINT, 130), (signal.SIGHUP, 129), (signal.SIGTERM, 143)):
+            with self.subTest(signum=signum):
+                process = self.start((sys.executable, "-c", program), real=True)
+                checkout = Path(self.next_step(process)["cwd"])
+                self.assertEqual(build_folders.build_folder_state(checkout), "held")
+                owner = Path(f"/proc/{process.pid}")
+                children = (owner / "task" / str(process.pid) / "children").read_text().split()
+                self.assertEqual(len(children), 1, children)
+                for pid in (str(process.pid), *children):
+                    rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()
+                    pss = next(line for line in rollup.splitlines() if line.startswith("Pss:"))
+                    kib = int(pss.split()[1])
+                    print(f"copy wait PID {pid} Pss {kib} kB", flush=True)
+                    self.assertLessEqual(kib, 2048, pss)
+                if signum is not None:
+                    process.send_signal(signum)
+                else:
+                    self.finish_step(process)
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, expected, output + errors)
+                if signum == signal.SIGTERM:
+                    self.assertIn("stopped by TERM", errors)
+                self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+                self.assertEqual(build_folders.build_folder_state(checkout), "free")
+                self.assertFalse((self.copy_root / "copies-source").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
+    def test_copy_killed_in_exec_gap_allows_the_next_run(self) -> None:
+        gap = dedent("""\
+            import os
+            from scripts.copies import copies
+
+            execvpe = os.execvpe
+            def cut(file, args, environment):
+                if file == 'bash' and args[1:3] == ('-s', '--'):
+                    with open(environment['BASH_ENV'], 'wb') as bootstrap:
+                        bootstrap.write(b'kill -KILL $$\\n')
+                execvpe(file, args, environment)
+            os.execvpe = cut
+            raise SystemExit(copies.main())
+            """)
+        command = (sys.executable, "-c", "print('started', flush=True)")
+        process = self.start(command, real=True, exec_gap=gap)
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, -signal.SIGKILL, output + errors)
+        self.assertEqual(output, "")
+        checkout = self.copy_root / "origin/copy-order/1"
+        self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], False)
+        self.assertTrue((self.copy_root / "copies-source").is_dir())
+        next_run = self.start(command, real=True)
+        output, errors = next_run.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(next_run.returncode, 0, output + errors)
+        self.assertEqual(output, "started\n")
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux copy waiter")
+    def test_copied_gate_keeps_its_assignment_owner_during_the_wait(self) -> None:
+        gate = self.source / "scripts/production/gate.py"
+        gate.parent.mkdir(parents=True)
+        _ = gate.write_text(dedent("""\
+            import os
+            from pathlib import Path
+            import sys
+
+            sys.path.insert(0, os.environ['COPY_ORDER_CHECKOUT'])
+            from scripts.build_queue.first_step import checked_gate_assignment
+
+            with os.fdopen(int(os.environ['BUILDLOG_PREPARED_GATE_FD']), 'rb') as token:
+                assert token.read(32) == f'{os.getpid()}\\n'.encode('ascii')
+            file = Path(os.environ['BUILDLOG_PLACEMENT_FILE'])
+            grant = checked_gate_assignment((sys.executable, *sys.argv), Path.cwd(), file, ('natedev',))
+            assert grant.assignment.episode == os.environ['BUILDLOG_PLACEMENT_EPISODE']
+            print(Path.cwd(), flush=True)
+            """))
+        _ = copies.git(self.source, "add", "scripts/production/gate.py")
+        _ = copies.git(self.source, "commit", "-qm", "Add the fixture gate")
+        # No caller names the gate's machines (L2602 part a): the fixture's configuration gives natedev.
+        natedev_only = dedent("""\
+            from unittest import mock
+            from scripts.build_queue import first_step, placement
+            from scripts.copies import copies
+
+            _ = mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('natedev',), ())).start()
+            raise SystemExit(copies.main())
+            """)
+        process = self.start((sys.executable, "scripts/production/gate.py", "--tests-only"), real=True, exec_gap=natedev_only)
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 0, output + errors)
+        checkout = self.copy_root / "origin/copy-order/1"
+        self.assertIn(str(checkout), output.splitlines())
+        self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
+        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertTrue(self.queue.callers_released())
 
     def test_snapshot_command_inherits_the_runner_session(self) -> None:
         keys = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
         program = "import json, os\n" + f"print(json.dumps({{key: os.getenv(key, '') for key in {keys!r}}}))"
-        process = self.start((sys.executable, "-c", program))
-        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        with tempfile.TemporaryFile() as lock:
+            descriptor = fcntl.fcntl(lock, fcntl.F_DUPFD_CLOEXEC, 200)
+            self.addCleanup(os.close, descriptor)
+            with build_folders.inherit_build_lock(descriptor):
+                process = self.start((sys.executable, "-c", program))
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertEqual(output.strip(), json.dumps({key: self.build_sessions[key] for key in keys}))
 
@@ -767,10 +1067,11 @@ placement_once
 
     def verify_run_environment(self, tools: VerifyMacOffloadFixture) -> dict[str, str]:
         environment = {**tools.environment, **{key: os.environ[key] for key in (
-            "CONF_DIR", "COPIES_CONFIG", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
+            "CONF_DIR", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
             "SCRATCH_ROOT", "SCRATCH_COPIES_ROOT", "SCRATCH_HOLDS", "STAFF_FILE")},
             "ADMISSION_SOCKET": str(self.queue.socket_path), "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "",
-            "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5"}
+            "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5",
+            "BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"}
         _ = shutil.copy2(tools.root / "build_targets.conf", Path(environment["CONF_DIR"]) / "build_targets.conf")
         _ = shutil.copy2(tools.root / "mac settings.conf", Path(environment["CONF_DIR"]) / "mac settings.conf")
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
@@ -802,7 +1103,7 @@ placement_once
                         self.assertEqual(treekey.tree_key(str(snapshot)), treekey.tree_key(str(checkout)))
                         self.assertEqual(copies.copy_source(snapshot), canonical)
                         if not origin:
-                            with self.assertRaisesRegex(build_folders.InvalidFolderForm, "cannot read the origin URL"):
+                            with self.assertRaisesRegex(build_folders.InvalidFolderForm, "Git could not read the origin URL: .+"):
                                 with copies.standing(self.owner, snapshot, copies.CommittedSource("HEAD")):
                                     self.fail("A numbered copy needs a Git origin.")
                         else:
@@ -834,14 +1135,14 @@ placement_once
         self.assertEqual((snapshot / "src/lib.rs").read_text(), "pub fn unstaged() {}\n")
         self.assertEqual((snapshot / "src/new.rs").read_text(), "pub fn new() {}\n")
         self.assertFalse((snapshot / "src/main.rs").exists())
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         leave.touch()
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 75, output + errors)
         self.assertEqual(copies.git(tools.root, "count-objects", "-v"), before)
         self.assertEqual((tools.root / ".git/index").read_bytes(), index)
         self.assertFalse(snapshot.parent.exists())
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertNotIn("GIT_OBJECT_DIRECTORY", os.environ)
 
     def test_next_allocation_removes_a_stopped_verify_waiters_source_copy(self) -> None:
@@ -864,7 +1165,7 @@ placement_once
         self.assertFalse(leftover.exists())
         self.assertFalse(leftover.with_name(leftover.name + ".lease.json").exists())
         self.assertFalse(leftover.with_name(leftover.name + ".lock").exists())
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
 
     def test_verify_waiter_leaves_without_a_copy_lease_or_folder(self) -> None:
         tools = self.verify_source()
@@ -875,7 +1176,7 @@ placement_once
             process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 75, output + errors)
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
         self.assertFalse(list((self.root / "session").rglob("Cargo.toml")))
         with self.queue.loop_turn():
@@ -884,6 +1185,7 @@ placement_once
         self.assertTrue(any(isinstance(request, wire.CancelPlacement) for request in self.requests))
 
     def test_waiting_steps_take_numbered_copies_after_admission(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         caller_count = 7
@@ -958,7 +1260,7 @@ placement_once
                     errors[number] += output
             return f"Callers: {statuses}. Output: {errors}. Waits: {memory_waiters}, {hold_waiters}, {mac_waiters}."
 
-        def start_caller(variant: str) -> subprocess.Popen[str]:
+        def start_caller(variant: str) -> Launcher:
             caller = len(self.processes)
             board = self.root / f"board-{caller}"
             temporary = self.root / f"caller-{caller}-tmp"
@@ -966,19 +1268,20 @@ placement_once
             capacity_command = ("env", f"PYTHONPATH={CHECKOUT}", sys.executable, str(capacity_caller), str(endpoint), str(caller),
                                 source_key, str(tools.root))
             caller_environment = {**os.environ, "NUMBERED_COPY_TEST_CALLER": str(caller), "UNIT_RUN_DIR": str(board),
-                                  "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary)}
+                                  "VERIFY_SCRIPT": verify, "TMPDIR": str(temporary),
+                                  **machine_pin(("--local", "fixture"))[1]}
             if variant == "capacity":
                 process = subprocess.Popen(capacity_command,
                     cwd=tools.root, env=caller_environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.processes.append(process)
                 return process
             if variant == "mac":
-                remote = 'bash "$VERIFY_SCRIPT" test sample --mac fixture --no-cache'
-                local = 'exec bash "$VERIFY_SCRIPT" test sample --local fixture --no-cache'
+                remote = shlex.join(pinned_command(("--mac", "fixture"))) + ' bash "$VERIFY_SCRIPT" test sample --no-cache'
+                local = "exec " + shlex.join(pinned_command(("--local", "fixture"))) + ' bash "$VERIFY_SCRIPT" test sample --no-cache'
                 command = ("bash", "-c", remote + " && " + local)
                 options = ()
             else:
-                command = ("bash", verify, "test", "sample", "--local", "fixture", "--no-cache")
+                command = ("bash", verify, "test", "sample", "--no-cache")
                 options = ()
                 if variant == "env":
                     command = ("env", "MODE=ci", *command)
@@ -997,7 +1300,7 @@ placement_once
             listener.listen()
             listener.settimeout(60)
 
-            def next_running_step() -> tuple[Path, tuple[socket.socket, subprocess.Popen[str]]]:
+            def next_running_step() -> tuple[Path, tuple[socket.socket, Launcher]]:
                 try:
                     connection = steps.enter_context(listener.accept()[0])
                 except TimeoutError:
@@ -1077,7 +1380,7 @@ placement_once
             self.assertNotIn(verify_checkout, wrapper_folders)
             self.assertEqual(build_copies.source_checkout(verify_checkout), tools.root)
 
-            def finish_caller(process: subprocess.Popen[str]) -> None:
+            def finish_caller(process: Launcher) -> None:
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(process.returncode, 0, output + errors)
                 if process is env_caller:
@@ -1121,7 +1424,8 @@ placement_once
             ''').strip()
         _ = cargo.write_text(cargo.read_text().replace('if arguments[:2] == ["nextest", "run"]:', pause))
         tree = copies.git(tools.root, "rev-parse", "HEAD^{tree}").decode().strip()
-        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample", "--local", "fixture")
+        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample")
+        environment.update(machine_pin(("--local", "fixture"))[1])
         with (mock.patch.dict(os.environ, environment),
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener):
             listener.bind(str(endpoint))
@@ -1139,7 +1443,7 @@ placement_once
                         pid, cargo = int(launcher), int(cargo_pid)
                         cargo_exit = os.pidfd_open(cargo)
                         self.addCleanup(os.close, cargo_exit)
-                        launcher_exit = os.pidfd_open(pid)
+                        launcher_exit = open_descendant_pidfd(pid)
                         self.addCleanup(os.close, launcher_exit)
                         checkout = Path(folder)
                         self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -1155,7 +1459,7 @@ placement_once
                             ])
                             lease = cast(dict[str, object], json.loads(build_folders.lease_path(checkout).read_text()))
                             self.assertEqual(lease["pid"], pid)
-                            os.kill(pid, signal.SIGKILL)
+                            signal.pidfd_send_signal(launcher_exit, signal.SIGKILL)
                             self.assertTrue(select.select([launcher_exit], [], [], 30)[0])
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")
@@ -1167,7 +1471,8 @@ placement_once
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")
                     output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                    expected = 137 if stop == "launcher SIGKILL" else -signal.SIGTERM
+                    # A TERM to copies stops its command, frees the copy and exits 143 (List 1010).
+                    expected = 137 if stop == "launcher SIGKILL" else copies.TERMINATED_EXIT
                     self.assertEqual(process.returncode, expected, output + errors)
                     self.assertTrue(select.select([cargo_exit], [], [], TEST_HANG_GUARD_SECS)[0])
                     self.assertEqual(build_folders.build_folder_state(checkout), "free")
@@ -1200,7 +1505,7 @@ placement_once
         snapshot = Path(request.constraints.repository)
         self.assertEqual(snapshot.name, "source")
         self.assertEqual(build_folders.build_folder_state(snapshot.parent), "held")
-        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(copy_folders(self.copy_root), [])
 
         write_pressure_reading(self.queue.readings.pressure_path)
         self.queue.server.wake_loop()
@@ -1235,7 +1540,7 @@ placement_once
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         asset = "target/doc/sample/index.html"
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify),
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify),
                                  "--publish", asset)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
@@ -1252,8 +1557,9 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample --local fixture'
+        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample'
         for edited in ("src/lib.rs", "src/untracked.rs"):
             with self.subTest(edited=edited), mock.patch.dict(os.environ, environment):
                 process = self.start(("bash", "-c", command, "verify-doc", verify, edited))
@@ -1269,10 +1575,11 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         applied = "pub fn applied() {}\n"
         _ = (tools.root / "src/lib.rs").write_text(applied)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'touch target/ignored && exec bash "$1" doc sample --local fixture'
+        command = 'touch target/ignored && exec bash "$1" doc sample'
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify),
                                  "--apply-uncommitted", str(tools.root))
@@ -1288,9 +1595,10 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         command = ('git update-index --assume-unchanged -- src/lib.rs && '
-                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample --local fixture')
+                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample')
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -1305,6 +1613,7 @@ placement_once
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
+        environment.update(machine_pin(("--local", "fixture"))[1])
         cargo = tools.bin_directory / "cargo"
         heading = 'if arguments[:2] == ["nextest", "--version"]:'
         program = cargo.read_text()
@@ -1318,7 +1627,7 @@ placement_once
 
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify))
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 77, output + errors)
         self.assertIn("verify.sh: the prepared copy changed during the build. No doc pass was recorded.",
@@ -1414,7 +1723,7 @@ placement_once
                 self.assertEqual((checkout / "src/lib.rs").read_text(), "pub fn changed() {}\n")
                 self.assertEqual((checkout / "src/merged.rs").read_text(), "pub fn merged() {}\n")
                 self.assertEqual(treekey.tree_key(str(checkout)), treekey.committed_tree_key(tree.encode("ascii")))
-            self.assertFalse(self.copy_root.exists())
+            self.assertEqual(copy_folders(self.copy_root), [])
 
     def test_remote_grant_source_key_matches_the_prepared_copy(self) -> None:
         tools = self.verify_source()
@@ -1423,11 +1732,6 @@ placement_once
         remote_tmp = self.root / "remote-tmp"
         remote_tmp.mkdir()
         config = Path(environment["CONF_DIR"])
-        _ = write_config_fixture(config / "linux.conf", "offload=on\nhost=fake-linux\nslots=1\nkinds=check,doc\n",
-                                 template="mac_test")
-        targets = config / "build_targets.conf"
-        _ = targets.write_text(targets.read_text().replace("targets=mac,natedev", "targets=mac,peer,natedev")
-            + "kind.peer=ssh\nplatform.peer=linux\nsettings.peer=linux.conf\n")
         _ = (tools.root / "src/merged.rs").write_text("pub fn merged() {}\n")
         _ = copies.git(tools.root, "add", "src/merged.rs")
         _ = copies.git(tools.root, "commit", "-qm", "Add the merge source")
@@ -1448,7 +1752,6 @@ placement_once
             sys.path.insert(0, {str(CHECKOUT)!r})
             from scripts.buildlog import treekey
             from scripts.direct.wait_for_test_state import wait_for_file
-            from scripts.lib import copy_record
             from scripts.mac_test import offload
 
             class ParsedRequest(Exception):
@@ -1465,26 +1768,6 @@ placement_once
                        (root / "src/main.rs").read_text()]
                 if "TEST_REMOTE_ASSIGNMENT" in os.environ:
                     observed.with_suffix(".assignment").write_bytes(Path(arguments.assignment_file).read_bytes())
-                if "TEST_TRUST_CALLER" in os.environ:
-                    caller = Path(os.environ["TEST_TRUST_CALLER"])
-                    repo = request.repo_root
-                    accepted = offload.trusted_linux_source(repo)
-                    record = copy_record.read_record(repo / copy_record.RECORD)
-                    evidence = [
-                        offload.trusted_linux_source(caller), accepted,
-                        repo.parent == copy_record.root().resolve(),
-                        isinstance(record, copy_record.Registered),
-                        isinstance(record, copy_record.Registered) and "generated_source" in record.fields,
-                    ]
-                    observed.with_suffix(".trust").write_text(json.dumps(evidence))
-                    if request.verb == "doc":
-                        observed.with_suffix(".doc").write_text(json.dumps([
-                            str(repo), isinstance(request.source, offload.StagedDocSnapshot),
-                            (root / "src/main.rs").read_text(),
-                            record.fields.get("source_path") if isinstance(record, copy_record.Registered) else None,
-                        ]))
-                    if not accepted:
-                        os.environ.update(TEST_RUNNER_MAC="declined", TEST_RUNNER_STATUS="75", TEST_RUNNER_REASON="repo")
                 temporary = observed.with_suffix(".tmp")
                 temporary.write_text(json.dumps(row))
                 temporary.replace(observed)
@@ -1502,62 +1785,43 @@ placement_once
         other = self.root / "other-trusted"
         _ = copies.git(tools.root, "clone", "-q", str(tools.root), str(other))
         tools.write_executable(tools.bin_directory / "direnv", "#!/bin/sh\nexit 1\n")
-        for scenario in ("prepared", "clean-linux", "linux-doc", "trusted-linux",
-                         "untrusted-linux", "trusted-envrc",
-                         "untrusted-envrc", "mismatched-linux", "source-record", "retry"):
+        for scenario in ("prepared", "clean-linux", "trusted-linux", "trusted-envrc",
+                         "untrusted-envrc", "mismatched-linux", "retry"):
             with self.subTest(source=scenario):
-                envrc = scenario in ("trusted-envrc", "untrusted-envrc")
-                mismatch = scenario == "mismatched-linux"
-                source_record = scenario == "source-record"
-                doc = scenario == "linux-doc"
-                linux = envrc or mismatch or source_record or scenario in (
-                    "trusted-linux", "untrusted-linux", "clean-linux", "linux-doc",
-                )
-                trusted = scenario in ("trusted-linux", "trusted-envrc", "clean-linux", "linux-doc")
                 if scenario == "trusted-envrc":
                     _ = (tools.root / ".envrc").write_text("export FIXTURE_ENVRC=1\n")
                     _ = copies.git(tools.root, "add", "-f", ".envrc")
                     _ = copies.git(tools.root, "commit", "-qm", "Add the approved envrc")
-                if mismatch:
+                if scenario == "mismatched-linux":
                     _ = copies.git(tools.root, "rm", "-q", ".envrc")
                     _ = copies.git(tools.root, "commit", "-qm", "Remove the envrc")
+                if scenario in ("clean-linux", "trusted-linux", "trusted-envrc", "untrusted-envrc", "mismatched-linux"):
+                    caller = other if scenario == "mismatched-linux" else tools.root
+                    trusted_folder = "other-repository" if scenario == "untrusted-envrc" else caller.name
+                    _ = write_config_fixture(config / "nix_env.conf", f"trusted_home_folders={trusted_folder}\n")
+                    with locked_environment({**os.environ, **environment, "HOME": str(self.root),
+                                             "TMPDIR": str(remote_tmp)}, self.queue.loop_access):
+                        self.assert_ssh_source(tools.root, caller, revision, scenario)
+                    continue
                 observed = self.root / f"remote-{scenario}.json"
                 ready = self.root / f"remote-{scenario}-ready"
-                words = ("bash", str(verify), "doc" if doc else "check", "sample",
-                         "--target", "peer" if linux else "mac")
-                case_environment = {**environment, "VERIFY_MAC_RUNNER": str(parser_runner),
+                words = ("bash", str(verify), "check", "sample")
+                case_environment = {**environment, **machine_pin(("--target", "mac"))[1],
+                                    "VERIFY_MAC_RUNNER": str(parser_runner),
                                     "TEST_REMOTE_SOURCE": str(observed), "COPY_ORDER_CHECK": str(started),
                                     "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"}
                 if scenario == "retry":
-                    words = words[:-2]
-                if scenario == "retry" or (linux and scenario != "clean-linux"):
+                    case_environment.update(machine_pin(())[1])
                     startup = self.root / f"{scenario}-verify-startup.sh"
                     commands = [
                         f'if [[ "$0" == {shlex.quote(str(verify))} && "$PWD" == "${{COPIES_STEP_SOURCE:-}}" ]]; then',
                         "unset BASH_ENV",
                         "printf '%s\\n' 'fn main() { let _ = 1; }' > src/main.rs",
                     ]
-                    if mismatch:
-                        commands.append("export COPIES_STEP_REPOSITORY=" + shlex.quote(str(other)))
-                    if source_record:
-                        admitted = shlex.quote(str(observed.with_suffix(".source")))
-                        commands.append("printf '{}' > .scratch.json && git add -f .scratch.json"
-                                        + " && git add src/main.rs src/lib.rs && "
-                                        + f"(git rev-parse --show-toplevel && git write-tree) > {admitted}")
                     _ = startup.write_text("\n".join([*commands, "fi", ""]))
                     case_environment["BASH_ENV"] = str(startup)
                 if scenario == "prepared":
                     case_environment["TEST_REMOTE_ASSIGNMENT"] = "1"
-                if linux:
-                    trusted_folder = other.name if mismatch else tools.root.name if trusted else "other-repository"
-                    _ = write_config_fixture(config / "nix_env.conf", f"trusted_home_folders={trusted_folder}\n")
-                    case_environment.update(HOME=str(self.root), TMPDIR=str(remote_tmp),
-                                            TEST_TRUST_CALLER=str(other if mismatch else tools.root))
-                    ready.touch()
-                if scenario in ("clean-linux", "trusted-linux", "trusted-envrc", "untrusted-envrc", "mismatched-linux"):
-                    with locked_environment({**os.environ, **case_environment}, self.queue.loop_access):
-                        self.assert_ssh_source(tools.root, other if mismatch else tools.root, revision, scenario)
-                    continue
                 if scenario == "retry":
                     case_environment.update(TEST_RUNNER_MAC="declined", TEST_RUNNER_STATUS="75",
                         TEST_RUNNER_REASON="source_changed", TEST_PROVIDER_ALLOW_RUNNER_REFUSALS="1",
@@ -1578,23 +1842,7 @@ placement_once
                 with (mock.patch.object(self.queue.server, "host_probe", new=provider),
                       mock.patch.dict(os.environ, case_environment)):
                     process = self.start(words, "--apply-uncommitted", str(tools.root), "--merge", revision)
-                    if source_record:
-                        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                        self.assertEqual(process.returncode, 2, stdout + stderr)
-                        self.assertIn("the admitted tree contains .scratch.json", stderr)
-                        self.assertFalse(observed.exists())
-                        self.assertFalse(self.copy_root.exists())
-                        caller, tree = observed.with_suffix(".source").read_text().splitlines()
-                        request = next(request for request in self.requests[first_request:]
-                                       if isinstance(request, wire.PlacementRequest))
-                        self.assertEqual(request.constraints.repository, caller)
-                        expected = execution_identity.SourceKeyKnown(treekey.committed_tree_key(tree.encode("ascii")))
-                        self.assertEqual(request.constraints.source_key, expected)
-                        grant = next(reply for reply in self.replies[first_reply:] if isinstance(reply, wire.Assignment))
-                        self.assertEqual(grant.assignment.destination.provider, "ssh")
-                        self.assertEqual(grant.assignment.source_key, expected)
-                        continue
-                    if scenario == "retry" or linux:
+                    if scenario == "retry":
                         wait_until(lambda: observed.exists() or process.poll() is not None, self.root,
                                    timeout=45, processes=(process,))
                         self.assertTrue(observed.exists(), process.communicate(timeout=5) if process.poll() is not None else "")
@@ -1622,20 +1870,7 @@ placement_once
                         release.touch()
                     else:
                         local_key, content = "", ""
-                    if linux:
-                        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                        self.assertTrue(observed.exists(), stdout + stderr)
-                        caller_trusted, runner_trusted, under_scratch, registered, marked = cast(
-                            list[bool], json.loads(observed.with_suffix(".trust").read_text()))
-                        self.assertEqual(caller_trusted, trusted or mismatch)
-                        self.assertEqual(runner_trusted, trusted, "Linux source approval changed in the copy")
-                        self.assertTrue(under_scratch and registered, "The SSH checkout needs a scratch record")
-                        self.assertEqual(marked, trusted)
-                        self.assertEqual(process.returncode, 0 if trusted else 2, stdout + stderr)
-                        if not trusted:
-                            self.assertIn("target peer refused: repo", stderr)
-                    else:
-                        self.finish(process)
+                    self.finish(process)
                     if scenario == "retry":
                         self.assertEqual(content, "pub fn retried() {}\n")
                         local = next(reply for reply in self.replies[first_reply:]
@@ -1647,24 +1882,15 @@ placement_once
                         self.assertTrue(any(row.get("kind") == "step" and row.get("tree_key") == local_key
                                             for row in records), records)
                     else:
-                        self.assertFalse(self.copy_root.exists())
+                        self.assertEqual(copy_folders(self.copy_root), [])
                     cwd, supplied_root, executed_key, library, merged, binary = cast(
                         list[str], json.loads(observed.read_text()))
                     self.assertEqual(cwd, supplied_root)
                     if scenario == "retry":
                         self.assertEqual(binary, "fn main() { let _ = 1; }\n")
-                    if doc:
-                        repo, staged, main, caller = cast(
-                            tuple[str, bool, str, str], json.loads(observed.with_suffix(".doc").read_text()))
-                        self.assertTrue(staged)
-                        self.assertEqual(repo, supplied_root)
-                        self.assertEqual(main, "fn main() {}\n")
-                        self.assertEqual(caller, str(tools.root))
                     self.assertEqual(library, "pub fn changed() {}\n")
                     self.assertEqual(merged, "pub fn merged() {}\n")
                     grant = next(reply for reply in self.replies[first_reply:] if isinstance(reply, wire.Assignment))
-                    if linux:
-                        self.assertEqual(grant.assignment.destination.provider, "ssh")
                     self.assertEqual(grant.assignment.source_key, execution_identity.SourceKeyKnown(executed_key))
                     if scenario == "prepared":
                         self.assertEqual(grant.assignment.source_key, execution_identity.SourceKeyKnown(key or ""))
@@ -1673,14 +1899,28 @@ placement_once
                         self.assertIsInstance(saved, wire.Assignment)
                         self.assertEqual(saved.assignment.source_key, execution_identity.SourceKeyKnown(executed_key))
 
+    def test_remote_checkout_refuses_a_source_record_in_the_admitted_tree(self) -> None:
+        tools = self.verify_source()
+        environment = self.verify_run_environment(tools)
+        _ = (tools.root / copy_record.RECORD).write_text("{}")
+        _ = copies.git(tools.root, "add", "-f", copy_record.RECORD)
+        tree = copies.staged_tree(tools.root, include_worktree=True)
+        trust = copies.SshSourceTrust(offload.trusted_linux_source, nix_env.trusted_root, nix_env.registered_worktree)
+        with locked_environment({**os.environ, **environment, "HOME": str(self.root)}, self.queue.loop_access):
+            with self.assertRaisesRegex(copies.CopyError, f"the admitted tree contains {copy_record.RECORD}"):
+                with copies.remote_step_source(tools.root, tree, tools.root, trust):
+                    self.fail("the admitted tree opened")
+        self.assertFalse(self.copy_root.exists())
+
     def test_verify_request_only_keeps_the_first_step_routing_and_creates_no_copy(self) -> None:
         tools = self.verify_source()
         source_key = treekey.committed_tree_key(copies.git(tools.root, "rev-parse", "HEAD^{tree}").strip())
         cases: tuple[tuple[tuple[str, ...], placement.HostSelection, target_config.StepRoute], ...] = (
             (("check", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
-            (("build", "sample", "--target", "mac"), placement.PinnedHost("mac"), target_config.PinnedTarget("mac")),
-            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(),
-                target_config.LocalRequired("requires Linux eventfd")),
+            # List 2602: the fixture's producer pin stands in for each old machine flag; a Mac pin is a Mac-only run.
+            (("build", "sample", "--target", "mac"), placement.MacOnlyHost(), target_config.MAC_ONLY),
+            # A natedev pin sends no fact; the queue takes the pin at the assignment (L2602 part a).
+            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             (("test", "sample", "--mac", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("lint", "sample"), placement.ConfiguredOrder(), target_config.WRITES_TREE),
             (("doc", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
@@ -1694,8 +1934,9 @@ placement_once
                     "BUILDLOG_FIRST_STEP_PID": str(os.getpid()), "BUILDLOG_FIRST_STEP_EPISODE": episode,
                     "BUILDLOG_FIRST_STEP_SINCE": str(since), "ADMISSION_SOCKET": str(self.queue.socket_path)}
                 started = time.monotonic()
-                result = subprocess.run(["bash", str(CHECKOUT / "scripts/direct/verify.sh"), *arguments],
-                    cwd=tools.root, env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                words, pin = machine_pin(arguments)
+                result = subprocess.run(["bash", str(CHECKOUT / "scripts/direct/verify.sh"), *words],
+                    cwd=tools.root, env={**environment, **pin}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 elapsed = time.monotonic() - started
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 request = wire.parse_request(request_file.read_text())
@@ -1707,13 +1948,16 @@ placement_once
                 self.assertEqual(request.constraints.repository, str(tools.root))
                 self.assertEqual(request.constraints.source_key, execution_identity.SourceKeyKnown(source_key))
                 self.assertEqual(request.constraints.selection, selection)
-                self.assertEqual(request.route, route)
+                # The request sends no route; the queue makes the route from the request's fields (L2918).
+                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(named_machines.field_route(request), route)
                 self.assertIsInstance(request.local, wire.LocalAdmissionContext)
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 self.assertEqual(request.local.argv, request.constraints.command)
                 self.assertFalse((tools.root / "build").exists())
-                self.assertTrue(all(isinstance(request, wire.BuildHistoryRequest) for request in self.requests),
-                    self.requests)
+                # verify.sh also asks the queue for the producer's pin (List 2602).
+                self.assertTrue(all(isinstance(request, (wire.BuildHistoryRequest, wire.MachinePinRequest))
+                                    for request in self.requests), self.requests)
                 print(f"verify {arguments[0]} startup to its first placement request: {elapsed:.3f} s")
         self.assertTrue(tools.cargo_events())
         self.assertTrue(all(event["args"][0] == "metadata" or "--version" in event["args"]

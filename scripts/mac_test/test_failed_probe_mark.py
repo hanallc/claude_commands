@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
-from decimal import Decimal
 import fcntl
 import io
 import json
@@ -13,22 +12,25 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.aws_target import ledger
 from scripts.build_queue import admission_protocol as wire, admission_service as service
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
-from scripts.lib.process_group import send_process_group
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
+from scripts.lib import build_folders
+from scripts.lib.process_group import open_descendant_pidfd
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_private_build_roots
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 
@@ -36,20 +38,21 @@ VERIFY = Path(__file__).resolve().parents[1] / "direct/verify.sh"
 
 
 class FailedProbeTests(OffloadCommandFixture):
-    linux_settings: Path = Path()
+    box_settings: Path = Path()
 
     @override
     def setUp(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, verify_test_environment(), clear=True)))
         super().setUp()
-        self.linux_settings = self.root / "box.conf"
-        _ = write_config_fixture(self.linux_settings,
-            "offload=on\nhost=fake-box\nkinds=test,check,lint,doc,build\n"
+        self.box_settings = self.root / "box.conf"
+        _ = write_config_fixture(self.box_settings,
+            "host=fake-box\nlinux_only.hana=\n"
             + "shell_timeout_s=2\nparity.rustc=fixture\nparity.nextest=fixture\n"
             + "parity.mend=fixture\nparity.scripts_commit=fixture\n", template="mac_test")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=mac,natedev,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\nkind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n"
+            + "kind.natedev=local\nplatform.natedev=linux\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n"
+            + "enabled.box=on\nlanes.box.hana=1\nlanes.box.other=1\n"
             + UNREACHABLE_WAIT_FIXTURE)
         self.environment.update({name: "" for name in (
             "UNIT_RUN_DIR", "UNIT_SESSION_DIR", "UNIT_TEAM_ROLE", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")})
@@ -64,7 +67,7 @@ class FailedProbeTests(OffloadCommandFixture):
 
     def probe(self, target: str = "box") -> offload.ProbeResult:
         self.sync_fixture()
-        config = eligibility.read_config(self.config_path if target == "mac" else self.linux_settings)
+        config = eligibility.read_config(self.config_path if target == "mac" else self.box_settings)
         return offload.probe_mac(offload.ProcessController(), config, self.identity, target)
 
     def healthy(self) -> None:
@@ -80,7 +83,7 @@ class FailedProbeTests(OffloadCommandFixture):
         args = mac_test.CliArguments()
         args.target = target
         args.repo_root = str(self.repository if repository is None else repository)
-        args.settings = str(self.config_path if target == "mac" else self.linux_settings)
+        args.settings = str(self.config_path if target == "mac" else self.box_settings)
         output = io.StringIO()
         with redirect_stdout(output):
             status = mac_test.command_free_now(args, mac_test.state_paths(target))
@@ -103,7 +106,7 @@ class FailedProbeTests(OffloadCommandFixture):
 
     def test_two_mac_eligibility_reads_share_the_failure_backoff(self) -> None:
         target = target_config.configured_ssh_target("mac")
-        for failure in (offload.COMMAND_COULD_NOT_START, offload.COMMAND_TIMED_OUT,
+        for failure in (command_capture.COMMAND_COULD_NOT_START, command_capture.COMMAND_TIMED_OUT,
                         offload.CommandOutput(255, "", "private connection refused")):
             with self.subTest(failure=type(failure).__name__):
                 eligibility.backoff_path("mac").unlink(missing_ok=True)
@@ -118,12 +121,13 @@ class FailedProbeTests(OffloadCommandFixture):
                 self.assertIsInstance(second, targets.ExcludedTarget)
                 self.assertEqual(capture.call_count, 1)
                 self.assertIsInstance(eligibility.read_backoff(time.time(), "mac"), eligibility.ActiveBackoff)
-                self.assertIsInstance(eligibility.read_failed_probe("mac"), eligibility.FailedProbe)
+                self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory(), time.time()),
+                                      eligibility.FailedProbe)
 
     def test_probe_logs_only_failure_and_recovery_transitions(self) -> None:
         config = eligibility.read_config(self.config_path)
         errors = io.StringIO()
-        with mock.patch.object(offload.ProcessController, "capture", return_value=offload.COMMAND_COULD_NOT_START) as capture, \
+        with mock.patch.object(offload.ProcessController, "capture", return_value=command_capture.COMMAND_COULD_NOT_START) as capture, \
              redirect_stderr(errors):
             for _ in range(3):
                 self.assertIsInstance(offload.probe_mac(offload.ProcessController(), config, self.identity),
@@ -137,19 +141,16 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(len(lines), 2)
         self.assertIn("could not start", lines[0])
         self.assertIn("reachable again", lines[1])
-        self.assertIsInstance(eligibility.read_failed_probe("mac"), eligibility.NoFailedProbe)
+        self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory(), time.time()),
+                              eligibility.NoFailedProbe)
         self.assertIsInstance(eligibility.read_backoff(time.time(), "mac"), eligibility.NoBackoff)
 
     def test_version_decline_stays_repository_specific_after_backoff_expires(self) -> None:
         self.healthy()
-        self.fixture["probe_lines"][-3] = "nextest=wrong"
-        with redirect_stderr(io.StringIO()):
-            probe = self.probe()
-        self.assertIsInstance(probe, offload.UnavailableProbe)
+        offload.write_version_decline("box", self.identity.name)
         self.assertIsInstance(eligibility.read_backoff(time.time(), "box"), eligibility.NoBackoff)
         self.assertEqual(self.free(), "bad")
         offload.write_backoff(time.time() - 1, "box")
-        _ = eligibility.linux_version_decline_path("box", "hana").write_text("0")
         self.assertEqual(self.free(), "bad")
         other = self.root / "other"
         _ = subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True)
@@ -158,7 +159,7 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertIsInstance(self.probe(), offload.ProbeSnapshot)
         self.assertEqual(self.free(), "bad", "A target probe must keep a repository decline")
 
-    def test_failed_reach_stays_bad_for_every_repository_until_a_good_probe(self) -> None:
+    def test_failed_probe_blocks_all_repositories_only_until_its_deadline(self) -> None:
         self.fixture["probe_status"] = 255
         with redirect_stderr(io.StringIO()):
             self.assertIsInstance(self.probe(), offload.UnavailableProbe)
@@ -167,6 +168,11 @@ class FailedProbeTests(OffloadCommandFixture):
         _ = subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True)
         self.assertEqual(self.free(), "bad")
         self.assertEqual(self.free(repository=other), "bad")
+        failure = eligibility.read_failed_probe(eligibility.state_directory("box"), time.time())
+        assert isinstance(failure, eligibility.FailedProbe), failure
+        with mock.patch.object(time, "time", return_value=failure.until):
+            self.assertEqual(self.free(), "free")
+            self.assertEqual(self.free(repository=other), "free")
         self.healthy()
         self.assertIsInstance(self.probe(), offload.ProbeSnapshot)
         self.assertEqual(self.free(), "free")
@@ -184,7 +190,7 @@ class FailedProbeTests(OffloadCommandFixture):
         claim = next(claim for claim in mac_test.read_claims(mac_test.state_paths("box"))
                      if claim.record["pid"] == os.getpid())
         self.assertEqual(claim.record["what"], "nextest hana")
-        self.assertEqual((self.root / "reservation").read_text(), f"box\t{self.linux_settings}\n")
+        self.assertEqual((self.root / "reservation").read_text(), f"box\t{self.box_settings}\n")
         self.assertGreater(len(self.events()), before)
         self.assertEqual(self.release_reservation(), 0)
 
@@ -220,7 +226,7 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(len(probes), 1, probes)
         self.assertEqual(probes[0]["args"][-1], "true")
         self.assertFalse(probes[0]["claimed"], "the probe must precede the claim")
-        self.assertEqual((self.root / "ssh-reservation").read_text(), f"box\t{self.linux_settings}\n")
+        self.assertEqual((self.root / "ssh-reservation").read_text(), f"box\t{self.box_settings}\n")
         self.assertEqual(self.release_reservation(), 0)
 
     def test_bad_mark_preserves_busy_blocked_and_off_precedence(self) -> None:
@@ -237,7 +243,7 @@ class FailedProbeTests(OffloadCommandFixture):
             "session": None, "showrunner": None,
             "state": "active", "ci": "not_configured", "free_message": {"kind": "not_needed"}}))
         self.assertEqual(self.free(), "blocked")
-        _ = write_config_fixture(self.linux_settings, "offload=off\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.box=off\n")
         self.assertEqual(self.free(), "off")
 
     def test_reach_error_prints_only_the_last_nonempty_stderr_line(self) -> None:
@@ -252,13 +258,13 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(self.free("mac"), "bad")
 
 
-    def test_failed_mark_precedes_aws_status_and_mac_status_then_clears(self) -> None:
+    def test_failed_mark_precedes_status_on_both_macs_then_clears(self) -> None:
         self.fixture["probe_status"] = 255
         for name in ("mac", "box"):
             with redirect_stderr(io.StringIO()):
                 self.assertIsInstance(self.probe(name), offload.UnavailableProbe)
-        linux = target_config.SshTarget("box", "linux", self.root / "linux.conf")
-        self.assertIsInstance(targets.target_state(linux), targets.Unreachable)
+        box = target_config.configured_ssh_target("box")
+        self.assertIsInstance(targets.target_state(box), targets.Unreachable)
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
@@ -273,6 +279,8 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(output.getvalue(), "free\n")
 
     def install_script_copy_tools(self) -> None:
+        holder = self.stub_directory / "fixed-folder-holder"
+        _ = holder.write_text(holder.read_text().replace('return_value=machine', 'return_value="mac"'))
         stub = self.bin_directory / "command-stub"
         source = stub.read_text().replace('command=${0##*/}',
             'command=${0##*/}\n'
@@ -288,15 +296,13 @@ class FailedProbeTests(OffloadCommandFixture):
         receiver = self.stub_directory / "receive-tree.py"
         self.write_executable(receiver,
             'import shlex, subprocess, sys\nfrom pathlib import Path\n'
-            + 'from scripts.copies import copies\n'
             + 'source = Path(sys.argv[1])\n'
             + 'destination = Path.home() / shlex.split(sys.argv[2].split(":", 1)[1])[0]\n'
             + 'destination.mkdir(parents=True, exist_ok=True)\n'
             # The real copy excludes /.git, and the fixture's Git objects are read-only.
             + 'for entry in source.iterdir():\n'
             + '    if entry.name != ".git":\n'
-            + '        subprocess.run(["cp", "-a", str(entry), str(destination)], check=True)\n'
-            + 'copies.mark_mirror(destination, "verify", "hana", "fixture")\n')
+            + '        subprocess.run(["cp", "-a", str(entry), str(destination)], check=True)\n')
         source = source.replace('    exit "$rsync_status"',
             '    if [[ " $* " != *" --files-from="* ]]; then\n'
             + f'        {shlex.quote(sys.executable)} {shlex.quote(str(receiver))} "${{@: -2:1}}" "${{!#}}" || exit $?\n'
@@ -326,9 +332,9 @@ class FailedProbeTests(OffloadCommandFixture):
         self.sync_fixture()
         self.install_script_copy_tools()
         _ = (self.stub_directory / "remote-stamp").write_text("old")
-        mirror = Path(self.environment["HOME"]) / offload.remote_mirror(self.identity, "box")
-        mirror.mkdir(parents=True)
-        stale_source = mirror / "stale-source"
+        checkout = build_folders.check_fixed_repository_placement(self.identity.policy_name, machine="mac")
+        checkout.mkdir(parents=True)
+        stale_source = checkout / "stale-source"
         _ = stale_source.write_text("old repository tree")
         _ = (self.repository / "stale-source").write_text("current repository tree")
         target = target_config.configured_ssh_target("box")
@@ -351,7 +357,8 @@ class FailedProbeTests(OffloadCommandFixture):
         with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         elapsed = time.monotonic() - started
-        self.assertIsInstance(eligibility.read_failed_probe("box"), eligibility.NoFailedProbe)
+        self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory("box"), time.time()),
+                              eligibility.NoFailedProbe)
         self.assertEqual(eligibility.linux_version_decline_path("box", "hana").read_text(), decline)
         self.assertEqual(stale_source.read_text(), "current repository tree")
         copies = [event for event in self.events() if event["command"] == "rsync"]
@@ -366,7 +373,7 @@ class FailedProbeTests(OffloadCommandFixture):
 
     def test_new_pinned_step_reserves_before_recovery_can_take_its_claim(self) -> None:
         self.healthy()
-        self.fixture["probe_lines"][-3] = "nextest=wrong"
+        self.fixture["probe_status"] = 255
         with redirect_stderr(io.StringIO()):
             self.assertIsInstance(self.probe(), offload.UnavailableProbe)
         self.assertEqual(self.free(), "bad")
@@ -409,10 +416,10 @@ class FailedProbeTests(OffloadCommandFixture):
                 self.assertEqual(build_targets.command_pinned_eligible(args, targets.ANY_ELIGIBLE_TARGET), 0)
             self.assertEqual(mac_test.read_claims(mac_test.state_paths("box")), ())
             self.assertEqual(build_targets.command_reserve(args), 0)
-            self.assertIn(f"box\teligible\t-\t{self.linux_settings}\tlinux\n", output.getvalue())
+            self.assertIn(f"box\teligible\t-\t{self.box_settings}\tmacos\n", output.getvalue())
             claim, = mac_test.read_claims(mac_test.state_paths("box"))
             self.assertEqual(claim.record["pid"], os.getpid())
-            self.assertEqual(Path(args.reservation_file).read_text(), f"box\t{self.linux_settings}\n")
+            self.assertEqual(Path(args.reservation_file).read_text(), f"box\t{self.box_settings}\n")
         finally:
             if recovery_started:
                 with (self.stub_directory / "continue-probe").open("w") as release:
@@ -439,6 +446,8 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(self.free(), "bad")
 
     def test_mac_version_decline_clears_when_the_next_run_matches(self) -> None:
+        offload.write_version_decline("mac", self.identity.name)
+        self.assertEqual(self.free("mac"), "bad")
         self.fixture["run_lines"] = [{"stream": "stdout", "text": "mac version mismatch: nextest differs"}]
         self.fixture["run_status_reported"] = False
         self.fixture["run_ssh_status"] = 1
@@ -463,12 +472,14 @@ class FailedProbeTests(OffloadCommandFixture):
         self.healthy()
         self.assertEqual(self.reserve(new_step=True), 0)
         count = len(self.events())
+        self.assertEqual(self.free(), "busy")
         target = target_config.configured_ssh_target("box")
-        result = build_targets.ssh_target_eligibility(target, self.repository, "hana", "test",
-                                                     targets.ANY_ELIGIBLE_TARGET, new_step=True)
-        self.assertIsInstance(result, targets.ExcludedTarget)
+        build_targets.start_probe_recovery(target, self.repository, "hana", "test")
+        with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertEqual(len(self.events()), count)
-        self.assertIsInstance(eligibility.read_failed_probe("box"), eligibility.FailedProbe)
+        self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory("box"), time.time()),
+                              eligibility.FailedProbe)
         self.assertEqual(self.release_reservation(), 0)
 
     def install_probe_gate(self) -> Path:
@@ -521,7 +532,8 @@ fi
                       if not event["args"][-1].startswith("printf") and event["args"][-1] != "true"]
             self.assertEqual(len(probes), 1)
             self.assertEqual(self.free("mac"), "busy")
-            self.assertIsInstance(eligibility.read_failed_probe(), eligibility.FailedProbe)
+            self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory(), time.time()),
+                                  eligibility.FailedProbe)
         finally:
             self.finish_recovery("mac")
         self.assertEqual(self.free("mac"), "free")
@@ -529,8 +541,10 @@ fi
     def test_stopped_recovery_releases_its_claim_and_the_next_step_can_recover(self) -> None:
         self.fixture["probe_status"] = 255
         with redirect_stderr(io.StringIO()):
-            self.assertIsInstance(self.probe(), offload.UnavailableProbe)
+            self.assertIsInstance(self.probe("mac"), offload.UnavailableProbe)
         self.healthy()
+        self.config.update({f"parity.{name}": "fixture" for name in ("rustc", "nextest", "mend", "scripts_commit")})
+        self.sync_config()
         self.install_script_copy_tools()
         ready = self.install_probe_gate()
         reaped = threading.Event()
@@ -545,54 +559,35 @@ fi
             return result
 
         _ = self.enterContext(mock.patch.object(os, "waitpid", side_effect=observe_reap))
-        build_targets.start_probe_recovery(target_config.configured_ssh_target("box"), self.repository, "hana", "test")
+        build_targets.start_probe_recovery(target_config.configured_ssh_target("mac"), self.repository, "hana", "test")
         with ready.open() as notification:
             self.assertEqual(notification.readline(), "ready\n")
-        claim, = mac_test.read_claims(mac_test.state_paths("box"))
+        claim, = mac_test.read_claims(mac_test.state_paths("mac"))
 
-        def stop_recovery_group() -> None:
+        if sys.platform == "linux":
+            descriptor = open_descendant_pidfd(claim.record["pid"])
             try:
-                send_process_group(claim.record["pid"], signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-
-        self.addCleanup(stop_recovery_group)
-        os.kill(claim.record["pid"], signal.SIGTERM)
-        with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            finally:
+                os.close(descriptor)
+        else:
+            os.kill(claim.record["pid"], signal.SIGTERM)
+        with (eligibility.state_directory("mac") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-        self.assertEqual(mac_test.read_claims(mac_test.state_paths("box")), ())
-        self.assertEqual(self.free(), "bad")
+        self.assertEqual(mac_test.read_claims(mac_test.state_paths("mac")), ())
+        self.assertEqual(self.free("mac"), "bad")
         self.assertTrue(reaped.wait(5), "the recovery child was not reaped")
         pid, status = statuses[0]
         self.assertEqual(pid, claim.record["pid"])
         self.assertEqual(os.waitstatus_to_exitcode(status), 143)
-        result = build_targets.ssh_target_eligibility(target_config.configured_ssh_target("box"),
+        result = build_targets.ssh_target_eligibility(target_config.configured_ssh_target("mac"),
             self.repository, "hana", "test", targets.ANY_ELIGIBLE_TARGET, new_step=True)
         self.assertIsInstance(result, targets.EligibleTarget)
-        with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
+        with (eligibility.state_directory("mac") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-        self.assertEqual(self.free(), "free")
+        self.assertEqual(self.free("mac"), "free")
 
-    def test_recovery_preserves_the_repository_decline_when_tools_still_differ(self) -> None:
-        self.fixture["probe_status"] = 255
-        with redirect_stderr(io.StringIO()):
-            self.assertIsInstance(self.probe(), offload.UnavailableProbe)
-        offload.write_version_decline("box", "hana")
-        record = eligibility.linux_version_decline_path("box", "hana")
-        previous = record.read_text()
-        self.healthy()
-        self.fixture["probe_lines"][-3] = "nextest=wrong"
-        self.sync_fixture()
-        self.install_script_copy_tools()
-        result = build_targets.ssh_target_eligibility(target_config.configured_ssh_target("box"),
-            self.repository, "hana", "test", targets.ANY_ELIGIBLE_TARGET, new_step=True)
-        self.assertIsInstance(result, targets.EligibleTarget)
-        with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        self.assertEqual(record.read_text(), previous)
-        self.assertIsInstance(eligibility.read_failed_probe("box"), eligibility.FailedProbe)
-
-    def test_recovery_copies_an_absent_mirror_before_the_real_linux_shell_probe(self) -> None:
+    def test_recovery_copies_an_absent_checkout_before_the_real_mac_probe(self) -> None:
         self.fixture["probe_status"] = 255
         with redirect_stderr(io.StringIO()):
             self.assertIsInstance(self.probe(), offload.UnavailableProbe)
@@ -600,35 +595,29 @@ fi
         self.install_script_copy_tools()
         _ = (self.repository / "flake.nix").write_text("{ outputs = _: {}; }\n")
         _ = (self.repository / "flake.lock").write_text("{}\n")
-        _ = write_config_fixture(self.linux_settings,
-            "shell_cache=.local/state/probe-shells\ndevshell=default\n", template="mac_test")
         home = Path(self.environment["HOME"])
         _ = copy_helpers(home, *COPY_HELPERS)
-        for name, program in {
-            "nix": '#!/bin/sh\nprintf "export IN_NIX_SHELL=1\\n"\n',
-            "cargo-nextest": '#!/bin/sh\nprintf "fixture\\n"\n',
-            "cargo-mend": '#!/bin/sh\nprintf "fixture\\n"\n',
-        }.items():
-            path = self.bin_directory / name
-            _ = path.write_text(program)
-            path.chmod(0o755)
+        free_space = self.bin_directory / "osascript"
+        _ = free_space.write_text('#!/bin/sh\nprintf "128849018880\n"\n')
+        free_space.chmod(0o755)
         ssh = self.bin_directory / "ssh"
         ssh.unlink()
         self.write_executable(ssh, r'''
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 command = sys.argv[-1]
+if "mac_queue_run.py hold-offload-folder " in command:
+    holder = os.environ["MAC_TEST_STUB_DIR"] + "/fixed-folder-holder"
+    os.execv(holder, [holder, command])
 if command == "true":
     raise SystemExit(0)
 if command.startswith("printf"):
     raise SystemExit(subprocess.run(["bash", "-c", command], check=False).returncode)
-words = shlex.split(command)
 if "dispatch_start_settled=" in command and "leftovers=0" in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)
-if "probe" in words and any("linux_runner.py" in word for word in words):
+if 'NSURLVolumeAvailableCapacityForImportantUsageKey' in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)
 raise SystemExit("Unexpected remote command: " + command)
 ''')
@@ -638,17 +627,17 @@ raise SystemExit("Unexpected remote command: " + command)
         with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertEqual(self.free(), "free")
-        mirror = home / offload.remote_mirror(self.identity, "box")
-        self.assertEqual((mirror / "flake.nix").read_text(), (self.repository / "flake.nix").read_text())
-        self.assertEqual((mirror / "flake.lock").read_text(), (self.repository / "flake.lock").read_text())
+        checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+        self.assertEqual((checkout / "flake.nix").read_text(), (self.repository / "flake.nix").read_text())
+        self.assertEqual((checkout / "flake.lock").read_text(), (self.repository / "flake.lock").read_text())
         self.assertEqual(mac_test.read_claims(mac_test.state_paths("box")), ())
 
 
 class StepRecoveryTests(VerifyLintScopeFixture):
     def test_each_compiling_lint_command_has_one_placement_episode(self) -> None:
         settings = self.root / "mac_test.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.root.name}=\n")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(settings, f"linux_only.{self.root.name}=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
@@ -689,33 +678,31 @@ class StepRecoveryTests(VerifyLintScopeFixture):
         self.assertEqual([request for request in requests if "taplo" in request.constraints.command], [])
         self.assertEqual(list((self.root / "mac-state/claims").glob("*.json")), [])
 
-    def test_local_work_finishes_while_a_new_step_recovers_linux(self) -> None:
-        _ = write_config_fixture(self.root / "mac_test.conf", f"offload=on\nlinux_only.{self.root.name}=\n")
-        _ = write_config_fixture(self.root / "linux.conf",
-            "offload=on\nhost=fake-linux\nci_repo=\nkinds=test,check,doc,lint\n"
-            + "devshell=default\nshell_cache=.local/state/build-target/shells\nshell_timeout_s=2\n"
+    def test_local_work_finishes_while_a_new_step_recovers_mac(self) -> None:
+        _ = write_config_fixture(self.root / "mac_test.conf",
+            "host=fake-mac\nci_repo=\n"
+            + f"linux_only.{self.root.name}=\n"
             + "parity.rustc=fixture\nparity.nextest=fixture\nparity.mend=fixture\n"
             + "parity.scripts_commit=fixture\n", template="mac_test")
-        _ = (self.root / "build_targets.conf").write_text(
-            "targets=mac,natedev,linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
-            + UNREACHABLE_WAIT_FIXTURE)
-        state = Path(self.environment["HOME"]) / ".local/state/build-targets/linux"
+        _ = write_config_fixture(self.root / "build_targets.conf",
+            "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+        state = self.root / "mac-state"
         state.mkdir(parents=True)
-        book = ledger.CostLedger(state)
-        observed = int(time.time())
-        book.record_inventory(ledger.ResourceInventory(observed, (
-            ledger.PricedResource("retained-storage", Decimal("1")),), "private priced inventory"))
-        book.observe(ledger.InstanceObservation(observed, "stopped", "fake DescribeInstances"))
-        _ = (state / "failed_probe").write_text("failed\n")
+        self.environment["MAC_TEST_STATE_DIR"] = str(state)
+        until = time.time() + eligibility.read_target_settings(self.root / "mac_test.conf").number("unreachable_backoff_s")
+        _ = (state / "failed_probe").write_text(f"{until}\n")
         _ = (self.root / "remote-stamp").write_text("old")
         gate = self.root / "probe-release"
         os.mkfifo(gate)
         descriptor = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
         self.addCleanup(os.close, descriptor)
+        _ = (self.root / ".git/config").write_text("[remote \"origin\"]\nurl=https://example.com/team/hana\n")
         git = self.root / "bin/git"
         source = git.read_text()
         prefix = ('case " $* " in\n'
+            + '    *" remote get-url origin "*) printf "https://example.com/team/hana\\n"; exit 0 ;;\n'
+            + '    *" config "*--get-regexp*) printf "local\\0remote.origin.url\\nhttps://example.com/team/hana\\0"; exit 0 ;;\n'
             + '    *" ls-files -z scripts config "*) printf "scripts/mac_test/linux_runner.py\\0"; exit 0 ;;\n'
             + '    *" rev-parse HEAD "*) printf "fixture\\n"; exit 0 ;;\n'
             + '    *" diff HEAD --quiet -- scripts/mac_test/linux_runner.py "*) exit 0 ;;\nesac\n')
@@ -725,6 +712,16 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             'import json, os, sys\nfrom pathlib import Path\n'
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
+        # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
+        private = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        build_root = private / "build"
+        build_root.mkdir()
+        # The fake Mac keeps its publication locks in the private folder, as a test run.
+        self.environment[build_folders.GATE_MODULE_TEMP_DIR] = str(private)
+        build_config = self.root / "build_folders.conf"
+        _ = write_config_fixture(build_config, "forms.build.mac=per-repository\n")
+        write_private_build_roots(build_config, build_root)
+        self.write_executable(self.root / "bin/fixed-folder-holder", FIXED_FOLDER_HOLDER)
         self.write_executable(self.root / "bin/ssh", r'''
 import json
 import os
@@ -733,42 +730,49 @@ import subprocess
 import sys
 root = Path(os.environ["PACKAGE_ROOT"])
 command = sys.argv[-1]
+if "mac_queue_run.py hold-offload-folder " in command:
+    holder = str(root / "bin/fixed-folder-holder")
+    os.execv(holder, [holder, command])
 if command == "true":
     raise SystemExit(0)
 if command.startswith("printf") and ".build-target-script-commit" in command:
     (root / "remote-stamp").write_text("fixture")
+    print("rc=0")
     raise SystemExit(0)
 if "dispatch_start_settled=" in command and "leftovers=0" in command:
     raise SystemExit(subprocess.run(["bash", "-c", command], cwd=Path.home(), check=False).returncode)
-if "linux_runner.py" in command and "probe" in command:
+if 'NSURLVolumeAvailableCapacityForImportantUsageKey' in command and "probe_status=" in command:
     with (root / "recovery-probes").open("a") as output:
         output.write(json.dumps(sys.argv[1:]) + "\n")
     with (root / "probe-release").open() as release:
         assert release.readline() == "continue\n"
-    print("free_gib=1000\nhost=fake-linux\nnextest=fixture\nmend=fixture\nrc=0")
+    print("free_gib=1000\nhost=fake-mac\nnextest=fixture\nmend=fixture\nrc=0")
     print("scripts_commit=" + (root / "remote-stamp").read_text())
+    (root / "recovery-finished").touch()
     raise SystemExit(0)
-print("fake Mac unavailable", file=sys.stderr)
+if 'NSURLVolumeAvailableCapacityForImportantUsageKey' in command and (root / "recovery-finished").exists():
+    print("free_gib=1000\nhost=fake-mac\nrc=0")
+    raise SystemExit(0)
+print("Unexpected Mac command", file=sys.stderr)
 raise SystemExit(255)
 ''')
         self.write_config(clippy="on")
         self.environment["BUILD_TARGETS_SCRIPT"] = str(Path(build_targets.__file__))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
-        admission = caller_admission(self, self.root, self.environment)
-        admission.server.host_probe = admission.server.read_provider_evidence
+        build_targets.start_probe_recovery(target_config.configured_ssh_target("mac"), self.root, "sample", "lint")
         result = self.verify("lint", "sample")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(any(args[:1] == ["clippy"] for args in self.cargo_calls()))
         # The remote probe remains blocked after local work finishes.
         with mock.patch.dict(os.environ, self.environment):
-            self.assertIsInstance(eligibility.read_failed_probe("linux"), eligibility.FailedProbe)
+            self.assertIsInstance(eligibility.read_failed_probe(state, time.time()), eligibility.FailedProbe)
         _ = os.write(descriptor, b"continue\n")
         with (state / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         with mock.patch.dict(os.environ, self.environment):
-            self.assertEqual(mac_test.free_now(mac_test.state_paths("linux"),
-                self.root / "linux.conf", self.root), "free")
-            answer = build_targets.ssh_target_eligibility(target_config.configured_ssh_target("linux"),
+            self.assertEqual(mac_test.free_now(mac_test.state_paths("mac"),
+                self.root / "mac_test.conf", self.root), "free")
+            answer = build_targets.ssh_target_eligibility(target_config.configured_ssh_target("mac"),
                 self.root, "sample", "lint", targets.ANY_ELIGIBLE_TARGET)
         self.assertIsInstance(answer, targets.EligibleTarget)
         probes = (self.root / "recovery-probes").read_text().splitlines()

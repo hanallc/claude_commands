@@ -1,7 +1,9 @@
 """Fixture tests for retired names and source coverage."""
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -882,7 +884,9 @@ reason = "The protocol keeps this term."
 
     def test_repository_sources_have_no_unkept_retired_names(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        issues = audit.check_sources(root)
+        # The full scan checks every source. The parallel test checks source order and errors.
+        with patch.object(audit, "ProcessPoolExecutor", partial(ProcessPoolExecutor, max_workers=4)):
+            issues = audit.check_sources(root)
         self.assertEqual(issues, (), "\n".join(issues))
 
     def test_retired_design_role_names_fail_the_live_source_check(self) -> None:

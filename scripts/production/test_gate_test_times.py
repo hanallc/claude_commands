@@ -265,7 +265,7 @@ store._write_all = arm_after_append
 
     @gate_suites("hooks", "notify", "direct")
     def test_record_keeps_each_attempt_and_only_failed_or_slow_tests(self) -> None:
-        self.configure_gate("merge_gate_governor_gib=5.5")
+        self.configure_gate("gate_memory_limit_gib=5.5")
         for suite in self.suites:
             extra = SLOW_TESTS if suite == "direct" else ""
             self.write(self.checkout / "scripts" / suite / "test_first.py", SUITE_MODULE + FIXED_DURATION + extra)
@@ -532,7 +532,7 @@ store._write_all = arm_after_append
         def fail_hold_read_after_finish(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
             result = finish(job, status)
             finished.append(result)
-            _ = self.enterContext(mock.patch.object(build_hold, "natedev_holds",
+            _ = self.enterContext(mock.patch.object(build_hold, "home_holds",
                                                     side_effect=OSError("fixture hold state is unreadable")))
             return result
 
@@ -554,6 +554,7 @@ store._write_all = arm_after_append
         admits = gate.BuildHoldWait.admits
         completed = False
         wait_started: list[float] = []
+        wait_frozen: list[float] = []
         failure = GateRefused("fixture interrupts the hold wait")
 
         def finish_before_hold(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
@@ -575,6 +576,7 @@ store._write_all = arm_after_append
             wait_started.append(hold.started)
             hold.waiting = True
             frozen = hold.started + 3.0
+            wait_frozen.append(frozen)
             _ = self.enterContext(mock.patch.object(time, "monotonic", return_value=frozen))
             raise failure
 
@@ -588,7 +590,10 @@ store._write_all = arm_after_append
                 _ = gate.run_suites(self.checkout, full=True)
         self.assertIs(caught.exception, failure)
         record = self.only_record()
-        self.assertEqual((record["aborted"], record["status"], record["hold_wait_s"]), (True, 1, 3.0))
+        # The gate records frozen - started. Near a power of two, that float is not exactly 3.0.
+        waited = wait_frozen[0] - wait_started[0]
+        self.assertAlmostEqual(waited, 3.0, delta=1e-9)
+        self.assertEqual((record["aborted"], record["status"], record["hold_wait_s"]), (True, 1, waited))
         self.assertEqual([suite["status"] for suite in record["suites"]], [0])
         self.assertGreaterEqual(record["wall_s"], 0)
         self.assertLessEqual(record["wall_s"], wait_started[0] - before)

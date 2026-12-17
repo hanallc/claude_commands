@@ -10,29 +10,25 @@
 
 A permission alert to the user opens a case: stall_watch.py opens one after its prompt push, and send.py
 after an auto_mode.refused push. A new case sends its owner one message with the steps. An open or started
-case for the same session and the same commands counts one more alert instead. The owner is the showrunner
-of the session's production (--production, else the production mark the session's processes carry), or the
-natedev session when there is none or it is not running. The case's transcript belongs to the affected session:
+case for the same session and the same commands counts one more alert instead. The production's showrunner
+gets the notice when its socket is available. Otherwise, the message-owner-notices duty sets the recipient.
+The notice stays pending if the duty has no holder.
+The --production option or the session's production mark identifies the production.
+The case's transcript belongs to the affected session:
 --transcript, else the newest transcript of the live session on this machine that --session names, else none.
 
-A case keeps the permission event time, the commands, the alert's waits sentence, and the alert's sender and key.
-The commands' first words give the kind of action: a file change or a shell command. `start` and `fixed` each send the user one push, permission.rca_started and permission.rca_fixed, with
-the key rca-<id>: while silence is on, the fixed push replaces the started one. Only the started push repeats
-the waits sentence, as the fixed push describes the completed fix. Neither names the owner, a file, a command or a
-commit; the commit stays in the case and the owner log.
+A case keeps the permission event time, the commands, and the alert's waits sentence, sender and key.
+`start` records the owner. `fixed` records the cause, fix and commit.
+`fixed` uses `send.py retire` to retire the alert by its sender and key.
+It skips a key that a newer saved prompt holds.
+Retirement removes a kept alert and stops an emergency alert from repeating.
+`remind` sends the owner one reminder for a case that stays open for 30 minutes.
+`stall_watch.py` runs `remind` on each pass.
 
-`fixed` runs the cold-read push review (review.py) on the whole fixed text first, as cause and fix are free
-text. On the first refusal it sends nothing, prints the reviewer's failures and questions, counts the
-refusal in the case and exits 1, so the owner rewrites --cause and --fix once. On a second refusal it sends
-the reviewer's own rewrite (permission.rca_fixed_rewritten), or the owner's text when the reviewer gave no
-rewrite. With no reviewer, or the review off, the owner's text goes. Before the push, `send.py retire`
-retires the case's alert by its sender and key: a kept alert never goes out at silence end, and an
-emergency alert stops repeating. `remind`, which stall_watch.py runs on each pass, sends the owner one
-reminder for a case still open 30 minutes after it opened.
-
-Owner sends wait for send.py and write its outcome to STATE/owner.log. The watcher defers new owner
-sends until its concurrent reminder batch, under the time remaining before its outer watchdog. Cases
-retain undelivered notices for the next pass. The start and fixed pushes also wait for send.py.
+Owner sends wait for send.py and record its outcome in STATE/owner.log.
+The watcher sends new owner notices in its concurrent reminder batch.
+The batch uses the time that remains before the watchdog deadline.
+Cases keep undelivered notices for the next pass.
 
 Each case is one JSON file in STATE, which is $XDG_STATE_HOME/message/rca or ~/.local/state/message/rca.
 `open` never fails its caller: the alert already went out, so an error prints to stderr and it exits 0.
@@ -64,26 +60,19 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from scripts.lib import conf
 
 from scripts.notify import push_texts  # noqa: E402
-from scripts.notify import review  # noqa: E402
 from scripts.message import session_send, sessions  # noqa: E402
+from scripts.message.address import STAFF_PREFIX
 from scripts.production import showrunners  # noqa: E402
-from scripts.notify import silence  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import staff  # noqa: E402
+from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, prompt_observations_during_retirement  # noqa: E402
+from scripts.production.development_roles import base_kind
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message" / "rca"
 SEND = Path(os.environ.get("RCA_SEND") or session_send.SEND_SCRIPT)
 CALL = "~/.claude/scripts/lib/py ~/.claude/scripts/message/rca.py"
 PROJECTS = Path.home() / ".claude" / "projects"
-# The owner when the session has no production, or its showrunner does not run.
-NATEDEV = "natedev"
 SENDER = "rca"
-# The push sender when the session has no production.
-NO_PRODUCTION = "messaging"
-STARTED_TEXT = "permission.rca_started"
-FIXED_TEXT = "permission.rca_fixed"
-# The reviewer's rewrite of a fixed text it refused twice: its title and body as the reviewer wrote them.
-REWRITTEN_TEXT = "permission.rca_fixed_rewritten"
 REMIND_AFTER = timedelta(minutes=30)
 # The completed outcome of each owner message and reminder, after a line with its time and key.
 OWNER_LOG = "owner.log"
@@ -92,10 +81,15 @@ OWNER_LOG = "owner.log"
 FILE_WORDS = frozenset({"write", "edit", "multiedit", "notebookedit"})
 # Any other Claude Code tool name stall_watch.py records: "WebFetch", "mcp__brp__brp_launch".
 TOOL_NAME = re.compile(r"[A-Z][A-Za-z]+|mcp__\S+")
-CHANNEL_PRIORITY = {"note": "0", "decision": "1", "blocked": "2"}
+CLASSIFIER_REFUSAL = "Permission for this action was denied by the Claude Code auto mode classifier."
 
 Kind = Literal["prompt", "auto_mode"]
 Status = Literal["open", "started", "fixed"]
+
+
+class JoinedAlert(TypedDict):
+    source: str
+    key: str
 
 
 def send_seconds() -> float:
@@ -127,8 +121,9 @@ class Case(TypedDict):
     # The alert's sender and key, which `send.py retire` retires it by; "" when the alert had no key.
     alert_source: str
     alert_key: str
-    # How many times the push review refused the fixed text.
-    refusals: int
+    joined_alerts: NotRequired[list[JoinedAlert]]
+    showrunner_id: NotRequired[str]
+    prompt_created_by_key: NotRequired[dict[str, float]]
 
 
 class Report(NamedTuple):
@@ -145,6 +140,10 @@ class Report(NamedTuple):
     waits: str = ""
     source: str = ""
     key: str = ""
+    # Showrunner reports group by staff ID. Other reports group by session name.
+    showrunner_id: str = ""
+    # The time the watcher first saved this prompt. Zero means no saved time.
+    prompt_created: float = 0
 
 
 def now() -> datetime:
@@ -177,7 +176,7 @@ def read_case(path: Path) -> Case | None:
         found = cast(Case, json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return None
-    defaults = {"stopped": found["opened"], "waits": "", "alert_source": "", "alert_key": "", "refusals": 0}
+    defaults = {"stopped": found["opened"], "waits": "", "alert_source": "", "alert_key": ""}
     return cast(Case, cast(object, defaults | dict(found)))
 
 
@@ -221,7 +220,7 @@ def production_of(report: Report) -> str:
     known = sessions.named(report.session, sessions.live_sessions(), membership=record)
     identity = known["sessionId"] if known is not None else ""
     row = record.by_current_session(identity)
-    while row is not None and row.kind != "showrunner":
+    while row is not None and base_kind(row.kind) != "showrunner":
         row = record.parent_of(row)
     if row is None:
         return ""
@@ -229,23 +228,20 @@ def production_of(report: Report) -> str:
     return row.name
 
 
-def owner_address(production: str, *, deadline: float = math.inf) -> str:
-    """Where the case's owner gets messages: the production's showrunner, else the natedev session."""
-    if not production or monotonic() >= deadline:
-        return NATEDEV
+def showrunner_address(production: str, record: staff.StaffSnapshot, *, deadline: float) -> str | None:
+    """Get the socket address of the production's showrunner."""
+    if not production:
+        return None
     try:
-        record = staff.snapshot()
         for row in staff.active(record, "showrunner"):
-
-            name = row.name
-            if name == production:
+            if row.name == production:
                 socket = showrunners.socket_for(f"session:{row.current_session}", deadline=deadline)
-                return f"uds:{socket}" if socket else NATEDEV
-        return NATEDEV
+                return f"uds:{socket}" if socket else None
     except TimeoutError:
         raise
     except (OSError, ValueError):
-        return NATEDEV
+        return None
+    return None
 
 
 def kind_of(command: str) -> str:
@@ -272,13 +268,6 @@ def waits_line(waits: str) -> str:
     return f" {waits}." if waits else ""
 
 
-def story(case: Case) -> dict[str, str]:
-    """The session, time, and permission stop or refusal for both pushes."""
-    action = action_of(case["commands"])
-    return {"session": case["session"], "time": silence.shown(datetime.fromisoformat(case["stopped"])),
-            "stop": f"auto mode refused {action}" if case["kind"] == "auto_mode" else f"the session asked you to allow {action}"}
-
-
 def owner_message(case: Case, *, reminder: bool = False) -> str:
     stop = "stopped at a permission prompt" if case["kind"] == "prompt" else "had a command refused by auto mode"
     first = (f"rca {case['id']} is still open after 30 minutes. " if reminder else f"rca {case['id']}: ")
@@ -291,10 +280,7 @@ def owner_message(case: Case, *, reminder: bool = False) -> str:
              "2. Find where the command came from: a work order, a helper prompt, a skill or a script.",
              "3. Route the fix to the unit that owns that source, so the command never needs a prompt "
              + "(an allow rule only when the command is safe and expected).",
-             f"4. After the fix merges, run `{CALL} fixed {case['id']} --cause \"<cause>\" --fix \"<fix>\" --commit <sha>`."
-             + " Write cause and fix in plain words for someone who does not know the code: no file names,"
-             + " commands or shas. The push review reads them first; when it refuses, rewrite them once.",
-             "Steps 1 and 4 each send the user a push."]
+             f'4. After the fix merges, run `{CALL} fixed {case["id"]} --cause "<cause>" --fix "<fix>" --commit <sha>`.']
     return "\n".join(lines)
 
 
@@ -308,7 +294,7 @@ def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredS
     if seconds <= 0:
         return False, "owner delivery budget exhausted; retained for the next pass"
     try:
-        result = subprocess.run(session_send.send_argv(*argv, send_script=SEND), capture_output=True, text=True,
+        result = subprocess.run(session_send.send_argv(*argv, send_script=SEND, urgent=False), capture_output=True, text=True,
                                 timeout=seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, str(error)
@@ -317,10 +303,16 @@ def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredS
 
 def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf) -> str:
     """Wait for the owner delivery before a one-shot caller exits; return its failure, or empty on success."""
+    if monotonic() >= deadline:
+        return "owner delivery budget exhausted; retained for the next pass"
     key = f"rca-{case['id']}" + ("-remind" if reminder else "")
     try:
-        argv = ["--to", owner_address(case["production"], deadline=deadline), "--from", SENDER, "--key", key,
-                "--text", owner_message(case, reminder=reminder)]
+        record = staff.snapshot()
+        address = showrunner_address(case["production"], record, deadline=deadline)
+        if address is None:
+            holder = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+            address = f"{STAFF_PREFIX}{holder.id}"
+        argv = ["--to", address, "--from", SENDER, "--key", key, "--text", owner_message(case, reminder=reminder)]
         STATE.mkdir(parents=True, exist_ok=True)
         with open(STATE / OWNER_LOG, "a", encoding="utf-8") as log:
             _ = log.write(f"{now().isoformat()} {key}\n")
@@ -336,67 +328,69 @@ def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf
                     else:
                         current["owner_told"] = True
                     save(current)
-    except OSError as error:
+    except (OSError, conf.Unusable, staff.StaffRefused) as error:
         return str(error)
     return "" if sent else outcome or "send.py failed"
 
 
-def sender_of(case: Case) -> str:
-    return case["production"] or NO_PRODUCTION
+def retire_alert(case: Case, alert: JoinedAlert) -> tuple[bool, str]:
+    key = alert["key"]
+    command = push_texts.user_retire_argv(alert["source"], key)
+    if alert["source"] != PROMPT_ALERT_SOURCE:
+        return send(command[2:])
+    created = case.get("prompt_created_by_key", {}).get(key)
+    try:
+        with prompt_observations_during_retirement(key) as prompts:
+            if created is None:
+                # Older cases record the wait start and case open time.
+                stopped = datetime.fromisoformat(case["stopped"]).timestamp()
+                opened = datetime.fromisoformat(case["opened"]).timestamp()
+                newer = any(round(prompt.since, 6) > stopped
+                            or (round(prompt.since, 6) != stopped and prompt.created > opened)
+                            for prompt in prompts)
+            else:
+                newer = any(prompt.created > created for prompt in prompts)
+            return (True, "") if newer else send(command[2:])
+    except OSError as error:
+        return False, str(error)
 
 
-def push(case: Case, rendered: push_texts.RenderedPush) -> tuple[bool, str]:
-    command = push_texts.user_send_argv(rendered, sender=sender_of(case))
-    # The send script is the one this module is set to use, so a test's stands in for it.
-    return send([*command[2:], "--key", f"rca-{case['id']}"])
-
-
-def retire_alert(case: Case) -> str:
-    """Retire the case's alert by its sender and key, and say what send.py did; "" when it has no key."""
-    if not case["alert_key"]:
-        return ""
-    command = push_texts.user_retire_argv(case["alert_source"], case["alert_key"])
-    return send(command[2:])[1]
-
-
-def cold_read(rendered: push_texts.RenderedPush) -> review.ReviewOutcome:
-    """The live push review pushover.py runs on a push, on the whole rendered text."""
-    if review.switched_off():
-        return review.Unreviewed("review off")
-    draft = review.Draft(rendered.sender, CHANNEL_PRIORITY[rendered.need], rendered.title, rendered.action,
-                         rendered.body, False, rendered.session)
-    return review.review(draft, False)
-
-
-def refusal(outcome: review.Rewritten | review.Failed | review.Withheld, rendered: push_texts.RenderedPush) -> str:
-    """What the owner reads when the review refuses the fixed text: what failed, and what to do."""
-    lines = ["rca: not sent: the push review refused this text:", rendered.title, rendered.body]
-    lines += [f"failed: {failure.rule}: {failure.quote}" for failure in outcome.failures]
-    if isinstance(outcome, review.Withheld):
-        lines.append("withheld: " + outcome.why)
-    if isinstance(outcome, review.Failed):
-        lines += ["question: " + question for question in outcome.questions]
-    version = outcome.version if isinstance(outcome, review.Rewritten) else outcome.best_version
-    if version.body != rendered.body:
-        lines += ["The reviewer's rewrite:", version.title, version.body]
-    lines.append("Write --cause and --fix again in plain words for someone who does not know the code: no file"
-                 + " names, commands or shas. Then run fixed again; when the review refuses it again, the"
-                 + " reviewer's rewrite goes instead.")
-    return "\n".join(lines)
+def retire_alerts(case: Case) -> tuple[bool, str]:
+    """Attempt retirement for every alert and report the combined result."""
+    alerts = [JoinedAlert(source=case["alert_source"], key=case["alert_key"]), *case.get("joined_alerts", [])]
+    retired = True
+    details: list[str] = []
+    for alert in alerts:
+        if not alert["key"]:
+            continue
+        success, detail = retire_alert(case, alert)
+        retired = retired and success
+        if detail:
+            details.append(detail)
+    return retired, "\n".join(details)
 
 
 def open_case(report: Report, at: datetime | None = None, *, defer_owner: bool = False,
               deadline: float = math.inf) -> str:
-    """Open a case for the alert, or join the open one for the same session and commands.
+    """Open a case or join the open case for the same reporting session and commands.
 
-    It never raises: the alert already went out, so an error is only printed."""
+    Print errors after the alert goes out."""
     try:
         commands = list(dict.fromkeys(line for command in report.commands if (line := one_line(command))))
         with locked(deadline=deadline):
             for case in cases():
-                if (case["status"] != "fixed" and case["session"] == report.session
+                if (case["status"] != "fixed" and case.get("showrunner_id", "") == report.showrunner_id
+                        and (report.showrunner_id or case["session"] == report.session)
                         and set(case["commands"]) == set(commands)):
                     case["alerts"] += 1
+                    if report.key and (report.source, report.key) != (case["alert_source"], case["alert_key"]):
+                        alert = JoinedAlert(source=report.source, key=report.key)
+                        joined = case.setdefault("joined_alerts", [])
+                        if alert not in joined:
+                            joined.append(alert)
+                    if report.prompt_created:
+                        observed = case.setdefault("prompt_created_by_key", {})
+                        observed[report.key] = max(observed.get(report.key, report.prompt_created), report.prompt_created)
                     save(case)
                     return f"rca: joined {case['id']}"
             opened = at or now()
@@ -405,7 +399,11 @@ def open_case(report: Report, at: datetime | None = None, *, defer_owner: bool =
                         transcript=transcript_of(report), opened=opened.isoformat(), status="open", owner="",
                         cause="", fix="", commit="", reminded=False, owner_told=False, alerts=1,
                         stopped=report.stopped or opened.isoformat(), waits=one_line(report.waits),
-                        alert_source=report.source, alert_key=report.key, refusals=0)
+                        alert_source=report.source, alert_key=report.key)
+            if report.showrunner_id:
+                case["showrunner_id"] = report.showrunner_id
+            if report.prompt_created:
+                case["prompt_created_by_key"] = {report.key: report.prompt_created}
             save(case)
         failure = "" if defer_owner else tell_owner(case, deadline=deadline)
         if failure:
@@ -424,43 +422,25 @@ def loaded(case_id: str) -> Case:
     return case
 
 
-def start(case_id: str, owner: str) -> tuple[bool, str]:
+def start(case_id: str, owner: str) -> None:
     with locked():
         case = loaded(case_id)
         if case["status"] == "fixed":
             raise ValueError(f"case {case_id} is fixed")
         case["status"], case["owner"] = "started", owner
         save(case)
-    # Only the started push says what waits: the fixed push comes when nothing waits any more.
-    return push(case, push_texts.render(STARTED_TEXT, sender=sender_of(case), waits_line=waits_line(case["waits"]),
-                                        **story(case)))
 
 
 def fixed(case_id: str, cause: str, fix: str, commit: str) -> tuple[bool, str]:
-    """Close the case after the push review reads its fixed text, retire its alert, and send the fixed push.
-
-    The template ends cause and fix with its own period. On the first refusal nothing changes but the count."""
-    cause, fix = one_line(cause).rstrip("."), one_line(fix).rstrip(".")
-    case = loaded(case_id)
-    rendered = push_texts.render(FIXED_TEXT, sender=sender_of(case), cause=cause, fix=fix, **story(case))
-    outcome = cold_read(rendered)
-    refused = isinstance(outcome, review.Rewritten | review.Failed | review.Withheld)
+    """Close the case and return the result of retiring its alerts."""
     with locked():
         case = loaded(case_id)
-        if refused:
-            case["refusals"] += 1
-        if refused and case["refusals"] == 1:
-            save(case)
-            return False, refusal(outcome, rendered)
-        case["status"], case["commit"], case["cause"], case["fix"] = "fixed", commit.strip(), cause, fix
+        case["status"] = "fixed"
+        case["commit"] = commit.strip()
+        case["cause"] = one_line(cause).rstrip(".")
+        case["fix"] = one_line(fix).rstrip(".")
         save(case)
-    version = (outcome.version if isinstance(outcome, review.Rewritten) else outcome.best_version
-               if isinstance(outcome, review.Failed | review.Withheld) else None)
-    if version is not None and version.body != rendered.body:
-        rendered = push_texts.render(REWRITTEN_TEXT, sender=sender_of(case), title=version.title, body=version.body)
-    retired = retire_alert(case)
-    sent, detail = push(case, rendered)
-    return sent, "\n".join(part for part in (retired, detail) if part)
+    return retire_alerts(case)
 
 
 def remind(at: datetime | None = None, *, deadline: float = math.inf) -> None:
@@ -507,10 +487,10 @@ def main(argv: list[str]) -> int:
     _ = opening.add_argument("--command", action="append", default=[], help="a command that needed permission")
     _ = opening.add_argument("--transcript", default="", help="default: the transcript of the session --session names")
     _ = opening.add_argument("--production", default="", help="default: the session's production mark")
-    starting = commands.add_parser("start", help="name the unit that fixes the case; the user gets a push")
+    starting = commands.add_parser("start", help="record the unit that fixes the case")
     _ = starting.add_argument("id")
     _ = starting.add_argument("--owner", required=True)
-    fixing = commands.add_parser("fixed", help="close the case after its fix merges; the user gets a push")
+    fixing = commands.add_parser("fixed", help="close the case and retire its alert")
     _ = fixing.add_argument("id")
     _ = fixing.add_argument("--cause", required=True)
     _ = fixing.add_argument("--fix", required=True)
@@ -531,13 +511,19 @@ def main(argv: list[str]) -> int:
         remind()
         return 0
     try:
-        sent, detail = (start(cast(str, args.id), cast(str, args.owner)) if action == "start"
-                        else fixed(cast(str, args.id), cast(str, args.cause), cast(str, args.fix), cast(str, args.commit)))
+        if action == "start":
+            start(cast(str, args.id), cast(str, args.owner))
+            return 0
+        retired, detail = fixed(cast(str, args.id), cast(str, args.cause), cast(str, args.fix), cast(str, args.commit))
     except ValueError as error:
         print(f"rca: {error}", file=sys.stderr)
         return 2
-    print(detail)
-    return 0 if sent else 1
+    if detail:
+        print(detail, file=sys.stdout if retired else sys.stderr)
+    if not retired:
+        print("rca: The alert can still repeat. Run fixed again to retry retirement.", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

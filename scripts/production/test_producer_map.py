@@ -5,6 +5,8 @@ import io
 import os
 import tempfile
 import unittest
+
+from scripts.production.staff_test_support import legacy_producer_fixture
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast, override
@@ -120,13 +122,13 @@ class ProducerMapTests(StaffTestCase):
         self.rows((self.spacetime, staff.StaffId(missing)))
         self.assertEqual(self.producer(self.models), producer_map.StaleRow(self.spacetime, missing))
         self.rows((self.spacetime, self.dwight.id), (self.models, self.bob.id))
-        bob = staff.set_producer_retirement(self.bob.id, staff.RetiredProducer("claude:sonnet:high"))
+        bob = legacy_producer_fixture(self.bob.id, "claude:sonnet:high")
         self.assertEqual(self.producer(self.models), producer_map.StaleRow(self.models, bob.name))
         self.assertIs(self.producer(bob), producer_map.NO_ROW)
 
     def test_an_answer_replaces_the_stale_row_that_wins(self) -> None:
         self.rows((self.spacetime, self.dwight.id), (self.models, self.bob.id))
-        _ = staff.set_producer_retirement(self.bob.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(self.bob.id, "claude:sonnet:high")
         calls, output = self.set_rows("models", "dwight", "--user-words", "dwight")
         self.assertEqual([call[1] for call in calls], [self.models.id])
         self.assertEqual(output, "Saved: models = dwight.\n")
@@ -193,6 +195,21 @@ class ProducerMapTests(StaffTestCase):
         self.assertEqual(output, "Saved: models = dwight.\n")
         self.assertEqual(self.set_by(self.models), self.models)
         self.assertIs(self.producer(self.spacetime), producer_map.NO_ROW)
+
+    def test_one_test_unit_can_select_a_test_producer(self) -> None:
+        producer = fixture_member("test_producer", name="i1716-map-producer")
+        runner = fixture_member("test_showrunner", name="i1716-map-runner")
+        unit = fixture_member("test_unit", name="i1716-map-unit", parent=runner.id)
+        self.assertEqual(producer_map_rows.checked_comment(unit.id, producer.id),
+                         "# i1716-map-unit = i1716-map-producer")
+        calls, output = self.set_rows(unit.id, producer.id, "--unit-only", "--user-words", "Use the test producer.")
+        self.assertEqual([call[1] for call in calls], [unit.id])
+        self.assertEqual(output, "Saved: i1716-map-unit = i1716-map-producer.\n")
+        self.assertEqual(self.producer(unit), producer)
+        self.assertIs(self.producer(runner), producer_map.NO_ROW)
+        for member, target in ((self.models, producer), (unit, self.dwight)):
+            with self.subTest(member=member.name, target=target.name), self.assertRaises(conf.Unusable):
+                _ = producer_map_rows.checked_comment(member.id, target.id)
 
     def test_unit_only_needs_a_unit_and_an_unknown_producer_is_refused(self) -> None:
         with mock.patch.object(tune, "main", return_value=0) as change:

@@ -15,7 +15,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from scripts.copies import copies
-from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env, scratch
+from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env, scratch, session_folder, verify_script_pin
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.nix_env_test_support import HELPER, ROOT, NixFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -186,6 +186,27 @@ class EnsureTests(NixFixture):
         self.assertEqual(len(refused.stderr.splitlines()), 1)
         self.assertTrue(refused.stderr.startswith("nix_env: "))
 
+    def test_verify_reexec_exports_identity_from_a_legacy_pin_environment(self) -> None:
+        pin = self.root / "verify-scripts.legacy"
+        pin.mkdir()
+        repo = self.root / "source"
+        commit = "a" * 40
+        _ = (pin / ".verify-source").write_bytes(os.fsencode(repo) + b"\0" + commit.encode() + b"\0")
+        info = pin.stat()
+        inherited = {**self.env, "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
+                     "VERIFY_SCRIPT_COMMIT": commit}
+        exec_environment = {**self.env, "VERIFY_SCRIPT_PIN_IDENTITY": "0:0"}
+        program = str(pin / verify_script_pin.VERIFY_ENTRY)
+        with (patch.dict(os.environ, inherited, clear=True),
+              patch.object(nix_env, "__file__", str(pin / "scripts/lib/nix_env.py")),
+              patch.object(nix_env, "_load_exec_environment", return_value=exec_environment),
+              patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute,
+              self.assertRaises(SystemExit)):
+            _ = nix_env.main(["exec", program, "check"])
+        execute.assert_called_once_with(program, [program, "check"], mock.ANY)
+        environment = cast(dict[str, str], execute.call_args.args[2])
+        self.assertEqual(environment["VERIFY_SCRIPT_PIN_IDENTITY"], f"{info.st_dev}:{info.st_ino}")
+
     def test_cli_exec_rejects_relative_program_and_never_runs_on_refusal(self) -> None:
         _ = self.envrc(self.work)
         marker = self.root / "started"
@@ -205,6 +226,31 @@ class EnsureTests(NixFixture):
         result = self.cli("exec", str(program), "argument with spaces")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["impure", ["argument with spaces"], str(self.work)])
+
+        session_root = self.home / "session"
+        session_root.mkdir()
+        self.env["SESSION_TEMP_ROOT"] = str(session_root)
+        # A launch reads the session registry; an absent registry folder reads as unknown liveness.
+        registry = self.home / "sessions"
+        registry.mkdir()
+        self.env["NOTIFIER_SESSIONS_DIR"] = str(registry)
+        claude = self.bin / "claude-code"
+        self.script(claude, 'import json, os\nprint(json.dumps([os.environ["TMPDIR"], os.environ["CLAUDE_SESSION_FOLDER"]]))\n')
+        for options, name in (([str(claude)], self.work.name),
+                              (["--prepared", "--member", "member-id", "worker name", "--", str(claude)], "worker-name")):
+            with self.subTest(options=options):
+                result = self.cli("exec-claude", *options, "--session-id", "conversation-" + name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [str(session_root / name), name])
+
+        override = self.bin / "custom-claude"
+        self.script(override, 'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["TMPDIR"]]))\n')
+        result = self.cli("exec-claude", "--prepared", "--member", "member-id", "worker name", "--", "claude",
+                          "--session-id", "conversation-worker-name", "argument with spaces",
+                          extra={"CLAUDE_BIN": override.name})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         [["--session-id", "conversation-worker-name", "argument with spaces"], str(session_root / "worker-name")])
 
     def test_cli_exec_names_the_resolved_loaded_envrc(self) -> None:
         target = self.envrc(self.home / "rust/source")
@@ -229,6 +275,26 @@ class EnsureTests(NixFixture):
         self.assertEqual(environment["KEEP"], "caller")
         self.assertEqual(environment["REMOVE"], "old")
         self.assertEqual(self.direnv_calls(), [])
+
+    def test_verify_requires_the_flake_export_to_supply_a_shell(self) -> None:
+        _ = self.flake(self.work)
+        program = self.bin / "verify"
+        self.script(program, 'raise SystemExit("unexpected verification")\n')
+        result = self.cli("exec", str(program), extra={"VERIFY_NIX_ENV_REEXEC": str(self.work),
+                                                      "IN_NIX_SHELL": "impure", "DIRENV_DIFF": "{}"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr,
+                         f"nix_env: {self.work}: .envrc loaded but no nix shell (IN_NIX_SHELL unset)\n")
+
+    def test_verify_refuses_a_cached_shell_when_evaluation_fell_back(self) -> None:
+        _ = self.flake(self.work)
+        program = self.bin / "verify"
+        self.script(program, 'raise SystemExit("unexpected verification")\n')
+        result = self.cli("exec", str(program),
+                          extra={"VERIFY_NIX_ENV_REEXEC": str(self.work),
+                                 "DIRENV_DIFF": json.dumps({"IN_NIX_SHELL": "impure", "NIX_DIRENV_DID_FALLBACK": "1"})})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, f"nix_env: {self.work}: direnv loaded an older nix shell\n")
 
     def test_no_envrc_cli_import_budget(self) -> None:
         result = subprocess.run(
@@ -568,7 +634,8 @@ class RegisteredCloneTests(GitNixFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        locations = {copy_record.ROOT_ENV: str(self.root / "scratch"),
+        locations = {session_folder.ROOT_ENV: str(self.root / "session"),
+                     copy_record.ROOT_ENV: str(self.root / "scratch"),
                      copy_record.COPIES_ENV: str(self.root / "copies")}
         self.env.update(locations)
         os.environ.update(locations)
@@ -601,6 +668,15 @@ class RegisteredCloneTests(GitNixFixture):
             {"args": ["allow", str(checkout / ".envrc")], "cwd": str(checkout)},
             {"args": ["export", "json"], "cwd": str(checkout)}])
 
+    def test_session_clone_loads_only_the_recorded_envrc(self) -> None:
+        repository = self.repository(self.home / "rust/repo")
+        checkout = self.clone(repository, session_folder.configured_root() / "worker/clone-hana")
+        envrc = checkout / ".envrc"
+        self.assertTrue(nix_env.trusted_envrc(envrc))
+        self.assertIsInstance(nix_env.ensure(checkout, {**self.env, "DIRENV_DENY": "1"}), nix_env.Loaded)
+        _ = envrc.write_text("use another flake\n", encoding="utf-8")
+        self.assertFalse(nix_env.trusted_envrc(envrc))
+
     def test_task_clone_parent_with_matching_envrc_requires_explicit_approval(self) -> None:
         repository = self.repository(self.home / "rust/repo")
         checkout = self.clone(repository)
@@ -630,17 +706,23 @@ class RegisteredCloneTests(GitNixFixture):
         self.assert_clone_refused(checkout)
 
     def test_clone_without_test_hana_clone_requires_explicit_approval(self) -> None:
-        checkout = self.clone(self.repository(self.home / "rust/repo"))
-        path = checkout / copy_record.RECORD
-        fields = cast(dict[str, object], json.loads(path.read_text()))
-        del fields["test_hana_clone"]
-        _ = path.write_text(json.dumps(fields), encoding="utf-8")
-        self.assertIsNone(copy_record.record_path(checkout))
-        self.assert_clone_refused(checkout)
+        repository = self.repository(self.home / "rust/repo")
+        for parent in (copy_record.root(), session_folder.configured_root() / "worker"):
+            with self.subTest(parent=parent):
+                checkout = self.clone(repository, parent / "task")
+                path = checkout / copy_record.RECORD
+                fields = cast(dict[str, object], json.loads(path.read_text()))
+                del fields["test_hana_clone"]
+                _ = path.write_text(json.dumps(fields), encoding="utf-8")
+                self.assertIsNone(copy_record.record_path(checkout))
+                self.assert_clone_refused(checkout)
 
     def test_clone_from_untrusted_source_requires_explicit_approval(self) -> None:
-        checkout = self.clone(self.repository(self.root / "outside/repo"))
-        self.assert_clone_refused(checkout)
+        repository = self.repository(self.root / "outside/repo")
+        for parent in (copy_record.root(), session_folder.configured_root() / "worker"):
+            with self.subTest(parent=parent):
+                checkout = self.clone(repository, parent / "task")
+                self.assert_clone_refused(checkout)
 
     def test_clone_under_symlink_scratch_root_is_approved(self) -> None:
         physical = self.root / "physical-scratch"
@@ -731,14 +813,11 @@ class NixConfigTests(NixFixture):
                                  nix_env.Refused(f"nix_env: {self.work}: direnv timed out after {timeout} s"))
                 self.assertEqual(run.call_args.kwargs["timeout"], timeout)
 
-    def test_shipped_config_supplies_the_settings_used_by_nix_and_heal(self) -> None:
+    def test_shipped_config_supplies_the_settings_used_by_nix_env(self) -> None:
         path = ROOT / "config/nix_env.conf"
         settings = conf.read(path)
         values = settings.values()
-        for key in ("trusted_home_folders", "trusted_home_prefix", "heal_state_directory", "session_directory_glob"):
+        for key in ("trusted_home_folders", "trusted_home_prefix"):
             with self.subTest(key=key):
                 self.assertEqual(settings.text(key), values[key])
-        for key in ("command_timeout_seconds", "restart_interval_seconds", "relaunch_launch_seconds",
-                    "relaunch_confirmation_seconds", "alert_timeout_seconds"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.number(key), float(values[key]))
+        self.assertEqual(settings.number("command_timeout_seconds"), float(values["command_timeout_seconds"]))

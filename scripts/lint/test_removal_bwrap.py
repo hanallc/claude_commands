@@ -11,10 +11,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
-from scripts.lib import removal_guard
+from scripts.lib import build_folders, conf, removal_guard
+from scripts.lib.build_copies_test_support import write_private_build_roots
+from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, BuildMount, RemovalSandbox
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.mac_test import floor_claims
 
 CANARY = "keep this content\n"
 BUILD = "scripts/lint/sweep.py"
@@ -73,6 +78,262 @@ raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))
 
 
 class RemovalProofTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
+    def test_mirror_removal_checks_the_mount_for_each_root_spelling(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mirror-mount-proof-"))).resolve()
+        home = base / "home"
+        nested = home / "build" / "mounted"
+        approved = home / "mirrors"
+        nested.mkdir(parents=True)
+        approved.mkdir()
+        (home / "alias").symlink_to(nested, target_is_directory=True)
+        environment = config_environment(base)
+        config = Path(environment["CONF_DIR"])
+        write_private_build_roots(config / "build_folders.conf", home, conf.local_host_key_name())
+        bwrap = shutil.which("bwrap")
+        self.assertIsNotNone(bwrap)
+        assert bwrap is not None
+        checkout = Path(__file__).resolve().parents[2]
+        program = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+from scripts.copies import copies, remote_copy_records
+from scripts.copies.copies_test_support import mirror_arguments
+from scripts.lib import build_folders
+from scripts.mac_test import floor_claims
+
+root, action = sys.argv[1:]
+tree = Path(root) / "repository"
+mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+if action == "refuse":
+    for operation in ("mirror-receive", "mirror-remove"):
+        args = mirror_arguments(mirror, operation)
+        try:
+            if operation == "mirror-receive":
+                copies.receive_metadata(tree, args)
+            else:
+                copies.mirror_remove(args)
+        except build_folders.RemovalTreeChanged as error:
+            assert "crosses a mount" in str(error), error
+        else:
+            raise AssertionError(f"{operation} accepted {tree}")
+        assert not tree.exists(), tree
+else:
+    copies.receive_metadata(tree, mirror_arguments(mirror, "mirror-receive"))
+    payload = tree / "payload"
+    payload.touch()
+    with patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())):
+        assert copies.mirror_remove(mirror_arguments(mirror, "mirror-remove")) == 0
+    assert not tree.exists(), tree
+"""
+        command = [bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/",
+                   "--dev", "/dev", "--proc", "/proc", "--bind", str(base), str(base),
+                   "--bind", str(nested), str(nested), "--bind", str(approved), str(approved)]
+        for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
+            if log := os.environ.get(name):
+                folder = str((checkout / log).parent)
+                command.extend(["--bind", folder, folder])
+        for spelling, setting, action in ((nested, "~/alias", "refuse"), (home / "alias", "~/alias", "refuse"),
+                                          (approved, "~/mirrors", "remove")):
+            with self.subTest(spelling=spelling):
+                _ = write_config_fixture(config / "mac_test.conf", f"mirror_root={setting}\n")
+                result = subprocess.run([*command, "--", sys.executable, "-B", "-c", program, str(spelling), action],
+                                        cwd=checkout, env={**os.environ, **environment, "HOME": str(home),
+                                                           "PYTHONPATH": str(checkout),
+                                                           "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1"},
+                                        text=True, capture_output=True, check=False, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
+    def test_mirror_remove_refuses_a_same_inode_mount_after_opening_the_parent(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mirror-remount-proof-"))).resolve()
+        home = base / "home"
+        root = home / "mirrors"
+        (root / "ordinary").mkdir(parents=True)
+        environment = config_environment(base)
+        config = Path(environment["CONF_DIR"])
+        write_private_build_roots(config / "build_folders.conf", home, conf.local_host_key_name())
+        _ = write_config_fixture(config / "mac_test.conf", "mirror_root=~/mirrors\n")
+        unshare = shutil.which("unshare")
+        assert unshare is not None
+        checkout = Path(__file__).resolve().parents[2]
+        program = """
+from contextlib import contextmanager
+import ctypes
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.copies import copies, remote_copy_records
+from scripts.copies.copies_test_support import mirror_arguments
+from scripts.lib import build_folders, removal_guard
+from scripts.mac_test import floor_claims
+
+tree = Path.home() / "mirrors/ordinary/repository"
+mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+copies.receive_metadata(tree, mirror_arguments(mirror, "mirror-receive"))
+payload = tree / "payload"
+payload.write_text("keep")
+authority = floor_claims.removal_authority_path(tree)
+saved = (tree / floor_claims.MIRROR_RECORD).read_bytes()
+authority.write_bytes(saved)
+first_open = copies.mirror_removal_parent
+
+@contextmanager
+def mount_after_open(path):
+    with first_open(path) as parent:
+        mount = ctypes.CDLL(None, use_errno=True).mount
+        name = os.fsencode(parent.path)
+        bind = 4096
+        if mount(name, name, None, ctypes.c_ulong(bind), None) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), parent.path)
+        new = os.open(parent.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            assert os.path.samestat(os.fstat(new), os.fstat(parent.directory))
+            assert removal_guard.mount_id(new) != parent.mount
+        finally:
+            os.close(new)
+        yield parent
+
+with (patch.object(copies, "mirror_removal_parent", mount_after_open),
+      patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset()))):
+    try:
+        copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
+    except build_folders.RemovalTreeChanged as error:
+        assert "mirror parent changed" in str(error), error
+    else:
+        raise AssertionError("mirror-remove accepted a new mount with the same inode")
+assert payload.read_text() == "keep"
+assert authority.read_bytes() == saved
+"""
+        command = [unshare, "--user", "--map-root-user", "--mount", "--propagation", "private",
+                   "--pid", "--fork", "--mount-proc"]
+        result = subprocess.run([*command, "--", sys.executable, "-B", "-c", program], cwd=checkout,
+                                env={**os.environ, **environment, "HOME": str(home), "PYTHONPATH": str(checkout),
+                                     "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1"},
+                                text=True, capture_output=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+    def test_mac_cull_can_write_only_to_approved_output_on_the_mirror_mount(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-cull-proof-"))).resolve()
+        home = base / "home"
+        mirror = home / "mirrors"
+        mirror.mkdir(parents=True)
+        environment = config_environment(base)
+        write_private_build_roots(Path(environment["CONF_DIR"]) / "build_folders.conf", home, conf.local_host_key_name())
+        _ = write_config_fixture(Path(environment["CONF_DIR"]) / "mac_test.conf",
+                                 "mirror_root=~/mirrors\n# range: 5e-324..\nmac_budget_gib.recent=0.0001\n")
+        program = """
+import errno
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.lib import conf
+from scripts.lint import sweep
+from scripts.mac_test import floor_claims
+
+home = Path.home()
+mirror = home / "mirrors"
+keep = home / "rust" / "sample" / "source.rs"
+try:
+    keep.unlink()
+except OSError as error:
+    assert error.errno == errno.EROFS, error
+else:
+    raise AssertionError("the source tree is writable")
+
+settings = sweep.MacCullSettings(conf.read("mac_test"), 48 * 3600)
+claims = floor_claims.ClaimSnapshot(frozenset({"claimed"}))
+leased = frozenset(path for path in mirror.iterdir() if path.name != "leased")
+policy = sweep.MacFloor((str(mirror),), claims, mirror, frozenset({mirror / "leased"}), leased)
+with (patch.object(sweep, "free_bytes", return_value=0),
+      patch.object(sweep, "mac_outputs_in_use", return_value=False),
+      patch.object(floor_claims, "read_claims", return_value=claims)):
+    result = sweep.cull_mac_floor(policy, settings, 1, 0, str(home), False, lint_settings=conf.read("lint"))
+assert result.status == 0, result
+assert result.removed > 0, result
+"""
+        checkout = Path(__file__).resolve().parents[2]
+        bwrap = shutil.which("bwrap")
+        self.assertIsNotNone(bwrap)
+        assert bwrap is not None
+        source = home / "rust" / "sample"
+        source.mkdir(parents=True)
+        _ = (source / "source.rs").write_text(CANARY)
+        _ = (source / ".git").write_text(CANARY)
+        mounted = mirror / "mounted/target/debug/deps/mount"
+        mounted.mkdir(parents=True)
+
+        def unit_file(repo: str, name: str, value: str, age: int) -> Path:
+            workspace = mirror / repo
+            tree = workspace / "target/debug"
+            fingerprint = tree / ".fingerprint" / f"{name}-{value}"
+            fingerprint.mkdir(parents=True)
+            payload = tree / "deps" / f"{name}-{value}"
+            payload.parent.mkdir(exist_ok=True)
+            _ = payload.write_bytes(os.urandom(64 * 1024))
+            _ = (workspace / floor_claims.MIRROR_MARK).write_text("registered remote mirror")
+            _ = (tree.parent / ".rustc_info.json").write_text("{}")
+            used = time.time() - age * 86_400
+            os.utime(payload, (used, used))
+            return payload
+
+        recent = unit_file("recent", "recent", "0123456789abcdef", 0)
+        old_unit = unit_file("recent", "old-unit", "1111111111111111", 3)
+        idle = unit_file("idle", "idle", "0123456789abcdef", 3)
+        claimed = unit_file("claimed", "claimed", "0123456789abcdef", 3)
+        leased = unit_file("leased", "leased", "0123456789abcdef", 3)
+        bound = unit_file("mounted", "mounted", "0123456789abcdef", 3)
+        mirror_git = mirror / "recent/.git/HEAD"
+        mirror_git.parent.mkdir()
+        head = "ref: refs/heads/main\n"
+        _ = mirror_git.write_text(head)
+        linked = mirror / "linked"
+        linked.mkdir()
+        _ = (linked / floor_claims.MIRROR_MARK).write_text("registered remote mirror")
+        (linked / "target").symlink_to(source)
+        outside_target = mirror / "keep.txt"
+        _ = outside_target.write_text(CANARY)
+        idle_target = mirror / "idle/target"
+        nested_link = idle_target / "debug/nested-link"
+        nested_link.symlink_to(outside_target)
+        old_time = time.time() - 3 * 86_400
+        for path in (idle_target, *idle_target.rglob("*")):
+            os.utime(path, (old_time, old_time), follow_symlinks=False)
+        command = [bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev"]
+        for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
+            log = os.environ.get(name)
+            if log:
+                log_folder = str((checkout / log).parent)
+                command.extend(["--bind", log_folder, log_folder])
+        # The cull also writes its publication locks in the fixture state.
+        state = Path(environment["CONF_DIR"]) / build_folders.FIXTURE_PUBLICATION_DIR
+        state.mkdir(mode=0o700, exist_ok=True)
+        # Restore the fixture when the private /dev hides a fixture under /dev/shm.
+        command.extend(["--proc", "/proc", "--ro-bind", str(base), str(base), "--bind", str(mirror), str(mirror),
+                        "--bind", str(state), str(state),
+                        "--ro-bind", str(source), str(mounted), "--", sys.executable, "-B", "-c", program])
+        result = subprocess.run(command, cwd=checkout, env={
+            **os.environ, **environment, "HOME": str(home), "PYTHONPATH": str(checkout),
+            "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1",
+        }, text=True, capture_output=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(old_unit.exists(), result.stdout + result.stderr)
+        self.assertFalse(idle_target.exists())
+        self.assertFalse(os.path.lexists(nested_link))
+        self.assertEqual(outside_target.read_text(), CANARY)
+        self.assertTrue((linked / "target").is_symlink())
+        for path in (recent, claimed, leased, bound):
+            self.assertTrue(path.is_file(), path)
+        for path in (source / "source.rs", source / ".git"):
+            self.assertEqual(path.read_text(), CANARY)
+        self.assertEqual(mirror_git.read_text(), head)
+        self.assertFalse(idle.exists())
+
     def sandbox(self) -> RemovalSandbox:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="removal-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
@@ -158,17 +419,18 @@ class RemovalProofTests(unittest.TestCase):
         self.assertIs(row.evidence, removal_guard.UnknownMaker.NO_EVIDENCE)
         digest = hashlib.sha256(approved).hexdigest()
         edited = plan.with_name("edited.jsonl")
-        forbidden = keep[0].parent
-        stamp = removal_guard.fingerprint(sandbox.host_path(forbidden))
-        changed = replace(row, path=forbidden, anchor=forbidden, fingerprint=stamp).line() + "\n"
-        _ = sandbox.host_path(edited).write_text(changed)
-        invalid = self.remove(sandbox, edited, digest, status=1)
-        self.assertIn("SHA-256 does not match", invalid.stderr)
-        refused = self.remove(sandbox, edited, hashlib.sha256(changed.encode()).hexdigest())
-        self.assertEqual(refused.stdout.splitlines(), [
-            f"kept {str(forbidden)!r}: {removal_guard.RefusalReason.OUTSIDE_ROOT.value}",
-        ])
-        self.assert_canaries(sandbox, (*keep, payload))
+        # One forbidden folder is in /build and one is under ~/rust, outside /build.
+        for forbidden in (keep[0].parent, keep[3].parent):
+            stamp = removal_guard.fingerprint(sandbox.host_path(forbidden))
+            changed = replace(row, path=forbidden, anchor=forbidden, fingerprint=stamp).line() + "\n"
+            _ = sandbox.host_path(edited).write_text(changed)
+            invalid = self.remove(sandbox, edited, digest, status=1)
+            self.assertIn("SHA-256 does not match", invalid.stderr)
+            refused = self.remove(sandbox, edited, hashlib.sha256(changed.encode()).hexdigest())
+            self.assertEqual(refused.stdout.splitlines(), [
+                f"kept {str(forbidden)!r}: {removal_guard.RefusalReason.OUTSIDE_ROOT.value}",
+            ])
+            self.assert_canaries(sandbox, (*keep, payload))
         removed = self.remove(sandbox, plan, digest)
         self.assertIn(f"removed {str(candidate)!r}", removed.stdout)
         self.assertFalse(sandbox.host_path(candidate).exists())
@@ -202,8 +464,8 @@ class RemovalProofTests(unittest.TestCase):
         paths = ", ".join(map(str, (candidate, hanadocs, model, model.parent.parent, worktree, bare.parent)))
         _ = sandbox.host_path(sandbox.home / "config/disks.conf").write_text(
             f"[cleanup]\ncleanup.dead.natedev={paths}\ncleanup.dead.mac={paths}\n"
-            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/slot\n"
-            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=bob's hand step\n")
+            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/kept\n"
+            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=kept by hand\n")
 
         proc = sandbox.home / "proc"
         if sys.platform == "linux":
@@ -224,13 +486,12 @@ class RemovalProofTests(unittest.TestCase):
                 f"Uid: {os.geteuid()} {os.geteuid()}\nState: S\nThreads: 1\n")
             _ = sandbox.host_path(pid / "environ").write_bytes(b"")
             sandbox.host_path(pid / "cwd").symlink_to(candidate)
-            _ = sandbox.host_path(pid / "comm").write_text("cargo\n")
             busy = run_parent()
             self.assertEqual(busy.returncode, 0, busy.stdout + busy.stderr)
             self.assertIn(f"{str(candidate)!r}", busy.stdout)
-            self.assertIn("stays: the program cargo (pid 42) works in this folder", busy.stdout)
+            self.assertIn("pid 42 works in it", busy.stdout)
             self.assertNotIn("would remove", busy.stdout)
-            self.assertEqual(busy.stdout.splitlines()[0], "No folders would be removed.")
+            self.assertIn("mac total: 0 bytes", busy.stdout)
             shutil.rmtree(sandbox.host_path(pid))
 
         def run_cleanup(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -241,14 +502,12 @@ class RemovalProofTests(unittest.TestCase):
         preview = run_cleanup()
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
         self.assertIn(f"{str(candidate)!r}", preview.stdout)
-        self.assertEqual(preview.stdout.count("\twould remove:"), 1, preview.stdout)
+        self.assertEqual(preview.stdout.count("would remove"), 1, preview.stdout)
         for git_work in (worktree, bare.parent):
-            self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t<?[0-9]+\.[0-9]{{2}} MiB\tstays: holds Git work; the owner saves it first")
-        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tstays: contains a model folder", preview.stdout)
+            self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t[0-9]+\tholds Git work: the owner saves it,")
+        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tcontains a model folder", preview.stdout)
         self.assert_canaries(sandbox, (payload, *keep))
-        command = preview.stdout.splitlines()[-1]
-        self.assertRegex(command, r" --go [0-9a-f]{64}$")
-        approval = command.rsplit(" --go ", 1)[-1]
+        approval = next(line.removeprefix("Digest: ") for line in preview.stdout.splitlines() if line.startswith("Digest: "))
         refused = run_cleanup("--go", "0" * 64)
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn("list digest changed", refused.stderr)
@@ -258,6 +517,36 @@ class RemovalProofTests(unittest.TestCase):
         self.assertEqual(removed.stdout.splitlines(), [f"removed {str(candidate)!r}"])
         self.assertFalse(sandbox.host_path(candidate).exists())
         self.assert_canaries(sandbox, keep)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
+    def test_absent_scratch_recovery_refuses_a_bind_mounted_parent(self) -> None:
+        sandbox = self.sandbox()
+        source = sandbox.build / "proof/unit/absent"
+        sandbox.host_path(source.parent).mkdir(parents=True)
+        sandbox.bind_source.mkdir()
+        mounted = replace(sandbox, mount=BuildMount.BIND_UNIT)
+        program = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.lib import build_folders, scratch
+
+source = Path(sys.argv[1])
+task = scratch.removal_mark(source)
+cargo = scratch.cargo_removal_mark(source)
+scratch.atomic_record(task, {"task": "gate:absent"})
+scratch.atomic_record(cargo, [])
+try:
+    scratch.finish_removal(source)
+except build_folders.RemovalTreeChanged as error:
+    assert "crosses a mount" in str(error), error
+else:
+    raise AssertionError("scratch finished removal across a mount")
+assert task.is_file() and cargo.is_file()
+"""
+        result = mounted.python("-c", program, str(source), str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
     def test_removal_refuses_a_bind_mount_above_the_reviewed_folder(self) -> None:
@@ -274,7 +563,7 @@ class RemovalProofTests(unittest.TestCase):
         probe = mounted.python("-c", PROBE_MOUNT, str(candidate.parent))
         self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
         result = self.remove(mounted, plan, hashlib.sha256(data).hexdigest())
-        self.assertIn(f"kept {str(candidate)!r}: {removal_guard.RefusalReason.MOUNT.value}", result.stdout)
+        self.assertIn(f"kept {str(candidate)!r}: {candidate.parent}: the removal crosses a mount", result.stdout)
         self.assertEqual(outside.read_text(), CANARY)
         self.assert_canaries(sandbox, (payload,))
 

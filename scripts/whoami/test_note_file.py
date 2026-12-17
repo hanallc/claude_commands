@@ -30,6 +30,16 @@ class NotesConfigurationTests(unittest.TestCase):
                     self.assertEqual([note.label for note in note_file.read_notes()], ["claude1"])
                 read.assert_called_once_with("accounts")
 
+    def test_the_cached_notes_folder_uses_the_current_home(self) -> None:
+        with scratch_accounts_config() as config:
+            _ = (config / "accounts.conf").write_text("notes_directory=~/notes\n")
+            with patch.dict(os.environ), patch.object(conf, "read", wraps=conf.read) as read:
+                _ = os.environ.pop("AGENT_NOTES_DIR", None)
+                for home in (config / "first-home", config / "second-home"):
+                    os.environ["HOME"] = str(home)
+                    self.assertEqual(note_file.note_path("claude2"), home / "notes/claude2.md")
+                read.assert_called_once_with("accounts")
+
     def test_the_notes_folder_follows_an_edit_to_the_configuration(self) -> None:
         with scratch_accounts_config() as config, patch.dict(os.environ, {"HOME": str(config)}):
             _ = os.environ.pop("AGENT_NOTES_DIR", None)
@@ -107,18 +117,13 @@ class NoteFileTests(unittest.TestCase):
                 _ = note_file.note_name(label)
         self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_note_path_prefers_numbered_and_reads_legacy_only_when_alone(self) -> None:
-        numbered, legacy = self.root / "codex2.md", self.root / "codex 2.md"
+    def test_note_path_returns_the_numbered_path_for_missing_and_present_notes(self) -> None:
+        numbered = self.root / "codex2.md"
         self.assertEqual(note_file.note_path("codex2"), numbered)
-        _ = self.write_note(legacy.name)
-        self.assertEqual(note_file.note_path("codex2"), legacy)
         _ = self.write_note(numbered.name)
         self.assertEqual(note_file.note_path("codex2"), numbered)
-        legacy.unlink()
-        self.assertEqual(note_file.note_path("codex2"), numbered)
 
-    def test_read_notes_deduplicates_labels_and_ignores_non_accounts(self) -> None:
-        _ = self.write_note("codex 2.md", "login: old@example.invalid\n")
+    def test_read_notes_loads_numbered_notes_and_ignores_non_accounts(self) -> None:
         _ = self.write_note("codex2.md", "login: new@example.invalid\n")
         _ = self.write_note("claude1.md")
         _ = (self.root / "notes.md").write_text("---\nlogin: not-an-account\n---\n")
@@ -133,11 +138,6 @@ class NoteFileTests(unittest.TestCase):
             _ = self.write_note(name)
         self.assertEqual([note.label for note in note_file.read_notes()],
                          ["claude2", "claude10", "codex2", "codex10"])
-
-    def test_only_legacy_note_is_discovered_once(self) -> None:
-        _ = self.write_note("codex 2.md")
-        self.assertEqual([(note.label, note.path.name) for note in note_file.read_notes()],
-                         [("codex2", "codex 2.md")])
 
     def test_malformed_frontmatter_and_missing_account_file_have_distinct_results(self) -> None:
         path = self.root / "codex2.md"

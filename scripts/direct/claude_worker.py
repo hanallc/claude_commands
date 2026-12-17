@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,9 +17,9 @@ from io import TextIOWrapper
 from pathlib import Path
 from typing import cast
 
-from scripts.accounts import accounts
-from scripts.agents import worker_lifecycle
-from scripts.lib import conf, models_registry, nix_env
+from scripts.accounts import accounts, moves
+from scripts.agents import member_launch, worker_lifecycle
+from scripts.lib import agent_program, conf, models_registry, nix_env, session_folder
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
@@ -45,14 +44,31 @@ class ClaudeTurn:
 
 @dataclass(frozen=True)
 class PreparedClaudeLaunch:
-    """One model and account environment for the records and the command."""
+    """The launch record and the checked shell environment."""
     model: str
     environment: dict[str, str]
     loaded: nix_env.Loaded | nix_env.NoEnvrc
+    compact_window: tuple[str, ...]
+    role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = field(default_factory=staff.WorkerRoleUnknown)
+    test_role: bool = False
 
 
 class ClaudeLaunchPreparation(Enum):
     AT_START = "prepare the launch at start"
+
+
+class WorkerFolderPublication(Enum):
+    NO_PENDING_FOLDER = "no worker folder needs publication"
+
+
+class NewWorkerFolderOwner(Enum):
+    PENDING_ADMISSION = "staff will publish the new worker after launch"
+
+
+@dataclass(frozen=True)
+class BackgroundClaudeStart:
+    short_id: str
+    folder: session_folder.PendingWorkerFolder | WorkerFolderPublication
 
 
 @dataclass(frozen=True)
@@ -100,14 +116,14 @@ def _environment(turn: ClaudeTurn) -> Generator[dict[str, str]]:
 
 
 def _binary(environment: Mapping[str, str]) -> str:
-    binary = environment.get("CLAUDE_BIN", "")
-    if not binary:
-        preferred = Path.home() / ".local/bin/claude"
-        binary = str(preferred) if os.access(preferred, os.X_OK) else shutil.which("claude", path=environment.get("PATH")) or ""
-    if not binary:
+    try:
+        return agent_program.resolve_claude_worker_program(environment)
+    except PermissionError as error:
+        print(f"claude_worker: {error}", file=sys.stderr)
+        raise _LaunchFailed(127) from error
+    except FileNotFoundError as error:
         print("claude_worker: no claude binary found.", file=sys.stderr)
-        raise _LaunchFailed(127)
-    return binary
+        raise _LaunchFailed(127) from error
 
 
 def _validate(turn: ClaudeTurn, environment: Mapping[str, str]) -> str:
@@ -135,18 +151,47 @@ def _banner_identity(banner: str) -> str:
                  if (match := re.search(r"\b[0-9a-f]{8}\b", line))), "")
 
 
-def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str]) -> PreparedClaudeLaunch:
+def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
+                    member: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff,
+                    kind: member_launch.WorkerStaffKind,
+                    ) -> PreparedClaudeLaunch:
+    role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = staff.WorkerRoleUnknown()
+    if turn.role in staff.WORKER_ROLES:
+        role = staff.KnownWorkerRole(turn.role)
+    elif turn.role:
+        print(f"claude_worker: {turn.role}: unknown worker role", file=sys.stderr)
+        raise _LaunchFailed(1)
+    model = ""
+    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FRESH_LAUNCH_CONFIGURATION)
     try:
-        selected = accounts.account_for_unscoped_launch(environment, workers=turn.workers)
-    except accounts.AccountsError as error:
+        test_role = kind == "test_worker"
+        if isinstance(role, staff.KnownWorkerRole):
+            configuration = models_registry.launch_snapshot(environment)
+            configured = member_launch.worker_launch(role.value, "claude", member=member, name=turn.name, kind=kind,
+                                                     configuration=configuration)
+            label = configured.account.label
+            model = configured.model
+        elif test_role:
+            label = moves.test_member_account("showrunners").label
+        else:
+            label = ""
+        if label:
+            account = accounts.prepare_claude_launch(label, resume=False)
+            for key in account.remove:
+                _ = environment.pop(key, None)
+            environment.update(account.variables)
+        else:
+            selected = accounts.account_for_unscoped_launch(environment, workers=turn.workers)
+            if isinstance(selected, accounts.NamedAccount):
+                environment["CLAUDE_CONFIG_DIR"] = str(selected.dir)
+                environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"] = str(Path.home() / ".claude")
+            else:
+                for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR"):
+                    _ = environment.pop(name, None)
+    except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         raise _LaunchFailed(1) from error
-    if isinstance(selected, accounts.LegacyHomeLaunch):
-        for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR"):
-            _ = environment.pop(name, None)
-    else:
-        environment["CLAUDE_CONFIG_DIR"] = str(selected.dir)
-        environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"] = str(Path.home() / ".claude")
     _ = environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
         _ = os.environ.pop(name, None)
@@ -156,48 +201,119 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str]) -> PreparedCl
     if isinstance(loaded, nix_env.Refused):
         print(loaded.reason, file=sys.stderr)
         raise _LaunchFailed(1)
-    model = models_registry.claude_model(turn.model, loaded.env) if turn.model else ""
-    return PreparedClaudeLaunch(model, environment, loaded)
+    if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+        configuration = models_registry.optional_launch_snapshot(loaded.env)
+    if isinstance(role, staff.WorkerRoleUnknown):
+        model = turn.model
+    if model and not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
+        model = models_registry.claude_model(model, configuration.environment(loaded.env))
+    window = models_registry.compact_window_arguments(
+        "worker", configuration=configuration, instance=turn.staff_id,
+        worker_kind=role.value if isinstance(role, staff.KnownWorkerRole) else "")
+    return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role, test_role)
 
 
-def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
-    """Prepare the account and model before assign writes the launch records."""
+def prepare_launch(turn: ClaudeTurn, *, member: staff.StaffRow | None = None) -> PreparedClaudeLaunch | NotDelivered:
+    """Read the launch configuration before assign writes its records."""
     with _environment(turn) as environment:
         try:
-            return _prepare_launch(turn, environment)
+            if member is None:
+                allowed, kind = _admit_worker(turn)
+                if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot):
+                    member = allowed.slot.row
+            else:
+                kind = _worker_kind(member.kind)
+            owner: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+            if member is not None:
+                owner = member if kind == "test_worker" else member.id
+            return _prepare_launch(turn, environment, member=owner, kind=kind)
+        except worker_admission.AdmissionRefused as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return NotDelivered(1)
         except _LaunchFailed as error:
             return NotDelivered(error.code)
 
 
+def _admit_worker(turn: ClaudeTurn) -> tuple[worker_admission.WorkerStartAllowed, member_launch.WorkerStaffKind]:
+    try:
+        record = staff.snapshot()
+    except (OSError, ValueError) as error:
+        raise worker_admission.AdmissionRefused(f"staff: {turn.name}: not opened: {error}".replace("\n", " ")) from error
+    with staff.supplied_snapshot(record):
+        allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
+    if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot):
+        kind = allowed.slot.row.kind
+    else:
+        parent = record.by_id(allowed.parent)
+        kind = staff.admission_kind("worker", allowed.name, parent_kind=parent.kind if parent is not None else "unit")
+    return allowed, _worker_kind(kind)
+
+
+def _worker_kind(kind: staff.Kind) -> member_launch.WorkerStaffKind:
+    if kind not in ("worker", "test_worker"):
+        raise worker_admission.AdmissionRefused("the admitted row is not a worker")
+    return kind
+
+
 def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
-           launch: PreparedClaudeLaunch | ClaudeLaunchPreparation) -> str:
-    prepared = _prepare_launch(turn, environment) if isinstance(launch, ClaudeLaunchPreparation) else launch
+           member: session_folder.Member | NewWorkerFolderOwner,
+           launch: PreparedClaudeLaunch | ClaudeLaunchPreparation, *,
+           kind: member_launch.WorkerStaffKind,
+           ) -> BackgroundClaudeStart:
+    staff_id = staff.StaffId(member.id) if isinstance(member, session_folder.Member) else member_launch.LAUNCH_WITHOUT_STAFF
+    if isinstance(launch, ClaudeLaunchPreparation) or launch.test_role != (kind == "test_worker"):
+        launch = _prepare_launch(turn, environment, member=staff_id, kind=kind)
+    prepared = launch
     environment.update(prepared.environment)
     loaded = prepared.loaded
     settings = {name: value for name, value in loaded.env.items()
                 if not name.startswith(("HERDR_", "CODEX_", "CLAUDE_CODE_MESSAGING_"))
                 and name not in {"CLAUDE_CODE_BRIDGE_SESSION_ID", "TMUX", "TMUX_PANE"}}
-    settings.update({name: "" for name in environment if name not in loaded.env})
-    settings.update({name: environment.get(name, "") for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
-    settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
-                     if name in environment})
-    _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
-    arguments = [binary, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
-                 json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
-    if prepared.model:
-        arguments += ["--model", prepared.model]
-    if turn.effort:
-        arguments += ["--effort", turn.effort]
-    start_env = models_registry.agent_environment(loaded.env)
-    for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
-        _ = start_env.pop(name, None)
-    if isinstance(loaded, nix_env.Loaded):
-        start_env["NIX_ENV_ENVRC"] = str(loaded.envrc.resolve())
+    settings.update({name: "" for name in environment if name not in loaded.env and name != "CONF_DIR"})
+    settings.update({name: environment.get(name, "") for name in
+                     ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
+    if isinstance(prepared.role, staff.KnownWorkerRole) or prepared.test_role:
+        for name in accounts.ACCOUNT_LAUNCH_VARIABLES:
+            _ = settings.pop(name, None)
     else:
-        _ = start_env.pop("NIX_ENV_ENVRC", None)
+        settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
+                         if name in environment})
+    _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
+    conversation = session_folder.claude_launch([])
+    fresh = member is NewWorkerFolderOwner.PENDING_ADMISSION
+    owner = session_folder.Member(conversation.session_id, turn.name) if fresh else member
+    pending: session_folder.PendingWorkerFolder | WorkerFolderPublication = WorkerFolderPublication.NO_PENDING_FOLDER
     try:
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
-            process = subprocess.Popen(arguments, cwd=turn.cwd, env=start_env, stdout=output, stderr=subprocess.STDOUT)
+        with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output,
+              session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
+                                            turn.cwd, member=owner) as folder):
+            start_env = folder.copy()
+            if fresh and session_folder.FOLDER_ENV in start_env:
+                pending = session_folder.PendingWorkerFolder(Path(start_env["TMPDIR"]), conversation.session_id)
+            for name in ("TMPDIR", session_folder.FOLDER_ENV):
+                if name in start_env:
+                    settings[name] = start_env[name]
+                elif session_folder.FOLDER_ENV in loaded.env:
+                    _ = settings.pop(name, None)
+            arguments = ["--bg", *conversation.arguments, "--name", turn.name, "--dangerously-skip-permissions", "--settings",
+                         json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
+            if isinstance(prepared.role, staff.WorkerRoleUnknown):
+                if prepared.model:
+                    arguments += ["--model", prepared.model]
+                if turn.effort:
+                    arguments += ["--effort", turn.effort]
+            arguments += prepared.compact_window
+            for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
+                _ = start_env.pop(name, None)
+            if isinstance(loaded, nix_env.Loaded):
+                start_env["NIX_ENV_ENVRC"] = str(loaded.envrc.resolve())
+            else:
+                _ = start_env.pop("NIX_ENV_ENVRC", None)
+            if isinstance(staff_id, str):
+                start_env["STAFF_ID"] = staff_id
+            command = accounts.prepared_worker_exec_command(prepared.role, binary, arguments, kind=kind)
+            process = subprocess.Popen(command, cwd=turn.cwd, env=start_env,
+                                       stdout=output, stderr=subprocess.STDOUT)
             try:
                 _ = process.wait()
             except BaseException:
@@ -217,7 +333,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
         print("claude_worker: could not start a background session; banner follows.", file=sys.stderr)
         print(banner, file=sys.stderr)
         raise _LaunchFailed(1)
-    return identity
+    return BackgroundClaudeStart(identity, pending)
 
 
 def _registered(identity: str, seconds: int) -> str:
@@ -271,7 +387,8 @@ def _deliver(turn: ClaudeTurn, native_id: str, environment: Mapping[str, str]) -
             print("agents_log: " + " ".join(str(error).splitlines()), file=sys.stderr)
     script = environment.get("CLAUDE_WORKER_SEND_SCRIPT") or str(session_send.SEND_SCRIPT)
     result = subprocess.run(session_send.send_argv("--to", f"session:{native_id}", "--from", "launcher",
-                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER),
+                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER,
+                             urgent=False),
                             env=environment, text=True, stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise _LaunchFailed(2)
@@ -286,27 +403,38 @@ def open_worker(turn: ClaudeTurn, *,
     with _environment(turn) as environment:
         binary = ""
         created = ""
+        pending: session_folder.PendingWorkerFolder | WorkerFolderPublication = WorkerFolderPublication.NO_PENDING_FOLDER
         published = False
         delivered: Delivered | Unchanged = Unchanged()
         prepared = turn
         try:
             binary = _validate(turn, environment)
-            allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
+            allowed, kind = _admit_worker(turn)
+            member = (session_folder.Member(str(allowed.slot.row.id), turn.name)
+                      if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                      else NewWorkerFolderOwner.PENDING_ADMISSION)
             request = worker_admission.assignment_id(turn.prompt)
             register_seconds = conf.read("direct").whole("claude_worker_register_wait_secs")
 
             def start(handoff: worker_admission.FamilyHandoff) -> str:
-                nonlocal created, prepared
+                nonlocal created, pending, prepared
                 if isinstance(handoff, worker_admission.TranscriptHandoff):
                     opening = turn.run / f"{allowed.lock_reference}.opening.md"
                     _ = opening.write_text(handoff.opening(turn.prompt.read_text()))
                     prepared = replace(turn, prompt=opening)
-                created = _start(prepared, binary, environment, launch)
+                starting = prepared
+                if (not starting.role and isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                        and isinstance(allowed.slot.row.role, staff.KnownWorkerRole)):
+                    starting = replace(starting, role=allowed.slot.row.role.value)
+                started = _start(starting, binary, environment, member, launch, kind=kind)
+                created, pending = started.short_id, started.folder
                 return _registered(created, register_seconds)
 
             def dispatch(worker: worker_admission.PublishedWorker) -> worker_admission.SwitchState:
                 nonlocal published, prepared, delivered
                 published = True
+                if isinstance(pending, session_folder.PendingWorkerFolder):
+                    pending.publish(worker.row.id, worker.row.current_session)
                 if not created:
                     if worker_admission.dispatch_record(allowed.run, allowed.name, report_anomaly=False).state is worker_admission.SwitchState.DISPATCH_IN_FLIGHT:
                         entries = worker_admission.conversation_entries(worker.row, staff.ClaudeBackend(), set())

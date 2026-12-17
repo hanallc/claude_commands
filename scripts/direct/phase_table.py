@@ -8,6 +8,7 @@ try:
 except FileNotFoundError:
     pass
 
+from scripts.production.development_roles import base_kind
 from scripts.direct import pass_record as pass_recorder
 
 import argparse
@@ -31,7 +32,7 @@ from scripts.direct import plan_history, recorder_state
 from scripts.lib import unit_runs
 from scripts.lib.user_zone import user_zone
 from scripts.production import session_staff, staff, unit_config, unit_names
-from scripts.production.production_doc import Refusal, production_field
+from scripts.production.production_doc import Refusal
 from scripts.agents import remote
 
 # The finding_opened event schema uses these severities. Importing findings to
@@ -57,16 +58,17 @@ def read_production(path: Path, *, resolver: session_staff.RowResolver | None = 
     doc = resolver.production_doc(owner)
     if not isinstance(doc, session_staff.ProductionDoc):
         raise Refusal(f"cannot read production doc: {path}: {owner.name}: {doc.reason}")
-    lines = doc.text.splitlines()
-    _ = production_field(lines, "Merge branch")
+    branch = resolver.merge_branch(owner)
+    if isinstance(branch, session_staff.BranchUnreadable):
+        raise Refusal(f"{doc.path}: {branch.reason}")
     try:
         enrolled = doc.machine == remote.local_machine() and isinstance(resolve_production_paths(doc.path), EnrolledPaths)
     except ProductionPathsError as error:
         raise Refusal(str(error)) from error
     if not enrolled:
-        _ = production_field(lines, "Showrunner checkout")
-        if Path(production_field(lines, "Log")).is_absolute():
-            raise Refusal("production Log must be relative to Showrunner checkout")
+        binding = session_staff.showrunner_log_binding(doc.path, owner.showrunner_log)
+        if doc.machine == remote.local_machine():
+            _ = session_staff.showrunner_log(doc.path, binding, session_staff.showrunner_folder(doc.path))
     return Production(doc.path, owner.name, user_zone())
 
 
@@ -1514,7 +1516,7 @@ def show_production(production_doc: Path) -> str:
 def _production_reference(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> ProductionReference | PlanOutsideProduction:
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     member = plan_history.plan_member(plan_path, resolver=resolver)
-    if isinstance(member, session_staff.NoSuchMember) or member.row.kind != "unit":
+    if isinstance(member, session_staff.NoSuchMember) or base_kind(member.row.kind) != "unit":
         return PlanOutsideProduction()
     doc = resolver.production_doc(member.row)
     if not isinstance(doc, session_staff.ProductionDoc):
@@ -1590,7 +1592,7 @@ def phase_note_ownership(text: str, record: staff.StaffSnapshot) -> NoteOwnershi
         return NoteWithoutPhaseTableOwnership()
     unit = fields.get("unit", "")
     row = record.by_id(staff.StaffId(unit))
-    if row is None or row.kind != "unit" or not isinstance(row.parent, staff.ReportsTo):
+    if row is None or base_kind(row.kind) != "unit" or not isinstance(row.parent, staff.ReportsTo):
         return NoteWithoutPhaseTableOwnership()
     owner = record.by_id(row.parent.id)
     if owner is None:

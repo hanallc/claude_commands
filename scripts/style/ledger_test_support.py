@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.agents import remote
+from scripts.berth import work_name
 
 import io
 import json
@@ -17,21 +18,31 @@ import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
 from unittest import mock
 from scripts.style import rules
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style import style_ledger
+from scripts.style import style_config, style_finding, style_ledger
 from scripts.style.approved_renames import AppliedCheck
 from scripts.style import style_rules
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 if TYPE_CHECKING:
     from scripts.style import declarations
+
+
+def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
+    """Return the findings of a merge that held no reservation."""
+    if not isinstance(result, tuple):
+        raise AssertionError(f"expected a plain merge, got {result!r}")
+    return result
 
 
 STYLE_UNIT_NAMES = (
@@ -97,25 +108,75 @@ def legacy_overlapping_tickets() -> Generator[None]:
 
 
 @contextmanager
+def assert_finding_proof_source(source: Literal["python", "rust"], python_method: str) -> Generator[None]:
+    """Observe the real Rust process and the Python proof for one call."""
+    binary = os.environ["STYLE_TEST_FINDING_BINARY"]
+    rust = mock.Mock(wraps=subprocess.run)
+    finding_subprocess = SimpleNamespace(run=rust, DEVNULL=subprocess.DEVNULL)
+    with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source, "STYLE_READER_BINARY": binary}),
+          mock.patch.object(style_config, "reader_protocol", return_value=1),
+          mock.patch.object(style_finding, "subprocess", finding_subprocess),
+          mock.patch.object(style_ledger.Ledger, python_method, autospec=True,
+                            side_effect=getattr(style_ledger.Ledger, python_method)) as python):
+        yield
+    if source == "rust":
+        rust.assert_called()
+        python.assert_not_called()
+        for call in rust.call_args_list:
+            command = cast(list[str], call.args[0])
+            if command[:2] != [binary, "finding"]:
+                raise AssertionError(f"expected the real cargo-style finding process, got {command[:2]!r}")
+    else:
+        python.assert_called()
+        rust.assert_not_called()
+
+
+@dataclass(frozen=True)
+class _StaffRecordTemplate:
+    """A written style staff record and the folders that its paths name."""
+    root: Path
+    repo: Path
+    text: str
+
+
+# The first fixture of each assignment set writes the record through the staff API (about 50 writes).
+# Later fixtures write the same record with their own folders in its paths.
+_staff_records: dict[tuple[StyleUnitAssignment, ...], _StaffRecordTemplate] = {}
+
+
+@contextmanager
 def style_staff_fixture(root: Path, repo: Path,
                         assignments: tuple[StyleUnitAssignment, ...] = DEFAULT_STYLE_ASSIGNMENTS) -> Generator[None]:
     """Create private ticket owners for the copied repository."""
-    with isolated_staff_file(root / "staff.json", {}), mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
-        owner = fixture_member("showrunner", name="sample-style")
-        members = (staff.SeedMember("owner", "showrunner", owner.name, owner.id, staff.RootSeedParent()), *(
-            staff.SeedMember(name, "unit", name, staff.NewSeedMember(), staff.SeedParent("owner"), style_unit_id(name))
-            for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
-        ))
-        record = staff.apply_seed(staff.SeedInput(tuple(members)))
-        for row in record.find(kind="unit", parent=owner.id):
-            _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
-                                  expected=row.worktree)
-        document = repo / ".git/style-production.md"
-        document.parent.mkdir(exist_ok=True)
+    record_file = root / "staff.json"
+    with isolated_staff_file(record_file, {}), mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}):
+        document = repo / ".fixture-style-production.md"
+        alias = repo / ".git/style-production.md"
+        if not alias.is_symlink():
+            alias.symlink_to(Path("..") / document.name)
+        excludes = repo / ".git/info/exclude"
+        with excludes.open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{document.name}\n")
         _ = document.write_text("# Style production\n- **Kind:** style\n- **Branch point:** main\n" +
-                                f"- **Merge branch:** main\n- **Showrunner checkout:** {repo}\n")
+                                "- **Merge branch:** main\n")
         write_style_units(document, assignments)
-        _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
+        template = _staff_records.get(assignments)
+        if template is None:
+            owner = fixture_member("showrunner", name="sample-style")
+            members = (staff.SeedMember("owner", "showrunner", owner.name, owner.id, staff.RootSeedParent()), *(
+                staff.SeedMember(name, "unit", name, staff.NewSeedMember(), staff.SeedParent("owner"), style_unit_id(name))
+                for name in dict.fromkeys((*STYLE_UNIT_NAMES, *(row.unit for row in assignments)))
+            ))
+            record = staff.apply_seed(staff.SeedInput(tuple(members)))
+            for row in record.find(kind="unit", parent=owner.id):
+                _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), root / ("unused-" + row.name)),
+                                      expected=row.worktree)
+            _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), document))
+            _staff_records[assignments] = _StaffRecordTemplate(root, repo, record_file.read_text(encoding="utf-8"))
+        else:
+            text = template.text.replace(json.dumps(str(template.repo))[1:-1], json.dumps(str(repo))[1:-1])
+            _ = record_file.write_text(text.replace(json.dumps(str(template.root))[1:-1], json.dumps(str(root))[1:-1]),
+                                       encoding="utf-8")
         yield
 
 
@@ -129,6 +190,8 @@ with open(os.environ["LEDGER_BERTH_LOG"], "a") as log:
 path = os.environ["LEDGER_BOARD"]
 board = json.load(open(path)) if os.path.exists(path) else {}
 if sys.argv[1] == "release":
+    if os.environ.get("CARGO_BERTH_SESSION_ID") != os.environ["LEDGER_BERTH_NAME"]:
+        sys.exit("release requires the saved cargo-berth name")
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     board[sys.argv[2]] = {"status": "outstanding", "protected_tip": head}
     json.dump(board, open(path, "w"))
@@ -187,6 +250,39 @@ def remove_finding_anchor_schema(connection: sqlite3.Connection) -> None:
     _ = connection.execute("ALTER TABLE held_findings DROP COLUMN followed_from_commit")
 
 
+def _copy_fixture_file(source: str, destination: str) -> str:
+    """Link a Git object file, which Git never changes in place; copy each other file, which a test can change."""
+    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
+        os.link(source, destination)
+        return destination
+    return shutil.copy2(source, destination)
+
+
+def seeded_ledger_init(seed: Path) -> Callable[..., None]:
+    """Copy a migrated empty ledger to where a writable ledger would create a new one.
+
+    The seed holds the bytes that the migrations write to a new database, so the ledger opens the same schema.
+    """
+    create = cast(Callable[..., None], style_ledger.Ledger.__init__)
+    migrations = dict(style_ledger.MIGRATIONS)
+
+    def init(ledger: style_ledger.Ledger, repo: Path, database: Path, **options: object) -> None:
+        writable = options.get("access", style_ledger.LedgerAccess.READ_WRITE) == style_ledger.LedgerAccess.READ_WRITE
+        if writable and style_ledger.MIGRATIONS == migrations and not database.exists():
+            database.parent.mkdir(parents=True, exist_ok=True)
+            staged = database.with_name(f".{database.name}.seed")
+            _ = shutil.copyfile(seed, staged)
+            try:
+                os.link(staged, database)
+            except FileExistsError:
+                pass
+            finally:
+                staged.unlink()
+        create(ledger, repo, database, **options)
+
+    return init
+
+
 class LedgerTestCase(unittest.TestCase):
     root: Path = Path()
 
@@ -204,16 +300,25 @@ class LedgerTestCase(unittest.TestCase):
     template_repo: Path = Path()
     template_tip: str = ""
     staff_seed: ClassVar[str] = ""
+    ledger_seed: ClassVar[Path] = Path()
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        # Use the Python reader by default for the class.
+        _ = cls.enterClassContext(python_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
+        config = cls.template_repo.parent / "config"
+        _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
+        _ = config_environment(config)
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
         _ = fixture.git("init", "-q", "--initial-branch=main")
+        for sample in (cls.template_repo / ".git/hooks").glob("*.sample"):
+            sample.unlink()  # Git never runs a sample hook, and each test copies fewer files.
         _ = fixture.git("config", "maintenance.auto", "false")
         _ = fixture.git("config", "user.name", "Ledger tests")
         _ = fixture.git("config", "user.email", "ledger-tests@example.invalid")
@@ -232,14 +337,15 @@ class LedgerTestCase(unittest.TestCase):
         cls.template_tip = fixture.commit("Create workspace")
         with style_staff_fixture(cls.template_repo.parent, cls.template_repo):
             cls.staff_seed = (cls.template_repo.parent / "staff.json").read_text(encoding="utf-8")
+        cls.ledger_seed = cls.template_repo.parent / "ledger-seed.sqlite"
+        style_ledger.Ledger(cls.template_repo, cls.ledger_seed).close()
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(oracle_reader())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
-        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True)
+        _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=_copy_fixture_file)
         self.rule_dir.mkdir(parents=True)
         self.initial_tip = self.template_tip
         record = cast(dict[str, object], json.loads(self.staff_seed))
@@ -257,6 +363,7 @@ class LedgerTestCase(unittest.TestCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(
@@ -273,8 +380,12 @@ class LedgerTestCase(unittest.TestCase):
 
     def commit(self, message: str) -> str:
         _ = self.git("add", "--all")
-        _ = self.git("commit", "-q", "-m", message)
-        return self.git("rev-parse", "HEAD")
+        summary = self.git("-c", "core.abbrev=no", "commit", "-m", message)
+        # The summary line names the new commit in full, so no rev-parse process is needed.
+        named = re.match(r"\[.*? ([0-9a-f]{40,64})\] ", summary)
+        if named is None:
+            raise AssertionError(f"git commit printed no commit id: {summary}")
+        return named.group(1)
 
     def rule(self, name: str, metadata: str = "tier: C\nfamily: names\ninput_scope: file\n") -> str:
         _ = (self.rule_dir / f"{name}.md").write_text(f"---\n{metadata}---\n# {name}\n")
@@ -351,12 +462,12 @@ class LedgerTestCase(unittest.TestCase):
         with closing(sqlite3.connect(database)) as connection, connection:
             return cast(list[tuple[object, ...]], connection.execute("SELECT * FROM judgments ORDER BY id").fetchall())
 
-    def site_fixture(self, family: rules.Family = "names", *, rule_name: str = "site-rule",
+    def site_fixture(self, family: rules.Family = "names", *, rule_name: str = "site-rule", tier: rules.Tier = "C",
                      scope: str = "file", source: str = "fn work() {\n    let old = 791;\n}\n",
                      line: int = 2, before: str = "old", kind: style_ledger.FindingKind = "rename",
                      keep_ticket_open: bool = False,
                      ) -> tuple[style_ledger.Ledger, str, style_ledger.HeldFinding]:
-        rule = self.rule(rule_name, f"tier: C\nfamily: {family}\ninput_scope: {scope}\n")
+        rule = self.rule(rule_name, f"tier: {tier}\nfamily: {family}\ninput_scope: {scope}\n")
         self.write(PARENT_FILE, source)
         tip = self.commit("Source site")
         ledger = self.ledger()
@@ -975,18 +1086,22 @@ class LedgerTestCase(unittest.TestCase):
         return ledger, rule, path, self.commit("The file comes back")
 
     def held_reservation(self, ticket: str) -> Path:
-        """A unit run folder whose phase 7 checkpoint kept reservation r1 for the ticket's merge, and a cargo-berth on PATH."""
+        """Create phase 7 with reservation r1 held for the ticket merge."""
         binary = self.root / "bin"
         binary.mkdir()
         berth = binary / "cargo-berth"
         _ = berth.write_text(RELEASE_BERTH.replace("__PYTHON__", sys.executable))
         berth.chmod(0o755)
+        name = "style-fixture.2026-12-13.07:42:23"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "PATH": str(binary) + os.pathsep + os.environ.get("PATH", ""),
-            "LEDGER_BERTH_LOG": str(self.root / "berth.log"), "LEDGER_BOARD": str(self.root / "board.json")})))
+            "LEDGER_BERTH_LOG": str(self.root / "berth.log"), "LEDGER_BOARD": str(self.root / "board.json"),
+            "LEDGER_BERTH_NAME": name})))
         session = self.root / "unit run"
-        (session / "phases/7").mkdir(parents=True)
-        _ = (session / "phases/7/delegated_phase_reservation_state.json").write_text(json.dumps({
+        phase = session / "phases/7"
+        phase.mkdir(parents=True)
+        _ = (phase / work_name.WORK_NAME_FILE).write_text(name + "\n", encoding="utf-8")
+        _ = (phase / "delegated_phase_reservation_state.json").write_text(json.dumps({
             "kind": "checkpoint_committed_awaiting_release_confirmation",
             "checkpoint_release_confirmation_pending": {
                 "reservation_id": "r1", "coordination_run_id": "c1", "phase": "7", "phase_start_head": self.initial_tip,

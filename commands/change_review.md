@@ -26,6 +26,7 @@ A showrunner answer, feedback action or fault returns the change to Open.
 A works result moves the change to Done without a notice.
 Ask question sends the words to the owner and returns the item after the owner answers.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 Use the question ID from the request message.
 Later keeps the state and hides the item from Review, the For you count and `/next` until its time.
 A change hand-off clears the saved Later time.
@@ -55,6 +56,13 @@ Every action runs:
 ```
 
 On exit 1 report its one line.
+
+## Commit lines
+
+The merge gate requires a `Change-Review:` line on each incoming non-merge commit, regardless of its subject.
+A commit can omit the line if every changed file is Markdown or matches a test path.
+Use `Change-Review: none — <reason>` when the commit has no visible result.
+Every supplied line must follow the format.
 
 ## Find the list
 
@@ -88,9 +96,8 @@ A row requires a change the user can check now, merged where they run it and liv
 Until then, add no row.
 `add --merged` refuses a hash that is not on `origin/main`.
 
-For a change the user should check that no checkpoint `Change-Review:` line
-carries: a showrunner's own change, a fix outside a run, or a change nobody
-sees in the app, such as a table's columns or a status line.
+Use this action for a ready change without a commit review line.
+This includes a change to a command's output, such as a table column or a status line.
 
 ```sh
 … add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
@@ -111,6 +118,60 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
+Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
+Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
+`add --merged` finds the merge that carries a supplied row commit.
+It searches `origin/main` if the production's merge branch lacks the commit.
+With a merge ID, it searches for the row in that merge's own commits.
+It uses the same checkpoint row selection as `list-ready`.
+One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
+Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
+The retry can finish a saved row after the checkpoint's phase item changes.
+
+## backfill-items
+
+```sh
+… backfill-items [--list <path>] [--repo <directory>] [--dry-run]
+```
+
+The command reports the row ID, title, verdict, and proposed item on one line.
+It writes no files.
+The join record lets backfill recover a saved link after a row number changes.
+The command trusts a direct reverse link unless join records show that a different change took its key.
+The command can use one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+The command skips List references in trailers.
+Conflicting List numbers cause the command to propose a new item.
+It reads all configured Change Review lists unless you pass `--list`.
+Use `--repo` to supply a checkout for the commit search.
+
+```sh
+… backfill-items --write --production <name> [--list <path>] [--repo <directory>] [--owner <list>=<name>] [--matches <tsv>]
+```
+
+`--write` saves the List item of each row in the row's Item cell (List 753).
+1. A row that matches a List item gets that item. The match comes from the saved item, the reviews key, the commit text or the row text.
+2. `--matches` names a tsv file with the columns `key` and `item`. Each item is a List number such as `L698`, or `new`. A `new` row gets no link.
+3. A row with no match and a closed verdict stays out of the List. Its Item cell says `before the List`.
+4. A row with no match and no closed verdict gets a new open item.
+A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
+A verdict that starts with `not works` or `returned` is not closed.
+The row's routed owner owns a new item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The command prints one line for each new item, then the count of each result.
+A second run changes nothing, because each row then names its item or `before the List`.
+
+```sh
+… backfill-items --trial <folder> --slices <n> [--list <path>] [--repo <directory>]
+```
+
+`--trial` maps each row to an existing List item or to a new item, and writes no List item (List 753).
+Each backfill action also links a row when its cells other than the title name one List item.
+`trial.tsv` holds every row with its item, its match and its plan:
+`link, item closed`, `link, item open`, `before the List` or `new item, open`.
+Each `slice-<n>.tsv` holds an equal share of the rows with no match, in list order.
+In each slice row, write a List item number such as `L698` or `new` in the `item` cell.
+The command prints the matched and left counts of each list, then the totals.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.
@@ -121,7 +182,7 @@ Use `edit --row <id> --image <png>` to attach or replace an image on an existing
 Use `add --output <text file>` or `edit --row <id> --output <text file>` to attach rendered text.
 Pass one of `--image` and `--output`. Other actions refuse these options except `image`.
 An image replacement deletes the old image after the row is written.
-For a checkpoint, register the image first:
+Register the image before you write the commit line.
 
 ```sh
 … image --image <png>
@@ -141,10 +202,10 @@ Click the thumbnail to zoom over the page.
 Press Escape or click the zoom to return.
 Shift-click or use the right-click menu to open the full image in a new tab.
 A landing or return verdict deletes the image and clears its cell.
-Change images use `change-images/` and never appear on the Images page.
-`| image <id>` accepts a change image id or an Images page id.
-An Images page id copies its file into `change-images/` and uses the new id in the row.
-For a pair, it copies the after image. The source stays on the Images page.
+Change images use `change-images/` and never appear on the Mockups page.
+`| image <id>` accepts a change image id or a Mockups page id.
+An Mockups page id copies its file into `change-images/` and uses the new id in the row.
+For a pair, it copies the after image. The source stays on the Mockups page.
 The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
 
 ## list-ready and live
@@ -178,6 +239,61 @@ It adds only that merge's lines that wait for the named step, after the merge re
 A step with no matching line gives an error.
 A repeated call adds nothing.
 A hash outside `origin/main` takes the same refusal as `add --merged`.
+
+## add-changes
+
+Each merge tool adds the entries of its main push.
+This command adds them again by hand, for example after a withdraw with `--off-item`:
+
+```sh
+… add-changes --repo <checkout> --production <showrunner> --merged <tip>
+```
+
+It fetches `origin main`, then adds an entry for each recorded merge in `origin/main..<tip>` that has none.
+A merge with a change for an item stops the push when the production has no change list.
+The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
+A repeated call adds nothing.
+Each git step of the add stops after `git_step_timeout_seconds` in `config/change_review.conf`.
+The push then stops, and the main push lock is free again.
+
+## Backfill delivery records
+
+A merge to main from before the delivery records has no record, so it gets no entry.
+Rehearse the backfill first. It lists each record it would save and saves nothing:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/merge_records.py backfill --since <date> --repo <checkout>
+```
+
+Each line gives the kind, the commit, its subject, the items and the commit count.
+`foreign:` names a commit whose own item trailer names another item.
+`fast-track:` names a fast-track commit inside another delivery; the fast track is also its own delivery.
+`refused:` names a delivery that names no List item, or an item that is not on the List.
+Read the flagged lines, then run the same command with `--write` to save the records.
+A delivery that already has a record is not listed.
+
+## Change record alert
+
+At the end of each merge tool (merge_checkpoint, gate.py and fast_track), and in the nightly run, `change_record_alert.py` counts the deliveries to main.
+The count starts on `change_record_count_since` in `config/change_review.conf`.
+A finished change counts when it has a visible Change-Review line and no entry on its List item.
+A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
+The number counts changes: one change for two items counts once.
+The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
+A change that clears and comes back sends no second alert. With no duty holder, nothing is sent and stderr names the duty.
+add-entries uses the same rule: it records each change that the count names, then adds its entry.
+For a change that main already has, the entry takes the title and steps of the Change-Review line of its commit.
+add-entries also fills each entry on main that still has no check steps, when its commit has such a line.
+The fill changes the entry row and adds no new row. A rerun changes nothing.
+A fill whose line image is gone is named on stderr. The entry waits, and the other rows are written.
+To fill that entry, run `edit` with its text options and a new image.
+An entry is text only, so the edit can also leave out the image; then say so in `--see`.
+The report marks each row `added` or `filled`, and gives the two totals apart.
+The rehearsal reads the records that the write saves first, so it names the same rows as the write.
+The count keeps what each merge brought and the files of each commit in `delivery_walk.json` in the history folder.
+A push then asks git only about its new commits.
+While the alert is active, a warning box at the top of the Studio names the items and the holder.
+A clean count clears the box. A fault in the count is named on stderr and does not stop the merge tool.
 
 ## edit
 
@@ -220,6 +336,7 @@ The file contains an array of items:
 Each item can set `list` to the path accepted by `--list`.
 For a showrunner check, copy `validation` from the validation message's ID.
 Omit `validation` for an ordinary user verdict.
+Batch verdicts use the same List report rules as single verdicts.
 All lists must be in one folder.
 Each row can appear only once per list in a batch.
 A repeated row reports `batch item <j>: row <id> is already item <i>` before any list write.
@@ -346,7 +463,8 @@ At startup, the server scans the review lists and resumes pending records with t
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
-The router alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+The console server logs each unrouted row and sends no alert.
+A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
 This config key starts at `natedev`.
@@ -412,6 +530,10 @@ Then:
 Pass the displayed ID, such as `sdlc/C9`, or its existing list-based ID.
 For a showrunner check, include `--validation <id>` from the validation message.
 An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
+For `not works: <words>`, the command files on the item that holds the review key.
+If no item holds the key, the command uses the `Item` cell when it names an open item.
+If the cell names a Closed item without the key, the command clears the cell.
+The command saves the selected item number and moves the row to Reviewed.
 It prints `<showrunner>/C<n> landed` or `<showrunner>/C<n> returns to its unit (merged …)`.
 It ends the row's scratch task: each scratch folder of the row stays for a manual removal list.
 It sends the row's try folder to removal (see "A folder for the user to try").
@@ -430,7 +552,7 @@ refused; it still ends the row's scratch folders.
 Use this action when the user withdraws an open or reviewed change.
 
 ```sh
-… withdraw [--production <name>] --row <id> --reason "<the user's words>"
+… withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
 Pass the displayed ID, such as `hana/C386`.
@@ -438,7 +560,13 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+The row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
+
+An entry that a merge added from its delivery record can be on the wrong item.
+move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
+`--off-item` also takes the row's link off its List item.
+The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
 
 ## Validate
 

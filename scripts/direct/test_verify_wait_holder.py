@@ -1,6 +1,8 @@
 """Record resource holders through private event pipes and real verify calls."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from scripts.build_queue import admission_client, admission_records, admission_protocol as wire, admission_service as service, placement
 
 import json
@@ -17,10 +19,11 @@ from unittest import mock
 from scripts.direct import phase_wait_holder
 from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY, VerifyTokenWaitFixture
-from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, recorded_holders, wait_for_verify_state, wait_rows
+from scripts.direct.holder_wait_test_support import recorded_holders, wait_rows
+from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, wait_for_verify_state
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB
-from scripts.build_queue.admission_test_support import PrivateHostEvidence, caller_admission, caller_provider_controls
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import FixtureHang, TEST_HANG_GUARD_SECS
@@ -293,7 +296,10 @@ class VerifyTokenHolderTests(VerifyTokenWaitFixture):
                                env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(lease.returncode, 0, lease.stderr)
         self.write_wait_sleep('''read -r caller < "$TEST_POLL_ROOT/caller-pid"
-if [ "$PPID" != "$caller" ]; then exec "$TEST_REAL_SLEEP" "$@"; fi
+if [ "$PPID" != "$caller" ]; then
+    set -- "$1" $(ps -p "$PPID" -o ppid=)
+    if [ "${2:-}" != "$caller" ]; then exec "$TEST_REAL_SLEEP" "$1"; fi
+fi
 if [ "$1" = 1 ] || [ "$1" = 3 ]; then
     count=0
     [ ! -f "$TEST_POLL_ROOT/passes" ] || read -r count < "$TEST_POLL_ROOT/passes"
@@ -566,7 +572,7 @@ class _RecordedHoldWaitFixture(VerifyHoldWaitFixture):
 
 
 class VerifyHoldHolderTests(_RecordedHoldWaitFixture):
-    def start_hold_step(self) -> subprocess.Popen[str]:
+    def start_hold_step(self) -> ManagedProcess[str]:
         """Call the real hold wrapper before the real cargo launcher."""
         script = self.fixture.root / "held-step.sh"
         _ = script.write_text('set -euo pipefail\nsource "$1"\n'
@@ -581,10 +587,10 @@ STEP_RECORD_ACTIVE=0 TOKEN_HELD=0 TEST_BUILD_INPUTS_READY=0
 export BUILDLOG_CALL_ID="direct-hold-$$" BUILDLOG_CALLER=verify
 run_once cargo check
 ''')
-        process = subprocess.Popen(["bash", str(script), str(SCRIPTS / "lint/invoke.sh"),
+        process = self.enterContext(launch_process(["bash", str(script), str(SCRIPTS / "lint/invoke.sh"),
                                     str(SCRIPTS / "direct/progress_history.py")], cwd=self.fixture.root,
                                    env=self.fixture.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
+                                   text=True))
         self.addCleanup(self.stop_process, process)
         return process
 
@@ -616,44 +622,6 @@ with (Path(os.environ["PACKAGE_ROOT"]) / "run-waits.jsonl").open("a") as output:
 '''
 
 
-RESERVATION_RACE_TOOL = '''import os, sys
-from pathlib import Path
-
-with open(Path(os.environ["TEST_REAL_TARGETS"]).resolve().parents[2] / "scripts/lib/package_root.py") as package_root:
-    exec(package_root.read(), {"__file__": package_root.name})
-from scripts.build_targets import build_targets
-from scripts.direct.wait_for_test_state import wait_for_file
-from scripts.lib.atomic_file import write_text_atomic
-from scripts.mac_test import mac_test
-
-def main():
-    root = Path(os.environ["PACKAGE_ROOT"])
-    reserve = sys.argv[1] == "reserve"
-    inject = reserve and not (root / "reservation-raced").exists()
-    if inject:
-        if os.environ["TEST_RACE_WITH_CLAIM"] == "0":
-            return 1
-        paths = mac_test.state_paths("linux-box")
-        scope = mac_test.target_claim_scope(paths, str(root))
-        claim = mac_test.claim_path(paths, scope)
-        claim.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(claim, os.environ["TEST_RACE_CLAIM_JSON"])
-        (root / "reservation-raced").write_text(str(claim))
-    status = build_targets.main()
-    if reserve:
-        with (root / "reservation-results").open("a") as output:
-            output.write(str(status) + "\\n")
-    if inject and status == 11:
-        # Temporary hold; queue 44ds (A busy Linux reservation gets no second assignment from old evidence) removes it.
-        # See verify.sh:3174 and admission_service.py:4250.
-        wait_for_file(root / "reservation-observed")
-    return status
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-
 class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
     @override
     def prepare_recorded_seed(self) -> None:
@@ -666,8 +634,8 @@ class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
         local_wait = root / "target-local-wait.py"
         _ = local_wait.write_text(f"""import sys
 sys.path.insert(0, {str(VERIFY.parents[2])!r})
-from scripts.direct.verify_hold_wait_test_support import wait_for_target_holder
-wait_for_target_holder(sys.argv[3])
+from scripts.direct.holder_wait_test_support import wait_for_target_holder
+wait_for_target_holder(sys.argv[2])
 """)
         self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
             "TEST_REAL_TARGETS": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
@@ -709,12 +677,12 @@ if "--assignment-file" in arguments:''', 1)
         write_text_atomic(path, json.dumps(row))
         return row
 
-    def pause(self, process: subprocess.Popen[str], number: int,
+    def pause(self, process: ManagedProcess[str], number: int,
               expected: dict[str, object]) -> list[dict[str, object]]:
         marker = self.fixture.root / f"target-holder-{number}"
         session = Path(self.fixture.environment["UNIT_RUN_DIR"])
         try:
-            # verify suppresses duplicates before the recorder (verify.sh:1671), so a wrong repeated holder reaches the guard.
+            # verify suppresses duplicates before the recorder (verify.sh:1676), so a wrong repeated holder reaches the guard.
             wait_for_verify_state(marker.exists, marker.parent, process, marker.name)
         except (TimeoutError, FixtureHang):
             recorded = recorded_holders(wait_rows(session))
@@ -726,7 +694,7 @@ if "--assignment-file" in arguments:''', 1)
     def resume(self, number: int) -> None:
         (self.fixture.root / f"target-resume-{number}").touch()
 
-    def start_pinned_route(self) -> subprocess.Popen[str]:
+    def start_pinned_route(self) -> ManagedProcess[str]:
         """Check target waits through the real placement command."""
         return self.start("check", "sample", "--target", "mac", "--no-cache")
 
@@ -740,58 +708,6 @@ if "--assignment-file" in arguments:''', 1)
             self.assertTrue(started)
             self.assertEqual(started, finished, snapshot)
         return snapshots
-
-    def test_pinned_linux_reservation_race_waits_only_with_a_live_claim(self) -> None:
-        _ = self.prepare_target_wait(pauses=1)
-        root = self.fixture.root
-        settings = root / "linux-box.conf"
-        _ = write_config_fixture(settings, "offload=on\nhost=fake-linux\nkinds=test,check\n"
-                                 + f"probe_timeout_s={TARGET_PROBE_TIMEOUT_SECONDS}\n",
-                                 template="mac_test")
-        _ = (root / "build_targets.conf").write_text(
-            "targets=linux-box,natedev\nkind.linux-box=ssh\nplatform.linux-box=linux\n"
-            + "settings.linux-box=linux-box.conf\nkind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
-        wrapper = root / "reservation-race.py"
-        _ = wrapper.write_text(RESERVATION_RACE_TOOL)
-        owner = self.claim(root / "race-owner.json", NEXT_SESSION)
-        self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(wrapper),
-                                         "TEST_RACE_CLAIM_JSON": json.dumps(owner)})
-        with self.subTest(reservation="no live claim"):
-            self.fixture.environment["TEST_RACE_WITH_CLAIM"] = "0"
-            refused = self.start("check", "sample", "--target", "linux-box", "--no-cache")
-            code, output = self.finish(refused)
-            self.assertEqual(code, 2, output)
-            self.assertIn("target linux-box refused: admission changed", output)
-            self.assertEqual(wait_rows(Path(self.fixture.environment["UNIT_RUN_DIR"])), [])
-            self.assertEqual(self.fixture.runner_events(), [])
-        with self.subTest(reservation="live claim"):
-            self.fixture.environment["TEST_RACE_WITH_CLAIM"] = "1"
-            process = self.start("check", "sample", "--target", "linux-box", "--no-cache")
-            admission = caller_admission(self.fixture, root, self.fixture.environment)
-
-            def claim_observed() -> bool:
-                with admission.loop_turn():
-                    return any(isinstance(evidence := reader.latest, PrivateHostEvidence)
-                               and isinstance(evidence.holder_claim, placement.ProviderClaimReference)
-                               and evidence.holder_claim.claim_id == owner["claim_id"]
-                               for key, reader in admission.server.host_readers.items()
-                               if key.destination.target == "linux-box")
-
-            wait_for_verify_state(claim_observed, admission.state_dir, process, "the provider reading for the new claim")
-            (root / "reservation-observed").touch()
-            expected = named_holder("slot", "linux-box", NEXT_SESSION)
-            rows = self.pause(process, 1, expected)
-            self.assertEqual(recorded_holders(rows), [expected])
-            self.assertEqual((root / "reservation-results").read_text().splitlines(), ["11"])
-            self.assertEqual(self.fixture.runner_events(), [])
-            claim = Path((root / "reservation-raced").read_text())
-            claim.unlink()
-            self.resume(1)
-            code, output = self.finish(process)
-            self.assertEqual(code, 0, output)
-            snapshots = self.assert_closed_before_remote_steps()
-            self.assertEqual(len(snapshots), 1)
-            self.assertEqual(self.fixture.local_runs(), [])
 
     def test_pinned_check_names_a_busy_claim_and_its_next_owner(self) -> None:
         claim = self.prepare_target_wait(pauses=2)
@@ -838,21 +754,6 @@ if "--assignment-file" in arguments:''', 1)
         self.assertEqual(len(snapshots), 2)
         self.assertEqual([sum(row["event_type"] == "wait_finished" for row in
                               cast(list[dict[str, object]], snapshot["waits"])) for snapshot in snapshots], [1, 2])
-
-    def test_pinned_starting_target_records_an_unnamed_holder(self) -> None:
-        _ = self.prepare_target_wait(pauses=1)
-        expected: dict[str, object] = {"state": "HolderNotNamed"}
-        starting = self.fixture.root / "target-starting"
-        starting.touch()
-        process = self.start_pinned_route()
-        rows = self.pause(process, 1, expected)
-        holder, = recorded_holders(rows)
-        self.assertEqual(cast(dict[str, object], holder)["state"], expected["state"])
-        starting.unlink()
-        self.resume(1)
-        code, output = self.finish(process)
-        self.assertEqual(code, 0, output)
-        _ = self.assert_closed_before_remote_steps()
 
     def test_mac_only_wait_names_each_claim_owner(self) -> None:
         claim = self.prepare_target_wait(pauses=2)
@@ -975,7 +876,7 @@ class VerifyMemoryRouteHolderTests(_RecordedHoldWaitFixture):
         config = self.fixture.root / "lint.conf"
         _ = write_config_fixture(config, "mend=on\nfmt=on\nclippy=on\n")
         self.fixture.environment.update({"LINT_CONFIG_READER": str(SCRIPTS / "lint/lint_config.sh"),
-            "LINT_CONFIG_FILE": str(config), "LINT_SKIP_SWEEP": "1",
+            "CONF_DIR": str(config.parent), "LINT_SKIP_SWEEP": "1",
             "TEST_TAPLO_EVENTS": str(self.fixture.root / "taplo-events.jsonl"), "TEST_TAPLO_STATUS": "0",
             "TEST_RUNNER_MAC": "failed", "TEST_RUNNER_STATUS": "101"})
         process = self.start("lint", "sample")

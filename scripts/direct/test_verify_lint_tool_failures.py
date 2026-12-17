@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import unittest
+from typing import override
 from scripts.direct import verify_lint_scope_test_support as support
 from scripts.direct.verify_lint_scope_test_support import TAPLO_STUB as TAPLO_STUB
 
@@ -32,6 +33,11 @@ source() {
 
 
 class VerifyLintScopeTests(support.VerifyLintScopeFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment.update({"BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"})
+
     def override_admission_client(self, source: str) -> None:
         original = Path(self.environment["LINT_CONFIG_READER"]).resolve()
         scripts = self.root / "reader-scripts"

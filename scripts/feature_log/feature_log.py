@@ -25,13 +25,19 @@ from typing import Callable, Literal, NamedTuple, NoReturn, NotRequired, TypedDi
 
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.atomic_file import write_text_atomic  # noqa: E402
+from scripts.production import session_staff
+from scripts.production.production_doc import Refusal
+
+
+class StaffShowrunnerCheckout(NamedTuple):
+    name: str
 
 
 class ProjectSpec(NamedTuple):
     repo: str
     crates: frozenset[str]
     published: frozenset[str]
-    checkouts: tuple[Path, ...]
+    checkouts: tuple[Path | StaffShowrunnerCheckout, ...]
     closes_by_change_review: bool = False
     former_repos: tuple[str, ...] = ()
 
@@ -80,7 +86,7 @@ PROJECTS: dict[str, ProjectSpec] = {
                 "hana_rubric",
             }
         ),
-        (Path.home() / "rust/hana", Path.home() / "rust/hana_catalyst"),
+        (Path.home() / "rust/hana", StaffShowrunnerCheckout("hana")),
         closes_by_change_review=True,
         former_repos=("natepiano/hana",),
     ),
@@ -851,17 +857,25 @@ def _commit_identity(project: str, link: str) -> str:
     return f"https://github.com/{PROJECTS[project].repo}/commit/{link.rsplit('/', 1)[1].lower()}"
 
 
+def checkout_folder(source: Path | StaffShowrunnerCheckout) -> Path:
+    """Return the checkout folder on this machine; a showrunner checkout that cannot be read raises Refusal or OSError."""
+    if isinstance(source, StaffShowrunnerCheckout):
+        return session_staff.showrunner_folder(session_staff.local_showrunner_document(source.name))
+    return source
+
+
 def _commit_date(project: ProjectSpec, sha: str) -> str:
     """Read the commit's committer date from the first checkout that holds it."""
-    for checkout in project.checkouts:
+    for source in project.checkouts:
         try:
+            checkout = checkout_folder(source)
             result = subprocess.run(
                 ["git", "-C", str(checkout), "show", "-s", "--format=%cI", sha],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-        except OSError:
+        except (OSError, Refusal):
             continue
         if result.returncode != 0:
             continue

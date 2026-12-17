@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AWS Machines</title>
+<style>
+:root{color-scheme:light;--bg:#f6f5f2;--card:#fcfcfb;--line:#dcdad4;--hover:#efede8;--ink:#0b0b0b;--ink-2:#52514e;--ink-3:#66645f;--filter-selected-bg:#19467f;--filter-selected-ink:#fcfcfb;--accent:#2a78d6;--room:#1baf7a;--error:#c22d2c;--warning:#8a5a00;--edge:rgb(0 0 0 / 0.18)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#121211;--card:#1a1a19;--line:#34332f;--hover:#242422;--ink:#f0efec;--ink-2:#c3c2b7;--ink-3:#9a988f;--filter-selected-bg:#24599a;--filter-selected-ink:#f0efec;--accent:#3987e5;--room:#199e70;--error:#ef7372;--warning:#e3a83f;--edge:rgb(0 0 0 / 0.6)}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#121211;--card:#1a1a19;--line:#34332f;--hover:#242422;--ink:#f0efec;--ink-2:#c3c2b7;--ink-3:#9a988f;--filter-selected-bg:#24599a;--filter-selected-ink:#f0efec;--accent:#3987e5;--room:#199e70;--error:#ef7372;--warning:#e3a83f;--edge:rgb(0 0 0 / 0.6)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+h2{font-size:1.05rem;margin:0 0 4px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 18px 14px;margin:0 0 16px}
+.note{color:var(--ink-2);font-size:0.86rem;margin:6px 0 0;max-width:78ch}
+.scroll{overflow-x:auto;background:linear-gradient(to left,var(--card) 40%,transparent) right/36px 100% no-repeat local,radial-gradient(farthest-side at 100% 50%,var(--edge),transparent) right/14px 100% no-repeat scroll}
+
+
+:where(button[aria-pressed=true]){--button-hover-tint:rgb(0 0 0 / 24%)}
+:where(:is(button:enabled,summary,th[aria-sort][tabindex="0"]):not([aria-disabled=true]):hover,
+label:hover>input:enabled+[data-button-face],tr[aria-expanded]:not([aria-disabled=true]):hover>:is(th,td)){
+box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 75%,transparent),
+inset 0 0 0 100vmax var(--button-hover-tint,rgb(255 255 255 / 28%))}
+:where(:is(button:enabled,summary,th[aria-sort][tabindex="0"]):not([aria-disabled=true]):active,
+label:active>input:enabled+[data-button-face],tr[aria-expanded]:not([aria-disabled=true]):active>:is(th,td)){
+box-shadow:inset 0 0 0 2px currentColor,
+inset 0 0 0 100vmax light-dark(rgb(0 0 0 / 32%),rgb(0 0 0 / 64%))}
+:root{scrollbar-gutter:stable}body{background:var(--bg,Canvas);color:var(--ink,CanvasText)}main{box-sizing:border-box;margin:0 auto;padding:32px 32px 64px}main:has(>.page-status):not(.page-wide){max-width:1124px}.page-title{font:700 26px/1.25 system-ui,sans-serif;letter-spacing:normal;margin:0 0 8px;color:var(--ink,CanvasText)}.page-heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-bottom:8px}.page-heading>h1{margin:0}.page-heading-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;max-width:100%;margin-inline-start:auto}@media(max-width:360px){.page-heading-compact{flex-wrap:nowrap;column-gap:8px}.page-heading-compact>.page-heading-actions{min-width:0;gap:6px}}@media (max-width:560px){:root:not(.layout-measuring) main{padding:24px 16px 48px}}
+.page-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;font:14px/1.5 system-ui,sans-serif;
+color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
+.page-status>[hidden],.page-status [hidden]{display:none!important}
+.page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
+.page-status svg{display:block;width:16px;height:16px;flex:none}
+.page-status-state{font-weight:600;color:var(--room)}
+.page-status[data-state=Reading] .page-status-state{color:var(--accent)}
+.page-status[data-state=Late] .page-status-state,.page-status-slow{color:var(--warning)}
+.page-status[data-state=Failed] .page-status-state{color:var(--error)}
+.page-status[data-state=Paused] .page-status-state{color:var(--ink-3)}
+.page-status[data-state=Late],.page-status[data-state=Failed]{position:sticky;top:0;z-index:20;padding:4px 0}
+.page-status-announcement{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+[data-status-icon=Reading] svg{animation:page-status-turn 1s linear infinite}
+@keyframes page-status-turn{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){[data-status-icon=Reading] svg{animation:none}}
+.review-actions{display:flex;align-items:flex-end;gap:26px;flex-wrap:wrap}
+.review-action-group>span{display:block;font-size:11px;color:var(--ink-3);text-transform:uppercase;margin-bottom:5px}
+.review-action-group>div{display:flex;gap:8px;flex-wrap:wrap}
+.review-action-group+.review-action-group{padding-left:26px;border-left:1px solid var(--line)}
+@media(max-width:960px){.review-action-group+.review-action-group{padding-left:0;border:0}}
+@media(max-width:560px){.review-actions{flex-direction:column;align-items:flex-start;flex-wrap:nowrap}}
+
+h2 {font-size:1.18rem}
+h3 {font-size:1rem; margin:18px 0 4px}
+.price-pill {background:var(--card); border:1px solid var(--line); border-radius:20px; padding:5px 12px;
+ color:var(--ink-2); font-size:.83rem}
+.price-pill time {white-space:nowrap}
+.rule {margin:0 0 18px; color:var(--ink-2)}
+.machine-controls,.machine-breakdown {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px}
+.machine-controls {align-items:center; margin-top:16px}
+.machine-tiles {display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:10px; margin:14px 0}
+.machine-tiles>div {padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--bg)}
+.machine-tiles>div:first-child {background:color-mix(in srgb,var(--accent) 10%,var(--bg))}
+.machine-tiles span {display:block; color:var(--ink-2); font-size:.84rem}
+.machine-tiles strong {display:block; font-size:1.5rem; font-variant-numeric:tabular-nums}
+.machine-tiles>div:first-child strong {font-size:2rem}
+.monthly-cap {padding:9px 12px; border:1px dashed var(--line); border-radius:8px; margin:0 0 12px; color:var(--ink-2)}
+.machine-breakdown {grid-template-columns:minmax(0,2fr) minmax(0,3fr); align-items:start;
+ padding-top:16px; margin-top:16px; border-top:1px solid var(--line)}
+figure {min-width:0; margin:0}
+figcaption {font-size:.88rem; font-weight:600; margin-bottom:4px}
+canvas {display:block; width:100%; height:174px; cursor:pointer}
+.chart-key {display:flex; flex-wrap:wrap; gap:4px 12px; font-size:.78rem; color:var(--ink-2)}
+.chart-key span::before {content:""; display:inline-block; width:16px; border-top:2px solid var(--accent);
+ margin-right:5px; vertical-align:middle}
+.chart-key span+span::before {border-top:2px dashed var(--ink-3)}
+table {width:100%; border-collapse:collapse; margin-top:8px; font-size:.85rem; font-variant-numeric:tabular-nums}
+th,td {padding:7px 6px; text-align:right; border-bottom:1px solid var(--line); overflow-wrap:anywhere}
+thead th {color:var(--ink-2); vertical-align:bottom}
+th:first-child {text-align:left; padding-left:0}
+small {display:block; color:var(--ink-3); font-weight:400}
+.sample {color:var(--warning)}
+#machine-steps {margin-top:0}
+#machine-steps :is(th,td):nth-child(2) {text-align:left}
+#machine-steps td:nth-child(2) div+div {margin-top:4px}
+#machine-steps tbody tr {cursor:pointer}
+#machine-steps tbody tr:hover {background:var(--hover)}
+#machine-steps tr[data-selected] {background:color-mix(in srgb,var(--accent) 12%,var(--card))}
+#machine-steps button {width:100%; padding:4px; background:transparent; color:var(--ink); font:inherit;
+ border:1px solid var(--line); border-radius:5px; cursor:pointer; white-space:nowrap}
+.assumptions {padding-inline-start:20px; color:var(--ink-2); font-size:.87rem; margin:6px 0 0}
+.other-workloads p {margin:4px 0 0; color:var(--ink-2)}
+@media(max-width:900px) {
+ .machine-breakdown {grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:600px) {
+ .machine-controls {grid-template-columns:minmax(0,1fr); gap:14px}
+ .machine-tiles {grid-template-columns:repeat(2,minmax(0,1fr))}
+ .machine-tiles>div:first-child {grid-column:1/-1}
+ .machine-tiles strong {font-size:1.18rem}
+ table,tbody,tr,th,td {display:block}
+ thead {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%)}
+ tbody tr {padding:8px; border-top:1px solid var(--line)}
+ tbody th,tbody td {border:0; padding:3px 0}
+ tbody td, #machine-steps tbody td:nth-child(2) {display:grid; grid-template-columns:1fr 1fr; gap:8px; text-align:right}
+ td::before {content:attr(data-label); color:var(--ink-2); text-align:left}
+ #machine-steps button {width:auto}
+}
+</style>
+<style>
+.setting-slider>label{display:block;color:var(--ink-2);font-size:.875rem}
+.setting-slider>output{display:block;margin:2px 0 8px;font-size:1.9rem;font-weight:700;font-variant-numeric:tabular-nums}
+.setting-slider-scale{position:relative}
+.setting-slider-track{position:absolute;inset:12px 10px auto;height:6px;border-radius:3px;pointer-events:none;
+background:linear-gradient(90deg,var(--accent) var(--setting-fill),var(--line) var(--setting-fill))}
+.setting-slider input{display:block;position:relative;appearance:none;width:100%;height:30px;margin:0;padding:0;
+border:0;background:transparent;cursor:pointer}
+.setting-slider input::-webkit-slider-runnable-track{height:6px;background:transparent}
+.setting-slider input::-webkit-slider-thumb{appearance:none;box-sizing:border-box;width:20px;height:20px;margin-top:-7px;
+border:3px solid var(--accent);border-radius:50%;background:var(--ink)}
+.setting-slider input::-moz-range-track{height:6px;background:transparent}
+.setting-slider input::-moz-range-thumb{box-sizing:border-box;width:20px;height:20px;
+border:3px solid var(--accent);border-radius:50%;background:var(--ink)}
+.setting-slider input:disabled{cursor:default;opacity:.6}
+.setting-slider-marks{position:relative;margin:0 10px;height:26px;color:var(--ink-2);font-size:.8125rem;font-weight:600}
+.setting-slider-tick,.setting-slider-now{position:absolute;left:var(--setting-live)}
+.setting-slider-tick{top:-4px;width:1px;height:8px;background:currentColor}
+.setting-slider-now{top:6px;transform:translateX(calc(-1 * var(--setting-live)));white-space:nowrap;
+font-variant-numeric:tabular-nums}
+.setting-amount{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 8px;color:var(--ink-2);font-size:.9375rem}
+.setting-amount-box{display:inline-flex;align-items:baseline;gap:3px;padding:4px 10px;background:var(--bg);
+border:1px solid var(--line);border-radius:8px;font-size:1.4rem;font-weight:700}
+.setting-amount-box:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.setting-amount input{appearance:textfield;width:6ch;padding:0;color:var(--ink);background:transparent;
+border:0;outline:0;font:inherit;font-size:1.9rem;font-variant-numeric:tabular-nums}
+.setting-amount input::-webkit-inner-spin-button,.setting-amount input::-webkit-outer-spin-button{appearance:none;margin:0}
+.setting-go button{padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);
+color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
+.setting-go :is([data-setting-go],[data-setting-save]){background:var(--filter-selected-bg);color:var(--filter-selected-ink);
+border-color:var(--filter-selected-bg);--button-hover-tint:rgb(255 255 255 / 10%)}
+.setting-go button:disabled{cursor:default;opacity:.6}
+.setting-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;color:var(--ink-2)}
+.setting-confirm[hidden]{display:none}
+.setting-error{margin:8px 0 0;color:var(--error);overflow-wrap:anywhere}
+.setting-error:empty{margin:0}
+</style><script>
+const pageSettingControls=(()=>{
+ function decimalIdentity(value){
+  const match=/^([+-]?)(\d*)(?:\.(\d*))?$/.exec(value);
+  if(!match) return value;
+  const [,sign,whole,fraction='']=match;
+  const integer=whole.replace(/^0+/,'') || '0';
+  const tail=fraction.replace(/0+$/,'');
+  return (sign==='-' && (integer!=='0' || tail) ? '-' : '')+integer+'.'+tail;
+ }
+
+ function connectSlider(root){
+  const input=root.querySelector('input');
+  const output=root.querySelector('[data-slider-value]');
+  const now=root.querySelector('.setting-slider-now');
+  const min=Number(input.min),max=Number(input.max),decimals=Number(root.dataset.decimals);
+  let liveText=root.dataset.live;
+  const format=value=>Number(value).toFixed(decimals);
+  const position=value=>max===min ? '0%' : Math.min(100,Math.max(0,(value-min)/(max-min)*100))+'%';
+  function draw(){
+   const value=input.valueAsNumber;
+   output.value=format(value);
+   input.setAttribute('aria-valuetext',output.value);
+   root.style.setProperty('--setting-fill',position(value));
+  }
+  input.addEventListener('input',draw);
+  draw();
+  return {
+   input,format,
+   get value(){return input.valueAsNumber;},
+   get live(){return Number(liveText);},
+   get liveText(){return liveText;},
+   get atLive(){return decimalIdentity(input.value)===decimalIdentity(liveText);},
+   setValue(value){input.valueAsNumber=value;draw();},
+   setLive(value,note=''){
+    liveText=typeof value==='string' ? value : format(value);
+    now.textContent='Now '+liveText+(note ? ', '+note : '');
+    root.style.setProperty('--setting-live',position(Number(liveText)));
+   }
+  };
+ }
+
+ function connectGo(root,slider,amount,describe){
+  const go=root.querySelector('[data-setting-go]');
+  const line=root.querySelector('[data-setting-confirm]');
+  const summary=root.querySelector('[data-setting-summary]');
+  const confirm=root.querySelector('[data-setting-save]');
+  const cancel=root.querySelector('[data-setting-cancel]');
+  const error=root.querySelector('[data-setting-error]');
+  const currency=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'});
+  let chosen, saving=false;
+  function close(){
+   line.hidden=true;
+   go.setAttribute('aria-expanded','false');
+  }
+  function cancelConfirmation(){
+   if(!saving && !line.hidden){
+    const moveFocus=line.contains(document.activeElement);
+    close();
+    if(moveFocus) go.focus();
+   }
+  }
+  go.addEventListener('click',()=>{
+   if(saving || go.disabled || slider.atLive) return;
+   const {newValue,monthlyChange,liveNote,monthlyChangeParts}=describe();
+   chosen={value:slider.input.value,live:slider.liveText,amount:amount.value,liveNote};
+   const change='Change from '+chosen.live+' to '+newValue+'. ';
+   const total=currency.format(monthlyChange)+' a month.';
+   if(monthlyChangeParts===undefined){
+    summary.textContent=change+'The estimate changes by '+total;
+   }else{
+    const parts=monthlyChangeParts.map(part=>part.name+' '+currency.format(part.monthlyChange)+' a month');
+    summary.textContent=change+(parts.length ? parts.join(', ')+'. ' : '')+'Total '+total;
+   }
+   error.textContent='';
+   line.hidden=false;
+   go.setAttribute('aria-expanded','true');
+   confirm.focus();
+  });
+  cancel.addEventListener('click',cancelConfirmation);
+  line.addEventListener('keydown',event=>{
+   if(event.key==='Escape'){event.preventDefault();cancelConfirmation();}
+  });
+  slider.input.addEventListener('input',cancelConfirmation);
+  amount.addEventListener('input',cancelConfirmation);
+  confirm.addEventListener('click',async()=>{
+   if(saving || line.hidden) return;
+   if(chosen.value!==slider.input.value || chosen.live!==slider.liveText || chosen.amount!==amount.value || slider.atLive){
+    cancelConfirmation();
+    return;
+   }
+   saving=true;
+   const controls=[go,confirm,cancel,slider.input,amount];
+   const disabled=controls.map(control=>control.disabled);
+   controls.forEach(control=>control.disabled=true);
+   let saved=false;
+   try{
+    const tokenResponse=await fetch('/console/tune',{cache:'no-store'});
+    const {token,reason}=await tokenResponse.json();
+    if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
+    const response=await fetch('/console/tune',{
+     method:'POST',
+     body:new URLSearchParams({page:root.dataset.page,key:root.dataset.key,value:chosen.value,token})
+    });
+    const result=await response.json();
+    const liveText=result.live_value;
+    const live=typeof liveText==='string' && liveText.trim() ? Number(liveText) : NaN;
+    if(Number.isFinite(live) && liveText!==slider.liveText){
+     slider.setLive(liveText,decimalIdentity(liveText)===decimalIdentity(chosen.value) ? chosen.liveNote : '');
+    }
+    if(!response.ok || result.state!=='saved'){
+     throw new Error(typeof result.reason==='string' ? result.reason : '');
+    }
+    saved=Number.isFinite(live);
+    if(!saved) error.textContent='The live value is not available.';
+   }catch(failure){
+    error.textContent=failure instanceof Error && failure.message.trim()
+     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
+   }finally{
+    saving=false;
+    const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
+    close();
+    controls.forEach((control,index)=>control.disabled=disabled[index]);
+    if(moveFocus) go.focus();
+   }
+   if(saved) root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:slider.live}}));
+  });
+  return {setLabel(label){go.textContent=label;},cancelConfirmation};
+ }
+ return {connectSlider,connectGo};
+})();
+</script>
+</head>
+<body>
+<main>
+<div class="page-heading"><h1 class="page-title">AWS Machines</h1><div class="page-heading-actions"><span class="price-pill">Spot prices · <time datetime="2026-11-20T11:00:00+00:00">20 Nov 2026, 11:00 UTC</time></span></div></div><p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" data-status-options="{&quot;roundTripLimit&quot;: 1.0, &quot;renderLimit&quot;: 1.0, &quot;readingDelay&quot;: 0.0, &quot;ageLimit&quot;: 3900.0, &quot;zone&quot;: &quot;UTC&quot;}" data-page-facts data-read-at="1795176000.000000" data-render-seconds="0.001389"><span class="page-status-state"><span data-status-icon="Live" hidden><svg aria-hidden="true" focusable="false" class="lucide lucide-radio"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+  <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+  <circle cx="12" cy="12" r="2" />
+  <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+  <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
+</svg>
+</span><span data-status-icon="Reading"><svg aria-hidden="true" focusable="false" class="lucide lucide-loader-circle"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+</svg>
+</span><span data-status-icon="Late" hidden><svg aria-hidden="true" focusable="false" class="lucide lucide-clock-alert"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 6v6l4 2" />
+  <path d="M16 21.16a10 10 0 1 1 5-13.516" />
+  <path d="M20 11.5v6" />
+  <path d="M20 21.5h.01" />
+</svg>
+</span><span data-status-icon="Failed" hidden><svg aria-hidden="true" focusable="false" class="lucide lucide-triangle-alert"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+  <path d="M12 9v4" />
+  <path d="M12 17h.01" />
+</svg>
+</span><span data-status-icon="Paused" hidden><svg aria-hidden="true" focusable="false" class="lucide lucide-circle-pause"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="10" />
+  <line x1="10" x2="10" y1="15" y2="9" />
+  <line x1="14" x2="14" y1="15" y2="9" />
+</svg>
+</span><span data-status-word>Reading…</span></span><span data-status-age hidden></span><span data-status-trip hidden></span><span data-status-render hidden></span><span data-status-reason hidden></span><span class="page-status-announcement" aria-live="polite" data-status-announcement></span></p>
+<section class="card">
+<h2>All jobs</h2>
+<p class="rule">The limit applies to every new AWS launch. It compares each run with the lowest-cost measured machine for that job. A run uses the cheapest allowed faster machine that is free. At 1.00, the faster machine rule is off.</p><div id="machine-controls" class="machine-controls"><div id="cost-limit" class="setting-slider" data-decimals="2" data-live="1.50" style="--setting-fill:25%;--setting-live:25%"><label for="cost-limit-value">Cost limit for one run</label><output for="cost-limit-value" data-slider-value>1.50</output><div class="setting-slider-scale"><span class="setting-slider-track" aria-hidden="true"></span><input type="range" id="cost-limit-value" min="1.00" max="3.00" step="0.05" value="1.5" aria-valuetext="1.50" aria-describedby="cost-limit-now"><div class="setting-slider-marks"><span class="setting-slider-tick" aria-hidden="true"></span><span class="setting-slider-now" id="cost-limit-now">Now 1.50</span></div></div></div><label for="monthly-limit" class="setting-amount"><span>I am willing to pay up to</span><span class="setting-amount-box"><span>$</span><input type="number" inputmode="decimal" id="monthly-limit" min="0" step="0.01" value="49.00"></span><span>more a month to go faster.</span></label></div><div class="machine-tiles" aria-live="polite"><div><span>Extra cost for a month, estimate</span><strong id="extra-cost">—</strong></div><div><span>Time saved for a month</span><strong id="saved-hours">—</strong></div><div><span>Cost of one hour saved</span><strong id="saved-hour-cost">—</strong></div></div><p id="monthly-cap" class="monthly-cap"></p><div id="save-limit" class="setting-go" data-page="aws_machines" data-key="faster_box_max_cost_ratio"><button type="button" data-setting-go aria-expanded="false" aria-controls="save-limit-confirm">Set the limit</button><div id="save-limit-confirm" class="setting-confirm" data-setting-confirm hidden><span data-setting-summary></span><button type="button" data-setting-save>Confirm</button><button type="button" data-setting-cancel>Cancel</button></div><p class="setting-error" role="alert" data-setting-error></p></div><script type="application/json" id="machines-model">{"choices": [{"ratio": 1.0, "ceiling_cents": 0, "step_index": 0}, {"ratio": 1.05, "ceiling_cents": 490, "step_index": 0}, {"ratio": 1.1, "ceiling_cents": 980, "step_index": 0}, {"ratio": 1.15, "ceiling_cents": 1470, "step_index": 0}, {"ratio": 1.2, "ceiling_cents": 1960, "step_index": 0}, {"ratio": 1.25, "ceiling_cents": 2450, "step_index": 1}, {"ratio": 1.3, "ceiling_cents": 2940, "step_index": 1}, {"ratio": 1.35, "ceiling_cents": 3430, "step_index": 2}, {"ratio": 1.4, "ceiling_cents": 3920, "step_index": 2}, {"ratio": 1.45, "ceiling_cents": 4410, "step_index": 2}, {"ratio": 1.5, "ceiling_cents": 4900, "step_index": 2}, {"ratio": 1.55, "ceiling_cents": 5390, "step_index": 2}, {"ratio": 1.6, "ceiling_cents": 5880, "step_index": 2}, {"ratio": 1.65, "ceiling_cents": 6370, "step_index": 2}, {"ratio": 1.7, "ceiling_cents": 6860, "step_index": 2}, {"ratio": 1.75, "ceiling_cents": 7350, "step_index": 2}, {"ratio": 1.8, "ceiling_cents": 7840, "step_index": 2}, {"ratio": 1.85, "ceiling_cents": 8330, "step_index": 2}, {"ratio": 1.9, "ceiling_cents": 8820, "step_index": 2}, {"ratio": 1.95, "ceiling_cents": 9310, "step_index": 2}, {"ratio": 2.0, "ceiling_cents": 9800, "step_index": 2}, {"ratio": 2.05, "ceiling_cents": 10290, "step_index": 2}, {"ratio": 2.1, "ceiling_cents": 10780, "step_index": 2}, {"ratio": 2.15, "ceiling_cents": 11270, "step_index": 3}, {"ratio": 2.2, "ceiling_cents": 11760, "step_index": 3}, {"ratio": 2.25, "ceiling_cents": 12250, "step_index": 3}, {"ratio": 2.3, "ceiling_cents": 12740, "step_index": 3}, {"ratio": 2.35, "ceiling_cents": 13230, "step_index": 3}, {"ratio": 2.4, "ceiling_cents": 13720, "step_index": 3}, {"ratio": 2.45, "ceiling_cents": 14210, "step_index": 3}, {"ratio": 2.5, "ceiling_cents": 14700, "step_index": 3}, {"ratio": 2.55, "ceiling_cents": 15190, "step_index": 3}, {"ratio": 2.6, "ceiling_cents": 15680, "step_index": 3}, {"ratio": 2.65, "ceiling_cents": 16170, "step_index": 3}, {"ratio": 2.7, "ceiling_cents": 16660, "step_index": 3}, {"ratio": 2.75, "ceiling_cents": 17150, "step_index": 3}, {"ratio": 2.8, "ceiling_cents": 17640, "step_index": 3}, {"ratio": 2.85, "ceiling_cents": 18130, "step_index": 3}, {"ratio": 2.9, "ceiling_cents": 18620, "step_index": 3}, {"ratio": 2.95, "ceiling_cents": 19110, "step_index": 3}, {"ratio": 3.0, "ceiling_cents": 19600, "step_index": 3}], "projections": [{"extra_cents": 0, "hours": 0.0, "cost_per_hour_cents": null}, {"extra_cents": 1414, "hours": 218.0, "cost_per_hour_cents": 6}, {"extra_cents": 1922, "hours": 288.0, "cost_per_hour_cents": 7}, {"extra_cents": 2018, "hours": 292.0, "cost_per_hour_cents": 7}], "jobProjections": [{"name": "gate", "steps": [{"first_ratio": 1.0, "extra_cents": 0, "shares": {"0": 1.0}}, {"first_ratio": 1.25, "extra_cents": 1414, "shares": {"1": 0.978, "0": 0.022}}, {"first_ratio": 2.15, "extra_cents": 1510, "shares": {"1": 0.978, "2": 0.014, "0": 0.008}}], "cost_steps": [{"numerator": "1", "denominator": "1", "exclusive": false, "extra_cents": 0}, {"numerator": "5", "denominator": "4", "exclusive": false, "extra_cents": 1414}, {"numerator": "43", "denominator": "20", "exclusive": false, "extra_cents": 1510}]}, {"name": "test affected", "steps": [{"first_ratio": 1.0, "extra_cents": 0, "shares": {"0": 1.0}}, {"first_ratio": 1.35, "extra_cents": 508, "shares": {"1": 0.75, "0": 0.25}}], "cost_steps": [{"numerator": "1", "denominator": "1", "exclusive": false, "extra_cents": 0}, {"numerator": "27", "denominator": "20", "exclusive": false, "extra_cents": 508}]}], "costSteps": [{"numerator": "1", "denominator": "1", "exclusive": false, "extra_cents": 0}, {"numerator": "5", "denominator": "4", "exclusive": false, "extra_cents": 1414}, {"numerator": "27", "denominator": "20", "exclusive": false, "extra_cents": 1922}, {"numerator": "43", "denominator": "20", "exclusive": false, "extra_cents": 2018}]}</script><div class="machine-breakdown"><figure><figcaption>Extra cost for a month</figcaption><canvas id="machine-chart" aria-hidden="true"></canvas><div class="chart-key"><span>Estimate</span><span>Ceiling at this run count</span></div></figure><table id="machine-steps"><thead><tr><th scope="col">Limit</th><th scope="col">Adds</th><th scope="col">Extra per month</th><th scope="col">Hours saved</th><th scope="col">Cost per hour saved</th></tr></thead><tbody><tr data-step="0"><th scope="row"><button type="button">1.00–1.20</button></th><td data-label="Adds"><div>Lowest-cost machine only</div></td><td data-label="Extra per month"><div>$0.00</div></td><td data-label="Hours saved"><div>0.0</div></td><td data-label="Cost per hour saved"><div>—</div></td></tr><tr data-step="1"><th scope="row"><button type="button">1.25–1.30</button></th><td data-label="Adds"><div><div>gate · 32 vCPU machine · Sweden<small>c7a.8xlarge · eu-north-1</small></div></div></td><td data-label="Extra per month"><div>$14.14</div></td><td data-label="Hours saved"><div>218.0</div></td><td data-label="Cost per hour saved"><div>$0.06</div></td></tr><tr data-step="2"><th scope="row"><button type="button">1.35–2.10</button></th><td data-label="Adds"><div><div>test affected · 32 vCPU machine · Sweden<small>c7a.8xlarge · eu-north-1</small></div></div></td><td data-label="Extra per month"><div>$19.22</div></td><td data-label="Hours saved"><div>288.0</div></td><td data-label="Cost per hour saved"><div>$0.07</div></td></tr><tr data-step="3"><th scope="row"><button type="button">2.15–3.00</button></th><td data-label="Adds"><div><div>gate · 32 vCPU machine · Ohio<small>m7a.8xlarge · us-east-2</small></div></div></td><td data-label="Extra per month"><div>$20.18</div></td><td data-label="Hours saved"><div>292.0</div></td><td data-label="Cost per hour saved"><div>$0.07</div></td></tr></tbody></table></div><p class="note">Each job uses the full quota in its estimate, so the total hours saved are an upper estimate.</p>
+</section>
+<section class="card" data-job-projection><h2>Where the jobs run · gate at <span data-job-ratio></span></h2><p class="note"><strong data-job-extra>—</strong> more a month at this limit.</p><table id="machine-shares-0"><thead><tr><th scope="col">Machine</th><th scope="col">Time</th><th scope="col">Cost per run</th><th scope="col">Cost ratio</th><th scope="col">Allowed</th><th scope="col">Free machine</th><th scope="col">Share of runs</th></tr></thead><tbody><tr data-choice="0"><th scope="row">Lowest-cost machine · Spain<small>c7a.4xlarge · eu-south-2</small></th><td data-label="Time"><div>7 min 25 s</div></td><td data-label="Cost per run"><div>$0.0135</div></td><td data-label="Cost ratio"><div>1.00×</div></td><td data-label="Allowed"><div><span data-allowed>—</span></div></td><td data-label="Free machine"><div>100.0%</div></td><td data-label="Share of runs"><div><strong data-share>—</strong></div></td></tr><tr data-choice="1"><th scope="row">32 vCPU machine · Sweden<small>c7a.8xlarge · eu-north-1</small></th><td data-label="Time"><div>4 min 08 s</div></td><td data-label="Cost per run"><div>$0.0167</div></td><td data-label="Cost ratio"><div>1.24×</div></td><td data-label="Allowed"><div><span data-allowed>—</span></div></td><td data-label="Free machine"><div>97.8%</div></td><td data-label="Share of runs"><div><strong data-share>—</strong></div></td></tr><tr data-choice="2"><th scope="row">32 vCPU machine · Ohio<small>m7a.8xlarge · us-east-2</small></th><td data-label="Time"><div>3 min 40 s</div></td><td data-label="Cost per run"><div>$0.0286</div></td><td data-label="Cost ratio"><div>2.12×</div></td><td data-label="Allowed"><div><span data-allowed>—</span></div></td><td data-label="Free machine"><div>62.5%</div></td><td data-label="Share of runs"><div><strong data-share>—</strong></div></td></tr></tbody></table></section><section class="card"><h2>What we measured for gate</h2><p class="note">1,075 completed runs for gate from 13 Nov 2026 to 19 Nov 2026 UTC. The estimate uses 4,658 runs per month. The lowest-cost machine costs $62.72 a month at that rate.</p><table id="machine-measurements-0"><thead><tr><th scope="col">Machine</th><th scope="col">Runs</th><th scope="col">Median time</th><th scope="col">Price per hour</th><th scope="col">Cost per run</th><th scope="col">Capacity refusals</th><th scope="col">Quota</th></tr></thead><tbody><tr><th scope="row">Lowest-cost machine · Spain<small>c7a.4xlarge · eu-south-2</small></th><td data-label="Runs"><div>980</div></td><td data-label="Median time"><div>7 min 25 s</div></td><td data-label="Price per hour"><div>$0.1092</div></td><td data-label="Cost per run"><div>$0.0135</div></td><td data-label="Capacity refusals"><div>0</div></td><td data-label="Quota"><div>136 vCPUs</div></td></tr><tr><th scope="row">32 vCPU machine · Sweden<small>c7a.8xlarge · eu-north-1</small></th><td data-label="Runs"><div>30<small class="sample">Small sample</small></div></td><td data-label="Median time"><div>4 min 08 s</div></td><td data-label="Price per hour"><div>$0.2424</div></td><td data-label="Cost per run"><div>$0.0167</div></td><td data-label="Capacity refusals"><div>0</div></td><td data-label="Quota"><div>136 vCPUs<small>Assumed</small></div></td></tr><tr><th scope="row">32 vCPU machine · Ohio<small>m7a.8xlarge · us-east-2</small></th><td data-label="Runs"><div>65<small class="sample">Small sample</small></div></td><td data-label="Median time"><div>3 min 40 s</div></td><td data-label="Price per hour"><div>$0.4680</div></td><td data-label="Cost per run"><div>$0.0286</div></td><td data-label="Capacity refusals"><div>39</div></td><td data-label="Quota"><div>300 vCPUs</div></td></tr></tbody></table><h3>What the estimate assumes</h3><ul class="assumptions"><li>A month has 52 weeks divided by 12.</li><li>The measured run rate, overlap, and share of Spot refusals repeat for gate.</li><li>The estimate uses a quota of 136 vCPUs for Sweden.</li></ul></section><section class="card" data-job-projection><h2>Where the jobs run · test affected at <span data-job-ratio></span></h2><p class="note"><strong data-job-extra>—</strong> more a month at this limit.</p><table id="machine-shares-1"><thead><tr><th scope="col">Machine</th><th scope="col">Time</th><th scope="col">Cost per run</th><th scope="col">Cost ratio</th><th scope="col">Allowed</th><th scope="col">Free machine</th><th scope="col">Share of runs</th></tr></thead><tbody><tr data-choice="0"><th scope="row">Lowest-cost machine · Spain<small>c7a.4xlarge · eu-south-2</small></th><td data-label="Time"><div>7 min 25 s</div></td><td data-label="Cost per run"><div>$0.0135</div></td><td data-label="Cost ratio"><div>1.00×</div></td><td data-label="Allowed"><div><span data-allowed>—</span></div></td><td data-label="Free machine"><div>100.0%</div></td><td data-label="Share of runs"><div><strong data-share>—</strong></div></td></tr><tr data-choice="1"><th scope="row">32 vCPU machine · Sweden<small>c7a.8xlarge · eu-north-1</small></th><td data-label="Time"><div>4 min 08 s</div></td><td data-label="Cost per run"><div>$0.0167</div></td><td data-label="Cost ratio"><div>1.24×</div></td><td data-label="Allowed"><div><span data-allowed>—</span></div></td><td data-label="Free machine"><div>75.0%</div></td><td data-label="Share of runs"><div><strong data-share>—</strong></div></td></tr></tbody></table></section><section class="card"><h2>What we measured for test affected</h2><p class="note">646 completed runs for test affected from 13 Nov 2026 to 19 Nov 2026 UTC. The estimate uses 2,799 runs per month. The lowest-cost machine costs $35.28 a month at that rate.</p><table id="machine-measurements-1"><thead><tr><th scope="col">Machine</th><th scope="col">Runs</th><th scope="col">Median time</th><th scope="col">Price per hour</th><th scope="col">Cost per run</th><th scope="col">Capacity refusals</th><th scope="col">Quota</th></tr></thead><tbody><tr><th scope="row">Lowest-cost machine · Spain<small>c7a.4xlarge · eu-south-2</small></th><td data-label="Runs"><div>606</div></td><td data-label="Median time"><div>7 min 25 s</div></td><td data-label="Price per hour"><div>$0.1092</div></td><td data-label="Cost per run"><div>$0.0135</div></td><td data-label="Capacity refusals"><div>0</div></td><td data-label="Quota"><div>136 vCPUs</div></td></tr><tr><th scope="row">32 vCPU machine · Sweden<small>c7a.8xlarge · eu-north-1</small></th><td data-label="Runs"><div>40</div></td><td data-label="Median time"><div>4 min 08 s</div></td><td data-label="Price per hour"><div>$0.2424</div></td><td data-label="Cost per run"><div>$0.0167</div></td><td data-label="Capacity refusals"><div>0</div></td><td data-label="Quota"><div>136 vCPUs<small>Assumed</small></div></td></tr></tbody></table><h3>What the estimate assumes</h3><ul class="assumptions"><li>The measured run rate repeats.</li></ul></section>
+
+</main>
+<script>
+function pageRefreshFacts(page=document){
+ const line=page.querySelector('[data-page-status]');
+ if(!line || !line.dataset.readAt) throw new Error('The page has no data time.');
+ return {readAt:Number(line.dataset.readAt),renderSeconds:Number(line.dataset.renderSeconds),
+  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError};
+}
+function restoreFocusAfterRefresh(){
+ const {id,selectionStart,selectionEnd,selectionDirection}=document.activeElement || {};
+ return ()=>{
+  if(!id) return;
+  const field=document.getElementById(id);
+  field?.focus({preventScroll:true});
+  if(typeof field?.setSelectionRange==='function' && typeof selectionStart==='number' && typeof selectionEnd==='number'){
+   field.setSelectionRange(selectionStart,selectionEnd,selectionDirection);
+  }
+ };
+}
+function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
+ const line=document.querySelector('[data-page-status]');
+ const options=line ? JSON.parse(line.dataset.statusOptions) : {};
+ const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
+ const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ let last=null,failure='',reading=false,busy='';
+ let request=0,active=false,started=0,pending=null,timer,clock,delay;
+ let trip=null,state='',nextAt=0;
+ const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
+ const held=()=>hidden() ? 'This page is hidden.' : hold();
+ function draw(){
+  if(!line) return;
+  const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
+  // An on-demand page can report a server answer separately from the data time.
+  const unanswered=last ? Math.max(0,Math.floor(Date.now()/1000-(last.answeredAt ?? last.readAt))) : 0;
+  const next=reason ? 'Paused' : failure ? 'Failed' : last && unanswered>options.ageLimit ? 'Late' : busy || last?.busy ? 'Paused' : reading || !last ? 'Reading' : 'Live';
+  line.dataset.state=next;
+  line.querySelectorAll('[data-status-icon]').forEach(icon=>icon.hidden=icon.dataset.statusIcon!==next);
+  line.querySelector('[data-status-word]').textContent=next==='Reading' ? 'Reading…' : next;
+  if(next!==state){line.querySelector('[data-status-announcement]').textContent=next;state=next;}
+  const part=(key,text)=>{const node=line.querySelector('[data-status-'+key+']');node.hidden=!text;node.textContent=text;return node;};
+  part('age',last ? age<60 ? age+' s ago' : Math.floor(age/60)+' min ago' : '');
+  const why=next==='Paused' ? reason || busy || last?.busy : next==='Failed' ? failure : next==='Late' ? 'The feed has stopped.' : '';
+  part('reason',why);
+  const timings=last && !why;
+  const round=part('trip',timings && trip!==null ? 'round trip '+duration(trip)+' s' : '');
+  round.classList.toggle('page-status-slow',trip>options.roundTripLimit);
+  const render=part('render',timings ? 'render '+duration(last.renderSeconds)+' s' : '');
+  render.classList.toggle('page-status-slow',last?.renderSeconds>options.renderLimit);
+  render.title=last?.renderMedian ? 'Median '+duration(last.renderMedian)+' s of the last '+last.renderCount+' renders.' : '';
+ }
+ function failed(error,own){if(own===request){failure=error.message || 'The read failed.';reading=false;draw();}}
+ async function present(value,began,own,initial=false){
+  try{
+  if(!Number.isFinite(value.readAt) || !Number.isFinite(value.renderSeconds)) throw new Error('The data has no render time.');
+  if(initial){last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;failure=value.failure || '';draw();}
+  await frame();if(own!==request) return;
+  if(held()){pending={value,began,own};draw();return;}
+  last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;
+  trip=(performance.now()-began)/1000;failure=value.failure || '';reading=false;pending=null;draw();
+  }catch(error){failed(error,own);}
+ }
+ async function refresh(supersede=false){
+  if(hidden()){draw();return;}
+  if(active && !supersede) return;
+  const own=++request,began=performance.now();active=true;started=began;
+  clearTimeout(delay);if(!last) reading=true;
+  delay=setTimeout(()=>{if(own===request){reading=true;draw();}},options.readingDelay*1000);
+  draw();
+  try{
+   const value=await load(supersede,()=>own===request);
+   if(own===request && value) await present(value,began,own);
+  }catch(error){failed(error,own);}
+  finally{if(own===request){active=false;clearTimeout(delay);reading=false;draw();}}
+ }
+ function abandon(){
+  request++;active=false;clearTimeout(delay);reading=false;pending=null;draw();
+ }
+ function setStatus(text,reason=''){
+  busy=text;failure=reason;
+  if(last) last={...last,busy:text,answeredAt:Date.now()/1000};
+  draw();
+ }
+ function changed(){
+  if(pending && !held()){const value=pending;pending=null;void present(value.value,value.began,value.own);}
+  draw();
+ }
+ function restart(){
+  clearInterval(timer);clearInterval(clock);
+  const period=Number(seconds());nextAt=performance.now()+period*1000;
+  clock=setInterval(changed,1000);
+  if(!hidden() && period>0) timer=setInterval(()=>{
+   if(performance.now()>=nextAt){nextAt=performance.now()+period*1000;void refresh();}
+  },period*1000);
+  draw();
+ }
+ document.addEventListener('visibilitychange',()=>{restart();void refresh(true);});
+ window.addEventListener('message',event=>{
+  if(event.source===parent && event.origin===location.origin && event.data==='console-shown'){
+   restart();void refresh(true);
+  }
+ });
+ restart();
+ const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
+ if(first){const navigation=performance.getEntriesByType('navigation')[0];
+  void present(first,navigation?.requestStart || started,request,true);}
+ return {restart,refresh,changed,abandon,setStatus};
+}
+
+let previewOpen = () => '';
+const published = pageRefreshFacts();
+async function refreshMachines(_supersede, current) {
+ const response = await fetch(location.pathname, {cache:'no-store'});
+ if (!response.ok) throw new Error('HTTP ' + response.status);
+ const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+ const next = pageRefreshFacts(page);
+ if (current() && !previewOpen() && next.readAt > published.readAt) location.reload();
+ return published;
+}
+if (location.protocol !== 'file:') createPageRefresh(refreshMachines, () => 0, () => previewOpen(), published);
+
+const model = document.getElementById('machines-model');
+if (model) {
+ const {choices, projections, jobProjections, costSteps} = JSON.parse(model.textContent);
+ const slider = pageSettingControls.connectSlider(document.getElementById('cost-limit'));
+ const amount = document.getElementById('monthly-limit');
+ const goRoot = document.getElementById('save-limit');
+ const goButton = goRoot.querySelector('[data-setting-go]');
+ const confirmation = goRoot.querySelector('[data-setting-confirm]');
+ const steps = [...document.querySelectorAll('[data-step]')];
+ const jobs = [...document.querySelectorAll('[data-job-projection]')];
+ const chart = document.getElementById('machine-chart');
+ const paint = chart.getContext('2d');
+ const currency = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'});
+ const decimal = new Intl.NumberFormat('en-US', {maximumFractionDigits:1});
+ const percent = new Intl.NumberFormat('en-US', {style:'percent', maximumFractionDigits:1});
+ const first = choices[0].ratio;
+ const last = choices.at(-1).ratio;
+ const stop = ratio => choices.find(item => item.ratio === ratio);
+ const projection = item => projections[item.step_index];
+ const jobStep = (job, ratio) => job.steps.findLast(step => step.first_ratio <= ratio);
+ const monthlyCeiling = item => (item.ceiling_cents / 100).toFixed(2);
+ function liveCost(steps) {
+  const match = /^([+-]?\d+)(?:\.(\d*))?$/.exec(slider.liveText);
+  if (!match) return undefined;
+  const [, whole, fraction = ''] = match;
+  const numerator = BigInt(whole + fraction);
+  const denominator = 10n ** BigInt(fraction.length);
+  return steps.findLast(step => {
+   const live = numerator * BigInt(step.denominator);
+   const start = BigInt(step.numerator) * denominator;
+   return step.exclusive ? live > start : live >= start;
+  })?.extra_cents ?? steps[0].extra_cents;
+ }
+ const go = pageSettingControls.connectGo(goRoot, slider, amount, () => ({
+  newValue:slider.format(slider.value),
+  monthlyChange:(projection(stop(slider.value)).extra_cents - liveCost(costSteps)) / 100,
+  monthlyChangeParts:jobProjections.map(job => ({
+   name:job.name,
+   monthlyChange:(jobStep(job, slider.value).extra_cents - liveCost(job.cost_steps)) / 100,
+  })).filter(part => part.monthlyChange !== 0),
+  liveNote:slider.value === first ? 'off' : '',
+ }));
+ let previewEdited = false;
+ previewOpen = () => {
+  const changed = !slider.atLive || amount.value !== monthlyCeiling(stop(slider.value));
+  return !confirmation.hidden || (previewEdited && changed) ? 'The cost limit preview is open.' : '';
+ };
+
+ function chartBounds() {
+  return {left:66, right:chart.clientWidth - 15, top:13, bottom:chart.clientHeight - 28};
+ }
+
+ function drawChart() {
+  const width = chart.clientWidth;
+  const height = chart.clientHeight;
+  const density = window.devicePixelRatio || 1;
+  chart.width = width * density;
+  chart.height = height * density;
+  paint.scale(density, density);
+  const {left, right, top, bottom} = chartBounds();
+  const colors = getComputedStyle(chart);
+  const color = name => colors.getPropertyValue(name).trim();
+  const highest = Math.max(choices.at(-1).ceiling_cents, ...projections.map(row => row.extra_cents));
+  const x = ratio => first === last ? left : left + (right - left) * (ratio - first) / (last - first);
+  const y = cents => highest === 0 ? bottom : bottom - (bottom - top) * cents / highest;
+  paint.font = '11px system-ui';
+  paint.fillStyle = color('--ink-2');
+  for (const cents of highest === 0 ? [0] : [0, highest / 2, highest]) {
+   paint.strokeStyle = color('--line');
+   paint.beginPath();
+   paint.moveTo(left, y(cents));
+   paint.lineTo(right, y(cents));
+   paint.stroke();
+   paint.textAlign = 'right';
+   paint.fillText(currency.format(cents / 100), left - 6, y(cents) + 4, left - 9);
+  }
+  paint.textAlign = 'center';
+  for (const ratio of new Set([first, slider.value, last])) {
+   if (ratio !== first && ratio !== last &&
+       Math.min(x(ratio)-left, right-x(ratio)) < 30) continue;
+   paint.fillText(slider.format(ratio), x(ratio), bottom + 16);
+  }
+
+  paint.strokeStyle = color('--ink-3');
+  paint.setLineDash([5, 4]);
+  paint.beginPath();
+  choices.forEach((item, index) => {
+   const point = [x(item.ratio), y(item.ceiling_cents)];
+   if (index) paint.lineTo(...point);
+   else paint.moveTo(...point);
+  });
+  paint.stroke();
+  paint.setLineDash([]);
+  paint.strokeStyle = color('--accent');
+  paint.lineWidth = 2;
+  paint.beginPath();
+  paint.moveTo(left, y(projection(choices[0]).extra_cents));
+  for (let index = 1; index < choices.length; index++) {
+   const item = choices[index];
+   paint.lineTo(x(item.ratio), y(projection(choices[index - 1]).extra_cents));
+   paint.lineTo(x(item.ratio), y(projection(item).extra_cents));
+  }
+  paint.stroke();
+  paint.fillStyle = color('--accent');
+  paint.beginPath();
+  paint.arc(x(slider.value), y(projection(stop(slider.value)).extra_cents), 4, 0, 2 * Math.PI);
+  paint.fill();
+ }
+
+ function draw() {
+  const item = stop(slider.value);
+  const {extra_cents, hours, cost_per_hour_cents} = projection(item);
+  const ratio = slider.format(item.ratio);
+  document.getElementById('extra-cost').textContent = currency.format(extra_cents / 100);
+  document.getElementById('saved-hours').textContent = decimal.format(hours) + ' h';
+  document.getElementById('saved-hour-cost').textContent =
+   cost_per_hour_cents === null ? '—' : currency.format(cost_per_hour_cents / 100);
+  document.getElementById('monthly-cap').textContent = 'At this run count, the limit allows up to ' +
+   currency.format(item.ceiling_cents / 100) + ' more a month. More runs can raise the monthly cost.';
+  steps.forEach((row, index) => {
+   const selected = index === item.step_index;
+   row.toggleAttribute('data-selected', selected);
+   row.querySelector('button').setAttribute('aria-pressed', String(selected));
+  });
+  jobs.forEach((job, index) => {
+   const {extra_cents, shares} = jobStep(jobProjections[index], item.ratio);
+   job.querySelector('[data-job-ratio]').textContent = ratio;
+   job.querySelector('[data-job-extra]').textContent = currency.format(extra_cents / 100);
+   job.querySelectorAll('[data-choice]').forEach(row => {
+    const choice = row.dataset.choice;
+    const allowed = Object.hasOwn(shares, choice);
+    row.querySelector('[data-allowed]').textContent = allowed ? 'Yes' : 'No';
+    row.querySelector('[data-share]').textContent = percent.format(allowed ? shares[choice] : 0);
+   });
+  });
+  go.setLabel('Set the limit to ' + ratio);
+  goButton.disabled = slider.atLive || liveCost(costSteps) === undefined || !amount.validity.valid;
+  drawChart();
+ }
+
+ function select(item) {
+  previewEdited = true;
+  go.cancelConfirmation();
+  slider.setValue(item.ratio);
+  amount.value = monthlyCeiling(item);
+  draw();
+ }
+ slider.input.addEventListener('input', () => select(stop(slider.value)));
+ amount.required = true;
+ amount.addEventListener('input', () => {
+  previewEdited = true;
+  if (amount.validity.valid) {
+   const cents = Math.round(amount.valueAsNumber * 100);
+   const item = choices.findLast(item => item.ceiling_cents <= cents);
+   if (item) slider.setValue(item.ratio);
+  }
+  draw();
+ });
+ steps.forEach((row, index) => row.addEventListener('click', () => {
+  if (!slider.input.disabled) select(choices.find(item => item.step_index === index));
+ }));
+ chart.addEventListener('click', event => {
+  if (slider.input.disabled) return;
+  const {left, right} = chartBounds();
+  const position = Math.max(0, Math.min(1, (event.offsetX - left) / (right - left)));
+  select(choices[Math.round(position * (choices.length - 1))]);
+ });
+ goRoot.addEventListener('setting-saved', draw);
+ new MutationObserver(draw).observe(goRoot.querySelector('[data-setting-error]'), {childList:true});
+ new ResizeObserver(drawChart).observe(chart);
+ const dark = matchMedia('(prefers-color-scheme: dark)');
+ dark.addEventListener('change', drawChart);
+ new MutationObserver(drawChart).observe(document.documentElement, {attributeFilter:['data-theme']});
+ draw();
+}
+</script>
+</body>
+</html>

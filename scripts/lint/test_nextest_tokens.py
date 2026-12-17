@@ -21,6 +21,7 @@ from unittest import mock
 from scripts.build_hold.override_guard import require_checkout
 from scripts.lib.process_group import send_process_group
 from scripts.lib.process_start import Started, process_start
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 from scripts.lint import nextest_tokens as tokens
 from scripts.lint.memory_test_support import memory_gate_shell_environment
 
@@ -154,14 +155,14 @@ class PoolCase(unittest.TestCase):
         _ = os.write(self.keeper, taken)
         return len(taken)
 
-    def holder(self, *command: str, extra: dict[str, str] | None = None) -> subprocess.Popen[str]:
+    def holder(self, *command: str, extra: dict[str, str] | None = None) -> ManagedProcess[str]:
         # Its own process group stands in for the step's scope.
-        child = subprocess.Popen(
+        child = self.enterContext(launch_process(
             [str(PY), str(HOLDER), "--pool", str(self.pool), "--width-file", str(self.root / "width"), "--",
              *command],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
-            env={**self.environment, **(extra or {})}, start_new_session=True,
-        )
+            env={**self.environment, **(extra or {})},
+        ))
         self.addCleanup(close_stream, child.stdout)
         self.addCleanup(stop, child)
         return child
@@ -175,18 +176,18 @@ def close_stream(stream: IO[str] | None) -> None:
         stream.close()
 
 
-def stop(child: subprocess.Popen[str]) -> None:
+def stop(child: ManagedProcess[str]) -> None:
     if child.poll() is None:
         child.kill()
         _ = child.wait()
 
 
-def output_of(child: subprocess.Popen[str]) -> IO[str]:
+def output_of(child: ManagedProcess[str]) -> IO[str]:
     assert child.stdout is not None
     return cast(IO[str], child.stdout)
 
 
-def read_line(child: subprocess.Popen[str]) -> str:
+def read_line(child: ManagedProcess[str]) -> str:
     return output_of(child).readline()
 
 
@@ -309,7 +310,7 @@ class HolderTests(PoolCase):
         assert isinstance(started, Started)
         live = parent / f"{os.getpid()}-{started.start.encode().hex()}-live"
         reused = parent / f"{os.getpid()}-{(started.start + '0').encode().hex()}-reused"
-        with subprocess.Popen([sys.executable, "-c", "pass"]) as owner:
+        with launch_process([sys.executable, "-c", "pass"]) as owner:
             self.assertEqual(owner.wait(timeout=10), 0)
             dead = parent / f"{owner.pid}-{b'0'.hex()}-dead"
         for folder in (live, reused, dead):

@@ -27,13 +27,14 @@ staff="${STAFF_FILE:-$HOME/.local/state/staff/staff.json}"
 labels="$HOME/.local/state/agent-notes/by-label.json"
 [ -r "$labels" ] || labels=/dev/null
 
-colors="$statusline/../../config/statusline.conf"
+config_dir="${CONF_DIR:-$statusline/../../config}"
+colors="$config_dir/statusline.conf"
 [ -r "$colors" ] || colors=/dev/null
 [ -z "${CONF_READ_LOG:-}" ] || [ "$colors" = /dev/null ] || conf_record statusline
 
 zone=${USER_ZONE:-}
 if [ -z "$zone" ]; then
-  zone_conf=${USER_ZONE_CONF:-$statusline/../../config/user_zone.conf}
+  zone_conf="$config_dir/user_zone.conf"
   zone_stem=${zone_conf##*/}
   [ -z "${CONF_READ_LOG:-}" ] || conf_record "${zone_stem%.conf}"
   {
@@ -101,6 +102,12 @@ render_fresh() {
   printf '%s' "${result%.}"
 }
 
+if [ -n "${STATUSLINE_FIELDS:-}" ]; then
+  # The Codex footer server checked the saved rows with render_cache.py and passes their fields (List 2924).
+  payload=$(cat) || exit 1
+  exec jq -n --argjson payload "$payload" --argjson render "$STATUSLINE_FIELDS" "$@"
+fi
+
 if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
   # Keep trailing newlines from the input for the Python fallback.
   prepared=$(jq -Rrs --arg pwd "$PWD" --arg staff "$staff" --arg runtime "$statusline" '
@@ -112,7 +119,7 @@ if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
           and ($folder | type) == "string"
           and ((.workspace // {}) | type) == "object" then "s-" + $id else "" end),
       ([$id, $folder, $pwd, $staff, $runtime, $ENV.HOME, $ENV.FOR_YOU_ACTIONS_DIR, $ENV.REBUILD_NEEDS_DIR,
-        $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE, $ENV.USER_ZONE_CONF]
+        $ENV.SHOWRUNNER_STATE_DIR, $ENV.NOTIFIER_STATE_DIR, $ENV.CONF_DIR, $ENV.USER_ZONE, $ENV.STATUSLINE_CODEX_HOME]
         | tojson),
       ($raw + ".")
   ') || exit 1
@@ -123,13 +130,15 @@ if [ "${STATUSLINE_SYSTEM:-$(uname -s)}" = Linux ]; then
   payload=${payload%.}
   state="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}"
   if [ -n "$session" ]; then
+    # The Codex footer server keeps the key to check the saved rows itself (List 2924).
+    [ -z "${STATUSLINE_KEY_FD:-}" ] || printf '%s\n' "$render_key" >&"$STATUSLINE_KEY_FD"
     render_fresh "$state/counts/statusline-render-v2/$session" "$@" && exit 0
   else
     render_key=
   fi
-  printf '%s' "$payload" | STAFF_FILE="$staff" STATUSLINE_RENDER_KEY="$render_key" \
+  printf '%s' "$payload" | CONF_DIR="$config_dir" STAFF_FILE="$staff" STATUSLINE_RENDER_KEY="$render_key" \
     "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"
   exit $?
 fi
 
-STAFF_FILE="$staff" exec "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"
+CONF_DIR="$config_dir" STAFF_FILE="$staff" exec "$statusline/../lib/py" --isolated "$statusline/assignment.py" "$@"

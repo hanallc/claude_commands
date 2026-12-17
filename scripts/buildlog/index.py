@@ -7,6 +7,7 @@ File marks detect replacement or truncation and force a new read from the start.
 
 An exclusive flock on <root>/index.lock permits one updater at a time.
 BEGIN IMMEDIATE and a busy timeout protect index transactions.
+A missing index is built in a staging file under its own lock, then moved in complete.
 """
 
 from __future__ import annotations
@@ -18,24 +19,24 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePath
-from typing import BinaryIO, TypeGuard, TypedDict, cast
+from typing import TYPE_CHECKING, BinaryIO, TypeGuard, TypedDict, cast
 from urllib.parse import quote
 
+from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
 from scripts.buildlog import store, parse
 
 from scripts.lib import conf
-from scripts.test_times.gate_record import (
-    TYPE_CHECK_JOB, RecordedConfigReads, RecordedContentReads, RecordedFolderScans,
-    folder_scan_strings, module_read_record,
-)
 
-SCHEMA_VERSION = 45
+if TYPE_CHECKING:
+    from scripts.test_times.gate_record import ReadSetField
+
+SCHEMA_VERSION = 47
 
 
 # These indexes support repeated queries over the current schema.
@@ -50,9 +51,21 @@ COST_INDEXES = (
     "CREATE INDEX IF NOT EXISTS steps_build_group_history ON steps"
     + " (host, build_history_group, build_base, started_at_us) WHERE finished_s IS NOT NULL",
 )
+# Install these indexes on the current file without changing its schema hash.
+GATE_HISTORY_INDEXES = (
+    # Include the filter columns so SQLite can use a covering search.
+    "CREATE INDEX IF NOT EXISTS gate_modules_passing_history ON gate_modules"
+    + " (suite, module, started_at DESC, run_id DESC, attempt DESC, wall_s, status, restart)"
+    + " WHERE status = 0 AND restart = '' AND wall_s > 0",
+    "CREATE INDEX IF NOT EXISTS gate_runs_passing_history ON gate_runs"
+    + " (vcpus, max_jobs, started_at DESC, id DESC, wall_s)"
+    + " WHERE status = 0 AND aborted = 0 AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0",
+)
 # Step and call fields under a former name, read as the current name.
 FORMER_FIELDS = (("seat", "worker"), ("delegate_session", "unit_session"))
 LOCK_NAME = "index.lock"
+# The update lock holder writes this file. The index file stays unchanged when no line is new.
+READ_STARTED_NAME = "index.read_started"
 INDEX_PREFIX = "index"
 INDEX_SUFFIX = ".sqlite"
 INDEX_PATTERN = re.compile(rf"{INDEX_PREFIX}(-[0-9a-f]{{64}})?{re.escape(INDEX_SUFFIX)}")
@@ -62,7 +75,12 @@ INDEX_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 BOOKKEEPING_TABLES = {
     "meta": "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)",
     "files": "CREATE TABLE files (path TEXT PRIMARY KEY, offset INTEGER, marks TEXT)",
+    # Most modules read the same files in each run, so each distinct sorted JSON list is kept once.
+    "gate_read_sets": "CREATE TABLE gate_read_sets (id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, value TEXT NOT NULL)",
 }
+READ_SETS_ABOUT = "distinct sorted JSON read lists; gate_modules names each list by id"
+STAGING_SUFFIX = ".building"
+BUILD_LOCK_SUFFIX = ".build-lock"
 MARK_BYTES = 256
 BUSY_TIMEOUT_MS = 30_000
 # A Mac "no tests to run" (status 4) and a natedev nextest step stopped because
@@ -254,8 +272,9 @@ GATE_MODULE_COLUMNS: list[Column] = [
     ("skipped", "INTEGER", "skipped tests"),
     ("tests_s", "REAL", "sum of all test times"),
     ("config_reads", "TEXT", "sorted JSON config stems; [] records no reads, NULL means no record"),
-    ("folder_scans", "TEXT", "sorted JSON repository folders; [] records no scans, NULL means no record"),
-    ("content_reads", "TEXT", "sorted JSON repository file reads; [] records no reads, NULL means no record"),
+    ("folder_scans_set", "INTEGER", "gate_read_sets.id of the sorted JSON repository folders; NULL means no record"),
+    ("content_reads_set", "INTEGER", "gate_read_sets.id of the sorted JSON repository file reads; NULL means no record"),
+    ("used_reads_set", "INTEGER", "gate_read_sets.id of the sorted JSON used reads for this attempt; NULL means no record"),
 ]
 
 GATE_TEST_COLUMNS: list[Column] = [
@@ -299,7 +318,7 @@ CALL_COLUMNS: list[Column] = [
     (
         "local_reason",
         "TEXT",
-        "verify.sh test --local: why the test must run on Linux; empty otherwise",
+        "why the test had to run on natedev (a producer's natedev pin or the configuration); empty otherwise",
     ),
     ("mac_s", "REAL", "seconds spent deciding or running on the Mac"),
     ("target", "TEXT", "where the call was when it ended: mac, natedev, or empty"),
@@ -313,7 +332,7 @@ CALL_COLUMNS: list[Column] = [
     ("copy_s", "REAL", "seconds Mac copies of this call held the Mac, every copy summed"),
     ("copy_count", "INTEGER", "Mac copies started for this call"),
     ("copy_natedev_s", "REAL", "seconds the natedev nextest step had run (from its first cargo line) when the result was decided"),
-    ("wall_s", "INTEGER", "seconds the run took"),
+    ("wall_s", "INTEGER", "reported wall time in seconds"),
     ("build_s", "INTEGER", "cargo's own build seconds, NULL when unmeasured"),
     ("saved_s", "INTEGER", "seconds a reused or replayed record saved"),
     ("mem_kills", "INTEGER", "memory-killed attempts during this verify.sh call"),
@@ -554,6 +573,15 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
 GATE_TABLES = tuple(table for table in TABLES if table.startswith("gate_"))
 
 VIEWS: dict[str, tuple[str, str]] = {
+    "gate_module_reads": (
+        "read lists per gate module attempt: config_reads, folder_scans, content_reads and used_reads; NULL means no record",
+        """SELECT m.run_id, m.suite, m.module, m.attempt, m.config_reads,
+       folders.value AS folder_scans, contents.value AS content_reads, used.value AS used_reads
+FROM gate_modules AS m
+LEFT JOIN gate_read_sets AS folders ON folders.id = m.folder_scans_set
+LEFT JOIN gate_read_sets AS contents ON contents.id = m.content_reads_set
+LEFT JOIN gate_read_sets AS used ON used.id = m.used_reads_set""",
+    ),
     "logical_step_results": (
         "one final result per linked call and episode; older unlinked steps retain their identities",
         """SELECT * FROM steps WHERE coalesce(is_final_result, 1) = 1
@@ -592,6 +620,13 @@ FROM steps GROUP BY day, host, repo, step, caller""",
         """SELECT date(started_at, 'localtime') AS day, host, repo, tool, verb, outcome,
        count(*) AS calls, sum(wall_s) AS wall_s, sum(saved_s) AS saved_s
 FROM calls GROUP BY day, host, repo, tool, verb, outcome""",
+    ),
+    "call_times": (
+        "elapsed call time and total linked step time per call",
+        """SELECT c.id, c.tool, c.command, c.worktree_name, c.started_at, c.wall_s, c.outcome, c.saved_s, c.mac, c.target,
+       round(unixepoch(c.ended_at, 'subsec') - unixepoch(c.started_at, 'subsec'), 3) AS call_s,
+       (SELECT round(sum(coalesce(s.duration_s, 0)), 3) FROM steps s WHERE s.call_id = c.id) AS linked_step_s
+FROM calls c""",
     ),
     "slow_tests": (
         "tests over 1 s or reported SLOW, per repo and test: runs, avg_s, max_s, slow_runs, last_at",
@@ -654,8 +689,11 @@ class NoCompleteGateIndex:
 
 def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
     """Prefer the current index, then the newest complete compatible index."""
-    expected = {statement.split()[2]: statement for statement in schema_statements()
+    expected = {statement.split()[2]: {statement} for statement in schema_statements()
                 if statement.startswith("CREATE TABLE ") and statement.split()[2] in GATE_TABLES}
+    # Timing reports can use the previous schema during the rebuild.
+    modules_sql, = expected["gate_modules"]
+    expected["gate_modules"].add(modules_sql.replace(", used_reads_set INTEGER", ""))
     current = index_path_in(root)
     candidates: list[tuple[float, Path]] = []
     read_wait = conf.read("buildlog").number("index_read_wait_seconds")
@@ -669,7 +707,7 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
                 tables = dict(cast(list[tuple[str, str]], connection.execute(
                     "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()))
-                if completed is None or any(tables.get(name) != sql for name, sql in expected.items()):
+                if completed is None or any(tables.get(name) not in choices for name, choices in expected.items()):
                     continue
                 completed_at = float(completed[0])
                 if path == current:
@@ -701,7 +739,7 @@ def update_lock_in(root: Path) -> Generator[None]:
 
 
 def schema_statements() -> list[str]:
-    """Return the SQL that defines every table, column, index, and view."""
+    """Return the schema SQL that determines the index file name."""
     statements = list(BOOKKEEPING_TABLES.values())
     for table, (columns, key, _) in TABLES.items():
         body = [f"{name} {kind}" for name, kind, _ in columns]
@@ -720,7 +758,7 @@ def schema_statements() -> list[str]:
     statements.append("CREATE INDEX gate_suites_suite ON gate_suites (suite, started_at)")
     statements.append("CREATE INDEX gate_modules_key ON gate_modules (suite, module, started_at)")
     statements.append("CREATE INDEX gate_tests_key ON gate_tests (suite, module, test, started_at)")
-    statements.append("CREATE INDEX calls_started ON calls (started_at)")
+    statements.append("CREATE INDEX calls_started ON calls (started_at, id)")
     statements.append("CREATE INDEX ci_jobs_run ON ci_jobs (run_id, attempt)")
     statements.append("CREATE INDEX samples_host_at ON samples (host, at)")
     statements.append("CREATE INDEX sccache_samples_host_at ON sccache_samples (host, at)")
@@ -744,6 +782,15 @@ def remove_index(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+def _restore_indexes(connection: sqlite3.Connection, statements: Sequence[str]) -> None:
+    indexes = {row[0] for row in cast(list[tuple[str]], connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index'"
+    ).fetchall())}
+    for statement in statements:
+        if statement.startswith("CREATE INDEX") and statement.split(" ON ", 1)[0].split()[-1] not in indexes:
+            connection.execute(statement).close()
+
+
 def open_for_update(path: Path) -> sqlite3.Connection:
     """Open the schema, rebuild invalid tables, and restore missing indexes."""
     connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
@@ -765,12 +812,7 @@ def open_for_update(path: Path) -> sqlite3.Connection:
         _ = connection.execute("BEGIN IMMEDIATE")
         create_schema(connection)
         _ = connection.execute("COMMIT")
-    indexes = {row[0] for row in cast(list[tuple[str]], connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'index'"
-    ).fetchall())}
-    for statement in schema_statements():
-        if statement.startswith("CREATE INDEX") and statement.split(" ON ", 1)[0].split()[-1] not in indexes:
-            _ = connection.execute(statement)
+    _restore_indexes(connection, (*schema_statements(), *GATE_HISTORY_INDEXES))
     spill_pages = conf.read("buildlog").whole("index_spill_pages")
     connection.execute(f"PRAGMA cache_spill = {spill_pages}").close()
     # SQLite reads the flag through 8 bits; ON enables spill and keeps the threshold.
@@ -793,6 +835,17 @@ def elapsed_seconds(start: object, end: object) -> float | None:
 def seconds_between(start: object, end: object) -> float | None:
     elapsed = elapsed_seconds(start, end)
     return round(elapsed, 3) if elapsed is not None else None
+
+
+def call_wait_and_run(call_s: object, linked_step_s: object) -> tuple[float | None, float | None]:
+    """Return the wait and run in seconds from the indexed call and step times."""
+    if not isinstance(linked_step_s, int | float):
+        return None, None
+    if not isinstance(call_s, int | float):
+        return None, float(linked_step_s)
+    if linked_step_s > call_s:
+        return None, None
+    return round(call_s - linked_step_s, 3), float(linked_step_s)
 
 
 def epoch_microseconds(value: object) -> int | None:
@@ -819,6 +872,62 @@ def insert(connection: sqlite3.Connection, table: str, row: dict[str, object]) -
     _ = connection.execute(
         f"INSERT OR REPLACE INTO {table} ({', '.join(names)}) VALUES ({marks})", [row[name] for name in names]
     )
+
+
+def read_set_id(connection: sqlite3.Connection, value: str | None) -> int | None:
+    """Return the id of a read-set JSON value, and keep a new value once."""
+    if value is None:
+        return None
+    digest = hashlib.sha256(value.encode("utf-8")).digest()
+    _ = connection.execute("INSERT OR IGNORE INTO gate_read_sets (digest, value) VALUES (?, ?)", (digest, value))
+    row = cast(tuple[int], connection.execute("SELECT id FROM gate_read_sets WHERE digest = ?", (digest,)).fetchone())
+    return row[0]
+
+
+type ReadSetStamp = tuple[int, int, int, int, int]
+type VerifiedReadSets = dict[Path, tuple[ReadSetStamp, int]]
+
+
+def read_set_stamp(path: Path) -> ReadSetStamp:
+    status = path.stat()
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
+def module_read_set_id(connection: sqlite3.Connection, module: Mapping[str, object], host_folder: Path,
+                       field: ReadSetField, verified_read_sets: VerifiedReadSets) -> int | None:
+    """Index the inline list or the sidecar that its digest names."""
+    from scripts.test_times.gate_record import READ_SET_DIGEST, kept_read_set_text, read_set_path, read_set_text
+
+    if field in module:
+        try:
+            listed = read_set_text(field, module[field])
+        except ValueError:
+            if field != "used_reads":
+                raise
+            return None
+        return read_set_id(connection, listed)
+    digest = module.get(field + "_set")
+    if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
+        return None
+    # Used reads require a valid sidecar for this record, even if the index has the same digest.
+    if field != "used_reads":
+        known = cast(tuple[int] | None, connection.execute(
+            "SELECT id FROM gate_read_sets WHERE digest = ?", (bytes.fromhex(digest),)).fetchone())
+        if known is not None:
+            return known[0]
+        return read_set_id(connection, kept_read_set_text(host_folder, field, digest))
+    path = read_set_path(host_folder, digest)
+    try:
+        stamp = read_set_stamp(path)
+        cached = verified_read_sets.get(path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        set_id = read_set_id(connection, kept_read_set_text(host_folder, field, digest))
+        if set_id is not None and read_set_stamp(path) == stamp:
+            verified_read_sets[path] = stamp, set_id
+    except OSError:
+        return None
+    return set_id
 
 
 def pick(record: dict[str, object], columns: list[Column]) -> dict[str, object]:
@@ -1021,8 +1130,11 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
     return NextestGpuClass.UNKNOWN
 
 
-def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
+def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str, host_folder: Path,
+                 verified_read_sets: VerifiedReadSets) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
+    from scripts.test_times.gate_record import TYPE_CHECK_JOB, RecordedConfigReads, config_read_record
+
     run_id = record.get("id")
     for table in GATE_TABLES[1:]:
         _ = connection.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
@@ -1050,15 +1162,19 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
     for suite_row in entries(record, "suites"):
         insert(connection, "gate_suites", pick({**suite_row, **parent}, GATE_SUITE_COLUMNS))
     for module in module_rows:
-        reads = module_read_record(module.get("config_reads"), module.get("folder_scans"), module.get("content_reads"))
-        config_reads = json.dumps(sorted(reads.config_reads.stems)) if isinstance(reads.config_reads, RecordedConfigReads) else None
-        folder_scans = json.dumps(folder_scan_strings(reads.folder_scans)) if isinstance(reads.folder_scans, RecordedFolderScans) else None
-        content_reads = json.dumps(sorted(reads.content_reads.paths)) if isinstance(reads.content_reads, RecordedContentReads) else None
+        configs = config_read_record(module.get("config_reads"))
+        config_reads = json.dumps(sorted(configs.stems)) if isinstance(configs, RecordedConfigReads) else None
         insert(connection, "gate_modules", pick({**module, **parent,
                                                 "module_started_at": module.get("started_at"),
                                                 "module_ended_at": module.get("ended_at"),
                                                 "config_reads": config_reads,
-                                                "folder_scans": folder_scans, "content_reads": content_reads}, GATE_MODULE_COLUMNS))
+                                                "folder_scans_set": module_read_set_id(
+                                                    connection, module, host_folder, "folder_scans", verified_read_sets),
+                                                "content_reads_set": module_read_set_id(
+                                                    connection, module, host_folder, "content_reads", verified_read_sets),
+                                                "used_reads_set": module_read_set_id(
+                                                    connection, module, host_folder, "used_reads", verified_read_sets)},
+                                                GATE_MODULE_COLUMNS))
         owner: GateTestOwner = {
             **parent,
             "suite": module.get("suite"),
@@ -1189,7 +1305,7 @@ def marks(handle: BinaryIO, offset: int) -> str:
 
 
 def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple[int, str] | None,
-              touched_calls: set[str]) -> int:
+              touched_calls: set[str], verified_read_sets: VerifiedReadSets | None = None) -> int:
     """Index the complete lines past the stored offset; returns the lines read."""
     with path.open("rb") as handle:
         size = os.fstat(handle.fileno()).st_size
@@ -1202,34 +1318,17 @@ def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple
         if offset == size and known is not None:
             return 0
         _ = handle.seek(offset)
-        data = handle.read(size - offset)
-        end = data.rfind(b"\n") + 1
-        complete = data[:end]
+        # One line at a time, so a full read does not hold a whole month file in memory.
+        new_offset = offset
         lines = 0
-        for raw in complete.splitlines():
-            if not raw.strip():
-                continue
-            try:
-                record = cast(object, json.loads(raw))
-            except ValueError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            typed = cast(dict[str, object], record)
-            if typed.get("kind") in ("step", "call"):
-                for old, new in FORMER_FIELDS:
-                    if old in typed:
-                        _ = typed.setdefault(new, typed[old])
-            adder = ADDERS.get(str(typed.get("kind")))
-            if adder is not None:
-                adder(connection, typed, src)
-                lines += 1
-                kind = typed.get("kind")
-                if kind in ("step", "call", "ssh_attempt"):
-                    call_id = typed.get("id" if kind == "call" else "call_id")
-                    if isinstance(call_id, str) and call_id:
-                        touched_calls.add(call_id)
-        new_offset = offset + end
+        if verified_read_sets is None:
+            verified_read_sets = {}
+        host_folder = path.parent
+        for raw in handle:
+            if not raw.endswith(b"\n") or new_offset + len(raw) > size:
+                break
+            new_offset += len(raw)
+            lines += read_line(connection, raw, src, touched_calls, host_folder, verified_read_sets)
         stored = marks(handle, new_offset)
     _ = connection.execute(
         "INSERT OR REPLACE INTO files (path, offset, marks) VALUES (?, ?, ?)", (src, new_offset, stored)
@@ -1237,31 +1336,55 @@ def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple
     return lines
 
 
-def cleanup_unused_indexes(root: Path, current: Path, settings: conf.ConfigRead) -> None:
-    """Remove unused indexes and orphan sidecars.
+def read_line(connection: sqlite3.Connection, raw: bytes, src: str, touched_calls: set[str],
+              host_folder: Path, verified_read_sets: VerifiedReadSets) -> int:
+    """Index one complete JSON line; returns 1 when it adds a record."""
+    if not raw.strip():
+        return 0
+    try:
+        record = cast(object, json.loads(raw))
+    except ValueError:
+        return 0
+    if not isinstance(record, dict):
+        return 0
+    typed = cast(dict[str, object], record)
+    if typed.get("kind") in ("step", "call"):
+        for old, new in FORMER_FIELDS:
+            if old in typed:
+                _ = typed.setdefault(new, typed[old])
+    adder = ADDERS.get(str(typed.get("kind")))
+    if adder is None:
+        return 0
+    if adder is add_gate_run:
+        add_gate_run(connection, typed, src, host_folder, verified_read_sets)
+    else:
+        cast(Callable[[sqlite3.Connection, dict[str, object], str], None], adder)(connection, typed, src)
+    kind = typed.get("kind")
+    if kind in ("step", "call", "ssh_attempt"):
+        call_id = typed.get("id" if kind == "call" else "call_id")
+        if isinstance(call_id, str) and call_id:
+            touched_calls.add(call_id)
+    return 1
+
+
+def cleanup_unused_indexes(root: Path, current: Path) -> None:
+    """Remove every other index, its sidecars and its build files once the current index is complete.
 
     A file removed between a peer's stat and open costs that peer one rebuild.
     """
-    candidates: set[Path] = set()
     for path in root.iterdir():
+        if path == current or path.name.startswith(current.name + BUILD_LOCK_SUFFIX):
+            continue
+        name = path.name.removesuffix(BUILD_LOCK_SUFFIX)
         for suffix in INDEX_SIDECAR_SUFFIXES:
-            if path.name.endswith(suffix):
-                path = path.with_name(path.name.removesuffix(suffix))
+            if name.endswith(suffix):
+                name = name.removesuffix(suffix)
                 break
-        if path != current and INDEX_PATTERN.fullmatch(path.name):
-            candidates.add(path)
-    if not candidates:
-        return
-    unused_days = settings.number("index_unused_days")
-    cutoff = time.time() - unused_days * 24 * 60 * 60
-    for path in candidates:
-        try:
-            changed = path.stat()
-        except FileNotFoundError:
-            remove_index(path)
-        else:
-            if path.name == LEGACY_INDEX_NAME or changed.st_mtime < cutoff:
-                remove_index(path)
+        if name != current.name and INDEX_PATTERN.fullmatch(name.removesuffix(STAGING_SUFFIX)):
+            if path.name.endswith(BUILD_LOCK_SUFFIX):
+                path.unlink(missing_ok=True)
+            else:
+                remove_index(path.with_name(name))
 
 
 def resolve_mac_repositories(connection: sqlite3.Connection, touched_calls: set[str]) -> None:
@@ -1284,6 +1407,54 @@ def resolve_mac_repositories(connection: sqlite3.Connection, touched_calls: set[
     """, {"unknown": store.UNKNOWN_IDENTITY, "call_ids": json.dumps(sorted(touched_calls))})
 
 
+def build_missing_in(root: Path, current: Path) -> int:
+    """Build a missing index in a staging file, then move it in complete; returns the lines read.
+
+    The build holds only its own lock, so updates of another schema never wait for it.
+    No reader opens the file before its last line is in and its completion time is set.
+    Each JSON lines file commits alone, so the write-ahead log stays small.
+    """
+    if current.exists():
+        return 0
+    lock = current.with_name(current.name + BUILD_LOCK_SUFFIX)
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if current.exists():
+            return 0
+        staging = current.with_name(current.name + STAGING_SUFFIX)
+        remove_index(staging)
+        try:
+            lines = 0
+            with closing(open_for_update(staging)) as connection:
+                touched_calls: set[str] = set()
+                verified_read_sets: VerifiedReadSets = {}
+                for path in sorted(root.glob("*/*.jsonl")):
+                    _ = connection.execute("BEGIN IMMEDIATE")
+                    lines += read_file(connection, path, path.relative_to(root).as_posix(), None, touched_calls,
+                                       verified_read_sets)
+                    _ = connection.execute("COMMIT")
+                _ = connection.execute("BEGIN IMMEDIATE")
+                if touched_calls:
+                    resolve_mac_repositories(connection, touched_calls)
+                _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?)", (str(root),))
+                _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
+                                       (str(time.time()),))
+                _ = connection.execute("COMMIT")
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").close()
+            for suffix in INDEX_SIDECAR_SUFFIXES:
+                Path(str(staging) + suffix).unlink(missing_ok=True)
+            os.replace(staging, current)
+        except BaseException:
+            remove_index(staging)
+            raise
+        # A waiter on this lock finds the index; a later caller finds it before the lock.
+        lock.unlink()
+        return lines
+    finally:
+        os.close(descriptor)
+
+
 def update() -> int:
     """Bring the index up to date with the JSON lines; returns the lines read."""
     return update_in(store.root())
@@ -1303,18 +1474,104 @@ def has_numeric_update_time(connection: sqlite3.Connection) -> bool:
     return True
 
 
+def read_started_path_in(root: Path) -> Path:
+    """Return the file that counts the updates that started their reads and the updates that completed."""
+    return root / READ_STARTED_NAME
+
+
+@dataclass(frozen=True)
+class ReadCounts:
+    """The index that the last update named, the count of updates that started reads and the count that completed."""
+
+    name: str
+    started: int
+    done: int
+
+
+NO_READ_COUNTS = ReadCounts("", 0, 0)
+
+
+def read_counts_in(root: Path) -> ReadCounts:
+    """Read the update counts. A missing or unreadable file counts no update."""
+    try:
+        name, started, done = read_started_path_in(root).read_text(encoding="utf-8").split()
+        return ReadCounts(name, int(started), int(done))
+    except (OSError, ValueError):
+        return NO_READ_COUNTS
+
+
+def record_read_counts(root: Path, counts: ReadCounts) -> None:
+    """Replace the update counts in one step, under the update lock."""
+    stamp = read_started_path_in(root)
+    pending = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
+    _ = pending.write_text(f"{counts.name} {counts.started} {counts.done}\n", encoding="utf-8")
+    os.replace(pending, stamp)
+
+
+LOADED_FILE = os.stat(__file__)
+
+
+def may_write(root: Path) -> bool:
+    """Only the installed code that this process loaded writes the live record's index.
+
+    A checkout copy, or an installed process that started before a new install, writes nothing there.
+    """
+    if isinstance(shared_state_access(Path(__file__), "buildlog/index.py", (root,)), SharedStateRefused):
+        return False
+    try:
+        now = os.stat(__file__)
+    except OSError:
+        return False
+    return (now.st_ino, now.st_mtime_ns) == (LOADED_FILE.st_ino, LOADED_FILE.st_mtime_ns)
+
+
+@contextmanager
+def gate_history_reader() -> Generator[sqlite3.Connection]:
+    """Read the gate history: this code's index, else the newest complete one with these gate tables.
+
+    With no such index, the reader sees an empty schema, as on a new machine.
+    """
+    root = store.root()
+    current = index_path_in(root)
+    if current.exists() or any(root.glob("*/*.jsonl")):
+        _ = update_in(root)
+    path = current if current.exists() else NoCompleteGateIndex()
+    if isinstance(path, NoCompleteGateIndex) and any(root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}")):
+        path = complete_gate_index_in(root)
+    if isinstance(path, Path):
+        connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    else:
+        connection = sqlite3.connect(":memory:")
+        create_schema(connection)
+    with closing(connection):
+        yield connection
+
+
 def update_in(root: Path) -> int:
-    """Update the index in the selected build log root."""
+    """Update the index in the selected build log root.
+
+    A caller that waited for the lock while another update started its reads after the caller's request
+    and completed reads nothing: that update already holds each line written before the request.
+    The counts use no clock, so a clock change or a mocked time cannot skip a needed read.
+    """
+    if not may_write(root):
+        return 0
     root.mkdir(parents=True, exist_ok=True)
+    requested = read_counts_in(root).started
+    staged = build_missing_in(root, index_path_in(root))
     with update_lock_in(root):
         current = index_path_in(root)
+        counts = read_counts_in(root)
+        if current.exists() and counts.name == current.name and counts.done > requested:
+            # An older updater can complete the refresh without installing the gate history indexes.
+            with closing(sqlite3.connect(current, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)) as connection:
+                _restore_indexes(connection, GATE_HISTORY_INDEXES)
+            return staged
+        started = counts.started + 1
+        # This count is written before the first file read. A request that read a lower count can skip after it completes.
+        record_read_counts(root, ReadCounts(current.name, started, counts.done))
         connection = open_for_update(current)
         try:
-            now = time.time()
-            settings = conf.read("buildlog")
-            touch_minutes = settings.number("index_touch_minutes")
-            if now - current.stat().st_mtime > touch_minutes * 60:
-                os.utime(current, (now, now))
             _ = connection.execute("BEGIN IMMEDIATE")
             known = {
                 path: (offset, stored)
@@ -1327,11 +1584,12 @@ def update_in(root: Path) -> int:
                 _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?)", (str(root),))
             lines = 0
             touched_calls: set[str] = set()
+            verified_read_sets: VerifiedReadSets = {}
             present: set[str] = set()
             for path in sorted(root.glob("*/*.jsonl")):
                 src = path.relative_to(root).as_posix()
                 present.add(src)
-                lines += read_file(connection, path, src, known.get(src), touched_calls)
+                lines += read_file(connection, path, src, known.get(src), touched_calls, verified_read_sets)
             for gone in set(known) - present:
                 forget(connection, gone)
             if touched_calls:
@@ -1346,8 +1604,9 @@ def update_in(root: Path) -> int:
             raise
         finally:
             connection.close()
-        cleanup_unused_indexes(root, current, settings)
-    return lines
+        record_read_counts(root, ReadCounts(current.name, started, started))
+        cleanup_unused_indexes(root, current)
+    return staged + lines
 
 
 def reindex() -> int:

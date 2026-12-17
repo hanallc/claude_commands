@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import sys
 
-from scripts.build_targets import build_targets
+from scripts.build_targets import build_targets, target_config
 from scripts.build_hold import build_hold
 from scripts.build_targets.targets import Held, StateUnreadable, target_state
 
@@ -24,11 +24,11 @@ def hold_applies() -> str:
     Raise HoldStateReadError when the hold state cannot be read.
     """
     try:
-        state = target_state(build_targets.local_target())
+        state = target_state(target_config.local_target())
         if isinstance(state, StateUnreadable):
             raise HoldStateReadError(state.reason)
         directory = build_hold.holder_directory()
-        holds = build_hold.natedev_holds(directory)
+        holds = build_hold.home_holds(directory)
         if not build_targets.caller_waits_on_hold(holds, directory):
             return ""
         if not isinstance(state, Held):

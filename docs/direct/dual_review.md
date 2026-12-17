@@ -89,10 +89,11 @@ The reviewer reports each activity change as a short output line.
 It never polls, sleeps, or reports a wait.
 Give it no heartbeat path or `${IMPL_SUMMARY}`.
 The reviewer runs read-only.
+Run single test functions directly. Never start a detached run.
 
 Do not repeat the implementer's listed verification.
 For `herdr`, name an omitted check for the director or a writer when a plausible regression requires it.
-It names the command and uses `verify.sh` under <WritePromptContract/> item 3.
+Name the `verify.sh` command for the director or a writer when the check uses it.
 Every Codex review prompt carries that item's `## Builds and tests` section verbatim.
 Broad reviews apply <TypeDesignContract/>.
 Closure reviews apply <ClosureReview/>, including any owed style assignment.

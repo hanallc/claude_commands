@@ -29,7 +29,7 @@ The inventory also found twelve paths that read or parse the same content again 
 | Production question (inventory) | Today | In `cargo style` |
 | --- | --- | --- |
 | Should this unit resume, repair, select work or wait? | `next_phase`, style_plan.py:3979 | `next` |
-| How many approved findings can this unit build? (COUNT) | `count_refill`, style_plan.py:3751 | `next` (inside the capacity loop); `next --count` for the count alone |
+| How many approved findings can this unit build? (COUNT) | `count_refill`, style_plan.py:3751 | `next` (inside the capacity loop). No `--count` form: `count_refill` has had no caller since 2026-11-21 (phase 405 removed `refill`). |
 | What did main touch since the synced tip? | `main_changes`, style_plan.py:201 | `next` (reply field `changed`) |
 | Does the next ticket need sync or a preceding merge? | `ticket_sync_wait`, style_plan.py:262 | `next` (outcome `SyncWait` or `MergeWait`) |
 | Which files are unavailable? | `busy_files`, style_plan.py:412 | input to `next` (see "The request") |
@@ -46,7 +46,7 @@ Five subcommands. nate approved the names (see "For nate"). Field and type names
 A machine call and a person use the same subcommand. Flags name the question. One JSON file carries production state that only `~/.claude` holds.
 
 ```
-cargo style next --repo <path> --ledger <style ledger> --unit <unit> --state <state.json> [--count]
+cargo style next --repo <path> --ledger <style ledger> --unit <unit> --state <state.json>
 ```
 
 1. `--ledger`: `cargo style` opens the Python ledger read-only for tickets, findings, approvals, judgments and sync. The Python publication adapter stays the only writer of the ledger until S8.
@@ -84,7 +84,7 @@ The other four subcommands use the same envelope. `queue` returns ordered ticket
 
 | Input | Cache key | Read |
 | --- | --- | --- |
-| Rust blob facts (tokens, declarations, names, modules, code identity) | blob id + reader version | One time ever. Blobs are immutable, so the entry never goes stale. |
+| Rust blob facts (tokens, declarations, names, modules, code identity) | none | Parsed again from the Git blob on each request. Since `s6-facts` (2026-12-02), no store keeps them: parsing again is faster than reading a stored reading. |
 | Tree membership, ignores, manifests | tree id | One time per tree. One manifest reader and one ignore reader. |
 | Rule catalog and rule metadata | rule pin set | One time per request. |
 | Decision files | path + blob id | One time per request. |
@@ -104,15 +104,18 @@ A wrong stored answer is worse than a slow answer. So the key holds every input 
 | Ledger version | Tickets, findings, approvals, judgments, sync, reservations held in the ledger | SQLite triggers (below) |
 | Decision digest | The decision files `next` reads (approval and open state). They live in hanadocs and can have open changes, so the key holds a hash of their bytes, not a commit. | the decision writers |
 | State digest | The `--state` file: board reservations and other units' dirty paths | the adapter |
-| Reader version | Fact output. A hash of the fact source files, made at build time. | the build |
 | Program version | Selection code and reply schema. A hash of the whole `cargo-style` source, made at build time. The Python reader client checks the installed crate version and protocol. | the build |
 | Unit | The unit asked about | the request |
 
-Facts are keyed by the reader version only, so a selection change keeps every fact. Derived rows and stored answers use the program version.
+Derived rows and stored answers use the program version. Facts have no stored rows, so they need no key (`s6-facts`, 2026-12-02).
 
-The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each table that `next` reads adds one to it on each insert, update and delete. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
+The ledger version: one row in a new ledger table, `ledger_revision`. A trigger on each ledger table except the Python refill memo tables gives it a new random value on each insert, update and delete. A random value, not a count, also changes when an older copy replaces the ledger and is written again. A trigger is in the schema, so every writer changes the version, and no code path can forget it. `PRAGMA data_version` does not serve: it is local to one connection and is not stored.
 
-Decision files are read every request (they are small). Their hash costs one read, which the request does anyway. The worktree is never read, so open changes in a worktree cannot make an answer stale.
+Decision files are read every request (they are small). Their hash costs one read, which the request does anyway.
+
+The S5 `next` reads more than this table names (style-unit, 2026-12-01): a snapshot of dirty reserved paths in the unit worktree for checkpoint pairs, the staff record (over `ssh` on the Mac), review-folder proposals, the held file, rule texts, approvals, the rename policy, crate manifests, the ripgrep configuration and the pushed style branch and peer branches. So `s6-answers` stores a checked answer, not an answer under a fixed key. The key holds the unit, the `--state` bytes, the program version, the ledger version, the rule catalog digest and the global mend configuration. The answer row also records each commit resolution and the sha256 of each outside file that the answer read. A hit checks each recorded input again. An answer that read a worktree snapshot is not stored.
+
+`s6-partitions` (style-unit, 2026-12-02, cargo-liner e7d8e7ce0) adds three things. First, one follow memo for each followed finding. A hit at a new tip replays only the changed paths, and each hit confirms every stored read again. Second, the whole answer records the staff record as its `DecisionStaff` projection (id, kind, parent, name, current session, document path and machine), not as the bytes of `staff.json`. So an unrelated staff change keeps the hit. Third, the proposal history is keyed by resolved commit ids and the attribute and diff settings. Rule: each memo gives the same reply as a full recalculation, or it is a miss. Measured on natedev at load 20 to 30, release build: hit 0.56 s, after one unit commit 2.87 s, full recalculation 28.2 s.
 
 ## Where the cache lives
 
@@ -175,7 +178,7 @@ The phases keep their order. Three changes:
 1. S3 also builds the fact cache by blob id and the `next` request and reply types. The fact cache is a prerequisite of native declaration outcomes.
    1. Cold (review point 4): 4,637 blobs at 0.004 s is about 18.5 s in series, above the 10 s target. S3 parses on all cores (eight threads give about 2.3 s) and builds facts only for the paths an answer needs. S3 reports the count of needed blobs and the cold time. If cold is still above 10 s, the target comes back for review.
    2. Stop point (review point 5): when the first native selection has a time, S3 compares it with its share of the 3 s target. If it is above that share, the design comes back for review then, not at S7.
-2. S5 replaces `next_phase`, `count_refill` and `candidate_tickets` with one `next` call from the Python adapter. `queue`, `coverage`, `sites` and `finding` arrive in the phase that builds their answer: `sites` and `coverage` in S4, `finding` in S3.
+2. S5 replaces `next_phase` and `candidate_tickets` with one `next` call from the Python adapter. `queue`, `coverage`, `sites` and `finding` arrive in the phase that builds their answer: `sites` and `coverage` in S4, `finding` in S3.
 3. S6 adds the summary rows and the stored `next` answer to `selection.sqlite`.
 
 ## Python commands that still need raw facts (review point 6)

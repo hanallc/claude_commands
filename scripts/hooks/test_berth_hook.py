@@ -19,10 +19,13 @@ from collections.abc import Callable
 from typing import cast, override
 from unittest import mock
 
+from scripts.berth import work_name
 from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.astra import design_roles  # noqa: E402
 from scripts.production import staff  # noqa: E402
+from scripts.agents import member_launch  # noqa: E402
+from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_worker, fixture_unit_location, isolated_staff_file, showrunner_relationship, unit_membership,
 )
@@ -30,6 +33,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 HOOK = Path(__file__).with_name("pre-tool-use-berth.py")
+SHELL_HOOK = Path(__file__).with_name("post-tool-use-berth.py")
 DIRECTOR = fixture_runtime_id("sid-director")
 RESERVATION = "01a13f9c-0000-7000-8000-000000000001"
 RUN = "01a13f9c-0000-7000-8000-0000000000aa"
@@ -40,7 +44,13 @@ with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
                           "session": os.environ.get("CARGO_BERTH_SESSION_ID")}) + "\n")
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
-print(open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]).read())
+with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
+    answer = json.load(source)
+if sys.argv[1] == "claim" and answer["status"] == "clear":
+    data = answer["payload"]["data"]["acquisition"]
+    data["session_mapping_publication"] = {"status": "published"}
+    answer = {"status": "claimed", "payload": {"kind": "claim", "data": data}}
+print(json.dumps(answer))
 '''
 AWAITING: dict[str, object] = {"kind": "enrolled_awaiting_first_touch", "phase": "15"}
 EARLIER = "01a15ec6-0000-7000-8000-000000000001"
@@ -106,7 +116,10 @@ class BerthHookTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.environment, clear=True):
             self.repo = make_fixture_worktree(self.main, "design-unit", "home")
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
-        owner = fixture_unit_location(showrunner_relationship("demo"), "design-unit", self.repo)
+        production = self.main / "production.md"
+        _ = production.write_text("# Demo fixture\n")
+        parent = staff.set_doc(showrunner_relationship("demo").id, staff.LiveDoc("natedev", production))
+        owner = fixture_unit_location(parent, "design-unit", self.repo)
         owner = staff.update_current_session(owner.id, staff.native_id(DIRECTOR))
         _ = staff.set_run(owner.id, staff.OpenRun(self.session_dir))
         self.owner_id = owner.id
@@ -126,6 +139,7 @@ class BerthHookTests(unittest.TestCase):
         path = directory / phase_reservation.STATE_FILE
         if value is not None:
             _ = path.write_text(json.dumps(value))
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(DIRECTOR, phase))
         return cast(dict[str, object], json.loads(path.read_text()))
 
     def open_second_phase(self) -> None:
@@ -159,6 +173,22 @@ class BerthHookTests(unittest.TestCase):
         log = self.root / "berth.log"
         lines = log.read_text().splitlines() if log.exists() else []
         return [cast(dict[str, object], json.loads(line)) for line in lines]
+
+    def test_document_job_checks_the_plan_before_requesting_a_berth(self) -> None:
+        repo = self.repo.resolve()
+        allowed = repo / "plan.md"
+        folder = self.root / "fresh-job"
+        brief = astra_work.DocumentBrief("i1716-berth-5a-caller", "edit-plan", "designer", "", str(repo),
+                                        "Edit the plan.", (), (str(allowed),))
+        profile = astra_work.JobProfile("codex", "gpt-test", "high", "", "codex1")
+        _ = astra_work.reserve_document_job(folder, brief, profile)
+        self.environment[member_launch.DOCUMENT_JOB_ENV] = str(folder)
+        accepted = self.hook("*** Begin Patch\n*** Add File: plan.md\n+# Plan\n*** End Patch", cwd=repo)
+        self.assertEqual((accepted.returncode, accepted.stdout, accepted.stderr), (0, "", ""))
+        refused = self.hook("*** Begin Patch\n*** Add File: outside.md\n+# Outside\n*** End Patch", cwd=repo)
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn("outside the named plan paths", refused.stdout)
+        self.assertEqual(self.berth_calls(), [])
 
     def hook(self, patch: str, tool: str = "apply_patch", cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         payload = {"tool_name": tool, "cwd": str(cwd or self.repo), "tool_input": {"command": patch}}
@@ -202,7 +232,7 @@ class BerthHookTests(unittest.TestCase):
         self.bind_designer(current, "7")
         self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
         self.assertEqual(self.held_hook(patch_text("*** Update File: src/lib.rs")), "")
-        self.assertEqual([call["session"] for call in self.berth_calls()], [f"{DIRECTOR}.phase-7"])
+        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "7")])
         self.assertEqual(self.state(), AWAITING)
         state = cast(dict[str, object], json.loads((current / "phases/7" / phase_reservation.STATE_FILE).read_text()))
         self.assertEqual(state["kind"], "active")
@@ -288,7 +318,7 @@ class BerthHookTests(unittest.TestCase):
                 code, written = self.backstop()
                 self.assertEqual(code, 0)
                 if case == "another reservation mapped":
-                    self.assertIn("a sibling phase's reservation holds every changed path", written)
+                    self.assertIn(f"the reservation is not mapped to a session: {RESERVATION}", written)
                     self.assertEqual(self.state(), AWAITING)
                 else:
                     self.assertIn(f"Active, reservation {RESERVATION}", written)
@@ -317,7 +347,7 @@ class BerthHookTests(unittest.TestCase):
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
         code, written = self.backstop()
         self.assertEqual(code, 0)
-        self.assertIn("still awaiting first touch", written)
+        self.assertIn(f"the reservation is not mapped to a session: {RESERVATION}", written)
         self.assertEqual(self.state(), AWAITING)
 
     def test_a_siblings_different_reservation_does_not_block_the_directors_reservation(self) -> None:
@@ -342,7 +372,7 @@ class BerthHookTests(unittest.TestCase):
             path = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.SESSION_MAP_FILE
             _ = path.write_text(json.dumps({"identities": {
                 DIRECTOR: {"reservation_id": RESERVATION, "coordination_run_id": RUN},
-                phase_reservation.phase_session_id(DIRECTOR, "16"): {
+                work_name.legacy_work_name(DIRECTOR, "16"): {
                     "reservation_id": RESERVATION, "coordination_run_id": RUN}}}))
         else:
             field = "active_phase_reservation" if holding == phase_reservation.ACTIVE else phase_reservation.PENDING_FIELD
@@ -385,7 +415,7 @@ class BerthHookTests(unittest.TestCase):
         result = self.hook(patch_text("*** Add File: new.rs", "*** Update File: lib.rs"), cwd=self.repo / "src")
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/new.rs", "src/lib.rs", "--json"],
-                                               "cwd": str(self.repo), "session": f"{DIRECTOR}.phase-15"}])
+                                               "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")}])
         self.assertEqual(self.state(), {"kind": "active", "active_phase_reservation": {
             "reservation_id": RESERVATION, "coordination_run_id": RUN, "phase": "15", "phase_start_head": HEAD,
         }})
@@ -397,6 +427,7 @@ class BerthHookTests(unittest.TestCase):
         directory.mkdir(parents=True)
         _ = (directory / phase_reservation.STATE_FILE).write_text(json.dumps(
             {"kind": "enrolled_awaiting_first_touch", "phase": "7"}))
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(DIRECTOR, "7"))
         _ = (run / "progress_history_state.json").write_text(json.dumps({
             "owner_staff_id": self.owner_id, "open_phases": [{"id": "7", "status": "active"}]}))
         return run
@@ -406,7 +437,7 @@ class BerthHookTests(unittest.TestCase):
         self.environment["UNIT_RUN_DIR"] = str(run)
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [f"{DIRECTOR}.phase-7"])
+        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "7")])
         state_path = phase_reservation.phase_directory(run, "7") / phase_reservation.STATE_FILE
         self.assertEqual(cast(dict[str, object], json.loads(state_path.read_text()))["kind"], "active")
         self.assertEqual(self.state(), AWAITING)
@@ -415,7 +446,7 @@ class BerthHookTests(unittest.TestCase):
         _ = self.side_run()
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [f"{DIRECTOR}.phase-15"])
+        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "15")])
         self.assertEqual(self.state()["kind"], "active")
 
     def test_a_board_dir_that_is_gone_falls_back_to_the_marker(self) -> None:
@@ -423,7 +454,7 @@ class BerthHookTests(unittest.TestCase):
         self.environment["UNIT_RUN_DIR"] = str(self.root / "unit" / "ended-run")
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [f"{DIRECTOR}.phase-15"])
+        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "15")])
         self.assertEqual(self.state()["kind"], "active")
 
     def test_an_active_phase_keeps_the_reservation_its_check_still_names(self) -> None:
@@ -446,14 +477,16 @@ class BerthHookTests(unittest.TestCase):
                           "phase_start_head": HEAD})
 
     def test_a_blocked_check_refuses_the_edit_with_the_engine_reason(self) -> None:
-        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
-        result = self.hook(patch_text("*** Update File: src/lib.rs"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
-        self.assertEqual((output["hookEventName"], output["permissionDecision"]), ("PreToolUse", "deny"))
-        self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
-                      output["permissionDecisionReason"])
-        self.assertEqual(self.state(), AWAITING)
+        message = "src/lib.rs is held by reservation 01a1 of run hana"
+        for punctuation in ("", "."):
+            with self.subTest(punctuation=punctuation):
+                self.answer(envelope("blocked_by_overlap", message + punctuation))
+                result = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+                self.assertEqual((output["hookEventName"], output["permissionDecision"]), ("PreToolUse", "deny"))
+                self.assertIn(f"blocked_by_overlap: {message}. Do not retry", output["permissionDecisionReason"])
+                self.assertEqual(self.state(), AWAITING)
 
     def test_an_unenrolled_repository_is_allowed_silently(self) -> None:
         self.answer(envelope("unconfigured", "this repository has no cargo-berth configuration"))
@@ -484,6 +517,85 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((outside.returncode, outside.stdout), (0, ""), outside.stderr)
         self.assertEqual(self.berth_calls(), [])
 
+    def shell_hook(self, cwd: Path | None = None, remote: bool = False) -> subprocess.CompletedProcess[str]:
+        # Every required field of Codex 0.177's post-tool-use.command.input schema, for a shell command.
+        payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(cwd or self.repo),
+                   "session_id": "codex-thread-1", "model": "gpt-test", "permission_mode": "bypassPermissions",
+                   "tool_input": {"command": "python3 - <<'EOF'"}, "tool_response": {"exit_code": 0},
+                   "tool_use_id": "call-1", "transcript_path": None, "turn_id": "turn-1",
+                   "tool_target_is_remote": remote}
+        return subprocess.run([sys.executable, str(SHELL_HOOK)], input=json.dumps(payload), capture_output=True,
+                              text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+
+    def test_a_shell_command_that_changed_no_file_asks_no_berth(self) -> None:
+        result = self.shell_hook()
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.berth_calls(), [])
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_shell_write_claims_its_changed_paths_once(self) -> None:
+        # List 2783: a Codex writer edited source through a python heredoc, and berth saw no path.
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        _ = (self.repo / "src" / "new.rs").write_text("fn c() {}\n")
+        result = self.shell_hook(cwd=self.repo / "src")
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/new.rs", "--json"],
+                                               "cwd": str(self.repo),
+                                               "session": work_name.legacy_work_name(DIRECTOR, "15")}])
+        self.assertEqual(self.state()["kind"], "active")
+        again = self.shell_hook()
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual(len(self.berth_calls()), 1)
+        (self.repo / "src" / "lib.rs").unlink()
+        deleted = self.shell_hook()
+        self.assertEqual((deleted.returncode, deleted.stdout), (0, ""), deleted.stderr)
+        self.assertEqual(len(self.berth_calls()), 1)
+
+    def test_a_shell_write_without_open_work_claims_under_a_saved_name(self) -> None:
+        self.recorder_phases()
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        (directory / phase_reservation.STATE_FILE).unlink()
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        result = self.shell_hook()
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assert_named_adhoc_claim()
+
+    def test_a_shell_write_of_a_held_path_stops_the_worker_at_each_command(self) -> None:
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+                self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
+                              str(output["stopReason"]))
+                self.assertEqual(len(self.berth_calls()), attempt)
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_shell_write_meets_the_fail_open_answers_of_the_edit_hook(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        # The edit hook asks each time; the shell hook asks again only after an unread ledger.
+        for status, calls in (("ledger_unreadable", 2), ("ledger_unreadable", 4), ("unconfigured", 6), ("unconfigured", 7)):
+            with self.subTest(status=status, calls=calls):
+                self.answer(envelope(status, "fixture answer"))
+                edit = self.hook(patch_text("*** Update File: src/lib.rs"))
+                result = self.shell_hook()
+                self.assertEqual((edit.stdout, result.returncode, result.stdout), ("", 0, ""), result.stderr)
+                self.assertEqual(len(self.berth_calls()), calls)
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_shell_command_outside_a_unit_a_repository_or_this_filesystem_asks_no_berth(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        outside = self.root / "scratch"
+        outside.mkdir()
+        self.assertEqual(self.shell_hook(cwd=outside).stdout, "")
+        self.assertEqual(self.shell_hook(remote=True).stdout, "")
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual(self.berth_calls(), [])
+
     def test_a_missing_engine_refuses_the_edit(self) -> None:
         git_only = self.root / "git-only"
         git_only.mkdir()
@@ -507,13 +619,13 @@ class BerthHookTests(unittest.TestCase):
         ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir(exist_ok=True)
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
-            phase_reservation.phase_session_id(DIRECTOR, phase): {"reservation_id": RESERVATION,
+            work_name.legacy_work_name(DIRECTOR, phase): {"reservation_id": RESERVATION,
                                                                    "coordination_run_id": RUN}}}))
 
     def hold_phase(self) -> None:
         """Phase 15's own session maps to a reservation the board shows active, with the phase baseline written."""
         self.map_phase_session("15")
-        self.board("active")
+        self.board("active", reservation=RESERVATION)
         self.held_head = phase_reservation.commit_id(self.repo, "HEAD")
         _ = (phase_reservation.phase_directory(self.session_dir, "15") / phase_reservation.BASELINE_FILE).write_text(
             self.held_head + "\n")
@@ -531,6 +643,18 @@ class BerthHookTests(unittest.TestCase):
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assert_held_without_a_check()
+
+    def test_a_live_reservation_checks_a_file_outside_its_exact_claim(self) -> None:
+        self.environment["HOME"] = str(self.root)
+        self.hold_phase()
+        self.answer(envelope("blocked", "a peer holds src/new.rs"))
+        result = self.hook(patch_text("*** Add File: src/new.rs"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("a peer holds src/new.rs", result.stdout)
+        self.assertEqual([call["argv"] for call in self.berth_calls()], [
+            ["board", "--reservation", RESERVATION, "--json"], ["check", "src/new.rs", "--json"],
+        ])
+        self.assertEqual(self.berth_calls()[-1]["session"], work_name.legacy_work_name(DIRECTOR, "15"))
 
     def test_a_claim_for_a_phase_that_holds_its_reservation_runs_no_berth_check(self) -> None:
         self.hold_phase()
@@ -561,21 +685,37 @@ class BerthHookTests(unittest.TestCase):
             answer = phase_reservation.phase_check(self.repo, ["src/lib.rs"], DIRECTOR, phase)
         self.assertEqual((answer.status, timeouts), ("timed_out", [90]))
 
-    def test_a_recorder_phase_never_enrolled_checks_under_the_bare_session(self) -> None:
+    def assert_named_adhoc_claim(self) -> None:
+        directory, = (self.session_dir / phase_reservation.PHASES_DIR).glob(phase_reservation.EDIT_WORK_PREFIX + "*")
+        name = work_name.read_work_name(directory)
+        self.assertTrue(name.startswith("design-unit."))
+        self.assertTrue(work_name.has_start_time(name))
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        head = phase_reservation.commit_id(self.repo, "HEAD")
+        self.assertEqual(self.berth_calls(), [
+            {"argv": ["claim", "--target", "main", "--head", head, "--path", "file:src/lib.rs", "--json"],
+             "cwd": str(self.repo), "session": name},
+            {"argv": ["check", "--path", "file:src/lib.rs", "--json"],
+             "cwd": str(self.repo), "session": name},
+        ])
+
+    def test_a_recorder_phase_never_enrolled_checks_under_named_adhoc_work(self) -> None:
         # FinalGate's `final` phase starts with no reservation: no state file and no berth mapping.
         self.recorder_phases("final")
         directory = phase_reservation.phase_directory(self.session_dir, "final")
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [DIRECTOR])
+        self.assert_named_adhoc_claim()
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
         # Once berth maps the phase's own session, the missing state file is a lost record.
         self.map_phase_session("final")
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertTrue(result.stdout, "the ad hoc claim cannot mask the lost record")
         output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
         self.assertEqual(output["permissionDecision"], "deny")
         self.assertIn(phase_reservation.repair_command(self.session_dir, "final", self.repo),
                       output["permissionDecisionReason"])
+        self.assert_named_adhoc_claim()
 
     def test_an_unreadable_recorder_state_checks_the_held_phases_without_a_traceback(self) -> None:
         state = self.session_dir / "progress_history_state.json"
@@ -587,7 +727,7 @@ class BerthHookTests(unittest.TestCase):
                 result = self.hook(patch_text("*** Update File: src/lib.rs"))
                 self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-                self.assertEqual(self.berth_calls()[-1]["session"], f"{DIRECTOR}.phase-15")
+                self.assertEqual(self.berth_calls()[-1]["session"], work_name.legacy_work_name(DIRECTOR, "15"))
                 self.assertEqual(self.state()["kind"], "active")
 
     def test_a_checkpoint_released_phase_does_not_own_edits_during_plan_review(self) -> None:
@@ -600,7 +740,7 @@ class BerthHookTests(unittest.TestCase):
         # Phase 16 alone owns both the released phase's old file and an unlisted new file.
         result = self.hook(patch_text("*** Update File: src/lib.rs", "*** Add File: docs/new.md"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [f"{DIRECTOR}.phase-16"])
+        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "16")])
         self.assertEqual(self.state(phase="16")["kind"], "active")
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
@@ -618,7 +758,7 @@ class BerthHookTests(unittest.TestCase):
         self.recorder_phases("15")
         result = self.hook(patch_text("*** Add File: src/other.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [f"{DIRECTOR}.phase-15"])
+        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "15")])
         self.assertEqual(self.state()["kind"], "active")
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
@@ -628,7 +768,7 @@ class BerthHookTests(unittest.TestCase):
         self.recorder_phases()
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [DIRECTOR])
+        self.assert_named_adhoc_claim()
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_a_lone_open_phase_with_a_lost_record_owns_unlisted_paths(self) -> None:
@@ -727,8 +867,8 @@ class BerthHookTests(unittest.TestCase):
                          {"reservation_id": reservation_16, "coordination_run_id": RUN, "phase": "16",
                           "phase_start_head": HEAD})
         self.assertEqual(self.berth_calls(), [
-            {"argv": ["check", "src/lib.rs", "--json"], "cwd": str(self.repo), "session": f"{DIRECTOR}.phase-15"},
-            {"argv": ["check", "src/lib.rs", "--json"], "cwd": str(other), "session": f"{DIRECTOR}.phase-16"},
+            {"argv": ["check", "src/lib.rs", "--json"], "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")},
+            {"argv": ["check", "src/lib.rs", "--json"], "cwd": str(other), "session": work_name.legacy_work_name(DIRECTOR, "16")},
         ])
 
     def test_first_touch_checks_under_the_phase_lock(self) -> None:
@@ -770,7 +910,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(self.berth_calls(), [])
         self.assertEqual(self.state(), AWAITING)
 
-    def test_edit_outside_all_claimed_phase_worktrees_checks_the_bare_session(self) -> None:
+    def test_edit_outside_all_claimed_phase_worktrees_checks_under_named_adhoc_work(self) -> None:
         other = self.make_phase_worktree("15")
         self.claim_phase_worktree("15", other)
         directory = phase_reservation.phase_directory(self.session_dir, "15")
@@ -779,9 +919,7 @@ class BerthHookTests(unittest.TestCase):
         result = self.hook(patch_text("*** Update File: src/lib.rs"), cwd=self.repo)
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(self.berth_calls(), [
-            {"argv": ["check", "src/lib.rs", "--json"], "cwd": str(self.repo), "session": DIRECTOR},
-        ])
+        self.assert_named_adhoc_claim()
         self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}, before)
 
     def test_record_active_outside_the_phases_worktree_keeps_its_state(self) -> None:
@@ -806,15 +944,17 @@ class BerthHookTests(unittest.TestCase):
 
     def test_a_session_from_before_phase_directories_moves_its_files_into_its_phase(self) -> None:
         shutil.rmtree(self.session_dir / phase_reservation.PHASES_DIR)
+        phase = phase_reservation.phase_directory(self.session_dir, "15")
+        phase.mkdir(parents=True)
+        _ = (phase / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(DIRECTOR, "15"))
         _ = (self.session_dir / phase_reservation.STATE_FILE).write_text(json.dumps(AWAITING))
         _ = (self.session_dir / phase_reservation.BASELINE_FILE).write_text(HEAD + "\n")
         _ = (self.session_dir / phase_reservation.BASELINE_STATUS_FILE).write_text("")
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["reservation_id"], RESERVATION)
-        phase = phase_reservation.phase_directory(self.session_dir, "15")
         self.assertEqual(sorted(path.name for path in phase.iterdir()),
-                         [phase_reservation.STATE_FILE, phase_reservation.BASELINE_FILE,
+                         [work_name.WORK_NAME_FILE, phase_reservation.STATE_FILE, phase_reservation.BASELINE_FILE,
                           phase_reservation.BASELINE_FILE + ".lock", phase_reservation.BASELINE_STATUS_FILE])
         self.assertEqual(sorted(path.name for path in self.session_dir.iterdir()), [phase_reservation.PHASES_DIR, "progress_history_state.json"])
 
@@ -839,7 +979,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn(f"Active, reservation {RESERVATION}", written)
         self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/added.rs", "--json"],
-                                               "cwd": str(self.repo), "session": f"{DIRECTOR}.phase-15"}])
+                                               "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")}])
         self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["phase"], "15")
 
     def test_the_backstop_checks_only_the_paths_its_phase_owns(self) -> None:
@@ -861,10 +1001,11 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((code, self.state(), self.berth_calls()), (0, unenrolled, []))
         self.assertIn("repository_not_enrolled; nothing to record", output)
 
-    def board(self, status: str) -> None:
+    def board(self, status: str, *, reservation: str = EARLIER) -> None:
         _ = (self.root / "answer.json.board").write_text(json.dumps(
             {"verb": "board", "status": "board_ready", "payload": {"kind": "reservation", "data": {
-                "reservation_id": EARLIER, "lifecycle": {"status": status}}}}))
+                "reservation_id": reservation, "lifecycle": {"status": status},
+                "race_extent": {"status": "editing", "scopes": [{"kind": "file", "path": "src/lib.rs"}]}}}}))
 
     def test_the_backstop_keeps_an_active_record_whose_reservation_is_live(self) -> None:
         _ = self.state(ACTIVE_EARLIER)

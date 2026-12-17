@@ -13,11 +13,11 @@ from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, Approve
                               refactor_rename, rename_declaration, RenameDeclaration,
                               pattern_binding_check, PatternBindingCollision, DistinctPatternBindings)
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 def files(sources: dict[str, str]) -> FileReader:
@@ -181,7 +181,7 @@ class AppliedCheckTests(unittest.TestCase):
                 pair = BindingRename(2, source.splitlines()[1], "g", "checkout_info")
                 authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, source)
                 result = approved_renames.admit_anchored_rename(authority, "row", pair, "src/lib.rs", source)
-                self.assertIsInstance(result, approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                self.assertIsInstance(result, (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
         pair = BindingRename(2, TRUE_FIELD_BINDING.splitlines()[1], "g", "checkout_info")
         authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, TRUE_FIELD_BINDING)
         self.assertIsInstance(approved_renames.admit_anchored_rename(
@@ -200,7 +200,7 @@ class AppliedCheckTests(unittest.TestCase):
                 pair = BindingRename(2, source.splitlines()[1], "g", "checkout_info")
                 authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, source)
                 result = approved_renames.admit_anchored_rename(authority, "row", pair, "src/lib.rs", source)
-                self.assertIsInstance(result, approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                self.assertIsInstance(result, (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
         pair = BindingRename(2, TRUE_FIELD_BINDING.splitlines()[1], "g", "checkout_info")
         authority = approved_renames.AnchoredRenameSource("judged", "src/lib.rs", 2, TRUE_FIELD_BINDING)
         self.assertIsInstance(approved_renames.admit_anchored_rename(
@@ -311,12 +311,12 @@ class AppliedCheckTests(unittest.TestCase):
                 pair = BindingRename(2, body + " // stale", "g", "checkout_info")
                 proof = binding_rename_check("src/lib.rs", source, source, (pair,))
                 self.assertIsInstance(approved_renames.binding_admission_check(source, (pair,), proof, current=source).checks[pair],
-                                      approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                                      (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
         source = "fn label(checkout_info: usize, g: usize) { consume(g); }\n"
         pair = BindingRename(1, source.strip() + " // stale", "g", "checkout_info")
         self.assertIsInstance(approved_renames.binding_admission_check(source, (pair,), binding_rename_check(
             "src/lib.rs", source, source, (pair,)), current=source).checks[pair],
-                              approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved)
+                              (approved_renames.OuterBindingBlocked, approved_renames.OuterBindingUnproved))
 
     def test_inner_attributes_of_the_file_and_enclosing_modules_require_admission(self) -> None:
         for source in (
@@ -488,6 +488,24 @@ class AppliedCheckTests(unittest.TestCase):
         self.assertEqual(check("paths::old_fn", "paths::new_fn", "src/paths.rs", "pub fn old_fn() {}\n"),
                          RenameNotApplied("src/paths.rs"))
 
+    def test_inline_module_rename_uses_the_recorded_declaration_and_all_references(self) -> None:
+        path = "src/crates_io.rs"
+        source = ("#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n"
+                  "fn run() { self::crates_io_tests::run(); }\n")
+        rename = BindingRename(2, "The inline test module is named crates_io_tests.", "crates_io_tests", "tests")
+        edited = source.replace("crates_io_tests", "tests")
+        cases = (
+            (edited, approved_renames.AppliedInlineModuleRename(
+                ApprovedRename((), "crates_io", "crates_io_tests", "tests"))),
+            (source, RenameNotApplied(path)),
+            (source.replace("mod crates_io_tests", "mod tests"), NoAppliedCheck("rename")),
+            (source.replace("self::crates_io_tests", "self::tests"), RenameNotApplied(path)),
+        )
+        for current, expected in cases:
+            with self.subTest(current=current):
+                proof = binding_rename_check(path, source, current, (rename,))
+                self.assertEqual(proof.checks[rename], expected)
+
     def test_a_top_level_item_of_a_crate_root_is_under_crate(self) -> None:
         self.assertEqual(check("crate::OldType", "crate::NewType", "src/lib.rs", "pub struct NewType;\nmod inner;\n"),
                          AppliedInCode())
@@ -619,7 +637,67 @@ class AppliedCheckTests(unittest.TestCase):
         self.assertEqual(check("old_name", "new_name", "src/lib.rs", "fn new_name() {}\n"), NoAppliedCheck("rename"))
 
 
+class SplitDestinationTests(unittest.TestCase):
+    def test_resolves_the_named_destination_to_a_repository_path(self) -> None:
+        cases = (
+            ("crates/port/src/scan/recurse.rs", "collect.rs", "crates/port/src/scan/collect.rs"),
+            ("crates/port/src/scan.rs", "src/collect.rs", "crates/port/src/collect.rs"),
+            ("crates/port/src/tests/a.rs", "tests/b.rs", "crates/port/tests/b.rs"),
+            ("crates/port/src/scan.rs", "benches/collect.rs", "crates/port/benches/collect.rs"),
+            ("crates/port/src/scan.rs", "examples/collect.rs", "crates/port/examples/collect.rs"),
+            ("crates/port/src/scan.rs", "crates/port/src/collect.rs", "crates/port/src/collect.rs"),
+            ("crates/port/src/scan/nested/scan/a.rs", "scan/b.rs", "crates/port/src/scan/nested/scan/b.rs"),
+            ("crates/outer/src/inner/src/a.rs", "new/b.rs", "crates/outer/src/inner/src/new/b.rs"),
+            ("tools/nested/a.rs", "tools/b.rs", "tools/b.rs"),
+            ("tools/nested/a.rs", "support/b.rs", "support/b.rs"),
+            ("src/a.rs", "tests/b.rs", "tests/b.rs"),
+        )
+        for path, name, expected in cases:
+            with self.subTest(path=path, name=name):
+                self.assertEqual(approved_renames.stated_split_destinations(
+                    "restructure", path, f"Move the function into {name}."), (expected,))
+
+        self.assertEqual(approved_renames.stated_split_destinations(
+            "restructure", "crates/cargo-port/src/enrichment.rs",
+            "Move language_enrichment_job unchanged into scan/language_stats/collect.rs beside language_measurement_job."),
+            ("crates/cargo-port/src/scan/language_stats/collect.rs",))
+
+
 class FileRenameTests(unittest.TestCase):
+    def test_anchor_rename_preserves_the_cluster_and_updates_references(self) -> None:
+        path = "crates/cargo-port/src/http/auth.rs"
+        before = "http/auth.rs contains GithubAuth and the construction, queries or helpers that serve that primary type."
+        after = ("Rename auth.rs to github_auth.rs in the same directory (the parent already carries any dropped domain prefix); "
+                 "keep the GithubAuth cluster together and update mod declarations, use/pub use paths, tests, and "
+                 "documentation references crate-wide. Preserve any separately proposed extraction before selecting final imports.")
+        self.assertEqual(approved_renames.classify_rename(path, before, after),
+                         approved_renames.FileRenamePlan(FileRename(path, "crates/cargo-port/src/http/github_auth.rs")))
+        self.assertIsInstance(approved_renames.classify_rename(path, before, after + " Move the tests into helper.rs."),
+                              approved_renames.UnparsedFileRenames)
+
+    def test_reference_updates_name_reexports_and_path_references(self) -> None:
+        path = "crates/cargo-port/src/http/client/github_jobs_and_meta/repo_metadata.rs"
+        moved = approved_renames.FileRenamePlan(FileRename(path, path.removesuffix("repo_metadata.rs")
+                                                           + "repo_metadata_availability.rs"))
+        for update in (
+            "Update the module declaration, imports, re-exports, and any module path references.",
+            "Update the module declaration and pub use paths.",
+            "Update the parent declaration, re-exports and documentation references.",
+            "Update the parent module declaration and re-exports. Update any path references.",
+            "Update the module declaration and its imports, re-exports, documentation references, and any matching test paths.",
+            "Update the module declaration and re-exports in rate_limit/mod.rs.",
+            "Update the parent mod declaration and the decode_viewer_login re-export path.",
+            "Update the module declaration and the four search re-export paths in github_pull_requests/mod.rs.",
+            "Update the module declaration and both status re-export paths in github_pull_requests/mod.rs.",
+            "Update the module declaration, caller imports, and pub use paths.",
+        ):
+            with self.subTest(update=update):
+                after = "Rename repo_metadata.rs to repo_metadata_availability.rs. " + update
+                self.assertEqual(approved_renames.classify_rename(path, "repo_metadata.rs", after), moved)
+        self.assertIsInstance(approved_renames.classify_rename(
+            path, "repo_metadata.rs", "Rename repo_metadata.rs to repo_metadata_availability.rs. Update re-exports in lib.rs and move the tests."),
+            approved_renames.UnparsedFileRenames)
+
     def test_a_binding_with_division_is_an_item_rename(self) -> None:
         rename = approved_renames.classify_rename("src/lib.rs", "let old = total / count;", "let new = total / count;")
         self.assertEqual(rename, approved_renames.ItemRename(BindingRename(0, "", "old", "new")))

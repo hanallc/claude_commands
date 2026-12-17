@@ -30,7 +30,7 @@ from scripts.buildlog.cli_probe_test_support import MeasuredCliRun, measure_cli_
 from scripts.buildlog.test_memory_window import configured_local_host
 from scripts.lib.user_zone import user_zone
 from scripts.lib import test_hang_guard
-from scripts.mac_test.offload import MirrorBusyCheck, RecordedMirrorSession
+from scripts.mac_test.offload import MirrorBusyCheck, MirrorProcessHolder, RecordedMirrorSession
 
 CLI = Path(__file__).with_name("cli.py")
 NOW = datetime(2026, 10, 12, 15, 9, tzinfo=UTC)
@@ -659,6 +659,16 @@ class MacReportTests(unittest.TestCase):
     def test_holder_text_formats_a_recorded_mirror_session(self) -> None:
         self.assertEqual(mac_report.holder_text(RecordedMirrorSession("reader")), "last recorded mirror session reader")
 
+    def test_report_reads_and_names_each_busy_mirror_process(self) -> None:
+        detail = "pid 314 cargo (cwd); pid 315 rustc (mapped file, written file)"
+        text = "mirror processes: " + detail
+        self.write(self.mac_call("mirror-processes", "declined", "busy", mac_holder=text))
+        _ = index.update()
+        with closing(index.read_only()) as connection:
+            call, = mac_report.read_test_calls(connection, START, END)
+        self.assertEqual(call.holder, MirrorProcessHolder(detail))
+        self.assertIn(f"- {text}: 1", self.report())
+
     def test_mac_block_intervals_replace_decline_bounds_and_natedev_holds_use_the_union(self) -> None:
         self.write(hold_event("began", "mac-block", "2026-10-12T07:00:00Z", "mac"),
                    hold_event("ended", "mac-block", "2026-10-12T09:00:00Z", "mac"),
@@ -719,11 +729,12 @@ class MacReportTests(unittest.TestCase):
         full_rows = self.log.read_bytes().splitlines(keepends=True)
         quarter_rows = full_rows[:29_138:4] + full_rows[29_138:65_600:4] + full_rows[65_600:]
         environment = {**os.environ, "BUILDLOG_DIR": str(self.root), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
-        runs: list[list[MeasuredCliRun]] = []
-        for rows in (quarter_rows, full_rows):
-            _ = self.log.write_bytes(b"".join(rows))
-            _ = index.reindex()
-            runs.append([measure_cli_work("mac-report", environment, len(rows)) for _ in range(3)])
+        # The update above built the index of the full log, which is what a reindex of it builds.
+        full_runs = [measure_cli_work("mac-report", environment, len(full_rows)) for _ in range(3)]
+        _ = self.log.write_bytes(b"".join(quarter_rows))
+        _ = index.reindex()
+        quarter_runs = [measure_cli_work("mac-report", environment, len(quarter_rows)) for _ in range(3)]
+        runs: list[list[MeasuredCliRun]] = [quarter_runs, full_runs]
         for measured in [*runs[0], *runs[1]]:
             self.assertEqual(measured.result.returncode, 0, measured.result.stderr)
             self.assertEqual(measured.work["index_updates"], 1)

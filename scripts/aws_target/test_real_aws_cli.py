@@ -13,12 +13,16 @@ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 import errno
+import io
+import json
 from functools import lru_cache
 from io import StringIO
 from multiprocessing import get_context
 import os
 from pathlib import Path
+import queue
 import re
+import select
 import shlex
 import shutil
 import socket
@@ -31,8 +35,9 @@ from typing import ParamSpec, TypeVar, cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import admin_secrets, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
-from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, execute_command
+from scripts.aws_target import admin_secrets, deploy, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
+from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, command_arguments, execute_command
+from scripts.aws_target.aws_cli_host_test_support import AwsCliHosts
 
 SOURCE = Path(__file__).resolve().parent
 MODEL = Path('iam/2010-05-08/service-2.sdk-extras.json')
@@ -41,17 +46,28 @@ P = ParamSpec('P')
 
 # Reuse fake calls. The source check identifies uncovered call sites.
 SCENARIOS = {
+    'test_aws_target.CpuGateImageAlertTests': (
+        'test_missing_image_alert_waits_for_configured_check_and_repeat_intervals',),
     'test_aws_target.SpotPlacementTests': (
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
         'test_controller_schedules_one_account_charge_query_and_local_reports_never_repeat_it',),
+    'test_deploy.CloudTrailExportTests': (
+        'test_cloudtrail_export_publishes_sorted_counts_after_all_pages',
+        'test_cloudtrail_dry_run_checks_file_and_terminal_without_unlocking',
+    ),
     'test_deploy.DeploymentTests': (
         'test_regional_gate_stack_reuses_home_resources_and_copies_missing_image',
+        'test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication',
+        'test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration',
         'test_regional_stack_whose_first_create_failed_is_removed_before_the_new_deploy',
         'test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer',
+        'test_gate_trial_commands_change_only_the_home_stack_type_parameter',
         'test_quota_request_uses_admin_credentials_and_continues_after_regional_failures',
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
+        'test_down_removes_only_the_deployments_lazy_gpu_buckets',
         'test_down_removes_resources_and_preserves_spend_and_other_profiles',
+        'test_retire_gate_regions_deletes_verified_stacks_and_reports_storage',
         'test_create_saved_image_tags_the_image_and_snapshot',
         'test_a_limit_change_during_the_foundation_deploy_refuses_the_next_change',
         'test_create_reservation_failures_report_events_reason_status_and_redact',
@@ -63,43 +79,35 @@ SCENARIOS = {
         'test_scaler_key_cleans_stale_and_unconfirmed_keys',
         'test_remove_gate_image_switches_to_the_official_image_before_deleting_the_gate_image',
         'test_remove_gate_image_reads_events_when_the_update_wait_fails',
+        'test_remove_hana_snapshots_checks_both_before_deletion',
     ),
-    'test_deploy.HanaSetupFailureTests': (
-        'test_hana_setup_updates_only_iam_policies_and_saves_the_template_hash',
-        'test_hana_down_resolves_a_pending_launch_before_teardown',
-        'test_hana_down_waits_for_a_disk_hidden_after_aws_accepts_creation',
-        'test_hana_down_recovers_the_request_and_disk_from_a_saved_instance',
-    ),
-    'test_hana_setup.HanaSetupTests': (
-        'test_root_replacement_installs_the_scaler_policy_before_starting',
-        'test_root_replacement_replays_the_token_and_polls_the_returned_task_id',
-        'test_setup_reserves_costs_before_creating_resources_and_registers_only_after_stop',
-        'test_existing_data_attachment_only_waits_for_the_volume',
-        'test_image_upload_registers_imds_v2_root_disk_and_saves_the_zone_subnet',
-    ),
-    'test_hana_provider.HanaProviderTests': (
-        'test_bootstrap_start_observe_publish_stop_and_policy_cover_the_same_calls',
-        'test_execution_objects_use_the_exact_boot_and_scoped_policy',
-        'test_bootstrap_recovery_reads_the_saved_user_data',
-    ),
-    'test_hana_transport.HanaTransportPolicyTests': (
-        'test_source_upload_signing_and_policy_use_scoped_provider_operations',),
     'test_cloud_gate.CloudGateTests': (
         'test_expired_pending_sweep_searches_both_regions',
         'test_expired_uncertain_launch_keeps_reservation_until_reconciliation',
         'test_stopped_instance_reports_a_confirmed_spot_interruption',
         'test_reconcile_closes_the_missing_box_in_a_batch',
+        'test_worker_confirms_termination_after_the_request_times_out',
+        'test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region',
     ),
+    'test_gate_instances.GateInstancesTests': (
+        'test_reads_next_page_with_the_service_token',),
+    'test_teardown.GateBucketRemovalTests': (
+        'test_down_empties_the_home_gate_bucket_and_retries_after_a_late_write',),
     'test_gpu_size_trial.GpuOnlineTests': (
         'test_upload_uses_s3_cp_at_the_multipart_limit',
+        'test_input_bucket_created_during_setup_is_checked_and_reused',
+        'test_archive_plan_write_failure_aborts_the_multipart_upload',
+        'test_archive_run_books_the_get_and_reports_the_archive_cost',
+        'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
+        'test_hana_books_the_uploaded_bundle_only_outside_the_home_region',
+        'test_resumed_comparison_reads_the_missing_archive_size_from_s3',
         'test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles',
         'test_results_and_resolution_precede_next_launch',
+        'test_hana_quota_counts_pending_and_running_instances_with_scaler_reads',
+        'test_hana_books_the_uploaded_bundle_only_outside_the_home_region',
+        'test_archive_run_books_the_get_and_reports_the_archive_cost',
+        'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
     ),
-    'test_spot_end.SpotEndTests': (
-        'test_a_failed_create_leaves_no_request_box_disk_bucket_or_stack',
-        'test_end_boxes_finds_an_untagged_request_from_the_box',
-    ),
-    'test_retained.RetainedTests': ('test_deleted_since_combines_every_matching_stack_by_id',),
     'test_plan_identity.PlanIdentityTests': (
         'test_create_encrypts_one_key_and_repeat_keeps_the_matching_key',
         'test_encryption_failure_revokes_the_key_and_keeps_output_private',
@@ -109,8 +117,6 @@ SCENARIOS = {
     ),
     'test_test_identity.TestIdentityTests': (
         'test_install_check_and_replace_key_for_same_account',),
-    'test_plan_run.PlanSetupTests': (
-        'test_stack_owned_plan_passes_with_the_current_allow_list',),
     'test_plan_run.GatePlanTests': (
         'test_existing_stacks_pass_in_configured_order',
         'test_plan_reuses_saved_regional_image_by_id',
@@ -335,6 +341,11 @@ def run_fixtures(names: Sequence[str], collection: CommandCollection, endpoint: 
                   executor: AwsExecutor, pause: Callable[[float], None]) -> None:
         original_plan_init(plan, load_credential, collection.aws_executor(executor), pause)
 
+    def printed_command(arguments: Sequence[str]) -> list[str]:
+        words = command_arguments(arguments)
+        collection.collect(words)
+        return words
+
     def guarded_init(process: subprocess.Popen[str] | subprocess.Popen[bytes],
                      args: ProcessWord | Sequence[ProcessWord], *positional: object, **kwargs: object) -> None:
         words = [os.fsdecode(args)] if isinstance(args, (str, bytes, os.PathLike)) else list(map(os.fsdecode, args))
@@ -365,20 +376,23 @@ def run_fixtures(names: Sequence[str], collection: CommandCollection, endpoint: 
         cast(Callable[..., None], original_init_process)(process, args, *extra, **kwargs)
 
     output = StringIO()
+    # The first test load in a process starts its test run folder and sets TMPDIR (python_startup/sitecustomize.py).
+    # Load before the fixture environment, so that start cannot move tempfile out of the fixture root.
+    suites = [(name, unittest.TestLoader().loadTestsFromName(name)) for name in names]
     with (mock.patch.dict(os.environ, environment, clear=True),
             mock.patch.object(tempfile, 'tempdir', str(collection.root)),
             mock.patch.object(subprocess.Popen, '__init__', new=guarded_init),
             mock.patch.object(AwsCli, '__init__', new=init),
             mock.patch.object(plan_run.PlanRun, '__init__', new=plan_init),
             mock.patch.object(admin_secrets.AdminSecretSession, 'executor', new=admin_executor),
+            mock.patch.object(deploy, 'command_arguments', new=printed_command),
             mock.patch.object(test_plan_identity.Commands, 'execute',
                               new=collection.fixture_executor(test_plan_identity.Commands.execute)),
             mock.patch.object(test_test_identity.IdentityCommands, 'execute',
                               new=collection.fixture_executor(test_test_identity.IdentityCommands.execute)),
             redirect_stdout(output), redirect_stderr(output)):
-        for name in names:
+        for name, tests in suites:
             collection.fixture = name
-            tests = unittest.TestLoader().loadTestsFromName(name)
             result = unittest.TextTestRunner(stream=output, verbosity=0).run(tests)
             if collection.refusals:
                 raise AssertionError('\n'.join(collection.refusals))
@@ -468,9 +482,20 @@ def fake_environment(root: Path, endpoint: str, path: str) -> dict[str, str]:
     }
 
 
-def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> str:
+def run_command(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(arguments, capture_output=True, text=True, env=environment, timeout=CLI_TIME_LIMIT_S, check=False)
+
+
+@dataclass(frozen=True)
+class CliCall:
+    """One prepared CLI call: the program and its words, and the environment."""
+    arguments: list[str]
+    environment: dict[str, str]
+
+
+def prepare_call(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> CliCall:
+    """Write the call folder and its files, and give the words and the environment of the call."""
     index, command = item
-    service, operation = command.operation
     words = command.arguments
     profile = words[words.index('--profile') + 1] if '--profile' in words else ''
     work = root / f'call-{index}'
@@ -496,24 +521,159 @@ def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand
         _ = model.write_bytes(command.model)
         environment['AWS_DATA_PATH'] = str(work)
     arguments = [binary, '--endpoint-url', endpoint, *arguments[1:]]
+    if '--cli-error-format' in words:
+        return CliCall(arguments, environment)
+    # A call without its own error format gets the words that the production executor gives.
+    return CliCall(command_arguments(['aws', *arguments[1:]]), environment)
+
+
+def validate(binary: str, root: Path, endpoint: str, item: tuple[int, CliCommand]) -> str:
+    call = prepare_call(binary, root, endpoint, item)
     try:
-        if '--cli-error-format' in words:
-            result = subprocess.run(arguments, capture_output=True, text=True, env=environment, timeout=15, check=False)
-        else:
-            result = execute_command(['aws', *arguments[1:]], capture_output=True, text=True, env=environment, timeout=15, check=False)
+        result = run_command(call.arguments, call.environment)
     except subprocess.TimeoutExpired:
+        return cli_verdict(item[1], endpoint, CLI_TIMED_OUT)
+    return cli_verdict(item[1], endpoint, CliReply(result.returncode, result.stderr))
+
+
+@dataclass(frozen=True)
+class CliReply:
+    """The exit status and the error text of one CLI call."""
+    returncode: int
+    stderr: str
+
+
+@dataclass(frozen=True)
+class CliTimedOut:
+    """The CLI call passed its time limit."""
+
+
+CLI_TIMED_OUT = CliTimedOut()
+CLI_TIME_LIMIT_S = 15
+
+
+def cli_verdict(command: CliCommand, endpoint: str, reply: CliReply | CliTimedOut) -> str:
+    """Give an empty verdict when the CLI parsed the call and stopped only at the closed endpoint."""
+    service, operation = command.operation
+    if isinstance(reply, CliTimedOut):
         return f'{service} {operation}: the CLI timed out'
-    if (service, operation) == ('configure', 'export-credentials') and result.returncode == 0:
+    if (service, operation) == ('configure', 'export-credentials') and reply.returncode == 0:
         return ''
-    error = result.stderr.strip().splitlines()
-    if result.returncode != 252 and error:
+    error = reply.stderr.strip().splitlines()
+    if reply.returncode != 252 and error:
         endpoint_error = rf'Could not connect to the endpoint URL: "{re.escape(endpoint)}(?:[/?][^"]*)?"'
         proxy_error = rf'Failed to connect to proxy URL: "{re.escape(endpoint)}"'
         transfer = r'(?:(?:upload|download|copy) failed: .+ to .+ )?' if command.operation == ('s3', 'cp') else ''
         last_line = error[-1].removeprefix('aws: [ERROR]: ')
         if re.fullmatch(rf'{transfer}(?:{endpoint_error}|{proxy_error})', last_line):
             return ''
-    return f'{service} {operation}: exit {result.returncode}: {error[-1][:460] if error else "no error text"}'
+    return f'{service} {operation}: exit {reply.returncode}: {error[-1][:460] if error else "no error text"}'
+
+
+# The driver runs in the interpreter of the installed CLI. It runs the site setup of the CLI program once,
+# then each call as a new CLI process would: its own environment, data path, arguments and empty input.
+CLI_DRIVER = r'''import io, json, os, sys
+from contextlib import redirect_stderr, redirect_stdout
+program, requests, replies = sys.argv[1], os.fdopen(int(sys.argv[2])), os.fdopen(int(sys.argv[3]), 'w')
+source = open(program).read()
+exec(compile(source[:source.index('import awscli.clidriver')], program, 'exec'), {'__name__': 'aws_cli_setup'})
+import awscli, awscli.clidriver
+data = os.path.join(os.path.dirname(os.path.abspath(awscli.__file__)), 'data')
+for line in requests:
+    request = json.loads(line)
+    os.environ.clear()
+    os.environ.update(request['environment'])
+    if os.environ.get('LC_CTYPE', '') == 'UTF-8':
+        os.environ['LC_CTYPE'] = 'en_US.UTF-8'
+    paths = [os.path.expanduser(os.path.expandvars(path)) for path in os.environ['AWS_DATA_PATH'].split(os.pathsep)] if 'AWS_DATA_PATH' in os.environ else []
+    os.environ['AWS_DATA_PATH'] = os.pathsep.join([*paths, data])
+    sys.argv = [sys.argv[0], *request['words']]
+    errors = io.StringIO()
+    with open(os.devnull) as empty, redirect_stdout(io.StringIO()), redirect_stderr(errors):
+        sys.stdin = empty
+        try:
+            status = awscli.clidriver.main()
+        except SystemExit as stop:
+            status = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
+    replies.write(json.dumps({'returncode': status, 'stderr': errors.getvalue()}) + '\n')
+    replies.flush()
+'''
+
+
+class CliDriver:
+    """One interpreter of the installed CLI that runs prepared calls one after another."""
+
+    def __init__(self, binary: str, folder: Path) -> None:
+        program = Path(os.path.realpath(binary)).with_name('.aws-wrapped')
+        self.python: str = program.read_text().splitlines()[0].removeprefix('#!').strip()
+        self.program: Path = program
+        self.script: Path = folder / 'cli_driver.py'
+        if not self.script.exists():
+            _ = self.script.write_text(CLI_DRIVER)
+        self.start()
+
+    @staticmethod
+    def available(binary: str) -> bool:
+        """The installed CLI is a wrapped Python program, as the nix package gives it."""
+        program = Path(os.path.realpath(binary)).with_name('.aws-wrapped')
+        try:
+            text = program.read_text()
+        except OSError:
+            return False
+        return text.startswith('#!') and 'python' in text.splitlines()[0] and 'import awscli.clidriver' in text
+
+    def start(self) -> None:
+        requests, request_end = os.pipe()
+        reply_end, replies = os.pipe()
+        # The CLI wrapper removes these before it starts the program.
+        environment = {name: value for name, value in os.environ.items() if name not in ('PYTHONPATH', 'NIX_PYTHONPATH')}
+        self.process: subprocess.Popen[bytes] = subprocess.Popen(
+            [self.python, str(self.script), str(self.program), str(requests), str(replies)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(requests, replies), env=environment)
+        os.close(requests)
+        os.close(replies)
+        self.requests: io.TextIOWrapper = os.fdopen(request_end, 'w')
+        self.replies: io.TextIOWrapper = os.fdopen(reply_end)
+
+    def run(self, words: list[str], environment: dict[str, str]) -> CliReply | CliTimedOut:
+        """Run one call with the CLI words after the program name."""
+        _ = self.requests.write(json.dumps({'words': words, 'environment': environment}) + '\n')
+        self.requests.flush()
+        ready, _, _ = select.select([self.replies], [], [], CLI_TIME_LIMIT_S)
+        line = self.replies.readline() if ready else ''
+        if not line:
+            self.close()
+            self.start()
+            return CLI_TIMED_OUT if not ready else CliReply(1, 'the CLI driver stopped')
+        reply = cast(dict[str, object], json.loads(line))
+        return CliReply(cast(int, reply['returncode']), cast(str, reply['stderr']))
+
+    def close(self) -> None:
+        self.requests.close()
+        self.process.kill()
+        _ = self.process.wait()
+        self.replies.close()
+
+
+class CliDrivers:
+    """A pool of CLI drivers that threads share, one call for each driver at a time."""
+
+    def __init__(self, binary: str, folder: Path, count: int) -> None:
+        self.idle: queue.Queue[CliDriver] = queue.Queue()
+        for _ in range(count):
+            self.idle.put(CliDriver(binary, folder))
+
+    def verdict(self, command: CliCommand, endpoint: str, words: list[str], environment: dict[str, str]) -> str:
+        driver = self.idle.get()
+        try:
+            return cli_verdict(command, endpoint, driver.run(words, environment))
+        finally:
+            self.idle.put(driver)
+
+    def close(self) -> None:
+        while not self.idle.empty():
+            self.idle.get().close()
 
 
 def scenario_names() -> list[str]:
@@ -699,6 +859,96 @@ class RealAwsCliTests(unittest.TestCase):
                 with self.subTest(operation=command.operation, arguments=command.arguments):
                     self.assertEqual(validate(binary, root, endpoint, (index, command)), '')
 
+    def test_cli_host_gives_the_result_of_a_new_cli_process(self) -> None:
+        binary = shutil.which('aws')
+        if binary is None:
+            self.skipTest('The aws binary is absent')
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            work = root / 'work'
+            work.mkdir()
+            environment = fake_environment(work, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+            _ = (work / 'aws-credentials').write_text(
+                '[fixture]\naws_access_key_id = AKIAFAKEFAKEFAKE\naws_secret_access_key = fixture-secret\n')
+            commands = (['aws', '--profile', 'fixture', 'configure', 'list'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'describe-instances', '--cli-error-format', 'legacy'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'run-instances', '--no-such-option'])
+            with AwsCliHosts(root / 'host-home') as hosts:
+                for arguments in commands:
+                    with self.subTest(arguments=arguments):
+                        hosted = hosts.run(arguments, environment)
+                        real = run_command(arguments, environment)
+                        self.assertEqual((hosted.returncode, hosted.stdout, hosted.stderr),
+                                         (real.returncode, real.stdout, real.stderr))
+                # On Linux a host runs the commands; elsewhere each command is a new process.
+                self.assertEqual(len(hosts.hosts), int(sys.platform == 'linux'))
+
+    def driver_binary(self) -> str:
+        binary = shutil.which('aws')
+        if binary is None or not CliDriver.available(binary):
+            self.skipTest('The aws binary is absent or is not a wrapped Python program')
+        return binary
+
+    def test_cli_driver_gives_the_exit_and_errors_of_a_new_cli_process(self) -> None:
+        binary = self.driver_binary()
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            environment = fake_environment(root, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+            _ = (root / 'aws-credentials').write_text(
+                f'[fixture]\naws_access_key_id = {environment["AWS_ACCESS_KEY_ID"]}\n'
+                + f'aws_secret_access_key = {environment["AWS_SECRET_ACCESS_KEY"]}\n')
+            driver = CliDriver(binary, root)
+            self.addCleanup(driver.close)
+            commands = (['aws', '--profile', 'fixture', 'configure', 'list'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'describe-instances', '--cli-error-format', 'legacy'],
+                        ['aws', '--region', 'us-east-1', 'ec2', 'run-instances', '--no-such-option'])
+            exits: list[int] = []
+            for arguments in commands:
+                with self.subTest(arguments=arguments):
+                    real = run_command(arguments, environment)
+                    exits.append(real.returncode)
+                    self.assertEqual(driver.run(arguments[1:], environment), CliReply(real.returncode, real.stderr))
+            # The last command is the parse error case.
+            self.assertEqual(exits[-1], 252)
+
+    def test_cli_driver_call_sees_only_its_own_data_path_model(self) -> None:
+        binary = self.driver_binary()
+        with tempfile.TemporaryDirectory() as folder, closed_endpoint() as address:
+            root = Path(folder)
+            endpoint = f'http://{address[0]}:{address[1]}'
+            driver = CliDriver(binary, root)
+            self.addCleanup(driver.close)
+
+            def call(name: str, member: str, option: str) -> CliReply | CliTimedOut:
+                """Run one call with a model that adds member; check it against a new CLI process."""
+                work = root / name
+                model = work / MODEL
+                model.parent.mkdir(parents=True)
+                _ = model.write_text(json.dumps({'merge': {'shapes': {
+                    'SimulatePrincipalPolicyRequest': {'members': {member: {'shape': 'FixtureListType'}}},
+                    'FixtureListType': {'type': 'list', 'member': {'shape': 'FixtureIdentifier'}},
+                    'FixtureIdentifier': {'type': 'structure', 'members': {'PolicyArn': {'shape': 'arnType'}}},
+                }}}))
+                environment = fake_environment(work, endpoint, str(Path(binary).parent) + os.pathsep + os.defpath)
+                environment['AWS_DATA_PATH'] = str(work)
+                arguments = ['aws', '--region', 'us-east-1', 'iam', 'simulate-principal-policy',
+                             '--policy-source-arn', 'arn:fixture:iam::user/fixture', '--action-names', 'sts:GetCallerIdentity',
+                             option, 'PolicyArn=arn:fixture:iam::policy/fixture']
+                reply = driver.run(arguments[1:], environment)
+                real = run_command(arguments, environment)
+                self.assertEqual(reply, CliReply(real.returncode, real.stderr))
+                return reply
+
+            first = call('first', 'PolicyExclusionList', '--policy-exclusion-list')
+            # The second model has no PolicyExclusionList, so the option of the first model is unknown.
+            second = call('second', 'PolicyIgnoreList', '--policy-exclusion-list')
+            third = call('third', 'PolicyIgnoreList', '--policy-ignore-list')
+            replies = [reply for reply in (first, second, third) if isinstance(reply, CliReply)]
+            self.assertEqual([reply.returncode == 252 for reply in replies], [False, True, False])
+            self.assertIn('--policy-exclusion-list', replies[1].stderr)
+
     def test_fixture_commands_pass_the_real_aws_cli_parser(self) -> None:
         binary = shutil.which('aws')
         if binary is None:
@@ -710,7 +960,10 @@ class RealAwsCliTests(unittest.TestCase):
             expected = source_calls()
             origins: dict[CliCommand, set[CallSite]] = {}
             replayed: dict[CliCommand, Future[str]] = {}
-            with (ThreadPoolExecutor(max_workers=32) as replays,
+            # One CLI interpreter for each replay thread runs the calls; it loads the CLI once, not once for each call.
+            drivers = CliDrivers(binary, root, 8) if CliDriver.available(binary) else None
+            self.addCleanup(lambda: drivers.close() if drivers is not None else None)
+            with (ThreadPoolExecutor(max_workers=8 if drivers is not None else 32) as replays,
                   ProcessPoolExecutor(max_workers=8, mp_context=get_context('spawn')) as fixtures):
                 jobs = [fixtures.submit(fixture_commands, root, endpoint, os.environ['PATH'], name)
                         for name in scenario_names()]
@@ -718,8 +971,13 @@ class RealAwsCliTests(unittest.TestCase):
                     for command, sites in job.result().items():
                         origins.setdefault(command, set()).update(sites)
                         if command not in replayed:
-                            replayed[command] = replays.submit(validate, binary, root, endpoint,
-                                                               (len(replayed), command))
+                            item = (len(replayed), command)
+                            if drivers is None:
+                                replayed[command] = replays.submit(validate, binary, root, endpoint, item)
+                            else:
+                                call = prepare_call(binary, root, endpoint, item)
+                                replayed[command] = replays.submit(drivers.verdict, command, endpoint,
+                                                                   call.arguments[1:], call.environment)
                 covered = {site for sites in origins.values() for site in sites}
                 missing = sorted(expected - covered)
                 if missing:

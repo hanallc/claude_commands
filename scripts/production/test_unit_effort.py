@@ -24,6 +24,7 @@ from scripts.production.fake_unit_host import HostedUnit
 from scripts.production.unit_effort import Ready, Skipped
 
 from scripts.lib import models_registry  # noqa: E402
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production.staff_test_support import StaffTestCase, isolated_staff_file, fixture_runtime_id, fixture_member
 
 RULE_TOP = "──── review ──────────"
@@ -76,7 +77,8 @@ class UnitEffortTests(unittest.TestCase):
         self.records = self.root / "sessions"
         self.records.mkdir()
         self.registry = self.root / "models.conf"
-        _ = write_registry(self.registry, {'assignments': {'production': 'claude'}, 'production.claude': {'director': 'opus:xhigh'}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
+        write_session_retries_fixture(self.registry.parent)
+        _ = write_registry(self.registry, {'claude.agents': {'opus': 'low,medium,high,xhigh,max'}, 'roles': {'unit': 'claude:opus:xhigh'}})
         _ = (self.root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": '{"sessions": []}'}}))
         synced = self.root / "catalog-sync-success"
         synced.touch()
@@ -88,7 +90,7 @@ class UnitEffortTests(unittest.TestCase):
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "conversation-pause"),
             "FAKE_HERDR_LOG": str(self.root / "herdr.log"),
             "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json"),
-            "NOTIFIER_SESSIONS_DIR": str(self.records), "MODELS_CONFIG_FILE": str(self.registry),
+            "NOTIFIER_SESSIONS_DIR": str(self.records), "CONF_DIR": str(self.registry.parent),
             "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
             "CODEX_CATALOG_SYNC_STATE_FILE": str(synced)}))
@@ -136,7 +138,7 @@ class UnitEffortTests(unittest.TestCase):
 
     def director_row(self) -> str:
         return next(line for line in models_registry.registry_text(self.registry).splitlines()
-                    if line.startswith("director="))
+                    if line.startswith("unit="))
 
     def test_the_dry_run_sends_nothing_and_changes_nothing(self) -> None:
         code, out, _ = self.run_main("high", "--check")
@@ -148,14 +150,14 @@ class UnitEffortTests(unittest.TestCase):
             "registry: production.director would be opus:high (now opus:xhigh)",
         ])
         self.assertEqual(self.sent(), [])
-        self.assertEqual(self.director_row(), "director=opus:xhigh")
+        self.assertEqual(self.director_row(), "unit=claude:opus:xhigh")
 
     def test_each_effort_command_reads_one_base_and_its_children_share_it(self) -> None:
         probe = RegistryReadProbe(self.root, self.registry)
         for current, expected in (("opus:xhigh", "opus:high (now opus:xhigh)"),
                                   ("sonnet:medium", "sonnet:high (now sonnet:medium)")):
             with self.subTest(current=current):
-                _ = write_registry(self.registry, {"production.claude": {"director": current}})
+                _ = write_registry(self.registry, {'roles': {'unit': "claude:" + current}})
                 probe.clear()
                 with probe.active(os.environ):
                     code, output, errors = self.run_main("high", "--check")
@@ -177,7 +179,7 @@ class UnitEffortTests(unittest.TestCase):
             with self.subTest(model=model), mock.patch.dict(os.environ, {
                 "CLAUDE_CONFIG_DIR": str(config), "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
             }):
-                _ = write_registry(self.registry, {"production.claude": {"director": "opus:xhigh"}}, update=True)
+                _ = write_registry(self.registry, {'roles': {'unit': 'claude:opus:xhigh'}}, update=True)
                 if model != "opus":
                     _ = catalog.write_text(json.dumps({"fetchedAt": 1, "catalog": {"config": {
                         "provider_alias_targets": {"opus": {"default": model}},
@@ -191,14 +193,14 @@ class UnitEffortTests(unittest.TestCase):
                 self.assertIn("widget: skipped — a draft is in its input line", out)
                 self.assertEqual(self.sent(), [["--session", "review", "agent", "prompt", "w1:p1", "/effort high"],
                                                ["--session", "trunk", "agent", "prompt", "w3:p1", "/effort high"]])
-                self.assertEqual(self.director_row(), "director=opus:high")
+                self.assertEqual(self.director_row(), "unit=claude:opus:high")
 
     def test_a_level_the_model_does_not_take_is_refused_before_anything_happens(self) -> None:
         code, _, err = self.run_main("extreme")
         self.assertEqual(code, 2)
         self.assertIn("opus takes low, medium, high, xhigh, max, not extreme", err)
         self.assertEqual(self.sent(), [])
-        self.assertEqual(self.director_row(), "director=opus:xhigh")
+        self.assertEqual(self.director_row(), "unit=claude:opus:xhigh")
         self.assertEqual(self.run_main("--check")[0], 2)
 
     def test_a_herdr_director_reads_ansi_and_receives_effort_once(self) -> None:

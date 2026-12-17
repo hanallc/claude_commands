@@ -11,7 +11,7 @@ import unittest
 from typing import cast
 from unittest.mock import patch
 
-from scripts.copies import copies
+from scripts.copies import remote_copy_records
 from scripts.lib import build_folders, conf, conf_reads, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint.memory_test_support import write_config_fixture
@@ -27,7 +27,7 @@ def live_roots() -> tuple[Path, ...]:
     return tuple(path.resolve() for path in (
         *configured, Path.home() / "worktrees/gates", Path.home() / "worktrees",
         session_folder.configured_root(), session_folder.former_root(),
-        build_folders.inherited_temporary_parent(), copies.remote_registry(),
+        build_folders.inherited_temporary_parent(), remote_copy_records.remote_registry(),
     ))
 
 
@@ -36,7 +36,7 @@ class LiveRootsGuardTests(unittest.TestCase):
         caller_environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         _ = cast(object, self.enterContext(patch.dict(os.environ, caller_environment, clear=True)))
         caller_roots = live_roots()
-        candidates = (Path("/var/tmp"), Path("/tmp"), Path("/dev/shm"), Path.home())
+        candidates = (Path("/var/tmp"), Path("/tmp"), Path.home())
         parents = [parent for parent in map(Path.resolve, candidates)
                    if parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
                    and not any(parent.is_relative_to(live) for live in caller_roots)]
@@ -50,14 +50,14 @@ class LiveRootsGuardTests(unittest.TestCase):
             protected = private_copy_config(guarded)
             private = private_copy_config(root)
             for fixture in (protected, private):
-                _ = write_config_fixture(Path(fixture.environment["COPIES_CONFIG"]),
+                _ = write_config_fixture(Path(fixture.environment["CONF_DIR"]) / "copies.conf",
                                          "git_timeout_seconds=30\nguard_timeout_seconds=30\n")
             guarded_temporary = guarded / "temporary"
             guarded_temporary.mkdir()
             with patch.dict(os.environ, {**protected.environment, "TMPDIR": str(guarded_temporary),
                                          "HOME": str(guarded / "home")}):
                 protected_roots = live_roots()
-                registry = str(copies.remote_registry().resolve())
+                registry = str(remote_copy_records.remote_registry().resolve())
             live = (*protected_roots, *caller_roots)
             self.assertFalse(any(root.is_relative_to(parent) for parent in live), live)
             temporary = root / "temporary"
@@ -71,7 +71,7 @@ class LiveRootsGuardTests(unittest.TestCase):
                 source = ImmutableGitSeed.create(root, "main", "Copy Tests", "copy@example.invalid",
                     {"source.txt": "source\n"}).checkout
             program = '''import json, os, pathlib, subprocess, sys
-from scripts.copies import copies
+from scripts.copies import copies, remote_copy_records
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders, conf_reads, copy_record, scratch
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -79,18 +79,25 @@ root, source = map(pathlib.Path, sys.argv[1:3])
 if conf_reads.shift_reads_enabled():
     conf_reads.set_shift_read_log(str(root / 'shift-reads'))
 forbidden = tuple(pathlib.Path(value) for value in json.loads(sys.argv[3]))
+# The hook runs on each file event, so it compares path strings: pathlib costs about 25 times more.
+def prefixed(parent):
+    return str(parent), str(parent).rstrip('/') + '/'
+forbidden_prefixes = tuple(map(prefixed, forbidden))
+root_prefix = prefixed(root)
+def under(path, prefix):
+    return path == prefix[0] or path.startswith(prefix[1])
 def checked(value, descriptor=None, *, writing=False):
     if not isinstance(value, (str, bytes, os.PathLike)):
         return
-    path = pathlib.Path(os.fsdecode(value))
-    if not path.is_absolute():
-        base = pathlib.Path('/proc/self/fd/' + str(descriptor)).resolve() if descriptor not in (None, -1) else pathlib.Path.cwd()
-        path = base / path
-    path = path.resolve()
-    if any(path == parent or path.is_relative_to(parent) for parent in forbidden):
-        raise AssertionError('test writes under a live root: ' + str(path))
-    if writing and path != pathlib.Path('/dev/null') and not path.is_relative_to(root):
-        raise AssertionError('test writes outside its fixture root: ' + str(path))
+    path = os.fsdecode(value)
+    if not os.path.isabs(path):
+        base = os.path.realpath('/proc/self/fd/' + str(descriptor)) if descriptor not in (None, -1) else os.getcwd()
+        path = os.path.join(base, path)
+    path = os.path.realpath(path)
+    if any(under(path, prefix) for prefix in forbidden_prefixes):
+        raise AssertionError('test writes under a live root: ' + path)
+    if writing and path != '/dev/null' and not under(path, root_prefix):
+        raise AssertionError('test writes outside its fixture root: ' + path)
 def audit(event, arguments):
     if event == 'open':
         name, mode, flags = arguments
@@ -108,10 +115,10 @@ def audit(event, arguments):
         git = pathlib.Path(os.fsdecode(executable)).name == 'git'
         if cwd is not None:
             checked(cwd, writing=git)
-        base = pathlib.Path.cwd() if cwd is None else pathlib.Path(os.fsdecode(cwd)).resolve()
+        base = os.getcwd() if cwd is None else os.path.realpath(os.fsdecode(cwd))
         for position, argument in enumerate(argv):
-            path = pathlib.Path(os.fsdecode(argument))
-            checked(base / path, writing=git and position > 0 and path.is_absolute())
+            path = os.fsdecode(argument)
+            checked(os.path.join(base, path), writing=git and position > 0 and os.path.isabs(path))
 open_file = os.open
 def checked_open(path, flags, mode=0o777, *, dir_fd=None):
     if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
@@ -147,10 +154,10 @@ for parent in forbidden:
         raise AssertionError('the guard accepted a touch target: ' + str(target))
 _ = os.environ.pop('SCRATCH_COPIES_ROOT', None)
 with fake_cargo_output_roots():
-    mirror = copies.RemoteMirror('private-test', copies.SelectedRepository('origin'),
+    mirror = remote_copy_records.RemoteMirror('private-test', copies.SelectedRepository('origin'),
                                  'fixture.invalid', str(root / 'remote'), '')
     copies.register_remote(mirror)
-    record = copies.remote_record_path(mirror)
+    record = remote_copy_records.remote_record_path(mirror)
     assert record.is_relative_to(root / 'remote-mirrors')
     assert record.is_file()
     copies.unregister_remote(mirror.host, mirror.path)

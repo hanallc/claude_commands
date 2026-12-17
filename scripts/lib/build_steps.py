@@ -1,15 +1,17 @@
 """Read the display names, prose names and descriptions of build steps."""
+from __future__ import annotations
+
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Literal
 
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE as HAND_MADE, GateJobNotRecorded, StepJob as StepJob
 from scripts.build_queue.snapshot_codec import RAW_ID, public_queue_text
 from scripts.buildlog.parse import CARGO_BUILD_VERBS, CI_CARGO_FRONT, cargo_front_call
-from scripts.lib import conf
+from scripts.lib import conf, process_lineage
 from scripts.lib.proc_text import read_proc_text
 
 
@@ -17,8 +19,12 @@ from scripts.lib.proc_text import read_proc_text
 class StepNames:
     settings: Mapping[str, str]
 
+    def _setting(self, section: str, step: str, default: str = "") -> str:
+        key = f"{section}.{step}"
+        return self.settings.get(key, self.settings.get(key.replace("-", "_"), default))
+
     def shown(self, step: str) -> str:
-        return self.settings.get(f"names.{step}", step)
+        return self._setting("names", step, step)
 
     def queue_name(self, step: str) -> str:
         """Use the configured gate name or the recognized form of another step."""
@@ -34,12 +40,12 @@ class StepNames:
 
     def about(self, job: StepJob) -> str:
         """Describe the job when a template applies."""
-        template = self.settings.get(f"about.{job.step}", "")
+        template = self._setting("about", job.step)
         return template.format(branch=job.branch, modules=job.modules)
 
     def changes(self, job: StepJob) -> str:
-        """What the job changes: a branch name, or the default text."""
-        template = self.settings.get(f"changes.{job.step}", self.settings.get("changes.default", ""))
+        """Name the branch the job changes, or return empty text when the job only tests."""
+        template = self.settings.get(f"changes.{job.step}", "")
         return template.format(branch=job.branch)
 
 
@@ -56,6 +62,17 @@ class CopiesRunCommand:
     """The source and command of a copies.py run."""
 
     source: str
+    arguments: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FastTrackGateCommand:
+    """The gate command and its inputs on the fast-track placement owner."""
+
+    source: str
+    commit: str
+    owner: str
+    deadline: str
     arguments: tuple[str, ...]
 
 
@@ -81,6 +98,25 @@ def verify_command(argv: Sequence[str]) -> VerifyCommand | OtherCommand:
     return VerifyCommand(tuple(program[1]))
 
 
+def shell_function(source: str, name: str) -> str:
+    """Read one function from shell source."""
+    match = re.search(
+        rf"(?ms)^{re.escape(name)}\(\) (?:(?P<brace>\{{)|\()\n.*?^(?(brace)\}}|\))",
+        source,
+    )
+    if match is None:
+        raise AssertionError(f"missing shell function: {name}")
+    return match.group(0)
+
+
+def shell_functions(path: Path, *names: str) -> str:
+    """Return shell functions in the requested dependency order."""
+    if not names:
+        raise ValueError("At least one shell function name is required")
+    source = path.read_text(encoding="utf-8")
+    return "".join(shell_function(source, name) + "\n" for name in names)
+
+
 def command_program(argv: Sequence[str]) -> str:
     """Name the script after interpreter arguments."""
     program = parse_command_program(argv)
@@ -92,17 +128,14 @@ SCRIPT_SUFFIXES = frozenset({".awk", ".bash", ".fish", ".js", ".lua", ".mjs", ".
                              ".sh", ".ts", ".zsh"})
 VERIFY_VERBS = frozenset({"check", "test", "lint", "doc", "build", "example", "final", "example-test"})
 RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "taplo", "rust-analyzer",
-    "targeted-test", "merge-gate", "gate", "integrate", "test-all", "test-modules",
+    "gate", "integrate", "test-all", "pre-merge-test", "test-modules",
     "test-affected", "test-nightly", "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
-QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
-MERGE_GATE_PROGRAMS = ("gate.py", "merge_gate.py")
-GATE_PROGRAMS = {
-    "gate": MERGE_GATE_PROGRAMS,
-    "test-affected": (*MERGE_GATE_PROGRAMS, "targeted_test.py"),
-    "merge-gate": MERGE_GATE_PROGRAMS,
-    "targeted-test": ("targeted_test.py",),
-}
-GATE_SCRIPTS = frozenset(script for programs in GATE_PROGRAMS.values() for script in programs)
+QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", "pre-merge-test": "pre-merge test",
+                      HAND_MADE.step: "hand made"}
+GATE_SCRIPTS = frozenset({"gate.py"})
+GATE_STEPS = frozenset({"gate", "test-affected"})
+# A known AWS fault prevented a verdict. Request placement after settlement.
+GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
 GATE_PRELAUNCH_REFUSED_STATUS = 79
 # The assigned target could have started tests and supplied no verdict.
@@ -147,17 +180,10 @@ def _count(arguments: Sequence[str], name: str) -> int:
     return sum(1 for argument in arguments if argument == name or argument.startswith(name + "="))
 
 
-def gate_natedev_only_flag(arguments: Sequence[str]) -> str | None:
-    """Return the gate option that requires natedev."""
+def gate_local_only_flag(arguments: Sequence[str]) -> str | None:
+    """Return the gate option that requires the local provider."""
     if "--promote-only" in arguments:
         return "--promote-only"
-    return None
-
-
-def gate_target_kind(target: str) -> Literal["natedev", "mac-linux", "aws"] | None:
-    """Return the route that can run an assigned gate."""
-    if target in ("natedev", "mac-linux", "aws"):
-        return target
     return None
 
 
@@ -210,18 +236,45 @@ def _verify_step(arguments: Sequence[str]) -> StepJob | OtherCommand:
     return StepJob(arguments[index]) if index < len(arguments) else OTHER_COMMAND
 
 
+# `copies.py basedpyright` type checks this branch when it names none.
+TYPE_CHECK_BRANCH = "main"
+
+
+def type_check_command(branch: str, production: str) -> tuple[str, ...]:
+    """Build the gate command for the scheduled type check."""
+    return ("./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--nightly-report",
+            "--merge-branch", branch, "--production", production, "--repo", "{tree}")
+
+
 def copies_run_command(argv: Sequence[str]) -> CopiesRunCommand | OtherCommand:
     """Read the command that the copies.py process supervises."""
     program = parse_command_program(argv)
-    if (isinstance(program, OtherCommand) or program[0] != "copies.py"
-            or not program[1] or program[1][0] not in ("run", "gate-step")):
+    if isinstance(program, OtherCommand) or program[0] != "copies.py" or not program[1]:
         return OTHER_COMMAND
     arguments = program[1]
+    if arguments[0] == "basedpyright":
+        source, production = _option(arguments, "--repo"), _option(arguments, "--production")
+        command = type_check_command(_option(arguments, "--branch") or TYPE_CHECK_BRANCH, production)
+        return CopiesRunCommand(source, command) if source and production else OTHER_COMMAND
+    if arguments[0] not in ("run", "gate-step"):
+        return OTHER_COMMAND
     if "--" not in arguments:
         return OTHER_COMMAND
     separator = arguments.index("--")
     source = _option(arguments[:separator], "--repo")
     return CopiesRunCommand(source, tuple(arguments[separator + 1:])) if source else OTHER_COMMAND
+
+
+def fast_track_gate_command(argv: Sequence[str]) -> FastTrackGateCommand | OtherCommand:
+    """Read the gate command from the fast-track placement owner."""
+    program = parse_command_program(argv)
+    if isinstance(program, OtherCommand) or program[0] != "fast_track.py" or len(program[1]) < 9:
+        return OTHER_COMMAND
+    action, source, commit, owner, deadline, separator, *arguments = program[1]
+    if action != "check-gate" or separator != "--" or arguments[:3] != [
+            "./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]:
+        return OTHER_COMMAND
+    return FastTrackGateCommand(source, commit, owner, deadline, tuple(arguments))
 
 
 def build_call_arguments(argv: Sequence[str]) -> Sequence[str]:
@@ -259,10 +312,10 @@ def live_process_arguments(process: Path, start_time: str) -> list[str] | Comman
     return CommandUnreadable("the process lifetime ended")
 
 
-def gate_job_from_process(step: str, process: Path, *, start_time: str = "") -> StepJob | OtherCommand | CommandUnreadable:
-    """Read the gate job from the gate process or its copies.py supervisor."""
-    expected = GATE_PROGRAMS.get(step, ())
-    if not expected:
+def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
+                          include_landing: bool = False) -> StepJob | OtherCommand | CommandUnreadable:
+    """Read the gate job from the gate process or its supervisor."""
+    if step not in GATE_STEPS:
         return OTHER_COMMAND
     try:
         argv = live_process_arguments(process, start_time) if start_time else process_arguments(process)
@@ -271,8 +324,38 @@ def gate_job_from_process(step: str, process: Path, *, start_time: str = "") -> 
     if isinstance(argv, CommandUnreadable):
         return argv
     copied = copies_run_command(argv)
-    command = copied.arguments if isinstance(copied, CopiesRunCommand) else argv
-    return command_job(command) if command_program(command) in expected else OTHER_COMMAND
+    supervisor = fast_track_gate_command(argv) if isinstance(copied, OtherCommand) else copied
+    command = supervisor.arguments if not isinstance(supervisor, OtherCommand) else argv
+    if command_program(command) not in GATE_SCRIPTS:
+        return OTHER_COMMAND
+    return process_command_job(command, process, start_time=start_time) if include_landing else command_job(command)
+
+
+def process_command_job(argv: Sequence[str], process: Path, *, start_time: str = "") -> StepJob | OtherCommand:
+    """Name a gate test as a pre-merge test if a verified ancestor runs the land."""
+    job = command_job(argv)
+    if (not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules")
+            or command_program(argv) != "gate.py"):
+        return job
+
+    if not process.name.isdecimal():
+        return job
+    pid = int(process.name)
+    proc = process.parent
+    lineage = process_lineage.read_caller_lineage(proc, pid, start_time or process_lineage.process_start_time(pid, proc))
+    if not isinstance(lineage, process_lineage.ConfirmedCallerLineage):
+        return job
+    from scripts.production import land_runs
+
+    if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
+        return StepJob("pre-merge-test")
+    return job
+
+
+def current_command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
+    """Name the job that this process will start."""
+    proc = Path(os.environ.get("VERIFY_PROC_ROOT", "/proc"))
+    return process_command_job(argv, proc / str(os.getpid()))
 
 
 def _test_job(arguments: Sequence[str], *, affected: bool) -> StepJob:
@@ -289,14 +372,14 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if isinstance(program, OtherCommand):
         return program
     name, arguments = program
-    if name == "targeted_test.py" or (name in MERGE_GATE_PROGRAMS and "--affected" in arguments):
-        return _test_job(arguments, affected=True)
     if name == "verify.sh":
         return _verify_step(arguments)
-    if name not in MERGE_GATE_PROGRAMS:
+    if name not in GATE_SCRIPTS:
         return OTHER_COMMAND
+    if "--affected" in arguments:
+        return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
-    if "--nightly" in arguments:
+    if "--nightly" in arguments or "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:
         return StepJob("promote", branch=branch)

@@ -11,6 +11,8 @@ from io import StringIO
 from typing import cast, final, override
 from unittest.mock import patch
 
+from scripts.production import list_records
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import goal, record_store, staff, the_list
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 from scripts.production.test_the_list import copy_list_item
@@ -21,7 +23,10 @@ class GoalTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "state")})))
+        configuration = self.root / "config"
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "CONF_DIR": str(configuration)})))
+        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={self.keeper.id}\n")
 
     @cached_property
     def keeper(self) -> staff.StaffRow:
@@ -31,8 +36,8 @@ class GoalTests(StaffTestCase):
     def producer(self) -> staff.StaffRow:
         return fixture_member("producer", name="goal-producer")
 
-    def add(self, title: str, producer: staff.StaffId) -> the_list.ListItem:
-        return the_list.add(self.keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate",
+    def add(self, title: str, producer: staff.StaffId) -> list_records.ListItem:
+        return the_list.add(self.keeper.id, title, owner=list_records.UnassignedOwner.NATE, source="nate",
                             changes={"producer": producer})
 
     def run_goal(self, *args: str, caller: staff.StaffRow | None = None) -> tuple[int, str, str]:
@@ -66,13 +71,13 @@ class GoalTests(StaffTestCase):
         self.assertEqual(self.run_goal("set", item.id)[0], 0)
         self.assertIn("ETA: none recorded", goal.read_card(self.producer.id))
         eta = datetime(2026, 11, 25, 20, 0, tzinfo=UTC)
-        _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.BLOCKED, "eta": eta}, source="morty")
+        _ = the_list.update(self.keeper.id, item.id, {"marks": frozenset({list_records.ItemMark.BLOCKED}), "eta": eta}, source="morty")
         with patch.object(the_list, "now", return_value=datetime(2026, 11, 24, 19, 0, tzinfo=UTC)):
             self.assertEqual(self.run_goal("note", "--blocked", "The Mac is locked.",
                                            "--faster", "Unlock the Mac.")[0], 0)
         expected = (
             f"Main goal: {item.id} Deliver the page\n"
-            "State: Blocked\n"
+            "State: New · Blocked\n"
             "ETA: 2026-11-25T20:00:00+00:00\n"
             "Blocked by: The Mac is locked.\n"
             "Faster if: Unlock the Mac.\n"
@@ -88,10 +93,10 @@ class GoalTests(StaffTestCase):
         self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
         path = goal.card_path(self.producer.id)
         before = path.stat().st_ino
-        _ = the_list.update(self.keeper.id, other.id, {"state": the_list.ItemState.WORKING}, source="morty")
+        _ = the_list.update(self.keeper.id, other.id, {"state": list_records.ItemState.WORKING}, source="morty")
         self.assertEqual(path.stat().st_ino, before)
         _ = the_list.update(self.keeper.id, marked.id, {
-            "title": "Publish the panel", "state": the_list.ItemState.WORKING, "eta": date(2026, 11, 25),
+            "title": "Publish the panel", "state": list_records.ItemState.WORKING, "eta": date(2026, 11, 25),
         }, source="morty")
         card = goal.read_card(self.producer.id)
         self.assertIn(f"Main goal: {marked.id} Publish the panel\nState: Working\nETA: 2026-11-25", card)
@@ -111,9 +116,9 @@ class GoalTests(StaffTestCase):
             self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
 
         before = goal.read_card(self.producer.id)
-        _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.BLOCKED}, source="morty")
+        _ = the_list.update(self.keeper.id, item.id, {"marks": frozenset({list_records.ItemMark.BLOCKED})}, source="morty")
         self.assertEqual(goal.read_card(self.producer.id), before)
-        _ = the_list.update(self.producer.id, item.id, {"state": the_list.ItemState.WORKING}, source=self.producer.name)
+        _ = the_list.update(self.producer.id, item.id, {"state": list_records.ItemState.WORKING}, source=self.producer.name)
         card = goal.read_card(self.producer.id)
         self.assertIn("State: Working", card)
         self.assertIn("Blocked by: Review waits.", card)
@@ -135,7 +140,7 @@ class GoalTests(StaffTestCase):
         self.assertIn("Legacy copy", card)
         self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
 
-        _ = the_list.update(legacy.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
+        _ = the_list.update(legacy.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
         card = goal.read_card(self.producer.id)
         self.assertIn("Legacy copy\nState: Working", card)
         self.assertIn("Faster if: Review now.", card)
@@ -156,9 +161,9 @@ class GoalTests(StaffTestCase):
         self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
         errors = StringIO()
         with (patch.object(goal, "save", side_effect=OSError("Refresh write failed.")), redirect_stderr(errors)):
-            _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
+            _ = the_list.update(self.keeper.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
         self.assertIn("Refresh write failed.", errors.getvalue())
-        self.assertEqual(the_list.load(self.keeper.id, item.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(list_records.load(self.keeper.id, item.id).state, list_records.ItemState.WORKING)
         self.assertEqual(goal.read_card(self.producer.id), "Card is stale: run goal.py card.")
         code, card, stderr = self.run_goal("card")
         self.assertEqual((code, stderr), (0, ""))
@@ -176,10 +181,10 @@ class GoalTests(StaffTestCase):
 
         errors = StringIO()
         with patch.object(goal, "load", side_effect=fail_read) as read, redirect_stderr(errors):
-            _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
+            _ = the_list.update(self.keeper.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
         read.assert_called_once_with(self.producer.id)
         self.assertIn("Goal read failed.", errors.getvalue())
-        self.assertEqual(the_list.load(self.keeper.id, item.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(list_records.load(self.keeper.id, item.id).state, list_records.ItemState.WORKING)
         self.assertIsInstance(goal.load(self.producer.id), dict)
         self.assertEqual(goal.read_card(self.producer.id), "Card is stale: run goal.py card.")
 
@@ -187,7 +192,7 @@ class GoalTests(StaffTestCase):
         item = self.add("Publish the panel", self.producer.id)
         self.assertEqual(self.run_goal("set", item.id)[0], 0)
         self.assertEqual(self.run_goal("note", "--blocked", "Review waits.", "--faster", "Review now.")[0], 0)
-        _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
+        _ = the_list.update(self.keeper.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
         expected = goal.read_card(self.producer.id)
         path = goal.goal_path(self.producer.id)
         saved = path.read_bytes()
@@ -204,8 +209,8 @@ class GoalTests(StaffTestCase):
         before = goal.read_card(self.producer.id)
         with (patch.object(record_store.NumberedRecords, "write", side_effect=OSError("List write failed.")),
               self.assertRaisesRegex(OSError, "List write failed")):
-            _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
-        self.assertEqual(the_list.load(self.keeper.id, item.id), item)
+            _ = the_list.update(self.keeper.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
+        self.assertEqual(list_records.load(self.keeper.id, item.id), item)
         self.assertEqual(goal.read_card(self.producer.id), before)
 
     def test_list_write_stops_if_the_card_cannot_be_marked_stale(self) -> None:
@@ -214,8 +219,8 @@ class GoalTests(StaffTestCase):
         before = goal.read_card(self.producer.id)
         with (patch.object(goal, "write_text_atomic", side_effect=OSError("Stale card write failed.")),
               self.assertRaisesRegex(OSError, "Stale card write failed")):
-            _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
-        self.assertEqual(the_list.load(self.keeper.id, item.id), item)
+            _ = the_list.update(self.keeper.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
+        self.assertEqual(list_records.load(self.keeper.id, item.id), item)
         self.assertEqual(goal.read_card(self.producer.id), before)
 
     def test_deep_goal_record_does_not_fail_a_list_write(self) -> None:
@@ -225,9 +230,9 @@ class GoalTests(StaffTestCase):
         _ = goal.goal_path(self.producer.id).write_text("[" * depth + "]" * depth, encoding="utf-8")
         errors = StringIO()
         with redirect_stderr(errors):
-            _ = the_list.update(self.keeper.id, item.id, {"state": the_list.ItemState.WORKING}, source="morty")
+            _ = the_list.update(self.keeper.id, item.id, {"state": list_records.ItemState.WORKING}, source="morty")
         self.assertEqual(errors.getvalue(), f"Main goal for {self.producer.id}: Invalid main goal record.\n")
-        self.assertEqual(the_list.load(self.keeper.id, item.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(list_records.load(self.keeper.id, item.id).state, list_records.ItemState.WORKING)
         self.assertEqual(goal.read_card(self.producer.id), "Card is stale: run goal.py card.")
 
     def test_card_command_reports_a_malformed_goal_on_one_line(self) -> None:

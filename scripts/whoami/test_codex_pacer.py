@@ -1,6 +1,8 @@
 """The pacer's plan, its measurements, and the rollout reader feeding them."""
 
 import json
+import os
+import sys
 from copy import deepcopy
 import tempfile
 import unittest
@@ -8,7 +10,11 @@ from datetime import datetime, timedelta, timezone
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from scripts.lib.transcript_test_support import compressed_copy
-from typing import override
+from scripts.lib import models_registry
+from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
+from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import write_config_fixture
+from typing import cast, override
 from unittest.mock import patch
 
 
@@ -32,7 +38,84 @@ def local(hours: float) -> str:
     return (NOW + timedelta(hours=hours)).astimezone().replace(tzinfo=None).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+class RegistryPacerTests(ScriptRepositoryTestCase):
+    def test_worker_default_is_recorded_with_a_different_tier_for_one_pass(self) -> None:
+        registry = self.repo / "config/models.conf"
+        native = self.home / ".codex/config.toml"
+        native.parent.mkdir()
+        self.environment.update(CONF_DIR=str(registry.parent), MODELS_CONFIG_FILE=str(registry),
+                                CODEX_CONFIG_FILE=str(native))
+        for key in models_registry.OPERATION_ENVIRONMENT:
+            _ = self.environment.pop(key, None)
+        tick = """
+import json, sys
+from contextlib import nullcontext
+from datetime import datetime
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from scripts.whoami import codex_pacer as pacer
+with patch.object(pacer, "slot_tier", return_value="fast") if sys.argv[3] == "pace" else nullcontext():
+    plan = pacer.tick([], datetime.fromisoformat(sys.argv[2]))
+print(json.dumps((plan, pacer.describe(plan), pacer.load_state()["history"])))
+"""
+        for stored_tier, native_tier, launch_tier in (("fast", "default", "fast"), ("", "fast", ""),
+                                                    ("pace", "default", "fast")):
+            with self.subTest(registry_tier=stored_tier or "inherit"):
+                _ = write_registry(registry, {
+                    'roles': {'producer': 'claude:opus:high'},
+                    'service_tiers': {'worker': stored_tier or None, 'worker.implement': 'flex'},
+                })
+                _ = native.write_text(f'service_tier = "{native_tier}"\n')
+                state = self.root / (stored_tier or "inherit")
+                self.environment.update(CODEX_PACER_STATE_DIR=str(state), CODEX_PACER_TIER_FILE=str(state / "tier"))
+                for index in range(4):
+                    with self.subTest(tick=index):
+                        now = NOW + timedelta(hours=index)
+                        result = self.run_in_repo(sys.executable, "-c", tick, str(Path(__file__).resolve().parents[2]),
+                                                  now.isoformat(), stored_tier)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        plan, status, history = cast(tuple[pacer.Plan, list[str], list[list[str]]],
+                                                    json.loads(result.stdout))
+                        self.assertEqual(plan["registry_tier"], stored_tier)
+                        if stored_tier == "pace":
+                            self.assertEqual(status[0], "Tier now: fast")
+                        else:
+                            self.assertIn(f"registry tier is {stored_tier or 'inherit'}", status[0])
+                        self.assertEqual(history, [[NOW.isoformat(timespec="seconds"), "fast"]])
+                        with patch.dict(os.environ, self.environment, clear=True):
+                            configuration = models_registry.launch_snapshot()
+                            override = models_registry.worker_launch_settings("impl", configuration=configuration)
+                            inherited = models_registry.worker_launch_settings("test", configuration=configuration)
+                        self.assertEqual(override.service_tier, "flex")
+                        self.assertEqual(inherited.service_tier, launch_tier)
+
+
 class PlanTests(unittest.TestCase):
+    def test_registry_tier_reads_only_the_installed_registry(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        registry = root / "models.conf"
+        (root / "cli.conf").mkdir()
+        legacy = "[service_tiers]\nworker=flex\n"
+        _ = registry.write_text(legacy)
+        inherited = models_registry.LaunchModelConfiguration(
+            registry, "[service_tiers]\nworker=default\n", ())
+        with (patch.dict(os.environ, inherited.environment({"CONF_DIR": str(root)}), clear=True),
+              patch.object(models_registry, "launch_snapshot", side_effect=AssertionError("read the registry only")),
+              patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read):
+            self.assertEqual(pacer.registry_tier(), "flex")
+            read.assert_called_once_with()
+
+    def test_registry_tier_follows_the_current_config_directory(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ):
+            _ = os.environ.pop("MODELS_CONFIG_FILE", None)
+            for tier in ("default", "fast"):
+                config = root / tier
+                config.mkdir()
+                _ = (config / "models.conf").write_text(f"[service_tiers]\nworker={tier}\n")
+                os.environ["CONF_DIR"] = str(config)
+                self.assertEqual(pacer.registry_tier(), tier)
+
     def test_share_spends_exactly_the_affordable_rate(self) -> None:
         share = pacer.fast_share(affordable=2.0, demand_rate=1.0, k=3.0)
         self.assertAlmostEqual(1.0 * (1 + share * (3.0 - 1)), 2.0)
@@ -223,14 +306,19 @@ class MeasurementTests(unittest.TestCase):
 
         week = 1_800_000_000
         path = self.rollout("c.jsonl", [
-            reading(0, 10, week), reading(1, 11, week), reading(2, 12, week),
+            reading(0, 10, week), reading(1, 10.5, week), reading(2, 12, week),
             reading(3, 60, week + 999_999),        # another account: a new window, no spend
             reading(4, 0, week), reading(5, 1, week),  # a limit reset, then spend again
             reading(6, 40, week),                  # an impossible jump is not spend
         ])
-        state = pacer.empty_state()
-        pacer.ingest(state, iter([path]))
-        self.assertEqual(state["buckets"][pacer.hour_key(NOW)]["spent"], 3.0)
+        config = self.root / "config"
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            for max_step_percent, spent in ((3.0, 3.0), (1.0, 1.5)):
+                with self.subTest(max_step_percent=max_step_percent):
+                    _ = write_config_fixture(config / "codex_pacer.conf", f"sampling.max_step_percent={max_step_percent}\n")
+                    state = pacer.empty_state()
+                    pacer.ingest(state, iter([path]))
+                    self.assertEqual(state["buckets"][pacer.hour_key(NOW)]["spent"], spent)
 
     def test_fit_recovers_the_fast_premium(self) -> None:
         state = pacer.empty_state()

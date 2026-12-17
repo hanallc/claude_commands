@@ -1,8 +1,27 @@
 """Set up nested unittest fixtures with cleanup registered first."""
+from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 import unittest
+
+
+@dataclass(frozen=True)
+class FixtureConfiguration:
+    """Keep the initial config bytes for independent test folders."""
+
+    files: tuple[tuple[str, bytes], ...]
+
+    @classmethod
+    def capture(cls, directory: Path) -> FixtureConfiguration:
+        return cls(tuple((path.name, path.read_bytes()) for path in sorted(directory.glob("*.conf"))))
+
+    def copy_to(self, directory: Path) -> None:
+        directory.mkdir()
+        for name, content in self.files:
+            _ = (directory / name).write_bytes(content)
 
 
 # Match the callback entries stored by unittest.

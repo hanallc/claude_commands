@@ -132,13 +132,14 @@ def step_index(index_path: Path) -> Generator[tuple[sqlite3.Connection, set[str]
 
 
 def index_step_evidence(index_path: Path, host: str, steps: tuple[str, ...],
-                        call_ids: tuple[str, ...], before: datetime) -> dict[tuple[str, str], StepEvidence]:
+                        call_ids: tuple[str, ...], before: datetime, *,
+                        include_build_arguments: bool = False) -> dict[tuple[str, str], StepEvidence]:
     """Read build shapes, compile evidence, and test and check arguments for each call and step.
 
     The caller supplies call ids from peaks in its completion window.
     Dated attempts at or after before do not change earlier evidence.
     Missing columns preserve the facts that the index can supply.
-    This join does not parse test selections.
+    Request build arguments to recover package selections from build rows.
     """
     evidence: dict[tuple[str, str], StepEvidence] = {}
     if not steps or not call_ids:
@@ -181,7 +182,7 @@ def index_step_evidence(index_path: Path, host: str, steps: tuple[str, ...],
                             break
                     else:
                         decoded_arguments = cast(list[str], words)
-                        if name in TEST_STEPS or name == "check":
+                        if name in TEST_STEPS or name == "check" or (name == "build" and include_build_arguments):
                             arguments = tuple(decoded_arguments)
                         if name == "build":
                             shape = build_shape(decoded_arguments)

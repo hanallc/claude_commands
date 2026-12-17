@@ -20,14 +20,17 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 from scripts.production import staff
 from scripts.production import unit_config as configuration
+from scripts.production.production_doc import CheckoutGit as CheckoutGit
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote
-from scripts.lib import process_start
+from scripts.lib import git_files, process_start
 from scripts.message.sessions import SessionRecord
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr.pane_launch import without_staff_labels
 from scripts.herdr import pane_launch, herdr_types
+from scripts.production.development_roles import base_kind
 if TYPE_CHECKING:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.herdr.pane_launch import PaneLaunch
 
 
@@ -137,7 +140,7 @@ class WorkerBackendUnavailable:
 def worker_backend(record: staff.StaffSnapshot, identity: staff.StaffId
                    ) -> RecordedWorker | WorkerBackendUnavailable:
     row = record.by_id(identity)
-    if row is None or row.kind != "worker":
+    if row is None or base_kind(row.kind) != "worker":
         return WorkerBackendUnavailable(f"{identity}: no worker staff row")
     backend = record.backends.get(row.id)
     if backend is None:
@@ -159,12 +162,16 @@ def codex_thread(entry: Mapping[str, object], record: staff.StaffSnapshot | None
 def worker_row(entry: Mapping[str, object], record: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:
     record = record if record is not None else staff.local_snapshot()
     row = record.by_id(staff.StaffId(str(entry.get("staff_id", ""))))
-    return row if row is not None and row.kind == "worker" else None
+    return row if row is not None and base_kind(row.kind) == "worker" else None
 
 
 def worker_session(entry: Mapping[str, object], record: staff.StaffSnapshot | None = None) -> str:
+    record = record if record is not None else staff.local_snapshot()
     member = worker_row(entry, record)
-    return member.current_session if member is not None else ""
+    if member is None:
+        return ""
+    owner = staff.resolve_owner(record, member.id)
+    return member.current_session if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) else ""
 
 
 class WorkerRunEvidence(NamedTuple):
@@ -204,7 +211,7 @@ def _worker_runs(record: staff.StaffSnapshot, rows: Iterable[staff.StaffRow]) ->
             report_anomaly(f"{run}: {error}")
         for identity in records.keys() | marked.get(run, set[staff.StaffId]()):
             row = record.by_id(identity)
-            if row is None or row.kind != "worker" or row.parent != staff.ReportsTo(owner.id):
+            if row is None or base_kind(row.kind) != "worker" or row.parent != staff.ReportsTo(owner.id):
                 continue
             evidence = found.setdefault(identity, WorkerRunEvidence([], []))
             evidence.runs.append(run)
@@ -217,18 +224,23 @@ def worker_run_entries(record: staff.StaffSnapshot, rows: Iterable[staff.StaffRo
     return {identity: tuple(evidence.entries) for identity, evidence in _worker_runs(record, rows).items() if evidence.entries}
 
 
+def staff_workers(record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    """Read worker rows for run history."""
+    return tuple(row for row in record.rows if base_kind(row.kind) == "worker")
+
+
 def worker_run_index(record: staff.StaffSnapshot) -> dict[staff.StaffId, tuple[Path, ...]]:
-    return {identity: tuple(evidence.runs) for identity, evidence in _worker_runs(record, record.find(kind="worker")).items()}
+    return {identity: tuple(evidence.runs) for identity, evidence in _worker_runs(record, staff_workers(record)).items()}
 
 
 def pane_parents(record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     """Select local parents whose workers use panes."""
-    parents = {row.parent.id for row in record.find(kind="worker") if isinstance(row.parent, staff.ReportsTo)}
+    parents = {row.parent.id for row in staff_workers(record) if isinstance(row.parent, staff.ReportsTo)}
     found: list[staff.StaffRow] = []
     for row in record.rows:
         if row.id not in parents:
             continue
-        location = row.doc if row.kind == "showrunner" else row.worktree
+        location = row.doc if base_kind(row.kind) == "showrunner" else row.worktree
         if (isinstance(location, (staff.LiveDoc, staff.WrappedDoc, staff.PresentWorktree, staff.RemovedWorktree))
                 and location.machine == remote.local_machine()):
             found.append(row)
@@ -260,47 +272,173 @@ def run_workers(state: Mapping[str, object], record: staff.StaffSnapshot) -> tup
     owner = unit_runs.run_owner(state, record)
     if isinstance(owner, unit_runs.RunOwnerUnrecorded):
         return ()
-    return tuple(record.find(kind="worker", parent=owner.id))
+    return tuple(record.children(owner.id, "worker"))
 
 
 def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> Path:
     row = record.by_id(reference)
     if row is not None:
-        owner = record.parent_of(row) if row.kind == "worker" else row
+        owner = record.parent_of(row) if base_kind(row.kind) == "worker" else row
         if owner is not None:
-            if owner.kind == "showrunner" and isinstance(owner.doc, staff.LiveDoc):
+            if base_kind(owner.kind) == "showrunner" and isinstance(owner.doc, staff.LiveDoc):
                 from scripts.production.production_doc import read_production
 
-                production = read_production(owner)
-                return production_session_directory(production.doc, production.checkout)
+                return production_session_directory(read_production(owner).doc)
             tree = RowResolver(record).unit_worktree(row)
             if isinstance(tree, PresentWorktree):
                 return tree.path
-            if row.kind == "worker" and isinstance(tree, RemovedWorktree):
+            if base_kind(row.kind) == "worker" and isinstance(tree, RemovedWorktree):
                 return Path.cwd()
     report_anomaly(f"{reference}: staff worktree is unavailable")
     return Path.cwd()
 
 
-def enrolled_launch_directory(lines: list[str], legacy: Path) -> Path:
-    if not staff.declares_merge_checkout(lines):
-        return legacy
-    from scripts.production.production_doc import Refusal, production_field
-    from scripts.production.production_names import MERGE_CHECKOUT_FIELD
+def showrunner_folder(document: Path, *, machine: str = "") -> Path:
+    """Find the Git top level on the machine that holds the document."""
+    from scripts.production.production_doc import Refusal
+
+    target: remote.MachineAlias | None = None
+    location = str(document)
+    if machine and machine.casefold() != remote.local_machine().casefold():
+        location = f"{machine} {document}"
+        try:
+            route = remote.machine_alias(machine)
+            current = remote.machine_alias(remote.local_machine())
+        except (OSError, ValueError) as error:
+            raise Refusal(f"{location}: cannot route the Git checkout lookup: {error}") from error
+        if isinstance(route, remote.MachineNameRefused):
+            raise Refusal(f"{location}: {route.reason}")
+        if route != current:
+            target = route
+
+    if target:
+        command = ["git", "--no-optional-locks", "-C", str(document.parent), "rev-parse", "--show-toplevel"]
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)],
+                capture_output=True, text=True, check=False,
+                stdin=subprocess.DEVNULL, timeout=remote.STANDARD_TIME_LIMIT["seconds"],
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
+        if result.returncode:
+            detail = result.stderr.strip() or f"SSH exited {result.returncode}"
+            raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not Path(lines[0]).is_absolute():
+            raise Refusal(f"{location}: Git did not report exactly one absolute checkout path")
+        return Path(lines[0])
+
+    parent = document.parent.resolve()
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False,
+        )
+    except (OSError, UnicodeError) as error:
+        raise Refusal(f"{parent}: cannot read the Git checkout for {document.name}: {error}") from error
+    folder = result.stdout.rstrip("\n")
+    if result.returncode or not folder:
+        raise Refusal(f"{parent}: {document.name} must be in a Git checkout")
+    return Path(folder).resolve()
+
+
+def showrunner_git(document: Path) -> CheckoutGit:
+    """Read the main checkout and current branch from the showrunner folder."""
+    return _checkout_git(showrunner_folder(document))
+
+
+def showrunner_log_binding(
+        document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, *,
+        default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
+) -> staff.ShowrunnerLog:
+    """Read the log path from the staff row, or use the default for a new row. The document is never read."""
+    from scripts.production.production_doc import Refusal
+
+    if isinstance(binding, staff.ShowrunnerLog):
+        return binding
+    if isinstance(default, staff.ShowrunnerLog):
+        return default
+    raise Refusal(f"{document}: the staff row has no showrunner_log")
+
+
+def showrunner_log(document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled,
+                   folder: Path,
+                   default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED) -> Path:
+    """Resolve the log in the Git checkout that contains the document."""
+    from scripts.production.production_doc import Refusal
+
+    binding = showrunner_log_binding(document, binding, default=default)
+    log = (folder / binding.path).resolve()
+    if not log.is_relative_to(folder) or log in (folder, document.resolve()) or log.is_dir():
+        raise Refusal(f"{document}: showrunner_log must name a separate file below {folder}")
+    return log
+
+
+def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
+    """Read Git in the checkout that receives the production's checkpoints."""
+    from scripts.production.production_doc import FieldAbsent, Refusal, cell_value, optional_field
+
+    declared = optional_field(lines, MERGE_CHECKOUT_FIELD)
+    if isinstance(declared, FieldAbsent):
+        return showrunner_git(document)
+    path = Path(cell_value(declared.text))
+    if not path.is_absolute():
+        raise Refusal(f"{document}: {MERGE_CHECKOUT_FIELD} must name an absolute integration checkout path")
+    folder = path.resolve()
+    try:
+        integration = git_files.at(folder)
+    except git_files.GitFilesError as error:
+        raise Refusal(f"{document}: {MERGE_CHECKOUT_FIELD} must name a Git checkout: {error}") from error
+    try:
+        main = git_files.at(showrunner_folder(document))
+    except git_files.GitFilesError as error:
+        raise Refusal(f"{document}: cannot read the main checkout: {error}") from error
+    if main.git_dir != main.common_dir or git_files.head(main) != git_files.OnBranch("main"):
+        raise Refusal(f"{main.toplevel}: expected the main checkout on main")
+    if integration.common_dir != main.common_dir:
+        raise Refusal(f"{folder}: expected a worktree of {main.toplevel}")
+    return _checkout_git(folder)
+
+
+def _checkout_git(folder: Path) -> CheckoutGit:
+    from scripts.production.production_doc import Refusal
+
+    def read(*arguments: str) -> str:
+        try:
+            result = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(folder), *arguments],
+                capture_output=True, text=True, check=False,
+            )
+        except (OSError, UnicodeError) as error:
+            raise Refusal(f"{folder}: cannot read Git: {error}") from error
+        if result.returncode:
+            raise Refusal(f"{folder}: cannot read Git: {result.stderr.strip()}")
+        return result.stdout.rstrip("\n")
+
+    common = read("rev-parse", "--path-format=absolute", "--git-common-dir")
+    branch = read("branch", "--show-current")
+    if not branch:
+        raise Refusal(f"{folder}: the Git checkout has a detached HEAD")
+    return CheckoutGit(folder, Path(common).parent, branch)
+
+
+def local_showrunner_document(name: str) -> Path:
+    """Find the live production document for a named local showrunner."""
+    from scripts.production.production_doc import Refusal
 
     try:
-        directory = Path(production_field(lines, "Repository"))
-        if not directory.is_absolute() or directory != Path(production_field(lines, MERGE_CHECKOUT_FIELD)):
-            raise Refusal("Repository must match the absolute main checkout path")
-        return directory
-    except Refusal as error:
-        raise ValueError(str(error)) from error
+        row = staff.showrunner_owner(name, staff.local_snapshot())
+    except (OSError, ValueError) as error:
+        raise Refusal(str(error)) from error
+    if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
+        raise Refusal(f"{name}: expected a local live production document")
+    return row.doc.path
 
 
-def production_session_directory(document: Path, legacy: Path) -> Path:
-    """Use the main checkout for an enrolled showrunner."""
-    lines = document.read_text(encoding="utf-8").splitlines()
-    return enrolled_launch_directory(lines, legacy)
+def production_session_directory(document: Path) -> Path:
+    """Use the Git checkout that contains the production document."""
+    return showrunner_folder(document)
 
 
 @dataclass(frozen=True)
@@ -402,24 +540,19 @@ def supplied_production_facts(facts: ProductionDocumentFacts | ReadProductionDoc
 
 
 def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
-    """Read files and git branches on the machine that holds them."""
+    """Read files, Git branches, and session folders on their machine."""
+    from scripts.production.production_doc import Refusal
+
     facts: dict[str, tuple[str, str]] = {}
     for kind, path in requests:
         key = kind + ":" + path
         try:
-            if kind in ("git", "merge-branch"):
+            if kind == "merge-branch":
+                document = Path(path)
+                branch = production_merge_git(document, document.read_text(encoding="utf-8").splitlines()).branch
+                facts[key] = ("value", branch)
+            elif kind == "git":
                 folder = Path(path)
-                if kind == "merge-branch":
-                    from scripts.production.production_doc import Refusal, read_new_production
-
-                    lines = folder.read_text(encoding="utf-8").splitlines()
-                    if staff.declares_merge_checkout(lines):
-                        try:
-                            folder = read_new_production(folder, folder.stem).checkout
-                        except Refusal as error:
-                            raise OSError(str(error)) from error
-                    else:
-                        folder = folder.parent
                 result = subprocess.run(
                     ["git", "--no-optional-locks", "-C", str(folder), "rev-parse", "--abbrev-ref", "HEAD"],
                     capture_output=True, text=True, check=False,
@@ -427,11 +560,16 @@ def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
                 if result.returncode or not result.stdout.strip():
                     raise OSError(result.stderr.strip() or "git returned no branch")
                 facts[key] = ("value", result.stdout.strip())
+            elif kind == "production-session-directory":
+                try:
+                    facts[key] = ("value", str(production_session_directory(Path(path))))
+                except (Refusal, ValueError) as error:
+                    facts[key] = ("unavailable", str(error))
             else:
                 facts[key] = ("value", Path(path).expanduser().read_text(encoding="utf-8"))
         except FileNotFoundError as error:
             facts[key] = ("missing", str(error))
-        except (OSError, UnicodeError) as error:
+        except (OSError, Refusal, UnicodeError) as error:
             facts[key] = ("unavailable", str(error))
     return facts
 
@@ -450,7 +588,7 @@ class RowResolver:
         self._local_facts: dict[tuple[str, str], tuple[str, str]] = {}
 
     def _holder(self, row: staff.StaffRow) -> staff.StaffRow:
-        if row.kind != "worker":
+        if base_kind(row.kind) != "worker":
             return row
         parent = self.record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
         if parent is None:
@@ -474,12 +612,14 @@ class RowResolver:
                 requests.update((("git", str(tree.path)), ("file", str(tree.path / ".unit.toml"))))
             elif not production_documents_only and isinstance(tree, RemovedWorktree) and tree.machine == machine:
                 requests.add(("file", str(configuration.parked_path(owner.id, home=Path("~")))))
-            if owner.kind == "unit" and isinstance(owner.parent, staff.ReportsTo):
+            if base_kind(owner.kind) == "unit" and isinstance(owner.parent, staff.ReportsTo):
                 owner = self.record.by_id(owner.parent.id) or owner
             if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) and owner.doc.machine == machine:
                 requests.add(("file", str(owner.doc.path)))
                 if not production_documents_only:
                     requests.update((("git", str(owner.doc.path.parent)), ("merge-branch", str(owner.doc.path))))
+                    if base_kind(owner.kind) == "showrunner":
+                        requests.add(("production-session-directory", str(owner.doc.path)))
         return sorted(requests)
 
     def production_document_facts(self) -> ProductionDocumentFacts:
@@ -536,7 +676,7 @@ class RowResolver:
 
     def unit_config(self, row: staff.StaffRow) -> UnitConfig | ConfigMissing | NoUnitConfig | LocationUnfilled | RetiredFactsUnavailable:
         holder = self._holder(row)
-        if holder.kind != "unit":
+        if base_kind(holder.kind) != "unit":
             return NoUnitConfig()
         tree = holder.worktree
         if isinstance(tree, WorktreeUnfilled):
@@ -585,9 +725,9 @@ class RowResolver:
 
     def production_doc(self, row: staff.StaffRow) -> ProductionDoc | DocumentUnavailable | LocationUnfilled:
         owner = self._holder(row)
-        if owner.kind == "unit":
+        if base_kind(owner.kind) == "unit":
             parent = self.record.parent_of(owner)
-            if parent is None or parent.kind != "showrunner":
+            if parent is None or base_kind(parent.kind) != "showrunner":
                 return DocumentUnavailable(f"{owner.name}: no showrunner staff parent")
             owner = parent
         doc = owner.doc
@@ -596,13 +736,25 @@ class RowResolver:
         state, text = self._fact(doc.machine, "file", doc.path)
         return ProductionDoc(doc.machine, doc.path, owner, text) if state == "value" else DocumentUnavailable(text)
 
+    def production_launch_directory(self, document: ProductionDoc) -> Path:
+        """Read the session folder on the machine that holds the document."""
+        from scripts.production.production_doc import Refusal
+
+        if document.machine == remote.local_machine():
+            try:
+                return production_session_directory(document.path)
+            except (Refusal, UnicodeError) as error:
+                raise ValueError(str(error)) from error
+        state, directory = self._fact(document.machine, "production-session-directory", document.path)
+        if state != "value":
+            raise ValueError(directory)
+        return Path(directory)
+
     def merge_branch(self, row: staff.StaffRow) -> Branch | BranchUnreadable:
         doc = self.production_doc(row)
         if not isinstance(doc, ProductionDoc):
             return BranchUnreadable(doc.reason)
-        state, text = (self._fact(doc.machine, "merge-branch", doc.path)
-                       if staff.declares_merge_checkout(doc.text.splitlines())
-                       else self._fact(doc.machine, "git", doc.path.parent))
+        state, text = self._fact(doc.machine, "merge-branch", doc.path)
         return Branch(text) if state == "value" else BranchUnreadable(text)
 
     def unit_state(self, row: staff.StaffRow) -> ActiveUnit | RetiredUnit | LocationUnfilled:
@@ -706,10 +858,10 @@ def unit_match(selector: UnitMember | ObservedUnit, record: staff.StaffSnapshot,
         reference = reference.unit
     if isinstance(reference, StoredReference):
         row = record.by_member_reference(reference.id)
-        matches = [row] if row is not None and row.kind == "unit" else []
+        matches = [row] if row is not None and row.kind in ("unit", "test_unit") else []
     elif isinstance(reference, LiveSession):
         row = record.by_current_session(reference.id)
-        matches = [row] if row is not None and row.kind == "unit" else []
+        matches = [row] if row is not None and row.kind in ("unit", "test_unit") else []
     elif isinstance(reference, UnitExclusion):
         units = record.find(kind="unit")
         matches = [row for row in units if str(row.id) == reference.value]
@@ -721,7 +873,14 @@ def unit_match(selector: UnitMember | ObservedUnit, record: staff.StaffSnapshot,
     else:
         from scripts.production import unit_names
 
-        matches = [row for row in record.find(kind="unit") if row.name == unit_names.name(selector.unit)]
+        name = unit_names.name(selector.unit)
+        named = [row for row in record.rows if row.name == name]
+        if isinstance(parent, RequiredParent):
+            kind = "test_unit" if parent.row.kind == "test_showrunner" else "unit"
+            matches = [row for row in named if row.kind == kind]
+        else:
+            matches = ([row for row in named if row.kind == "unit"]
+                       or [row for row in named if row.kind == "test_unit"])
     if isinstance(selector, UnitMember):
         matches = [row for row in matches if isinstance(parent, RequiredParent) and row.parent == staff.ReportsTo(parent.row.id)]
     if len(matches) > 1:
@@ -757,7 +916,8 @@ class MemberSources:
             if isinstance(parent, NoSuchMember):
                 return NoSuchMember(selector)
             return unit_match(selector, record, parent=RequiredParent(parent.row))
-        row = next((row for row in record.find(kind="showrunner") if row.name == selector.name), None)
+        row = next((row for kind in ("showrunner", "test_showrunner") for row in record.rows
+                    if row.kind == kind and row.name == selector.name), None)
         return MemberFound(row) if row is not None else NoSuchMember(selector)
 
 
@@ -860,7 +1020,7 @@ class LabeledSession:
     place: Place
     process: ObservedProcess | ProcessUnobserved = ProcessUnobserved()
     identity: LiveSession | StoredReference | NoSession | UnprovedPaneIdentity = NO_SESSION
-    empty: herdr.ObservedEmpty | ShellNotObserved = ShellNotObserved()
+    empty: pane_reader.ObservedEmpty | ShellNotObserved = ShellNotObserved()
     generation: OwnerGeneration = field(default=NoProvedProcessGeneration(), compare=False, repr=False)
 
 
@@ -873,6 +1033,12 @@ def process_pid(unit: LabeledSession) -> int:
     if isinstance(unit.process, ObservedProcess):
         return unit.process.pid
     return unit.claude.pid if isinstance(unit.claude, LiveClaude) else 0
+
+
+def thread_anomaly(unit: LabeledSession) -> str:
+    """Name the read that failed, so the next report shows the cause."""
+    reason = f" ({unit.claude.reason})" if isinstance(unit.claude, ClaudeUnknown) and unit.claude.reason else ""
+    return f"{holder_text(unit)}: cannot read its thread{reason}; staff status may be incomplete"
 
 
 def holder_text(unit: LabeledSession) -> str:
@@ -919,6 +1085,13 @@ class ProvedAbsentUnit:
     """Complete evidence contains no live owner."""
 
     pane: LabeledSession | NoUnitPane = NoUnitPane()
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProvedAbsentOwner(ProvedAbsentUnit):
+    """The staff owner is known and the pane scan proves absence."""
+
+    owner: staff.StaffOwner
 
 
 @dataclass(frozen=True)
@@ -997,18 +1170,48 @@ class LabeledProductions:
     unreadable_pane_lists: tuple[UnreadablePaneList, ...] = ()
     registry_failures: tuple[str, ...] = ()
     registry_owners: dict[str, dict[str, ProvedLiveUnit | UnknownUnit]] = field(default_factory=dict)
+    staff_owners: dict[str, dict[str, staff.OwnerResolution]] = field(default_factory=dict, compare=False)
 
     @property
     def failures(self) -> tuple[str, ...]:
-        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists),
-                *(item.reason for item in self.unassigned_panes))
+        """Failures that can prevent a unit's absence proof."""
+        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists))
+
+    @property
+    def report_failures(self) -> tuple[str, ...]:
+        return (*self.failures, *(item.reason for item in self.unassigned_panes))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
+        staff_owner = self.staff_owners.get(production_name, {}).get(name)
+        if isinstance(staff_owner, (staff.OwnerFenced, staff.OwnerUnproved)):
+            return UnknownUnit(staff_owner.reason)
+        if isinstance(staff_owner, staff.OwnerStopped):
+            return ProvedAbsentUnit()
+        if isinstance(staff_owner, staff.StaffOwner):
+            if staff.worktree_host(staff_owner.host) != staff.worktree_host(remote.local_machine()):
+                return UnknownUnit(f"{name}: owner reach must be checked on {staff_owner.host}")
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)
-        if isinstance(owner, ProvedLiveUnit):
-            return owner
-        registered = self.registry_owners.get(production_name, {}).get(name)
-        return registered if registered is not None else owner
+        if not isinstance(owner, ProvedLiveUnit):
+            owner = self.registry_owners.get(production_name, {}).get(name, owner)
+        if isinstance(staff_owner, staff.StaffOwner):
+            if isinstance(owner, ProvedLiveUnit):
+                observed = owner.owner
+                if isinstance(observed, LiveClaude):
+                    if staff_owner.family != "claude" or observed.session_id != staff_owner.native_session:
+                        return UnknownUnit(f"{name}: the observed owner differs from the staff owner")
+                elif (observed.identity != LiveSession(staff_owner.native_session)
+                      or (staff_owner.family == "codex") != isinstance(observed.process, ProvedCodexPaneProcess)):
+                    return UnknownUnit(f"{name}: the observed owner differs from the staff owner")
+            elif isinstance(owner, ProvedAbsentUnit):
+                return ProvedAbsentOwner(pane=owner.pane, owner=staff_owner)
+        return owner
+
+    def reported_unit(self, production_name: str, name: str) -> UnitOwner:
+        """Keep failed pane observations visible in the report."""
+        owner = self.checked_unit(production_name, name)
+        if isinstance(owner, ProvedAbsentUnit) and (failures := self.report_failures):
+            return UnknownUnit(failures[0])
+        return owner
 
     def status_units(self, production_name: str) -> dict[str, LabeledSession]:
         """Return pane details only when the enumeration is complete."""
@@ -1031,11 +1234,16 @@ def production_members(record: staff.StaffSnapshot) -> dict[str, tuple[staff.Sta
 
 def group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledSession], *,
                        record: staff.StaffSnapshot | None = None,
-                       sources: MemberSources | None = None) -> LabeledProductions:
+                       sources: MemberSources | None = None,
+                       test_showrunner: staff.StaffRow | None = None) -> LabeledProductions:
     """Join native runtime identities to their recorded parents."""
     record = record if record is not None else staff.snapshot()
     sources = sources if sources is not None else member_sources()
-    return _group_labeled_sessions(marked, record, production_members(record), sources.launches)
+    membership = production_members(record)
+    if test_showrunner is not None:
+        membership[test_showrunner.name] = tuple(row for row in staff.active(record, "test_unit")
+                                                if row.reports_to(test_showrunner.id))
+    return _group_labeled_sessions(marked, record, membership, sources.launches)
 
 
 def retained_session_labels(marked: SessionLabelObservations | Iterable[LabeledSession], row: staff.StaffRow, production_name: str, *,
@@ -1094,8 +1302,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
             if not unproved:
                 stopped = isinstance(unit.claude, ClaudeNotRunning)
                 if candidates and not stopped:
-                    report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                                   pid=process_pid(unit))
+                    report_anomaly(thread_anomaly(unit), pid=process_pid(unit))
                 if len(candidates) != 1:
                     continue
                 if not stopped:
@@ -1103,13 +1310,15 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
         assigned = False
         for candidate in sorted(candidates):
             row = record.by_id(candidate)
-            if row is None or row.kind != "unit":
+            if row is None or base_kind(row.kind) != "unit":
                 continue
             production_name = parents.get(row.id)
             if production_name is None:
+                if row.kind == "test_unit":
+                    continue
                 parent = record.parent_of(row)
                 if (isinstance(row.worktree, staff.RemovedWorktree)
-                        or (parent is not None and parent.kind == "showrunner"
+                        or (parent is not None and base_kind(parent.kind) == "showrunner"
                             and isinstance(parent.doc, staff.WrappedDoc))):
                     continue
                 report_anomaly(f"{row.name}: no showrunner staff parent", pid=process_pid(unit))
@@ -1134,8 +1343,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
                                pid=process_pid(unit), check_identity=False,
                                exited_pid=herdr.exited_process_pid(unit.claude.reason) or 0)
             elif process_pid(unit):
-                report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                               pid=process_pid(unit), check_identity=False)
+                report_anomaly(thread_anomaly(unit), pid=process_pid(unit), check_identity=False)
     units: dict[str, dict[str, LabeledSession]] = {}
     for production_name, production in found.items():
         units[production_name] = {}
@@ -1163,9 +1371,11 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
         name: {row.name: registry_owners[row.current_session] for row in rows if row.current_session in registry_owners}
         for name, rows in membership.items() if any(row.current_session in registry_owners for row in rows)
     }
+    staff_owners = {name: {row.name: staff.resolve_owner(record, row.id) for row in rows}
+                    for name, rows in membership.items()}
     return LabeledProductions(units, {production_name: tuple(row.name for row in rows)
                                      for production_name, rows in membership.items()}, tuple(unassigned), unreadable,
-                              registry_failures, owners_by_production)
+                              registry_failures, owners_by_production, staff_owners)
 
 
 def session_staff_and_directors(
@@ -1255,9 +1465,9 @@ def repair_marks() -> list[RepairedSessionLabels]:
     live = sessions.running_sessions()
     repaired: list[RepairedSessionLabels] = []
     if live:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
-        places = herdr.herdr_places()
+        places = pane_reader.herdr_places()
         seen: set[str] = set()
         for session in live:
             pid, identity = session["pid"], session["sessionId"]
@@ -1265,8 +1475,8 @@ def repair_marks() -> list[RepairedSessionLabels]:
             if identity in seen or record.by_current_session(identity) is None:
                 continue
             if place is None:
-                place = herdr.process_placement(pid)
-            if isinstance(place, herdr.UnprovedHerdrPlacement):
+                place = pane_reader.process_placement(pid)
+            if isinstance(place, pane_reader.UnprovedHerdrPlacement):
                 report_anomaly(f"{identity}: {place.reason}", pid=pid, check_identity=False)
             if not isinstance(place, HerdrPlace):
                 continue
@@ -1275,12 +1485,12 @@ def repair_marks() -> list[RepairedSessionLabels]:
             client = herdr.Herdr(place.session)
             herdr.forget_pane_evidence(place.session, place.pane)
             try:
-                info = herdr.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
+                info = pane_reader.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
                                          "pane launch repair process info")
-                owner = herdr.foreground_pane_owner(info)
-                if not isinstance(owner, herdr.ProvedClaudeForeground) or owner.pid != pid:
+                owner = pane_reader.foreground_pane_owner(info)
+                if not isinstance(owner, pane_reader.ProvedClaudeForeground) or owner.pid != pid:
                     continue
-                native = herdr.read_foreground_pane_owner(owner, {})
+                native = pane_reader.read_foreground_pane_owner(owner, {})
                 if native.current_identity != identity:
                     continue
                 entry = pane_record.running_launch(session, place, owner.cwd if isinstance(owner.cwd, str) else "")
@@ -1340,15 +1550,6 @@ def main(arguments: list[str] | None = None) -> int:
 
 def inbox_path(identity: staff.StaffId) -> Path:
     return staff.record_path().parent / "inbox" / f"{identity}.pending.json"
-
-
-def worker_inbox_path(session_dir: str | Path, name: str) -> Path:
-    """Select the fixed staff inbox or the unpublished admission inbox."""
-    folder = Path(session_dir)
-    find_member = cast(Callable[[Path, str], staff.StaffRow | None],
-                       import_module("scripts.production.worker_admission").member)
-    member = find_member(folder, name)
-    return inbox_path(member.id) if member is not None else folder / f"{name}.pending.json"
 
 
 if __name__ == "__main__":

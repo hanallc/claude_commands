@@ -42,6 +42,21 @@ It returns open waits in start order; the newest wait on a target replaces its e
 `phase_waits.phase_waits` excludes unit waits.
 The Units board reads these reasons from the run events it already reads.
 
+A director's declared turn wait belongs to the phase when exactly one phase is open.
+With zero or several open phases, the declaration names the work in a unit wait.
+If a new declaration names different work, the recorder ends the old unit wait as `Unclosed` and starts a new wait.
+The recorder removes the status prefix from the work and capitalizes its first letter.
+The unit wait records the supplier's name or `the user` in `wait_by`.
+If the recorder cannot find one supplier name, it records `a peer`.
+The board uses `the answer arrives` as the condition for ending the wait.
+An explicit address prefix names the supplier.
+Without a prefix, a declaration that contains the word `peer` leaves the supplier unresolved.
+For other supplier declarations, the recorder uses the run's showrunner when available.
+A direct reply or a verified postmaster forward from the named supplier ends a supplier wait.
+Typed input or a verified user relay from the showrunner ends a user wait.
+The prompt hook removes `turn_wait.json` when it ends either wait.
+Unit waits leave phase pause time and ETA unchanged.
+
 | Source | Where | Gives |
 |---|---|---|
 | Showrunner registrations | notifier timers under `~/.local/state/notifier/showrunner-*` (`NOTIFIER_STATE_DIR`), via `showrunners.registered_showrunners()` | Owner staff id; staff supplies the current session, name, and document; native records supply the socket |
@@ -245,8 +260,9 @@ An in-flight notice blocks a second notice for one send budget.
 A worker's owner is its director.
 Other staff senders use their first showrunner ancestor.
 The notice addresses a staff owner by its staff id, so two units with one name stay distinct.
-Senders without a staff row use `failed_lookup_owners` from `send.conf`, then `unit_anomalies_to` from `production.conf`.
-Staff senders without a parent also use `unit_anomalies_to`.
+`failed_lookup_owners` in `send.conf` maps senders without a staff row to duties.
+If the map has no entry, use the duty in `unit_anomalies_to` from `production.conf`.
+Staff senders without a parent also use the duty in `unit_anomalies_to`.
 The detector sends notices as `send.py` and ignores failures from that sender.
 Detector errors print one stderr line and preserve the failed send's result.
 
@@ -272,7 +288,7 @@ The hook never sends a message. Successes, socket misses, and unrelated failures
 
 Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" --here ...` with the text on stdin. `remote()` reads the outcome word from the last stdout line there, prefixing the detail `on <host>: `; a run that prints no outcome line (usage errors, `cannot take messages`, ambiguity, `no roster session has address`, which go to stderr) returns `FAILED: ssh <host>: <reason>`. Action flags are forwarded only for `--to user`.
 
-Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`):
+Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`). Once Review has made `message/review-asks.jsonl`, a Review Ask entry also goes to that file under the same lock (see [review-links.md](review-links.md)):
 
 | Line | Exit | Meaning |
 |---|---|---|
@@ -291,7 +307,7 @@ Usage errors, the stderr-only refusals above, an unreadable `--file` and an empt
 `send.py` uses the checked relay for every Claude socket delivery on both hosts while postmaster is off.
 `_postmaster_recipient` returns `RecipientNotInRegistry` for all recipients.
 The direct relay receives the original timeout and logs `unresolved`.
-When Herdr reports one foreground Claude PID with unavailable argv, the relay can use the registry for the exact conversation.
+When the pane has one foreground Claude PID with unavailable argv, the relay can use the registry for the exact conversation.
 This route requires one registry record with the same live PID, process start, and a socket path.
 The conversation ID must be a canonical UUID.
 A pane report that names a different conversation or is unreadable prevents this route.
@@ -300,6 +316,17 @@ The relay checks the current registry, connected peer PID, and process start bef
 
 The relay runs `command claude -p` with Sonnet, auto mode, and only the `SendMessage` tool.
 It disables MCP, slash commands, and settings sources and removes inherited `CLAUDE_*` variables.
+For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
+The relay uses the workers account while its Claude route is active.
+The relay uses the existing caller account selection when the role has no account or the sender has no staff role.
+An announcement relay uses the staff snapshot from the send.
+If staff cannot be read, a Claude announcement relay uses the caller account selection.
+A verified Codex worker can receive the announcement through its native thread.
+If a staff sender falls back to the default home, the relay checks credit for the numbered account that matches its login.
+An account refusal returns `REFUSED` before the relay starts and creates no queue entry.
+The queue saves the sender's fixed staff ID when it identifies a staff role.
+Socket queue recovery uses that ID to find the sender's current role.
+The saved native sender ID still identifies the sender in the message.
 The relay prompt gives the target, the summary and the short `RELAY_MESSAGE_STAND_IN` text.
 The prompt does not carry the message, so a long message takes no longer to relay than a short one.
 The PreToolUse hook approves the first `SendMessage` call and sets its `to`, `message`, and `summary` to the approved values.
@@ -317,7 +344,7 @@ A cold GPG agent causes queueing with `gpg-agent is cold on <machine>: run githu
 Claude queue records live under the recipient's session ID in `STATE/queue/`.
 The queue keeps the latest message per `--key`.
 `pending` prints and clears the messages.
-`--key` with `--repeat-minutes` skips a repeat within the window.
+`--key` with `--repeat-minutes` skips an ordinary repeat within the window. User announcements bypass the repeat window.
 `ack` skips every later send with the key until `reopen`.
 
 The relay name has the form `relay/<sender>`. A name alone does not identify a relay: a real session can use the same form. The message body always carries `Shown sender: <display name>`, even when the display name equals `--from`. The conversation-pause hook reads the original sender with `relay_identity.message_sender_name` for scheduled messages and its return question. The native SendMessage miss hook resolves the exact target through staff. A non-staff name can use a live roster row. Verified relay recovery retains its saved sender lookup. This name is display text. `send.py` records the runtime sender ID separately.
@@ -441,6 +468,13 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
+For an unconfirmed agent relay, each retry checks for a receipt without another relay.
+Review uses `delivery_tries` from `review_links.conf`, including the first send.
+Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
+The sender counts an older claim without a count as one send.
+At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.
+Receipt queries do not use a try.
+
 A failed stage write stops the send before its next step.
 A concurrent retry reads the saved stage and receipt.
 A publishing reservation without a receipt or file evidence reports unconfirmed delivery with exit 3.
@@ -553,18 +587,25 @@ Each evidence cell names the request id and the report, receive or transcript li
 ### `broadcast.py`: groups on both machines
 
 ```
-broadcast.py [--here] --from NAME (--all TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
+broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
              --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...
 ```
 
-`BroadcastGroup = AllRoles | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
+`BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
-Every group excludes closed workers before delivery and empty-group checks.
+An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
+An announcement selects running sessions.
+It attempts a verified route even if the worker status or Codex session name is unknown.
+The gray line counts omitted sessions, including workers the roster proves closed.
+The announcement reports workers with unknown or incomplete evidence as `not reached` if they have no verified route.
+It reports unavailable producers, showrunners and unit directors as `not reached`.
+The same filter applies to delivery and empty-group checks.
 The roster keeps these rows for direct sends and other readers.
 
 | Flag | Members |
 |---|---|
-| `--all` | every eligible row |
+| `--all` | every eligible row, including producers |
+| `--producers` | roster rows whose session or thread matches the current session of a producer in staff |
 | `--showrunners` | role `showrunner` |
 | `--units` | every unit director; after `--production <showrunner name or session: address>`, unit directors whose `UnderShowrunner.address` matches that showrunner |
 | `--agents` | every worker and freestanding session, Claude and Codex |
@@ -578,24 +619,63 @@ The roster keeps these rows for direct sends and other readers.
 - Broadcast runs `send.py --to <address> --from <sender> --here --text ...` for each selected `Messageable` row.
   It runs up to 24 sends at a time (`AT_ONCE`) without action flags.
   If a recipient disappears after the roster read, the delivery fails on that machine.
-  Each selected `CannotReceiveMessages` row prints the refusal from `send.py`.
+  An ordinary broadcast prints the refusal from `send.py` for each selected non-worker with `CannotReceiveMessages`.
   These refusals do not affect the sent count or the exit status.
+- For an announcement to a group that includes workers, each machine reads its roster again after its first send pass.
+  It sends to selected workers that start during the first pass.
+  It retries a worker only when the first send failed before submission.
+  If the second read proves the worker stopped or closed after a failure before submission, the gray count includes it.
+  Each read prints roster problems as diagnostics and uses the rows it can read.
+  A failed staff read appears in the announcement report and causes exit 1.
+  A missing staff file counts as a failed read.
+  The command prints the sender's staff diagnostic even when delivery succeeds.
+  A message that `send.py` forwards to a worker's director counts as delivered.
+  A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
+  Recorded test recipients keep their staff identity for delivery and retry.
+- An ordinary broadcast counts kept messages separately and reports why each message was kept.
+  A kept message leaves the ordinary broadcast exit status unchanged.
+  An announcement lists a kept message under sessions not reached.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
 - `--of` is resolved once across both machines before any delivery: one director gives its machine and address; several give exit 2 with `<target> matches more than one unit director:` and their addresses; none gives `unknown unit <target>; known units:`. If the other machine is not reached, `--of` sends nothing: one `NOT sent` line, exit 1. `--of` without a following `--workers` is a usage error.
 - `--production` resolves a showrunner's staff name or session address across both machines before delivery.
   An unknown or ambiguous target exits 2 and lists the known or matching showrunners.
-  Any roster problem on either machine stops the whole command before delivery.
-  The command prints one `NOT sent: <first problem>` line and exits 1.
+  A staff read failure stops delivery on the affected machine.
+  The report names each missed unit that the roster or staff record identifies.
+  The other machine delivers when it can identify the production and match unit directors to their staff parent.
+  An ordinary production broadcast sends nothing if the peer roster is unreachable.
+  A production announcement can deliver locally if it can verify the production and its local unit directors.
+  Other roster problems stop the command before delivery. The command reports the first problem and exits 1.
   Roster warnings permit delivery.
   A scope without a later `--units` exits 2 with the usage line.
   The closing line names `unit directors of <production>`.
 - Remote replay carries the resolved address and production through the internal `--resolved-production` spelling.
-  The replay also requires a roster without problems before delivery.
+  If the first machine cannot read staff, the other machine resolves the production before delivery.
   The internal `--all-units` spelling keeps an unscoped group independent of an earlier production scope.
-- Output: `<shown name> [<address>] - <outcome>[: <detail>]`. The outcomes are `sent`, `no live session` and `NOT sent`. The address appears in brackets only when it differs from the shown name. The shown name includes the job, so there is no role column. A group with no member besides the sender prints `<group> - none on this machine` on each machine. The report ends with `<N> sent in <S> s` and the closing line. Exit 0 when nothing is `NOT sent`, 1 otherwise, 2 for usage. Roster problems print as `broadcast: roster: <problem>`. Without a production scope, delivery to the other rows continues.
-- Library API: `broadcast(sender, texts: Mapping[BroadcastGroup, str], *, scope=ALL_MACHINES) -> list[Delivery]` runs the same orchestration as the command; `report(deliveries) -> bool`; `send(session, sender, text, *options) -> str` (empty on success). `codex_winddown.announce()` calls `broadcast.broadcast(sender, {Showrunners(): ..., UnitDirectors(): ...})` and `broadcast.report`.
+- An ordinary broadcast uses `<shown name> [<address>] - <outcome>[: <detail>]`.
+  The outcomes are `sent`, `sent (started during the send)`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
+  The address appears in brackets when it differs from the shown name.
+  A producer's `held` line uses the staff name. Other lines use the roster name, which can include the job.
+  An ordinary broadcast reports a skipped or replaced send as `skipped` with its reason. This outcome leaves the sent count and exit status unchanged.
+  An announcement groups local sessions under Producers, Showrunners, Unit directors, Workers, and Sessions for other roles.
+  The report shows one sent count for the other machine and lists each failed delivery.
+  The terminal displays the headings in blue and the successful second-pass deliveries in green.
+  An announcement reports each failed delivery to a running session as `not reached`.
+  The `Sessions not reached - ` line lists those sessions and unreachable machines.
+  The report also lists the other machine's `kept`, `held` and `skipped` results.
+  The line `N sessions not sent (no error)` includes the gray count from both machines.
+  The terminal displays the count in gray when it supports color.
+  An empty group prints `<group> - none on this machine` on each machine.
+  If the command selects `--producers`, a failed staff read also reports `producers - NOT sent`.
+  An ordinary report ends with `<N> sent in <S> s` and the message footer.
+  An announcement report ends with `Sent to N sessions.`.
+  The command exits 1 on `NOT sent` or `not reached`. It exits 2 on a usage error and 0 on success.
+  Roster problems print as `broadcast: roster: <problem>`.
+  Without a production scope, delivery to the other rows continues.
+- The library function `broadcast(sender, texts: Mapping[BroadcastGroup, str], *, scope=ALL_MACHINES) -> list[Delivery]` uses the same delivery procedure as the command.
+  `report(deliveries) -> bool` prints the report and returns `False` on delivery failure.
+  `send(session, sender, text, *options) -> str` returns an empty string for `sent` or `kept` and a reason for `skipped`, `NOT sent` or `not reached`.
 
-Callers: `/announce` (`--all`), `/unit:announce` (`--units`), `/showrunner:announce` (`--showrunners`), each on both machines, and `/codex_winddown`.
+The commands `/announce` (`--all`), `/producer:announce` (`--producers`), `/unit:announce` (`--units`), and `/showrunner:announce` (`--showrunners`) use both machines.
 
 ### `top_level.py`
 
@@ -618,7 +698,9 @@ It asks showrunners to give the message to their unit directors.
 
 ### `process_table.py`
 
-`Process(pid, parent, command, arguments)` (`NamedTuple`); `snapshot() -> dict[int, Process]` runs `PS` (from `PROCESS_TABLE_PS`, read at import); `is_codex_agent(process)` recognizes `codex exec`. Standard library only, importing no other script; `roster.py`, `broadcast.py` and `codex_winddown.py` read it.
+`Process(pid, parent, command, arguments)` is a `NamedTuple`.
+`snapshot() -> dict[int, Process]` runs `PS`.
+The module reads `PROCESS_TABLE_PS` at import and uses only the standard library.
 
 ### `codex_daemon.py`
 
@@ -634,7 +716,9 @@ It asks showrunners to give the message to their unit directors.
 - `ActionRequired(text)`, `NoActionRequired()`, `UserAction = ActionRequired | NoActionRequired`, `ActionUnstated()`, `ActionRefused(reason)`, `ActionAllowed()`.
 - `parse_user_action(action, no_action) -> UserAction | ActionUnstated | ActionRefused` refuses both flags together, empty text and placeholder text (`none`, `n/a`, `nothing`, `no action`, `-`, any case).
 - `refused_at(action, priority) -> ActionAllowed | ActionRefused` refuses `NoActionRequired` above priority 0.
-- `first_line(action, session)`: `Action: <text>` or `No action needed.`, with an optional `Session: <name>` line above it (`SessionLine | NoSessionLine`); `FIX` is the recovery text and `REFUSED_BEFORE_SENDING` the stderr marker.
+- `notification_header(action, session)` includes a line for each session or action present. The session line comes first.
+- `notification_message(action, body, session)` joins the header and body with a line break when both are present.
+- `FIX` gives the recovery text. `REFUSED_BEFORE_SENDING` gives the stderr marker.
 
 `scripts/notify/pushover.py --text-id ID --value k=v…` is the direct phone boundary.
 It refuses a missing template before review, credentials, claims, or posting.
@@ -686,7 +770,9 @@ Release recalculates the priority of a kept decision.
   Use `send.py --urgent` for urgent messages.
 - **Codex sessions** read `~/.codex/AGENTS.md`, workers included. Codex has no scriptable list, so its text points to `roster.py`, `send.py` and `broadcast.py` for every kind. `codex/AGENTS-messaging.md` is the source: listing, sending, groups, messaging the user, "Outcomes and recovery", partly missing results, the message rules, the sandbox rerun, the images and links rules, and the user-specified behavior rule.
 - Both texts carry the same outcome and recovery words.
-- `scripts/message/install_codex_agents.py [--machine HOST] [--agents-file PATH]` writes that text into `~/.codex/AGENTS.md` between `<!-- claude-messaging: begin -->` and `<!-- claude-messaging: end -->`:
+- `scripts/message/install_codex_agents.py [--machine HOST] [--agents-file PATH | --codex-home PATH]` installs that text in `AGENTS.md`.
+  The default file is `~/.codex/AGENTS.md`. Use `--codex-home` to select the file in a private account.
+  The installer writes between `<!-- claude-messaging: begin -->` and `<!-- claude-messaging: end -->`.
   - No markers: appends the block, creating the file and parent if needed.
   - Exactly one begin and one end, begin first: replaces only the block.
   - Any other marker state: exits 1 with the file unchanged.
@@ -708,8 +794,8 @@ Release recalculates the priority of a kept decision.
 - `scripts/notify/user_action.py`, `scripts/notify/pushover.py` — the message-to-user gate; `scripts/notify/review.py` — the clarity review
 - `scripts/message/escalate.py`, `scripts/agents/restart_support.py`, `scripts/agents/restart.py` — held and shutdown messages
 - `scripts/agents/test_support.py` — shutdown send guard
-- `codex/AGENTS-messaging.md`, `scripts/message/install_codex_agents.py`, `commands/message.md`, `commands/announce.md`, `commands/unit/announce.md`, `commands/showrunner/announce.md`, `commands/notify_top_level.md`, `commands/alert_user.md` — instructions
-- Tests: `scripts/message/test_{roster,send,postmaster,codex_daemon,process_table,sessions,top_level,install_codex_agents}.py`, `scripts/notify/test_pushover.py`, `scripts/production/test_{broadcast,codex_winddown}.py`, `scripts/agents/test_*.py` (`test_send_guard.py` proves the guard); `mods/postmaster/tests/*.test.ts` exercise fake call sets and kit-loaded hooks
+- `codex/AGENTS-messaging.md`, `scripts/message/install_codex_agents.py`, `commands/message.md`, `commands/announce.md`, `commands/producer/announce.md`, `commands/unit/announce.md`, `commands/showrunner/announce.md`, `commands/notify_top_level.md`, `commands/alert_user.md` — instructions
+- Tests: `scripts/message/test_{roster,send,postmaster,codex_daemon,process_table,sessions,top_level,install_codex_agents}.py`, `scripts/notify/test_pushover.py`, `scripts/production/test_broadcast.py`, `scripts/agents/test_*.py` (`test_send_guard.py` proves the guard); `mods/postmaster/tests/*.test.ts` exercise fake call sets and kit-loaded hooks
 
 ## Invariants
 
@@ -720,7 +806,8 @@ Release recalculates the priority of a kept decision.
 - A source that cannot be read becomes one problem line naming it; the rest still prints. Every consumer prints `Roster.problems` and continues.
 
 - Every address is unique on both machines: `session:<id>`, `worker:<parent>/<worker>`, `codex:<thread id>`.
-  A `CannotReceiveMessages` row has an empty address and takes no messages. Broadcast skips that row.
+  A `CannotReceiveMessages` row has an empty address and takes no messages.
+  Broadcast skips worker rows with this reach.
 
 - Pane state determines whether a worker can receive a message.
 
@@ -732,11 +819,9 @@ Release recalculates the priority of a kept decision.
 
 - `--all-workers` appears in no command file or Codex text.
 
-- `process_table` imports none of `roster`, `broadcast` or `codex_winddown`, so `broadcast.py` imports `roster.py` without a cycle.
+- `process_table` uses only the standard library, so `broadcast.py` can import `roster.py` without a cycle.
 
 - `running_sessions()` and `live_sessions()` select per record through their own predicate; a change to `running_session` keeps that. `sessions.process_start` is the one process-start reader. A record with a `procStart` is running only while it matches its process, socket or not, so a phantom is never a roster row, a broadcast line, an unreachable line or a cause of name ambiguity. A headless run (`sessions.headless`) is never running either, so a relay is never a roster row and no name lookup finds it.
-
-- A role-key or signature change in `broadcast.broadcast` carries `codex_winddown.py` and `test_codex_winddown.py`.
 
 - The mod writes its claim before checking the outbox entry. The client withdraws the entry before checking the claim. An unconfirmed claimed send gets no relay or queued copy.
 
@@ -802,7 +887,6 @@ Release recalculates the priority of a kept decision.
 - Read `/proc/<pid>/stat` as bytes: the kernel's 15-byte `comm` limit can cut a process name inside a UTF-8 character.
 - When `process_start` returns `None` (malformed stat, `ps` failure), a record with a `procStart` is not running until its start reads again, socket or not.
 - The macOS `ps -o lstart=` path is covered in tests only with a faked `ps`.
-- `codex_winddown.start()` keeps the first record per name, so it depends on `sessions.live_sessions()` listing the newest first.
 
 **Imports**
 - Repository modules share one package identity.
@@ -830,8 +914,6 @@ Release recalculates the priority of a kept decision.
 - A session's role from its name (a Claude worker's slot role is the one value read from a name); a transport-specific route state in `broadcast.py`; name matching for membership or sender exclusion; a `--json` field for `RosterEntry.session`.
 
 - `live_sessions()` as `running_sessions()` filtered by the socket check; making `procStart` required.
-
-- A module-wide ban on wind-down calling `broadcast`.
 
 - Writing AGENTS.md in place.
 
@@ -861,8 +943,6 @@ Release recalculates the priority of a kept decision.
 - **Shutdown tests can never reach the user's phone.** Two fixture alerts once reached it from a test whose fake had gone stale. The guard fails at the last call before a real process, so a stale fake fails loudly instead of sending.
 
 - **The installer writes atomically.** `Path.write_bytes` truncates first, so a failed in-place write would erase the user's rules outside the block and leave markers every later install refuses.
-
-- **The process table has its own module** so `broadcast.py` can import `roster.py` without a cycle, and roster, broadcast and wind-down share one reader.
 
 The owning machine reads account attribution and includes it in the snapshot.
 Claude rows use their process configuration.

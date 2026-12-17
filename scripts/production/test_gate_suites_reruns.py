@@ -11,11 +11,40 @@ from typing import final
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.production import gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, gate_suites
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.test_times import gate_record
 from pathlib import Path
+
+SECOND_TEST = '''
+
+class SecondTest(unittest.TestCase):
+    def test_second(self):
+        with (state / "second-test-runs").open("a") as output:
+            output.write("ran ")
+'''
+SETUP_FAILURE_TEST = '''
+
+class SetupTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        marker = state / "class-setup-failed"
+        if not marker.exists():
+            marker.write_text("once")
+            raise RuntimeError("fixture class setup failure")
+
+    def test_after_setup(self):
+        pass
+'''
+
+
+def timed_tests(result: gate.GateJobResult) -> list[str]:
+    if isinstance(result.times, (gate_record.NoModuleTimes, gate_record.TimingNotApplicable)):
+        raise AssertionError(f"{result.module} has no module times")
+    return sorted(test["test"] for test in result.times["tests"])
 
 
 @final
@@ -27,7 +56,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
             '        import subprocess\n'
             + '        subprocess.run(["cargo", "--version"], check=False)\n'
             + '        if (state / "sample-module-memory").exists():', 1))
-        self.configure_gate("merge_gate_governor_gib=4")
+        self.configure_gate("gate_memory_limit_gib=4")
         self.record_module_peaks({"hooks/test_first.py": 48.0})
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
@@ -41,10 +70,10 @@ class MergeGateRerunsTests(GateSuitesFixture):
         starts = [event for event in self.module_events() if event["event"] == "start"]
         self.assertEqual(len(starts), 1)
         self.assertNotIn("Rerun alone:", output.getvalue())
-        self.assertEqual(gate.read_measures(self.state / "runner/module_peak_mib.json"),
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"hooks/test_first.py": 48.0})
         message, = [call for call in self.calls() if call["tool"] == "send.py"]
-        self.assertEqual(message["args"][:4], ["--to", "sdlc", "--from", "gate"])
+        self.assertEqual(message["args"][:4], ["--to", self.gate_alert_address, "--from", "gate"])
         text = message["args"][message["args"].index("--text") + 1]
         self.assertIn("the gate fails", text)
         self.assertNotIn("runs again alone", text)
@@ -57,7 +86,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for mode in gate.SuiteMode:
             with self.subTest(mode=mode):
                 self.restore_fixture(("lib", "hooks"))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, self.environment), \
                         self.sampling_module_memory({"hooks/test_first.py": (5120.0, 64.0)}), redirect_stdout(output):
@@ -75,7 +104,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
                 self.assertIn("passed on rerun alone; first run", output.getvalue())
                 messages = [call for call in self.calls() if call["tool"] == "send.py"]
                 self.assertEqual(len(messages), 1)
-                self.assertEqual(messages[0]["args"][:4], ["--to", "sdlc", "--from", "gate"])
+                self.assertEqual(messages[0]["args"][:4], ["--to", self.gate_alert_address, "--from", "gate"])
                 text = messages[0]["args"][messages[0]["args"].index("--text") + 1]
                 for detail in (mode.value, "integration", self.base[:7], "hooks/test_first.py", "5.000 GiB",
                                "limit 4 GiB", "runs again alone"):
@@ -86,9 +115,9 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for reruns, samples, passed in cases:
             with self.subTest(reruns=reruns):
                 self.restore_fixture(("hooks",))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
-                                         f"memory_stop_reruns={reruns}")
+                                         f"memory_stop_reruns={reruns}\nrerun.max_failed_modules=0\n")
                 self.record_module_peaks({"hooks/test_first.py": 48.0})
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, self.environment), \
@@ -97,7 +126,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
                 self.assertEqual(run.passed, passed, output.getvalue())
                 self.assertEqual(len(started), len(samples))
                 self.assertEqual(len(run.executions), len(samples))
-                peaks = gate.read_measures(self.state / "runner/module_peak_mib.json")
+                peaks = read_measures(self.state / "runner/module_peak_mib.json")
                 self.assertEqual(peaks, {"hooks/test_first.py": 64.0 if passed else 48.0})
                 stops = [job for job in started if job.killed_for]
                 messages = [call for call in self.calls() if call["tool"] == "send.py"]
@@ -118,7 +147,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
             self.write(self.state / ("red-" + suite), "red")
         self.write(self.checkout / "scripts/lib/test_third.py",
                    (self.checkout / "scripts/lib/test_first.py").read_text())
-        self.configure_gate("merge_gate_governor_gib=4")
+        self.configure_gate("gate_memory_limit_gib=4")
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
                 self.sampling_module_memory({"hooks/test_first.py": (5120.0, 32.0)}), redirect_stdout(output):
@@ -134,7 +163,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for samples, passed in (((5120.0, 32.0), True), ((5120.0, 5120.0), False)):
             with self.subTest(passed=passed):
                 self.restore_fixture(("hooks",))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 self.write(self.state / "send-fails", "fail")
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, self.environment), \
@@ -199,7 +228,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual(sum(row["event"] == "finish" for row in events[:first_rerun]), self.module_count - 2)
         self.assertEqual([row["event"] for row in events[first_rerun:]], ["start", "finish", "start", "finish"])
         runner = self.state / "runner"
-        timings = gate.read_measures(runner / "module_seconds.json")
+        timings = read_measures(runner / "module_seconds.json")
         history = gate.read_history(runner / "module_history.json")
         for first in first_results[:self.module_count + 1]:
             if first.suite != "types":
@@ -213,7 +242,9 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for call in scopes[1:]:
             self.assertEqual(call["args"][:len(flags)], flags)
         for call in scopes[-2:]:
-            self.assertEqual(sum(previous["args"] == call["args"] for previous in scopes), 2)
+            # A rerun names the failed test after the module's first-run arguments.
+            self.assertEqual(call["args"][-1], "FixtureTest.test_gate_fixture")
+            self.assertEqual(sum(previous["args"] == call["args"][:-1] for previous in scopes), 1)
         self.assertFalse(any("basedpyright" in " ".join(call["args"]) for call in scopes))
 
     @gate_suites("lib", "hooks")
@@ -232,6 +263,57 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual([event["event"] for event in events[-2:]], ["start", "finish"])
         self.assertTrue(all(event["suite"] == "hooks" for event in events[-2:]))
         self.assertEqual(sum(event["event"] == "start" for event in events), self.module_count + 1)
+
+    @gate_suites("hooks")
+    def test_whole_machine_memory_stop_reports_red_without_a_rerun(self) -> None:
+        machine = gate.WholeMachine(rerun_failed_modules=True, module_memory_stop=gate.BoxModuleMemoryStop(8))
+        output = io.StringIO()
+        with (mock.patch.dict(os.environ, self.environment),
+              self.sampling_module_memory({"hooks/test_first.py": (9216.0, 32.0)}),
+              redirect_stdout(output)):
+            run = gate.run_suites(self.checkout, machine=machine)
+        log = output.getvalue()
+        self.assertFalse(run.passed, log)
+        result, = run.executions
+        self.assertEqual(run.jobs, (result,))
+        self.assertTrue(result.memory_stopped)
+        self.assertIn("hooks: RED", log)
+        self.assertIn("hooks/test_first.py killed: peak memory 9.000 GiB exceeds the box module memory stop of 8 GiB", log)
+        self.assertIn("Largest module peak: 9.000 GiB (sampled memory); module: hooks/test_first.py", log)
+        self.assertEqual(result.peak_mib, 9216.0)
+        self.assertEqual([event["event"] for event in self.module_events()], ["start"])
+        self.assertFalse(any(call["tool"] == "send.py" for call in self.calls()))
+
+    @gate_suites("lib", "hooks")
+    def test_a_rerun_runs_only_the_failed_tests_of_its_module(self) -> None:
+        module = self.checkout / "scripts/lib/test_first.py"
+        self.write(module, module.read_text() + SECOND_TEST)
+        self.write(self.state / "fail-first-lib", "fail")
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout)
+        self.assertTrue(run.passed, output.getvalue())
+        self.assertRegex(output.getvalue(), r"Rerun alone: lib/test_first.py passed \(first run exit 1, [\d.]+ s\)")
+        first, rerun = (job for job in run.executions if (job.suite, job.module) == ("lib", "test_first.py"))
+        self.assertEqual(gate.rerun_scope(first), gate.FailedTests(("FixtureTest.test_gate_fixture",)))
+        self.assertEqual(timed_tests(first), ["FixtureTest.test_gate_fixture", "SecondTest.test_second"])
+        self.assertEqual(timed_tests(rerun), ["FixtureTest.test_gate_fixture"])
+        self.assertEqual((self.state / "second-test-runs").read_text(), "ran ")
+        # A partial rerun does not measure the whole module.
+        cpu = read_measures(self.state / "runner/module_cpu_seconds.json")
+        self.assertEqual(cpu["lib/test_first.py"], first.cpu_seconds)
+
+    @gate_suites("lib", "hooks")
+    def test_a_class_setup_failure_reruns_the_whole_module(self) -> None:
+        module = self.checkout / "scripts/lib/test_first.py"
+        self.write(module, module.read_text() + SETUP_FAILURE_TEST)
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout)
+        self.assertTrue(run.passed, output.getvalue())
+        first, rerun = (job for job in run.executions if (job.suite, job.module) == ("lib", "test_first.py"))
+        self.assertEqual(gate.rerun_scope(first), gate.WHOLE_MODULE)
+        self.assertEqual(timed_tests(rerun), ["FixtureTest.test_gate_fixture", "SetupTest.test_after_setup"])
+        cpu = read_measures(self.state / "runner/module_cpu_seconds.json")
+        self.assertEqual(cpu["lib/test_first.py"], rerun.cpu_seconds)
 
     def test_scope_skips_disabled_failed_probe_and_existing_builds_slice(self) -> None:
         for reason in ("disabled", "probe", "existing"):
@@ -252,17 +334,35 @@ class MergeGateRerunsTests(GateSuitesFixture):
                            "existing": "gate already runs in builds.slice"}[reason]
                 self.assertIn("Module scope skipped: " + message, output.getvalue())
 
-    @gate_suites(*FIXTURE_FOLDERS[:gate.RERUN_LIMIT])
+    @gate_suites(*FIXTURE_FOLDERS)
     def test_more_than_the_rerun_limit_keeps_all_first_failures(self) -> None:
-        failed_suites = self.suites[:gate.RERUN_LIMIT]
-        for suite in failed_suites:
+        for suite in self.suites:
             self.write(self.state / ("red-" + suite), "red")
         result = self.run_gate("--tests-only")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(f"{gate.RERUN_LIMIT + 1} modules failed; this is a real breakage, not load", result.stdout)
+        self.assertIn("9 modules failed; this is a real breakage, not load", result.stdout)
         self.assertNotIn("Rerun alone:", result.stdout)
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertEqual(len(starts), self.module_count)
+
+    def test_an_unusable_rerun_limit_stops_the_gate_before_any_module(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
+                                 "rerun.max_failed_modules=-1\n")
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "start_gate_job") as start,
+              self.assertRaisesRegex(GateRefused, r"rerun\.max_failed_modules='-1'")):
+            _ = gate.run_suites(self.checkout)
+        start.assert_not_called()
+
+    def test_an_unusable_rerun_limit_stops_a_full_whole_machine_gate(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
+                                 "rerun.max_failed_modules=-1\n")
+        machine = gate.WholeMachine(rerun_failed_modules=False)
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "start_gate_job", side_effect=AssertionError("The gate started a module.")) as start,
+              self.assertRaisesRegex(GateRefused, r"rerun\.max_failed_modules='-1'")):
+            _ = gate.run_suites(self.checkout, full=True, machine=machine, selected=gate.ALL_MODULES)
+        start.assert_not_called()
 
     def test_red_gate_restores_tracked_debris_before_rollback(self) -> None:
         self.write(self.state / "modify-tracked", "modify")

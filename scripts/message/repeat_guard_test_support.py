@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from threading import Thread
 from unittest.mock import patch
 
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.message import repeat_guard
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.lint.memory_test_support import copy_config_file_fixture
@@ -78,7 +79,7 @@ def install_notice_test_config(home: Path) -> Path:
     return config
 
 
-def wait_for_notice_readiness(path: Path, runner: subprocess.Popen[bytes]) -> None:
+def wait_for_notice_readiness(path: Path, runner: subprocess.Popen[bytes] | ManagedProcess[bytes]) -> None:
     """Fail when the runner exits before its descendants report readiness."""
     exited, notification = socket.socketpair()
 
@@ -161,11 +162,12 @@ def run_ready_notice_attempt(
     with os.fdopen(read_fd) as ready, ExitStack() as contexts:
         def start(arguments: list[str], *, stdin: int, stdout: int, stderr: int,
                   text: Literal[True], env: dict[str, str] | None, cwd: Path | None,
-                  start_new_session: bool) -> subprocess.Popen[str]:
+                  start_new_session: bool, close_fds: bool, pass_fds: tuple[int, ...] = ()) -> subprocess.Popen[str]:
             nonlocal writer_open
             child = launch(arguments, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
                            env=owned.environment({**(os.environ if env is None else env), "NOTICE_READY_FD": str(write_fd)}),
-                           cwd=cwd, start_new_session=start_new_session, pass_fds=(write_fd,))
+                           cwd=cwd, start_new_session=start_new_session, close_fds=close_fds,
+                           pass_fds=(*pass_fds, write_fd))
             owned.track(child, group=start_new_session)
             os.close(write_fd)
             writer_open = False

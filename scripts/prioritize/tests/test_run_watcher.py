@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
+import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -137,9 +141,20 @@ raise SystemExit(2)
     def last_status(self) -> Path:
         return self.state / "last-status"
 
-    def wait_for_runner_lock(self) -> None:
+    def wait_for_runner_lock(self, owner: subprocess.Popen[bytes]) -> None:
+        # A status probe takes the lock for a moment. An owner whose one attempt meets a probe exits busy,
+        # so wait for the owner line that runner_lock writes after its flock: a read takes no lock.
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while time.monotonic() < deadline:
+            if (returncode := owner.poll()) is not None:
+                raise AssertionError(f"runner lock owner exited {returncode} before it held the test lock")
+            try:
+                owner_line = self.runner_lock_path.read_text(encoding="ascii")
+            except FileNotFoundError:
+                owner_line = ""
+            if not owner_line.startswith("pid="):
+                time.sleep(0.01)
+                continue
             result = subprocess.run(
                 [
                     str(PY_SHIM),
@@ -184,11 +199,14 @@ class RunWatcherTests(ScriptRepositoryTestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self.fixture.wait_for_runner_lock()
+        self.fixture.wait_for_runner_lock(owner)
         return owner
 
     def test_busy_one_shot_returns_retryable_status(self) -> None:
-        owner = self._start_lock_owner(["sleep", "0.5"])
+        # The owner holds the lock until the release file exists, so a slow watcher start still meets it.
+        owner = self._start_lock_owner(
+            [sys.executable, str(self.fixture.failing_owner), str(self.fixture.owner_release)]
+        )
         try:
             result = subprocess.run(
                 ["bash", str(self.fixture.watcher)],
@@ -199,7 +217,7 @@ class RunWatcherTests(ScriptRepositoryTestCase):
             self.assertEqual(result.returncode, BUSY_EXIT)
             self.assertTrue((self.fixture.state / "pending").exists())
         finally:
-            owner.terminate()
+            _ = self.fixture.owner_release.write_text("release\n", encoding="utf-8")
             _ = owner.wait(timeout=TEST_HANG_GUARD_SECS)
 
     def test_daemon_retries_after_busy_owner_fails(self) -> None:
@@ -210,12 +228,11 @@ class RunWatcherTests(ScriptRepositoryTestCase):
                 str(self.fixture.owner_release),
             ]
         )
-        daemon = subprocess.Popen(
+        daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ))
         try:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             log = ""
@@ -292,12 +309,11 @@ raise SystemExit(0)
             encoding="utf-8",
         )
 
-        daemon = subprocess.Popen(
+        daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ))
         try:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             log = ""
@@ -319,7 +335,7 @@ raise SystemExit(0)
                 send_process_group(daemon.pid, signal.SIGTERM)
                 _ = daemon.wait(timeout=TEST_HANG_GUARD_SECS)
 
-    def _make_filtered_git_vault(self) -> Path:
+    def _make_filtered_git_vault(self, issue_name: str = "issue.md") -> Path:
         """Turn the fixture root into a vault wired exactly like the real one.
 
         A real repository, the real strip filter, and one committed issue note
@@ -329,7 +345,7 @@ raise SystemExit(0)
         modified on stat data alone.
         """
         root = self.fixture.root
-        issue = self.fixture.issues / "issue.md"
+        issue = self.fixture.issues / issue_name
         _ = issue.write_text(
             "---\ntitle: sample\nstage: backlog\n---\n\nbody\n",
             encoding="utf-8",
@@ -519,6 +535,147 @@ raise SystemExit(renumber.main())
 
         self.assertIn(" M issues/issue.md", self._vault_status())
 
+    def _trace_vault_filter(self) -> Path:
+        trace = self.write(self.root / "filtered-paths", "")
+        filter_script = self.write(
+            self.root / "clean-filter",
+            '#!/bin/sh\n'
+            + f'printf "%s\\n" "$1" >> {shlex.quote(str(trace))}\n'
+            + f'exec {shlex.join([str(PY_SHIM), str(STRIP_GENERATED)])}\n',
+        )
+        filter_script.chmod(0o700)
+        _ = self.git("-C", str(self.fixture.root), "config", "filter.hanadocs-strip-generated.clean",
+                     f"{shlex.quote(str(filter_script))} %f")
+        return trace
+
+    def test_a_current_index_is_left_alone(self) -> None:
+        issue = self._make_filtered_git_vault()
+        trace = self._trace_vault_filter()
+        self._install_ranking_stubs(issue, rank="900005")
+        first = self.run_in_repo("bash", str(self.fixture.watcher))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(self._vault_status(), "")
+        index = self.fixture.root / ".git" / "index"
+        lock_record = index.with_name("main-push-lock.jsonl")
+        # Equal timestamps can make Git check the note's content despite matching stat data.
+        note_mtime = issue.stat().st_mtime_ns
+        os.utime(index, ns=(note_mtime, note_mtime))
+        before = index.stat().st_mtime_ns
+        holds = lock_record.read_bytes()
+        self.assertEqual(len(holds.splitlines()), 1)
+        _ = trace.write_text("", encoding="utf-8")
+
+        second = self.run_in_repo("bash", str(self.fixture.watcher))
+        self.assertEqual(second.returncode, 0, second.stderr)
+
+        self.assertEqual(index.stat().st_mtime_ns, before)
+        self.assertEqual(lock_record.read_bytes(), holds)
+        self.assertEqual(trace.read_text(encoding="utf-8"), "")
+        self.assertIn("vault git index already current; no refresh needed", self.fixture.event_log.read_text())
+        self.assertEqual(self._vault_status(), "")
+
+    def test_index_refresh_filters_only_stale_notes_and_preserves_a_real_edit(self) -> None:
+        issue = self._make_filtered_git_vault("issue[x].md")
+        note = issue.read_text(encoding="utf-8")
+        current = self.write(self.fixture.issues / "issuex.md", note)
+        # Git can check a recently added note again when it writes the index.
+        os.utime(current, (1, 1))
+        edited = self.write(self.fixture.issues / "edited[note].md", note)
+        vault = str(self.fixture.root)
+        _ = self.git("-C", vault, "add", "issues")
+        _ = self.git("-C", vault, "commit", "-m", "Add two notes")
+        self.assertEqual(self._vault_status(), "")
+        trace = self._trace_vault_filter()
+        _ = edited.write_text(note + "a real edit\n", encoding="utf-8")
+        self._install_ranking_stubs(issue, rank="900006")
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        filtered = trace.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("issues/issuex.md", filtered)
+        self.assertIn("issues/issue[x].md", filtered)
+        self.assertEqual(self._vault_status(), " M issues/edited[note].md\n")
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertIn("refreshed vault git index after ranking writes; stale entries=2",
+                      self.fixture.event_log.read_text())
+
+    def test_index_refresh_unstages_an_edit_made_during_the_refresh(self) -> None:
+        issue = self._make_filtered_git_vault()
+        vault = str(self.fixture.root)
+        self._install_ranking_stubs(issue, rank="900008")
+        # The stub edits the note after the diff reads it and before the add runs.
+        _ = self.stub("git", f'''import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--renormalize" in args:
+    note = Path({str(issue)!r})
+    _ = note.write_text(note.read_text(encoding="utf-8") + "an edit during the refresh\\n", encoding="utf-8")
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
+''')
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertEqual(self._vault_status(), " M issues/issue.md\n")
+        self.assertIn("unstaged real edits that arrived during the index refresh=1",
+                      self.fixture.event_log.read_text())
+
+    def test_index_refresh_aborts_when_git_diff_fails_mid_path(self) -> None:
+        issue = self._make_filtered_git_vault()
+        vault = str(self.fixture.root)
+        _ = issue.write_text(issue.read_text(encoding="utf-8") + "a real edit\n", encoding="utf-8")
+        self._install_ranking_stubs(issue, rank="900007")
+        index = self.fixture.root / ".git" / "index"
+        before = index.read_bytes()
+        _ = self.stub("git", '''import os
+import sys
+
+args = sys.argv[1:]
+if "diff" in args and "--name-only" in args and "-z" in args:
+    sys.stdout.write("issues/issu")
+    raise SystemExit(2)
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
+''')
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(self._vault_status(), " M issues/issue.md\n")
+        self.assertIn("warning: vault git index refresh failed", self.fixture.event_log.read_text())
+
+    def test_index_refresh_handles_a_path_list_over_the_argument_limit(self) -> None:
+        issue = self._make_filtered_git_vault()
+        note = issue.read_text(encoding="utf-8")
+        vault = str(self.fixture.root)
+        notes = [self.write(self.fixture.issues / f"issue[{index:03}].md", note) for index in range(75)]
+        _ = self.git("-C", vault, "add", "issues")
+        _ = self.git("-C", vault, "commit", "-m", "Add issue notes")
+        for path in notes:
+            _ = path.write_text(note.replace("stage:", "backlog_rank: 900008\nstage:"), encoding="utf-8")
+        _ = self.stub("git", '''import os
+import sys
+
+args = sys.argv[1:]
+if len(args) > 72:
+    print("git: argument list too long", file=sys.stderr)
+    raise SystemExit(126)
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
+''')
+
+        result = self.run_in_repo("bash", str(self.fixture.watcher))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._vault_status(), "")
+        self.assertEqual(self.git("-C", vault, "diff", "--cached", "--name-only").stdout, "")
+        self.assertIn(f"refreshed vault git index after ranking writes; stale entries={len(notes)}",
+                      self.fixture.event_log.read_text())
+
     def test_index_refresh_skipped_when_no_filter_configured(self) -> None:
         issue = self._make_filtered_git_vault()
         _ = subprocess.run(
@@ -562,12 +719,11 @@ raise SystemExit(0)
             encoding="utf-8",
         )
 
-        daemon = subprocess.Popen(
+        daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ))
         try:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             log = ""

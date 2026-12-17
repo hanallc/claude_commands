@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from typing import Literal
+from typing import Literal, override
 from unittest import mock
 
 import sys
@@ -20,13 +20,17 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.lib import process_start as identity
 from scripts.build_queue import placement, admission_protocol as wire
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, placement_request, publish_candidate, assignment_for, coordinator_holder,
 )
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, mac_on_configuration, write_config_fixture
 
 
 class ClaimProcessStartTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(mac_on_configuration())
+
     def test_claim_from_a_long_wait_uses_the_same_worktree_as_the_runner(self) -> None:
         with PlacementFixture() as fixture:
             root = fixture.root
@@ -37,7 +41,7 @@ class ClaimProcessStartTests(unittest.TestCase):
                                 "commit", "-qm", "Fixture", "--allow-empty"], check=True)
             alias = root / "checkout"
             alias.symlink_to(repository, target_is_directory=True)
-            _ = write_config_fixture(root / "mac_test.conf", "offload=on\nlinux_only.hana=\n", template="mac_test")
+            _ = write_config_fixture(root / "mac_test.conf", "linux_only.hana=\n", template="mac_test")
             request = placement_request(fixture, since=fixture.clock.now())
             fixture.clock.advance(3600)
             _ = publish_candidate(fixture, request)
@@ -252,32 +256,39 @@ class ClaimProcessStartTests(unittest.TestCase):
     def test_assigned_claims_keep_provider_overlap_rules(self) -> None:
         hana = mac_test.RepositoryScope("hana", "https://fixture.invalid/team/hana")
         other = mac_test.RepositoryScope("other", "https://fixture.invalid/team/other")
+        # One expected status means the queue holds the second step: an open Mac assignment of an
+        # overlapping scope blocks a second grant (List 519). test_mac_test covers the provider rule for that case.
         cases: tuple[tuple[Literal["mac", "ssh"], claim_state.ClaimScope, claim_state.ClaimScope, list[int], int], ...] = (
-            ("mac", hana, hana, [0, 11], 1),
+            ("mac", hana, hana, [0], 1),
             ("mac", hana, other, [0, 0], 2),
-            ("mac", mac_test.WHOLE_MAC, hana, [0, 11], 0),
+            ("mac", mac_test.WHOLE_MAC, hana, [0], 0),
             ("ssh", mac_test.RepositoryScope("hana", "repo-key"), mac_test.RepositoryScope("hana", "repo-key"), [0, 11], 1),
         )
         for provider, first_scope, second_scope, expected, expected_authorizations in cases:
             with self.subTest(provider=provider, first=first_scope, second=second_scope), PlacementFixture() as fixture:
                 target = "mac" if provider == "mac" else "box"
-                _ = (fixture.root / "build_targets.conf").write_text(
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                    + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-                _ = write_config_fixture(fixture.root / "box.conf", "offload=on\n", template="mac_test")
+                    + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n"
+                    + "enabled.box=on\nlanes.box.repo-key=99\n" + UNREACHABLE_WAIT_FIXTURE)
+                _ = write_config_fixture(fixture.root / "box.conf", "", template="mac_test")
                 _ = write_config_fixture(fixture.root / "machines.conf", "mac.hosts=fixture-mac\n")
                 paths = mac_test.StatePaths(fixture.root / "provider", target,
                     platform="macos" if provider == "mac" else "linux")
                 assignments: list[placement.PlacementAssignment] = []
                 requests: list[wire.PlacementRequest] = []
                 worktrees: dict[str, Path] = {}
-                for scope in (first_scope, second_scope):
+                for index, scope in enumerate((first_scope, second_scope)):
                     request = placement_request(fixture)
                     destination = placement.PlacementDestination(provider, target, "fixture-host", scope,
                         1 if provider == "ssh" else 0)
                     request = replace(request, constraints=replace(request.constraints,
                         candidates=(placement.PlacementCandidate(destination),)))
                     _ = publish_candidate(fixture, request)
+                    if index == 1 and len(expected) == 1:
+                        _ = fixture.run_pass()
+                        self.assertNotIn(request.episode, fixture.server.current_assignments)
+                        break
                     assignments.append(assignment_for(fixture, request))
                     requests.append(request)
                     worktree = fixture.root
@@ -420,6 +431,42 @@ class ClaimProcessStartTests(unittest.TestCase):
                 self.assertEqual(saved["proc_start"], new_start if expected in (0, 13) else old_start)
                 self.assertEqual((saved["claim_id"], saved["episode"], saved["attempt"]),
                                  ("claim-a", "episode-a", "attempt-a"))
+
+    def test_cleanup_runner_gives_back_the_claim_when_it_cannot_run_on_the_mac(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = mac_test.StatePaths(root, "mac", platform="macos")
+            record: mac_test.RemoteJobClaim = {
+                "claim_id": "kept", "episode": "old-step", "attempt": "old-attempt", "submitting_session": "old-session",
+                "pid": 41, "proc_start": "original-start", "what": "nextest hana", "worktree": str(root),
+                "since": "2026-11-04T00:00:00+00:00", "remote_host": "fixture-mac",
+            }
+            mac_test.write_json(paths.run, record)
+            owner = mac_test.CliArguments()
+            owner.pid, owner.worktree = 42, str(root)
+            runner = mac_test.CliArguments()
+            runner.pid, runner.from_pid, runner.worktree, runner.remote = 43, owner.pid, str(root), "fixture-mac"
+            runner.claim_id, runner.episode, runner.attempt = record["claim_id"], record["episode"], record["attempt"]
+            session = OwningSession("new-session")
+
+            def read_start(pid: int) -> identity.ProcessStart:
+                return identity.Started(str(pid)) if pid in (owner.pid, runner.pid) else identity.Gone()
+
+            diagnostics = io.StringIO()
+            with (mock.patch.object(identity, "process_start", side_effect=read_start),
+                  redirect_stdout(io.StringIO()), redirect_stderr(diagnostics)):
+                self.assertEqual(mac_test.command_claim(owner, paths, watch_claim=False, session=session), 13)
+                self.assertEqual(mac_test.command_claim(runner, paths, watch_claim=False, session=session), 13)
+                taken = paths.run.read_bytes()
+                with mock.patch.object(identity, "process_start", return_value=identity.Unreadable("fixture")):
+                    self.assertEqual(mac_test.command_give_back(runner, paths), 12)
+                    self.assertIn("start is unreadable", diagnostics.getvalue())
+                    self.assertEqual(paths.run.read_bytes(), taken)
+                self.assertEqual(mac_test.command_give_back(runner, paths), 0, diagnostics.getvalue())
+                given, = mac_test.read_claims(paths)
+                self.assertTrue(mac_test.recoverable_kept_claim(given.record))
+            self.assertEqual((given.record["pid"], given.record["proc_start"]), (41, "original-start"))
+            self.assertEqual(claim_state.claim_identity(given.record), claim_state.claim_identity(record))
 
     def test_pid_reuse_and_unreadable_start_never_allow_a_signal(self) -> None:
         claim: mac_test.ProcessBoundClaim = {"claim_id": "claim-a", "episode": "episode-a", "attempt": "attempt-a",

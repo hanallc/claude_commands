@@ -23,17 +23,21 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator,
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from enum import Enum
 from functools import cached_property
+from importlib import import_module
 from itertools import chain
 from pathlib import Path
 from typing import cast
 
 
+from scripts.console_text import check as console_text
+
 from scripts.lib import atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
-from scripts.production.issues import ALL_FIELDS, PROPOSAL_TAG, Issue, frontmatter, header_fields
+from scripts.production.issues import PROPOSAL_TAG, Issue, frontmatter, header_fields, issue_text_header
 from scripts.production import record_store, staff, unit_names
-from scripts.review_links import new_item_dialog, reply_tokens, review_events
+from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
 FENCE = "---"
@@ -50,7 +54,7 @@ CLOSE_FIELDS = ("as_built", "reason", "date_closed")
 PROPOSED_RANKING = re.compile(r"^Proposed ranking:[^\r\n]*", re.MULTILINE)
 EMPTY_RANKING = re.compile(r"^Proposed ranking:[ \t]*(?=\r?$)", re.MULTILINE)
 NUMBER_FIELD = "proposal_id"
-NUMBER = re.compile(r'^proposal_id:\s*"?P(\d+)"?\s*$', re.MULTILINE)
+NUMBER = re.compile(r"P(\d+)")
 # The vault keeps closed issues under archive/ beside the issues folder; their numbers stay taken.
 ARCHIVE = "archive"
 STYLE_AREA = "style"
@@ -69,11 +73,15 @@ def _value_line(key: str, value: str) -> str:
     return f"{key}: {value if key in BARE else _quoted(value)}\n"
 
 
-def _closing_fence(lines: list[str], path: Path) -> int:
-    if not lines or lines[0].rstrip("\r\n") != FENCE:
+def _closing_fence(lines: list[str], path: Path, *, strict: bool = False) -> int:
+    opening = lines[0] if lines else ""
+    if (opening.rstrip("\r\n") if strict else opening.strip()) != FENCE:
         raise Refusal(f"{path} has no frontmatter")
     for index in range(1, len(lines)):
-        if lines[index].rstrip("\r\n") == FENCE:
+        line = lines[index]
+        if line.strip() == FENCE:
+            if strict and line.rstrip("\r\n") != FENCE:
+                break
             return index
     raise Refusal(f"{path} has no closing --- for its frontmatter")
 
@@ -168,19 +176,36 @@ def pending_review_reply(issue: Issue) -> bool:
     return not review_is_done(issue) and review_mark(issue) == ReviewMark.WAITING
 
 
+def _submission_reply_is_repeat(issue: Issue, key: new_item_dialog.ScopedSubmissionKey, words: str,
+                                token: str, owner: staff.StaffId, events: tuple[ReviewLog, ...]) -> bool:
+    origin = review_submission(issue)
+    if (proposal_owner(issue) != owner or issue.value(NUMBER_FIELD) != key.item_id
+            or not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != key.request_id):
+        raise record_store.SubmissionError("The selected Proposal changed.")
+    new_item_dialog.require_reply_token(origin, token)
+    latest = next((entry.words for entry in reversed(events)
+                   if entry.words.startswith(("Answer: ", "question: "))), "")
+    repeated = not review_is_done(issue) and isinstance(review_mark(issue), NoMark) and latest == words
+    if not repeated and not pending_review_reply(issue):
+        raise record_store.SubmissionError("This item no longer accepts this reply.")
+    return repeated
+
+
 @dataclass(frozen=True)
 class ProposalSubmissionReply:
     owner: staff.StaffId
     key: new_item_dialog.ScopedSubmissionKey
     token: str
+    selected: Issue
 
 
 @dataclass(frozen=True)
 class NoProposalSubmissionReply:
-    pass
+    """The action uses the native Review record."""
 
 
 _NO_SUBMISSION_REPLY = NoProposalSubmissionReply()
+
 
 def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, today: date, who: str = "nate", *,
                   check: Callable[[], object] | None = None, waiting_why: str = "", check_state: Callable[[], None] = lambda: None,
@@ -195,52 +220,53 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
         check_state()
         before = review_log(issue)
         if isinstance(submission_reply, ProposalSubmissionReply):
-            origin = review_submission(issue)
-            key = submission_reply.key
-            if (proposal_owner(issue, issue.value("proposed_by")) != submission_reply.owner or issue.value(NUMBER_FIELD) != key.item_id
-                    or not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != key.request_id):
-                raise new_item_dialog.SubmissionError("The selected Proposal changed.")
-            new_item_dialog.require_reply_token(origin, submission_reply.token)
-            latest = next((entry.words for entry in reversed(before)
-                           if entry.words.startswith(("Answer: ", "question: "))), "")
-            closed = review_is_done(issue)
-            repeated = not closed and isinstance(review_mark(issue), NoMark) and latest == words
-            if not repeated and not pending_review_reply(issue):
-                raise new_item_dialog.SubmissionError("This item no longer accepts this reply.")
-            if repeated:
+            assert isinstance(words, str)
+            if _submission_reply_is_repeat(issue, submission_reply.key, words,
+                                           submission_reply.token, submission_reply.owner, before):
                 return False
+            if issue != submission_reply.selected:
+                raise record_store.SubmissionError("The selected Proposal changed.")
         lines_to_append = (words,) if isinstance(words, str) else words
         if not isinstance(submission_reply, ProposalSubmissionReply) and issue.value("review_submission") and any(
                 line.startswith("Answer: ") for line in lines_to_append):
-            raise new_item_dialog.SubmissionError("Use the scoped reply from the Review item.")
+            raise record_store.SubmissionError("Use the scoped reply from the Review item.")
         events = before
         for line in lines_to_append:
             events = review_events.append(events, ReviewLog(datetime.now(timezone.utc), who, line))
         mark = review_events.changed_mark(review_mark(issue), change)
-        new_wait: dict[str, str] = {}
-        if change == ReviewMark.WAITING and issue.value("review_submission"):
-            fields = cast(dict[str, object], json.loads(issue.value("review_submission")))
-            _ = new_item_dialog.read_submission(fields)
-            proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
-            new_wait["review_submission"] = json.dumps(new_item_dialog.renewed_submission_fields(fields, proof))
+        new_wait = change == ReviewMark.WAITING and bool(issue.value("review_submission"))
         if not new_wait and events == before and mark == review_mark(issue) and (not reason or reason == issue.value("waiting_why")):
             return False
-        text = _with_review_log(read_issue(path), path, events)
+        original = read_issue(path)
+        text = _with_review_log(original, path, events)
+        if new_wait:
+            _require_moved(path, original)
+            fields = cast(dict[str, object], json.loads(issue.value("review_submission")))
+            details = new_item_dialog.read_submission(fields)
+            proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
+            wait = details.next_reply_wait(issue.value(NUMBER_FIELD), proof)
+            fields["reply_wait_revision"] = wait.reply_wait_revision
+            text, _ = set_fields(text, {"review_submission": json.dumps(fields)}, path)
         text, _ = remove_fields(text, (REVIEW_MARK_FIELD,), path)
         marked = {REVIEW_MARK_FIELD: mark.value} if isinstance(mark, ReviewMark) else {}
         why = {"waiting_why": reason} if reason else {}
-        text, _ = set_fields(text, {**marked, **why, **new_wait, "date_modified": _vault_date(today)}, path)
+        text, _ = set_fields(text, {**marked, **why, "date_modified": _vault_date(today)}, path)
         write_issue(path, text)
         return True
 
 
 @contextmanager
-def issue_lock(path: Path) -> Generator[None]:
+def issue_lock(path: Path, *, existing_only: bool = False) -> Generator[None]:
     """Hold an exclusive lock on the issue. The lock file is named from the issue's resolved path."""
     folder = Path.home() / ".local/state/proposal-issue/locks"
-    folder.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
-    with (folder / f"proposal-issue-{digest}.lock").open("a") as lock:
+    lock_path = folder / f"proposal-issue-{digest}.lock"
+    if existing_only:
+        with atomic_file.existing_writer_lock(lock_path):
+            yield
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -257,16 +283,35 @@ def _proposal_id(path: Path) -> str:
 
 
 @contextmanager
-def proposal_numbers() -> Generator[record_store.LockedRecordNumbers]:
-    with record_store.record_numbers(record_store.RecordKind.PROPOSAL, _proposal_id) as numbers:
+def proposal_numbers(*, existing_only: bool = False) -> Generator[record_store.LockedRecordNumbers]:
+    with record_store.record_numbers(record_store.RecordKind.PROPOSAL, _proposal_id,
+                                     existing_only=existing_only) as numbers:
         try:
             yield numbers
         except record_store.RecordAllocationRefused as error:
             raise Refusal(str(error)) from error
 
 
-def proposal_owner(issue: Issue, legacy_owner: str) -> staff.StaffId:
-    return record_store.record_owner(record_store.RecordKind.PROPOSAL, issue, legacy_owner)
+def proposal_proposer(issue: Issue, members: staff.StaffSnapshot) -> staff.StaffId:
+    """Resolve a legacy proposer name only when one live staff row has that name."""
+    value = issue.value("proposed_by")
+    identity = staff.StaffId(value)
+    if not value or members.by_id(identity) is not None or not members.page_name(value, unavailable=""):
+        return identity
+    matches = [row.id for row in members.rows if row.name == value
+               and row.id not in members.pending_retire
+               and not isinstance(row.exited, staff.Exited)
+               and not isinstance(row.doc, staff.WrappedDoc)
+               and not isinstance(row.worktree, staff.RemovedWorktree)]
+    return matches[0] if len(matches) == 1 else identity
+
+
+def proposal_owner(issue: Issue, legacy_owner: str | None = None, *,
+                   members: staff.StaffSnapshot | None = None) -> staff.StaffId:
+    """Use the production ID or the legacy owner. Use the proposer if the caller omits the legacy owner."""
+    if legacy_owner is None and not issue.value("production_id") and issue.value("proposed_by"):
+        legacy_owner = proposal_proposer(issue, staff.snapshot() if members is None else members)
+    return record_store.record_owner(record_store.RecordKind.PROPOSAL, issue, legacy_owner or "")
 
 
 def _proposer_production(proposer: str, members: staff.StaffSnapshot) -> staff.StaffId:
@@ -297,7 +342,8 @@ class DecisionStores:
         proposer = issue.value("proposed_by")
         if not proposer:
             return local
-        row = self.members.by_member_reference(proposer) or self.members.by_path(proposer)
+        row = (self.members.by_member_reference(proposal_proposer(issue, self.members))
+               or self.members.by_path(proposer))
         if row is None or row.kind != "unit":
             return local and (row.id if row is not None else proposer) == self.owner
         parent = self.members.parent_of(row)
@@ -384,53 +430,137 @@ class ProposalNumbering:
     text: str
 
 
+def _numbering_input(path: Path, source: Path) -> tuple[Issue, str, str]:
+    try:
+        text = read_issue(source)
+    except (Refusal, OSError, UnicodeError) as error:
+        raise OSError(f"Cannot read record {source}: {error}") from error
+    lines = record_store.lines_with_endings(text)
+    if not lines or lines[0].strip() != FENCE:
+        return Issue(path, {}), text, ""
+    for end, line in enumerate(lines[1:], 1):
+        if line.strip() == FENCE:
+            return Issue(path, header_fields(lines[1:end])), text, "".join(lines[end + 1:])
+    return Issue(path, {}), text, ""
+
+
+def _review_numbering_body(path: Path, body: str) -> None:
+    title = path.stem
+    key = console_text.key_for_identity("proposal", str(path))
+    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal,
+                         keep_title=True)
+
+
+def _numbered_proposal(issue: Issue, text: str, identity: str, today: date, *,
+                       new_record: bool = False) -> ProposalNumbering:
+    proposer = issue.value("proposed_by")
+    fields = {NUMBER_FIELD: identity, "date_modified": _vault_date(today)}
+    members = staff.snapshot() if new_record else None
+    if members is not None:
+        proposer = proposal_proposer(issue, members)
+        if proposer not in members.rows_by_id:
+            raise Refusal(f"{issue.path}: proposed_by must identify one staff member.")
+        fields["proposed_by"] = proposer
+    owner = proposal_owner(issue, "") or _proposal_owner(issue.path.parent, proposer, members)
+    numbered, _ = set_fields(text, {**fields, "production_id": owner}, issue.path)
+    return ProposalNumbering(issue.path, owner, identity, numbered)
+
+
 def number(paths: list[Path], today: date) -> list[str]:
-    """Check all proposals before writing their numbers, oldest first."""
+    """Review and number existing proposal records."""
     paths = sorted({path.resolve() for path in paths})
+    reviewed: dict[Path, str] = {}
+    for path in paths:
+        issue, _, body = _numbering_input(path, path)
+        if PROPOSAL_TAG in issue.fields.get("tags", []) and not NUMBER.fullmatch(issue.value(NUMBER_FIELD)):
+            _review_numbering_body(path, body)
+            reviewed[path] = body
+
+    folders = sorted({path.parent for path in paths})
     with ExitStack() as locks:
-        for folder in sorted({path.parent.resolve() for path in paths}):
+        for folder in folders:
             _ = locks.enter_context(_folder_lock(folder))
         for path in paths:
             _ = locks.enter_context(issue_lock(path))
         numbers = locks.enter_context(proposal_numbers())
-        issues = sorted((record_store.number_fields(path, ALL_FIELDS) for path in paths),
-                        key=lambda issue: (issue.value("date_created"), issue.path.name))
+        inputs = (_numbering_input(path, path) for path in paths)
+        issues = sorted(inputs, key=lambda item: (item[0].value("date_created"), item[0].path.name))
         writes: list[ProposalNumbering] = []
         lines: list[str] = []
-        folders = sorted({path.parent for path in paths})
         ceiling = numbers.floor(*folders)
-        for issue in issues:
+        for issue, text, body in issues:
             if PROPOSAL_TAG not in issue.fields.get("tags", []):
                 lines.append(f"number {issue.path.name}: not a proposal")
                 continue
-            text = read_issue(issue.path)
-            taken = NUMBER.search(text.split(f"\n{FENCE}", 1)[0])
+            taken = NUMBER.fullmatch(issue.value(NUMBER_FIELD))
             if taken:
                 lines.append(f"number {issue.path.name}: P{taken[1]}")
                 continue
-            folder = issue.path.parent.resolve()
-            content = record_store.lines_with_endings(text)
-            header = Issue(issue.path, header_fields(content[1:_closing_fence(content, issue.path)]))
-            owner = proposal_owner(header, "") or _proposal_owner(folder, header.value("proposed_by"))
+            if body != reviewed.get(issue.path):
+                raise Refusal(f"{issue.path}: the reviewed proposal draft changed.")
             ceiling += 1
             identity = f"P{ceiling}"
-            numbered, _ = set_fields(text, {NUMBER_FIELD: identity, "production_id": owner, "date_modified": _vault_date(today)}, issue.path)
-            writes.append(ProposalNumbering(issue.path, owner, identity, numbered))
+            writes.append(_numbered_proposal(issue, text, identity, today))
             lines.append(f"number {issue.path.name}: {identity}")
         with ExitStack() as rollback:
             for write in writes:
                 _ = rollback.enter_context(record_store.keep_file_on_error(write.path))
                 with numbers.write(write.path, write.identity, write.owner):
                     _replace_issue(write.path, write.text)
+        for write in writes:
+            console_text.clear_refusal(console_text.key_for_identity("proposal", str(write.path)))
         return lines
 
 
+def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> None:
+    file_report = cast(Callable[[Path, staff.StaffSnapshot, staff.StaffId], object],
+                       import_module("scripts.review_links.decision_items").file_proposal)
+    _ = file_report(path, members, owner)
+
+
+def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
+    """Review a private draft and publish it with a proposal number."""
+    path = path.parent.resolve() / path.name
+    issue, selected_text, body = _numbering_input(path, draft_file)
+    if PROPOSAL_TAG not in issue.fields.get("tags", []) or issue.value(NUMBER_FIELD):
+        raise Refusal("The draft must be an unnumbered proposal.")
+    _review_numbering_body(path, body)
+
+    with _folder_lock(path.parent):
+        with issue_lock(path), proposal_numbers() as numbers:
+            issue, text, _ = _numbering_input(path, draft_file)
+            if text != selected_text:
+                raise Refusal(f"{path}: the reviewed proposal draft changed.")
+            if path.exists() or path.is_symlink():
+                current, current_text, _ = _numbering_input(path, path)
+                identity = current.value(NUMBER_FIELD)
+                if path.is_symlink() or not NUMBER.fullmatch(identity):
+                    raise FileExistsError(f"The proposal already exists: {path}")
+                write = _numbered_proposal(issue, text, identity, today, new_record=True)
+                fields = ("date_modified", REVIEW_LOG_FIELD)
+                if remove_fields(current_text, fields, path)[0] != remove_fields(write.text, fields, path)[0]:
+                    raise FileExistsError(f"The proposal already exists: {path}")
+            else:
+                write = _numbered_proposal(issue, text, numbers.next_id(path.parent), today, new_record=True)
+                with numbers.write(write.path, write.identity, write.owner, new_record=True):
+                    _require_moved(write.path, write.text)
+                    record_store.create_record_text(write.path, write.text)
+        _file_list_report(path, staff.snapshot(), write.owner)
+    console_text.clear_refusal(console_text.key_for_identity("proposal", str(path)))
+    return f"number {path.name}: {write.identity}"
+
+
 def review_submission(issue: Issue) -> new_item_dialog.SubmissionOrigin:
-    return new_item_dialog.decode_submission(issue.value("review_submission"))
+    origin = new_item_dialog.decode_submission(issue.value("review_submission"))
+    if isinstance(origin, new_item_dialog.ReviewSubmission):
+        identity = origin.proof_identity(issue.value(NUMBER_FIELD))
+        return origin.with_reply_proof(reply_proofs.read(identity).reply)
+    return origin
 
 
 def find_review_proposal(folders: Path | tuple[Path, ...], recipient: staff.StaffId,
-                         lookup: new_item_dialog.ReviewSubmissionLookup, *, document: Path | None = None) -> Issue | None:
+                         lookup: new_item_dialog.ReviewSubmissionLookup, *, document: Path | None = None,
+                         members: staff.StaffSnapshot | None = None) -> Issue | None:
     """Find a sent Proposal in the specified folders and the owner's folder history."""
     keys = frozenset((NUMBER_FIELD, "production_id", "proposed_by", "review_submission", "tags"))
     folders = (folders,) if isinstance(folders, Path) else folders
@@ -438,7 +568,11 @@ def find_review_proposal(folders: Path | tuple[Path, ...], recipient: staff.Staf
                                        strict=True, require_document=False)
     for path in record_store.stored_paths(roots, strict=True):
         issue = Issue(path, record_store.read_header(path, keys=keys, strict=True))
-        if proposal_owner(issue, issue.value("proposed_by")) != recipient or not issue.value("review_submission"):
+        if not issue.value("review_submission"):
+            continue
+        if not issue.value("production_id") and issue.value("proposed_by") and members is None:
+            members = staff.snapshot()
+        if proposal_owner(issue, members=members) != recipient:
             continue
         if isinstance(lookup, new_item_dialog.ByItemId):
             if issue.value(NUMBER_FIELD) != lookup.value:
@@ -459,6 +593,12 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                          details: new_item_dialog.ReviewSubmission, *,
                          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Issue:
     """File the user's proposal with a P number in the existing vault."""
+    key = console_text.key_for_identity("proposal", f"{recipient}/{details.request_id}")
+    from_command = isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command
+    if not from_command:
+        first_line = words.lstrip().partition("\n")[0].strip()
+        review_title = first_line if first_line.startswith(title) else title
+        console_text.require(words.strip(), "proposal", identity=key, title=review_title, refusal=Refusal)
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
     why = review_events.require_waiting_why(waiting_why)
@@ -480,27 +620,52 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                 with numbers.write(path, identity, recipient, new_record=True,
                                    before_write=lambda: before_write(identity, path)):
                     try:
-                        record_store.create_record_text(path, text)
+                        proof_id = details.proof_identity(identity)
+                        with reply_proofs.publishing(proof_id, reply_proofs.NoteProof(reply=details.reply_proof)):
+                            record_store.create_record_text(path, text)
                     except record_store.ReusedReviewRecord:
                         found = Issue(path, record_store.read_header(path, strict=True))
                         saved_id = found.value(NUMBER_FIELD)
-                        if (proposal_owner(found, found.value("proposed_by")) != recipient
+                        if (proposal_owner(found) != recipient
                                 or PROPOSAL_TAG not in found.fields.get("tags", []) or not numbers.number(saved_id)):
                             raise OSError(f"Cannot read a saved proposal at {path}.") from None
                         before_write(saved_id, path)
+                        if not from_command:
+                            console_text.clear_refusal(key)
                         return found
             except record_store.OccupiedRecordPath:
                 names.add(path.name)
                 identity = numbers.next_id_after_collision(identity, path)
                 continue
+            if not from_command:
+                console_text.clear_refusal(key)
             lines = text.splitlines()
             return Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
 
 
 def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
                         owner: staff.StaffId) -> bool:
-    return record_review(path, "Answer: " + words, NoMark(), datetime.now(user_zone()).date(), owner,
-                         submission_reply=ProposalSubmissionReply(owner, key, token))
+    return prepare_submission_reply(path, key, words, token, owner=owner)()
+
+
+def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
+                             owner: staff.StaffId) -> Callable[[], bool]:
+    """Review the reply and return a function that checks and saves it."""
+    selected = Issue(path, frontmatter(path))
+    review_key = console_text.key_for_identity("reply", f"{path}/{key.request_id}")
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    reply = "Answer: " + console_text.saved_form(words, review_key)
+    if not _submission_reply_is_repeat(selected, key, reply, token, owner, review_log(selected)):
+        # List 2495: a failed answer saves in its simple form at the first call.
+        reply = "Answer: " + console_text.settle(words, "reply", key=review_key).words
+
+    def save() -> bool:
+        changed = record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
+                                submission_reply=ProposalSubmissionReply(owner, key, token, selected))
+        console_text.clear_refusal(review_key)
+        return changed
+
+    return save
 
 
 def edit_rules(path: Path, urls: list[str], today: date) -> list[str]:
@@ -520,66 +685,50 @@ def read_issue(path: Path) -> str:
         return source.read()
 
 
-def write_issue(path: Path, text: str) -> None:
-    lines = record_store.lines_with_endings(text)
-    fields = Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
+def write_issue(path: Path, text: str, *, preview: bool = False) -> None:
+    header = issue_text_header(text)
+    if not header.closing:
+        raise Refusal(f"{path} has no complete frontmatter")
+    fields = Issue(path, header.decoded_fields())
     identity = fields.value(NUMBER_FIELD)
     if not re.fullmatch(r"P[1-9][0-9]*", identity):
-        _replace_issue(path, text)
+        _replace_issue(path, text, preview=preview)
         return
-    owner = proposal_owner(fields, fields.value("proposed_by") if fields.value("review_submission") else "")
+    owner = proposal_owner(fields, None if fields.value("review_submission") else "")
     if not owner:
         owner = _proposal_owner(path.parent, fields.value("proposed_by"))
-    with proposal_numbers() as numbers, numbers.write(path, identity, owner):
-        _replace_issue(path, text)
+    with proposal_numbers(existing_only=preview) as numbers, numbers.write(path, identity, owner, preview=preview):
+        _replace_issue(path, text, preview=preview)
 
 
-def renew_reply_proof(issue: Issue, proof: reply_tokens.ReplyTokenProof) -> None:
-    """Replace the proof under the Proposal lock."""
-    fields = cast(dict[str, object], json.loads(issue.value("review_submission")))
-    updated = new_item_dialog.renewed_submission_fields(fields, proof)
-    text, _ = set_fields(read_issue(issue.path), {"review_submission": json.dumps(updated)}, issue.path)
-    write_issue(issue.path, text)
+def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun) -> int:
+    with issue_lock(path, existing_only=run.dry_run):
+        text = record_store.read_note_for_proof_move(path)
+        if isinstance(text, record_store.VanishedReviewNote):
+            return 0
+        issue = record_store.record_text_fields(path, text)
+        removal = reply_proofs.prepare_note_removal(text, reply_proofs.ProofNoteLayout.PROPOSAL)
+        if not removal.fields:
+            return 0
+        details = new_item_dialog.read_submission(removal.submission)
+        identity = details.proof_identity(issue.value(NUMBER_FIELD))
+        return run.apply(path, text, removal, [(identity, removal.proof)],
+                         lambda changed: write_issue(path, changed, preview=run.dry_run),
+                         open_item=not review_is_done(issue))
 
 
-def scrub_reply_token(path: Path) -> bool:
-    with issue_lock(path):
-        text = read_issue(path)
-        lines = record_store.lines_with_endings(text)
-        fields = Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
-        raw = fields.value("review_submission")
-        if not raw:
-            return False
-        value = cast(dict[str, object], json.loads(raw))
-        if "reply_token" not in value:
-            return False
-        write_issue(path, text)
-        return True
-
-
-def _hash_legacy_reply(path: Path, text: str) -> str:
-    lines = record_store.lines_with_endings(text)
-    end = _closing_fence(lines, path)
-    span = _key_span(lines, end, "review_submission")
-    if span is None:
-        return text
-    issue = Issue(path, header_fields(lines[1:end]))
-    origin = review_submission(issue)
-    if not isinstance(origin, new_item_dialog.ReviewSubmission):
-        return text
-    value = cast(dict[str, object], json.loads(issue.value("review_submission")))
-    updated = new_item_dialog.hashed_submission_fields(value, origin)
-    if updated is value:
-        return text
-    start, _ = span
-    newline = lines[start][len(lines[start].rstrip("\r\n")):]
-    lines[start] = "review_submission: " + json.dumps(updated) + newline
-    return "".join(lines)
-
-
-def _replace_issue(path: Path, text: str) -> None:
+def _require_moved(path: Path, text: str) -> None:
     if "review_submission:" in text:
-        text = _hash_legacy_reply(path, text)
+        issue = record_store.record_text_fields(path, text)
+        raw = issue.value("review_submission")
+        if raw and reply_proofs.has_legacy_submission(cast(dict[str, object], json.loads(raw))):
+            raise Refusal("Move the reply proof before editing this note.")
+
+
+def _replace_issue(path: Path, text: str, *, preview: bool = False) -> None:
+    _require_moved(path, text)
+    if preview:
+        return
     temporary_name = ""
     try:
         with tempfile.NamedTemporaryFile(
@@ -914,10 +1063,11 @@ def _move_one(path: Path, today: date, *, dry_run: bool) -> MoveOutcome:
         if not _approved_at_backlog(Issue(path, frontmatter(path))):
             return LeftAlone(path)
         try:
-            text, _ = _clear_waiting_mark(read_issue(path), path)
+            original = read_issue(path)
+            _ = _closing_fence(record_store.lines_with_endings(original), path, strict=True)
+            text, _ = _clear_waiting_mark(original, path)
             text, _ = set_fields(text, {"stage": IN_PROGRESS_STAGE, "date_modified": _vault_date(today)}, path)
-            if not dry_run:
-                write_issue(path, text)
+            write_issue(path, text, preview=dry_run)
         except (ValueError, OSError, UnicodeError) as error:
             return MoveRefused(path, str(error))
         return Moved(path)
@@ -1055,11 +1205,25 @@ def decision_file(path: Path, *, rule: str, crate: str, rule_blob: str, owner: s
             or DecisionNotFiled(path))
 
 
+def ensure_decision_list_report(path: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
+    """Confirm the List row for a decision found in the production's folders."""
+    members = staff.snapshot()
+    if owner is None:
+        owner = staff.StaffId(Issue(path, frontmatter(path)).value("production_id")) or _proposal_owner(folder, "", members)
+    _file_list_report(path, members, owner)
+
+
+class DecisionReportTiming(Enum):
+    ON_CREATION = "file the List report during creation"
+    AFTER_STYLE_UPDATE = "let the style command file the List report after the state update"
+
+
 def create(path: Path, project: str, short: str, proposed_by: str, tags: list[str],
            rule: str, crate: str, rule_blob: str, count: int, body: str, template: Path,
            today: date, proposed_ranking: str = "", rule_urls: tuple[str, ...] = (), *,
            initial_fields: Mapping[str, str], filed_at: Callable[[Path], None] = lambda _path: None,
-           result_file: Path | None = None, owner: staff.StaffId | None = None) -> bool:
+           result_file: Path | None = None, owner: staff.StaffId | None = None,
+           report_timing: DecisionReportTiming = DecisionReportTiming.ON_CREATION) -> bool:
     """Create a decision once, identified by its rule, crate and rule text."""
     keys = {"style_rule": rule, "style_crate": crate, "style_rule_blob": rule_blob}
     if not all(keys.values()) or count < 1:
@@ -1073,36 +1237,47 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             inherited[key] = staff_reference(inherited[key], kind).id
     if result_file is not None and (result_file.exists() or result_file.is_symlink()):
         raise FileExistsError(f"The result file already exists: {result_file}")
-    with _folder_lock(path.parent), proposal_numbers() as numbers:
+    with _folder_lock(path.parent), ExitStack() as allocation:
+        numbers = allocation.enter_context(proposal_numbers())
         members = staff.snapshot()
-        if owner is None:
-            owner = _proposal_owner(path.parent, proposed_by, members, strict=True)
-        else:
+        decision_owner = _proposal_owner(path.parent, proposed_by, members, strict=True) if owner is None else owner
+        if owner is not None:
             production = members.by_id(owner)
             if production is None or production.kind not in ("showrunner", "producer"):
                 raise Refusal(f"{owner}: no production staff row")
-        folders = _proposal_folders(path.parent, owner, strict=True, members=members, require_existing_document=True)
+
+        @contextmanager
+        def publish_result(destination: Path) -> Generator[None]:
+            with _creation_result(result_file, destination):
+                yield
+                if report_timing is DecisionReportTiming.ON_CREATION:
+                    _file_list_report(destination, members, decision_owner)
+
+        folders = _proposal_folders(path.parent, decision_owner, strict=True, members=members, require_existing_document=True)
         records = tuple(record_store.stored_paths(folders, strict=True))
-        stores = DecisionStores(owner, members, strict=True)
+        stores = DecisionStores(decision_owner, members, strict=True)
         if (existing := _existing_decision(path, keys, records, folders, stores, strict=True)) is not None:
-            with _creation_result(result_file, existing):
+            allocation.close()
+            with publish_result(existing):
                 pass
             filed_at(existing)
             return False
         draft = _decision_text(path, template, project, short, proposed_by, tags, keys, count, body, today,
                                proposed_ranking, rule_urls, inherited)
         names = {record.name for record in records}
-        identity = numbers.next_id(*folders, covered_owner=owner)
+        identity = numbers.next_id(*folders, covered_owner=decision_owner)
         while True:
             destination = _free_proposal_path(path, identity, names)
-            text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": owner}, destination)
+            text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": decision_owner}, destination)
             try:
-                with (_creation_result(result_file, destination),
-                      numbers.write(destination, identity, owner, new_record=True)):
-                    record_store.create_record_text(destination, text)
+                with publish_result(destination):
+                    with numbers.write(destination, identity, decision_owner, new_record=True):
+                        record_store.create_record_text(destination, text)
+                    allocation.close()
             except record_store.OccupiedRecordPath:
                 if _same_decision(destination, keys, stores, strict=True):
-                    with _creation_result(result_file, destination):
+                    allocation.close()
+                    with publish_result(destination):
                         pass
                     filed_at(destination)
                     return False
@@ -1219,6 +1394,7 @@ def main(argv: list[str]) -> int:
     _ = creation.add_argument("--initial-fields", default="{}")
     _ = creation.add_argument("--body-file", type=Path, required=True)
     _ = creation.add_argument("--filed-path-file", type=Path, help="write the actual proposal path to this file")
+    _ = creation.add_argument("--report-after-style-update", action="store_true", help=argparse.SUPPRESS)
     _ = creation.add_argument("--template", type=Path, default=Path.home() / "rust/hanadocs/.claude/templates/issue.yaml")
     reopening = verbs.add_parser("reopen", help="reopen a built decision, keeping its answer")
     moving = verbs.add_parser("move-approved", help="move each open approved proposal at backlog to stage active")
@@ -1238,6 +1414,7 @@ def main(argv: list[str]) -> int:
     stars = verbs.add_parser("stars", help="set the five ranking values")
     numbering = verbs.add_parser("number", help="give each proposal without one its P number")
     _ = numbering.add_argument("issues", type=Path, nargs="+")
+    _ = numbering.add_argument("--draft-file", type=Path, help="review and publish this draft at the given issue path")
     _ = stars.add_argument("--goal", required=True, help="e.g. '1 - Ship Hana'")
     for name in ("alignment", "impact", "urgency", "effort"):
         _ = stars.add_argument(f"--{name}", required=True, help="1 to 5")
@@ -1248,7 +1425,14 @@ def main(argv: list[str]) -> int:
     today = datetime.now(user_zone()).date()
     if verb == "number":
         try:
-            print("\n".join(number([path.expanduser() for path in cast(list[Path], args.issues)], today)))
+            paths = [path.expanduser() for path in cast(list[Path], args.issues)]
+            draft = cast(Path | None, args.draft_file)
+            if draft is None:
+                print("\n".join(number(paths, today)))
+            else:
+                if len(paths) != 1:
+                    raise Refusal("--draft-file needs one destination.")
+                print(publish_numbered_draft(paths[0], draft.expanduser(), today))
         except (ValueError, OSError, UnicodeError) as error:
             print(f"proposal_issue: {error}", file=sys.stderr)
             return 2
@@ -1268,6 +1452,8 @@ def main(argv: list[str]) -> int:
     try:
         if verb == "create":
             locations: list[Path] = []
+            report_timing = (DecisionReportTiming.AFTER_STYLE_UPDATE if cast(bool, args.report_after_style_update)
+                             else DecisionReportTiming.ON_CREATION)
             created = create(path, cast(str, args.project), cast(str, args.short), cast(str, args.proposed_by),
                              cast(list[str], args.extra_tags), cast(str, args.rule), cast(str, args.crate),
                              cast(str, args.rule_blob), cast(int, args.count),
@@ -1275,7 +1461,8 @@ def main(argv: list[str]) -> int:
                              cast(str, args.proposed_ranking),
                              tuple(url for url in cast(str, args.rules).split(",") if url),
                              initial_fields=_initial_fields(cast(str, args.initial_fields)), filed_at=locations.append,
-                             result_file=cast(Path | None, args.filed_path_file), owner=cast(staff.StaffId | None, args.production))
+                             result_file=cast(Path | None, args.filed_path_file), owner=cast(staff.StaffId | None, args.production),
+                             report_timing=report_timing)
             actual, = locations
             print(f"create {actual.name}: {'created' if created else 'unchanged'}")
             return 0

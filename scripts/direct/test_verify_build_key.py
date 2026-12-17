@@ -8,9 +8,12 @@ import shlex
 import subprocess
 import sys
 import unittest
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from typing import cast, override
+from unittest.mock import patch
 
-from scripts.direct import verify_lint_scope_test_support as support
+from scripts.direct import tree_watch, verify_lint_scope_test_support as support
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -55,20 +58,22 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
         metadata["target_directory"] = target or str(self.root / "configured-target")
         output = self.root / "test-build-inputs"
         output.unlink(missing_ok=True)
-        result = subprocess.run(
-            [sys.executable, str(support.VERIFY.with_name("tree_watch.py")), "--key",
-             "--package", "sample", str(support.VERIFY),
-             str(support.SCRIPTS / "lint/invoke.sh"), str(self.config), "--", command, "sample", *arguments],
-            input=json.dumps(metadata), cwd=self.root,
-            env={**self.environment, "TEST_METADATA": json.dumps(metadata), "VERIFY_COMPUTE_TEST_BUILD": "1",
-                 "VERIFY_TEST_BUILD_INPUTS_FILE": str(output), **(extra_environment or {})},
-            capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
-        )
+        # The calculator runs in this process with the command line's input, environment and folder.
+        # Each child of the calculator captures its own output.
+        printed = StringIO()
+        with patch.dict(os.environ, {**self.environment, "TEST_METADATA": json.dumps(metadata),
+                                     "VERIFY_COMPUTE_TEST_BUILD": "1", "VERIFY_TEST_BUILD_INPUTS_FILE": str(output),
+                                     **(extra_environment or {})}, clear=True), \
+                patch("sys.stdin", StringIO(json.dumps(metadata))), chdir(self.root), redirect_stdout(printed):
+            status = tree_watch.main(["--key", "--package", "sample", str(support.VERIFY),
+                                      str(support.SCRIPTS / "lint/invoke.sh"), str(self.config), "--", command,
+                                      "sample", *arguments])
+        self.assertEqual(status, 0)
         lines = output.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 3)
         self.assertRegex(lines[0], r"^[0-9a-f]{64}$")
         self.assertEqual(lines[2], lines[1])
-        return result.stdout.strip(), lines[0], lines[1]
+        return printed.getvalue().strip(), lines[0], lines[1]
 
     def test_build_input_key_changes_with_features_profile_flags_and_toolchain(self) -> None:
         arguments = ("--filter", "native_rate", "--features", "a")
@@ -105,6 +110,38 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
                     "--filter", "native_rate", "--features", "a", extra_environment={name: value})
                 self.assertNotEqual(verdict, changed_verdict)
                 self.assertEqual(build, same_build)
+
+    def test_gpu_test_selection_has_separate_saved_result_keys(self) -> None:
+        config = self.config.with_name("build_targets.conf")
+        with config.open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
+        examples = self.root / "examples"
+        examples.mkdir()
+        for name in ("plain", "featured"):
+            _ = (examples / f"{name}.rs").write_text("fn main() {}\n")
+        cargo = self.root / "bin/cargo-stub"
+        _ = cargo.write_text(cargo.read_text().replace(
+            'elif arguments[:1] not in (["mend"],', 'elif arguments[:1] not in (["nextest"], ["check"], ["mend"],'))
+        metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))
+        packages = cast(list[dict[str, object]], metadata["packages"])
+        packages[0]["dependencies"] = []
+        self.environment["TEST_METADATA"] = json.dumps(metadata)
+        self.environment["NEXTEST_TEST_THREADS"] = "2"
+        self.environment["VERIFY_STATE_DIR"] = str(self.root / "verify-state")
+        for arguments in (("--gpu-tests", "none"), ("--gpu-tests", "only"), ()):
+            with self.subTest(arguments=arguments):
+                first = self.verify("test", "sample", "--local", "requires Linux kernel", *arguments)
+                self.assertNotIn("PASS (recorded)", first.stdout)
+                repeat = self.verify("test", "sample", "--local", "requires Linux kernel", *arguments)
+                self.assertIn("PASS (recorded)", repeat.stdout, repeat.stdout + repeat.stderr)
+        final = self.verify("final", "--gpu-tests", "none")
+        self.assertIn("final pass recorded", final.stdout)
+        saved = self.verify("final", "--saved", "--gpu-tests", "none")
+        self.assertEqual(json.loads(saved.stdout)["status"], 0)
+        for arguments in ((), ("--gpu-tests", "only")):
+            result = self.invoke_verify("final", "--saved", *arguments, cwd=self.root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("no final pass record", result.stderr)
 
     def test_result_environment_changes_verdicts_without_rebuilding(self) -> None:
         _ = self.environment.pop("NO_COLOR", None)
@@ -201,7 +238,7 @@ Path('admission.json').write_text(json.dumps({{'fresh': fresh,
             r'''CMD=test
 HOLD_WAIT_DIR="$PWD/tmp"
 tree_key() {
-  VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$LINT_CONFIG_FILE" -- test sample --filter native_rate <<< "$TEST_METADATA"
+  VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$CONF_DIR/lint.conf" -- test sample --filter native_rate <<< "$TEST_METADATA"
 }
 build_hold_wait_local() {
   printf "// edited during hold\n" >> src/lib.rs

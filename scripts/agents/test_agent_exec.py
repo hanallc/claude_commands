@@ -1,6 +1,7 @@
 """Shell launchers select the caller's Claude account or the mapped Codex workers home."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.lib.test_models_registry import RegistryReadProbe, write_registry
@@ -9,6 +10,7 @@ from scripts.direct import test_claude_worker
 
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -17,14 +19,15 @@ from typing import TypedDict, cast, override
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import models_registry
+from scripts.lib import models_registry, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_runtime_id, isolated_staff_file, source_environment, unit_membership,
 )
-from scripts.accounts import accounts
+from scripts.accounts import accounts, worker_names
 from scripts.lib.nix_env_test_support import NixFixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
 
@@ -35,11 +38,6 @@ class LaunchedClaude(TypedDict):
     config: str
     memory: str
     token: str
-
-
-class LaunchedCodex(TypedDict):
-    home: str
-    arguments: list[str]
 
 
 class CodexCliLauncherTests(NixFixture):
@@ -57,26 +55,26 @@ class CodexCliLauncherTests(NixFixture):
         self.workers = self.home / ".codex7"
         self.workers.mkdir()
         write_codex_auth(self.workers, login)
-        selection = self.home / ".claude/config/accounts.json"
+        selection = worker_names.migrated_accounts_state(self.home).file
         selection.parent.mkdir(parents=True)
         _ = selection.write_text('{"workers": "codex1"}')
-        registry = write_registry(self.root / "models.conf", {
-            "assignments": {"cli": "codex"},
-            "cli.codex": {"interactive": "gpt-test:high", "merge_branch": "gpt-test:high"},
-            "cli.options": {"codex_service_tier": "default"},
-            "codex.agents": {"gpt-test": "high"},
+        registry = write_registry(Path(self.env["CONF_DIR"]) / "models.conf", {
+            'codex.agents': {'gpt-test': 'high'},
         })
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "interactive.family=codex\nmerge_branch.family=codex\n"
+            + "interactive.codex.model=gpt-test:high\nmerge_branch.codex.model=gpt-test:high\n"
+            + "interactive.codex.service_tier=default\nmerge_branch.codex.service_tier=default")
         self.launched = self.root / "codex-start.json"
-        self.env.update(AGENT_NOTES_DIR=str(notes), MODELS_CONFIG_FILE=str(registry),
+        self.env.update(AGENT_NOTES_DIR=str(notes),
                         MODELS_CONFIG_PUBLISH="0", CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
                         CODEX_CONFIG_FILE=str(self.root / "codex.toml"),
                         CODEX_MODELS_CACHE_FILE=str(self.root / "models.json"),
                         CODEX_START_LOG=str(self.launched))
-        self.script(self.bin / "codex", '''import json, os, sys
-from pathlib import Path
-_ = Path(os.environ["CODEX_START_LOG"]).write_text(json.dumps({
-    "home": os.environ.get("CODEX_HOME", ""), "arguments": sys.argv[1:]}))
-''')
+        # The fake records its home and arguments as NUL-ended fields.
+        codex = self.bin / "codex"
+        _ = codex.write_text('#!/bin/sh\nprintf "%s\\0" "${CODEX_HOME-}" "$@" > "$CODEX_START_LOG"\n')
+        codex.chmod(0o755)
 
     def test_cli_repl_and_skill_use_the_workers_home_over_a_callers_home(self) -> None:
         for arguments in ([], ["merge_branch", "feature"]):
@@ -89,21 +87,20 @@ _ = Path(os.environ["CODEX_START_LOG"]).write_text(json.dumps({
                                             env=environment, cwd=self.work, capture_output=True, text=True,
                                             timeout=300, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    launched = cast(LaunchedCodex, json.loads(self.launched.read_text()))
-                    self.assertEqual(launched["home"], str(self.workers))
+                    home, *launched = self.launched.read_text().split("\0")[:-1]
+                    self.assertEqual(home, str(self.workers))
                     expected = ["-m", "gpt-test", "-c", 'model_reasoning_effort="high"',
                                 "-c", 'service_tier="default"']
                     if arguments:
                         expected.append("merge_branch feature")
-                    self.assertEqual(launched["arguments"], expected)
+                    self.assertEqual(launched, expected)
 
     def test_a_launch_inside_a_worker_reads_the_changed_registry(self) -> None:
-        registry = Path(self.env["MODELS_CONFIG_FILE"])
-        original = write_registry(registry, {"assignments": {"sample": "codex"},
-            "sample.codex": {"task": "gpt-test:high"}, "sample.options": {"codex_service_tier": "fast"}}).read_text()
-        changed = original.replace("task=gpt-test:high", "task=gpt-next:low")
+        registry = (Path(self.env["CONF_DIR"]) / "models.conf")
+        original = write_registry(registry, {"roles": {"worker.implement": "codex:gpt-test:high"}, "service_tiers": {"worker.implement": "fast"}}).read_text()
+        changed = original.replace("worker.implement=codex:gpt-test:high", "worker.implement=codex:gpt-next:low")
         changed = changed.replace("[codex.agents]", "[codex.agents]\ngpt-next=low")
-        changed = changed.replace("codex_service_tier=fast", "codex_service_tier=default")
+        changed = changed.replace("worker.implement=fast", "worker.implement=default")
         prompt = self.root / "prompt"
         _ = prompt.write_text("launch from a worker")
         self.script(self.bin / "codex", '''import json, os, subprocess, sys
@@ -113,8 +110,8 @@ with Path(os.environ["CODEX_START_LOG"]).open("a") as output:
         key: os.environ[key] for key in ("MODELS_LAUNCH_CONFIGURATION", "MODELS_REGISTRY_EDIT_BASE") if key in os.environ}}) + "\\n")
 Path(sys.argv[sys.argv.index("-o") + 1]).write_text("complete")
 if "NESTED_LAUNCH" not in os.environ:
-    Path(os.environ["MODELS_CONFIG_FILE"]).write_text(os.environ["NEXT_REGISTRY"])
-    command = ["bash", os.environ["AGENT_EXEC"], "sample.task", "readonly", os.getcwd(),
+    (Path(os.environ["CONF_DIR"]) / "models.conf").write_text(os.environ["NEXT_REGISTRY"])
+    command = ["bash", os.environ["AGENT_EXEC"], "direct.impl", "readonly", os.getcwd(),
                os.environ["PROMPT"], os.environ["NESTED_OUTPUT"], os.environ["NESTED_LOG"]]
     with open(Path(os.environ["FIXTURE_CHECKOUT"]) / "scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
     from scripts.direct.assign_launcher_test_support import backend_fixture_command
@@ -132,7 +129,7 @@ if "NESTED_LAUNCH" not in os.environ:
             PROMPT=str(prompt), NESTED_OUTPUT=str(self.root / "nested-output"), NESTED_LOG=str(self.root / "nested-log"),
             FIXTURE_CHECKOUT=str(SCRIPTS.parent))
         command, environment = backend_fixture_command(self.root / "assign-parent",
-            ["bash", environment["AGENT_EXEC"], "sample.task", "readonly", str(self.work),
+            ["bash", environment["AGENT_EXEC"], "direct.impl", "readonly", str(self.work),
              str(prompt), str(self.root / "output"), str(self.root / "log")], environment)
         result = subprocess.run(command, env=environment,
             cwd=self.work, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
@@ -171,18 +168,23 @@ class ClaudeLauncherTests(unittest.TestCase):
         notes.mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "PATH": os.environ.get("PATH", os.defpath),
             "AGENT_NOTES_DIR": str(notes), "STAFF_FILE": str(self.home / "staff.json"),
-            "STAFF_CONFIG": str(SCRIPTS.parent / "config/staff.conf"),
-            "CONF_DIR": str(SCRIPTS.parent / "config"),
+            session_folder.ROOT_ENV: str(self.home / "session"),
+            **config_environment(self.home / "config"),
             **source_environment(self.home / "sources")}, clear=True)))
         _ = copy_helpers(self.home)
         _ = (self.home / ".claude.json").write_text("{}")
         for label in ("claude1", "claude3"):
             create_claude_account(label, f"{label}@example.invalid")
-        groups = accounts.groups_file()
+        groups = fixture_groups_file(self.home)
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
-        registry = self.home / "models.conf"
-        _ = write_registry(registry, {'assignments': {'cli': 'claude', 'sample': 'claude'}, 'cli.claude': {'interactive': 'opus:high'}, 'sample.claude': {'task': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,max'}})
+        registry = self.home / "config/models.conf"
+        _ = write_registry(registry, {
+            "roles": {"worker.implement": "claude:opus:high"},
+            'claude.agents': {'opus': 'low,medium,high,max'},
+        })
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "interactive.family=claude\ninteractive.claude.model=opus:high\ninteractive.codex.model=gpt-test:high")
         binary = self.home / "bin/claude"
         binary.parent.mkdir()
         _ = binary.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
@@ -201,7 +203,7 @@ class ClaudeLauncherTests(unittest.TestCase):
                               + "print(json.dumps({'type': 'result', 'result': 'finished'}))\n")
         binary.chmod(0o755)
         self.environment = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")}
-        self.environment.update(MODELS_CONFIG_PUBLISH="0", HOME=str(self.home), AGENT_NOTES_DIR=str(notes), MODELS_CONFIG_FILE=str(registry),
+        self.environment.update(MODELS_CONFIG_PUBLISH="0", HOME=str(self.home), AGENT_NOTES_DIR=str(notes),
                                 CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
                                 XDG_CACHE_HOME=str(self.home / "cache"), XDG_STATE_HOME=str(self.home / "state"),
                                 PATH=str(binary.parent) + os.pathsep + os.environ["PATH"])
@@ -212,7 +214,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         workers = self.home / ".codex1"
         workers.mkdir()
         write_codex_auth(workers, "cli@example.invalid")
-        selection = accounts.accounts_config_file()
+        selection = worker_names.migrated_accounts_state(self.home).file
         selection.parent.mkdir(parents=True, exist_ok=True)
         _ = selection.write_text('{"workers":"codex1"}')
         binary = self.home / "bin/codex"
@@ -220,14 +222,18 @@ class ClaudeLauncherTests(unittest.TestCase):
                               + "Path(os.environ['TEST_AGENT_ENV']).write_text(json.dumps(dict(os.environ)))\n")
         binary.chmod(0o755)
         recorded = self.home / "cli-environment.json"
+        pinned_registry = self.home / "worker-models.conf"
         for family in ("codex", "claude"):
             with self.subTest(family=family):
-                _ = write_registry(Path(self.environment["MODELS_CONFIG_FILE"]), {"assignments": {"cli": family}})
-                with patch.dict(os.environ, {**self.environment, "MODELS_CONFIG_TIER_ONLY": "1"}):
+                _ = write_registry(pinned_registry)
+                _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "cli.conf",
+                    f"interactive.family={family}\ninteractive.claude.model=opus:high\ninteractive.codex.model=gpt-test:high")
+                inherited = {**self.environment, "MODELS_CONFIG_FILE": str(pinned_registry), "MODELS_CONFIG_TIER_ONLY": "1"}
+                with patch.dict(os.environ, inherited):
                     environment = models_registry.launch_configuration({
                         **os.environ, models_registry.OPERATION_ENVIRONMENT[0]: ""}).environment(
                         models_registry.edit_base({
-                            **os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""}).environment(self.environment))
+                            **os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""}).environment(inherited))
                 environment.update(TEST_AGENT_ENV=str(recorded), MODELS_CONFIG_TIER_ONLY="1",
                                    CLAUDE_CONFIG_DIR=str(accounts.account_dir("claude1")))
                 result = subprocess.run(["bash", str(SCRIPTS / "cli_agent/cli_agent.sh")],
@@ -237,11 +243,35 @@ class ClaudeLauncherTests(unittest.TestCase):
                 launched = cast(dict[str, str], json.loads(recorded.read_text()))
                 self.assertNotIn("MODELS_LAUNCH_CONFIGURATION", launched)
                 self.assertNotIn("MODELS_REGISTRY_EDIT_BASE", launched)
-                self.assertEqual(launched["MODELS_CONFIG_FILE"], environment["MODELS_CONFIG_FILE"])
+                self.assertEqual(launched["MODELS_CONFIG_FILE"], str(pinned_registry))
+                self.assertEqual(launched["CONF_DIR"], environment["CONF_DIR"])
                 if family == "codex":
                     self.assertEqual(launched["CODEX_HOME"], str(workers))
                 else:
                     self.assertEqual(launched["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude1")))
+
+    def test_claude_exec_uses_the_worker_window_from_the_launch_snapshot(self) -> None:
+        prompt = self.home / "prompt"
+        _ = prompt.write_text("read the task")
+        registry = models_registry.registry_path(self.environment)
+        for window in ("", "200000"):
+            with self.subTest(window=window):
+                if window:
+                    _ = write_registry(registry, {"compact_windows": {"worker": window}}, update=True)
+                configuration = models_registry.launch_snapshot(self.environment)
+                _ = write_registry(registry, {"compact_windows": {"worker": "100000"}}, update=True)
+                command = ["bash", "-c", 'source "$1"; shift; agents_exec_main "$@"', "fixture",
+                           str(SCRIPTS / "agents/agent_exec.sh"), "direct.impl", "readonly",
+                           str(self.home), str(prompt), str(self.home / "output"), str(self.home / "log")]
+                environment = configuration.environment({**self.environment, "AGENT_EXEC_DRY_RUN": "1",
+                                                            "AGENT_EXEC_CLAUDE_MODEL": "opus"})
+                result = subprocess.run(command, env=environment, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                arguments = shlex.split(result.stdout)
+                self.assertEqual(arguments.count("--autocompact"), int(bool(window)))
+                if window:
+                    self.assertEqual(arguments[arguments.index("--autocompact") + 1], window)
 
     def test_claude_exec_does_not_inherit_launch_or_editor_configuration(self) -> None:
         prompt = self.home / "prompt"
@@ -251,7 +281,7 @@ class ClaudeLauncherTests(unittest.TestCase):
             environment = models_registry.launch_configuration(os.environ).environment(
                 models_registry.edit_base(os.environ).environment(self.environment))
         command, environment = backend_fixture_command(self.home / "assign-parent",
-            ["bash", str(SCRIPTS / "agents/agent_exec.sh"), "sample.task", "readonly",
+            ["bash", str(SCRIPTS / "agents/agent_exec.sh"), "direct.impl", "readonly",
              str(self.home), str(prompt), str(self.home / "output"), str(self.home / "log")],
             {**environment, "TEST_AGENT_ENV": str(recorded)})
         result = subprocess.run(command, env=environment, cwd=self.home,
@@ -268,7 +298,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         for launcher in ("cli", "exec"):
             for caller, expected in (("claude1", "claude1"), ("", "claude3")):
                 with self.subTest(launcher=launcher, caller=caller):
-                    probe = RegistryReadProbe(self.home, Path(self.environment["MODELS_CONFIG_FILE"]))
+                    probe = RegistryReadProbe(self.home, (Path(self.environment["CONF_DIR"]) / "models.conf"))
                     environment = probe.environment(self.environment)
                     if caller:
                         environment["CLAUDE_CONFIG_DIR"] = str(accounts.account_dir(caller))
@@ -277,7 +307,7 @@ class ClaudeLauncherTests(unittest.TestCase):
                     log = self.home / "launch.log"
                     if launcher == "exec":
                         command = ["bash", "-c", 'source "$1"; shift; agents_exec_main "$@"', "fixture",
-                                   str(SCRIPTS / "agents/agent_exec.sh"), "sample.task", "readonly",
+                                   str(SCRIPTS / "agents/agent_exec.sh"), "direct.impl", "readonly",
                                    str(self.home), str(prompt), str(self.home / "result"), str(log)]
                     result = subprocess.run(command, capture_output=True, text=True, check=False,
                                             env=environment, cwd=self.home)
@@ -299,7 +329,7 @@ class ClaudeLauncherTests(unittest.TestCase):
                 log = self.home / "legacy.log"
                 command = (["bash", str(SCRIPTS / "cli_agent/cli_agent.sh")] if launcher == "cli" else
                            ["bash", "-c", 'source "$1"; shift; agents_exec_main "$@"', "fixture",
-                                   str(SCRIPTS / "agents/agent_exec.sh"), "sample.task", "readonly",
+                                   str(SCRIPTS / "agents/agent_exec.sh"), "direct.impl", "readonly",
                             str(self.home), str(prompt), str(self.home / "result"), str(log)])
                 result = subprocess.run(command, capture_output=True, text=True, check=False,
                                         env=self.environment, cwd=self.home)
@@ -352,6 +382,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in paths}
         environment = {**self.environment, "UNIT_RUN_DIR": str(parent),
             "PLAN_DELEGATE_BOARD_DIR": str(parent), "UNIT_RUN_ROOT": str(parent),
+            session_folder.ROOT_ENV: str(parent),
             "STAFF_FILE": str(paths[1]), "STAFF_ID": "parent-worker",
             "WORKER_STAFF_ID": "parent-worker", **build_fixture_sessions("parent-session"),
             "ROSTER_RUN_ROOT": str(parent),

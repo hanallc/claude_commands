@@ -18,8 +18,6 @@ from pathlib import Path
 
 from typing import TypedDict, cast
 
-from scripts.production.showrunners import production_of
-
 SKILL = "Use /agents move to move a session. Use /agents stop to stop it. "
 EXIT_REFUSAL = SKILL + "Sending /exit into another session's pane stops it in the middle of its turn."
 KILL_REFUSAL = SKILL + "Killing a Claude process ends its turn and leaves no record to bring it back."
@@ -108,7 +106,12 @@ def decide(raw: str, state_dir: Path | None = None, proc: Path | None = None) ->
     if not isinstance(command, str):
         return ""
     reason = refusal(command, proc)
-    if not reason or production_of(payload.get("session_id", ""), state_dir) is None:
+    if not reason:
+        return ""
+    # Each Bash call starts this hook cold. Import the staff reader only for a refused command.
+    from scripts.production.showrunners import production_of
+
+    if production_of(payload.get("session_id", ""), state_dir) is None:
         return ""
     return reason
 

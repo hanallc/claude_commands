@@ -24,9 +24,10 @@ from scripts.production import showrunners  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.production.production_doc import ProductionDocument  # noqa: E402
 from scripts.production import staff, unit_config, session_staff  # noqa: E402
+from scripts.production.development_roles import base_kind  # noqa: E402
 from scripts.herdr import pane_launch  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
-from scripts.lib import unit_runs  # noqa: E402
+from scripts.lib import agent_program, unit_runs  # noqa: E402
 from scripts.message import morty_identity, sessions  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
@@ -41,7 +42,7 @@ from scripts.production.unit_lookup import (  # noqa: E402
 from scripts.production import unit_lookup  # noqa: E402
 
 if TYPE_CHECKING:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
 
 def member(selector: MemberSelector, record: staff.StaffSnapshot) -> MemberFound | NoSuchMember:
@@ -56,13 +57,22 @@ def ensure_staff_showrunner(child: ProductionDocument, caller: str = "", *, runt
     if isinstance(found, MemberFound):
         if runtime_id and found.row.current_session != staff.native_id(runtime_id):
             raise staff.StaffRefused(f"{child.name}: native session conflicts with retained staff identity")
-        if found.row.doc == location:
+        if found.row.doc == location and isinstance(found.row.showrunner_log, staff.ShowrunnerLog):
             return pane_launch.staff_admitted(found.row)
-        return pane_launch.staff_admitted(staff.ensure("showrunner", name=found.row.name, parent=found.row.parent, doc=location))
+        return pane_launch.staff_admitted(staff.ensure(found.row.kind, name=found.row.name, parent=found.row.parent,
+            doc=location, showrunner_log=child.log_binding))
+    kind: staff.Kind = "showrunner"
     if caller:
-        _ = showrunners.owner_for(caller, record)
-    # Admission records the document. Parent attachment records the edge and notices later.
-    return pane_launch.staff_admitted(staff.ensure("showrunner", name=child.name, doc=location, runtime_id=runtime_id))
+        parent = record.by_current_session(staff.runtime_id())
+        matches = parent is not None and (
+            (parent.kind == "test_producer" and parent.id == caller)
+            or (base_kind(parent.kind) == "showrunner" and parent.name == caller))
+        if not matches or parent is None:
+            parent = showrunners.owner_for(caller, record)
+        kind = staff.admission_kind(kind, child.name, parent_kind=parent.kind)
+    # Attachment records the reporting link for a child showrunner.
+    return pane_launch.staff_admitted(staff.ensure(kind, name=child.name, doc=location,
+        showrunner_log=child.log_binding, runtime_id=runtime_id))
 
 
 def showrunner_members(record: staff.StaffSnapshot) -> dict[str, staff.StaffRow]:
@@ -122,24 +132,6 @@ def _problem(path: Path | str, error: object, *, pid: int = 0) -> None:
         print(message, file=sys.stderr)
 
 
-def codex_thread_host(arguments: list[str]) -> bool:
-    """An app-server hosts threads; its inherited staff mark is not a session."""
-    index = 2 if arguments and Path(arguments[0]).name in ("node", "nodejs") else 1
-    while index < len(arguments):
-        option = arguments[index]
-        if option in ("-c", "--config", "--enable", "--disable", "--remote",
-                      "--remote-auth-token-env", "--local-provider", "-m", "--model",
-                      "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
-                      "-C", "--cd", "--add-dir", "-i", "--image"):
-            index += 2
-        elif option.startswith("-") and option != "--":
-            index += 1
-        else:
-            return option == "app-server"
-    return False
-
-
-
 def pane_holds_staff_member(record: staff.StaffSnapshot, sources: _MemberSources, pane: str) -> bool:
     """Join a pane's retained launch to the supplied staff snapshot."""
     for launch in sources.launches:
@@ -166,68 +158,68 @@ class CodexProcessThreads:
     """Read each pane's Codex proof once during a report."""
 
     def __init__(self) -> None:
-        self.panes: dict[HerdrPlace, herdr.ForegroundPaneAgent | herdr.ObservedEmpty | herdr.UnknownPaneOwner] = {}
-        self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | herdr.UnknownPaneOwner] = {}
+        self.panes: dict[HerdrPlace, pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner] = {}
+        self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | pane_reader.UnknownPaneOwner] = {}
 
     @cached_property
     def morty(self) -> morty_identity.MortyHolder | morty_identity.NoMortyHolder:
         """One staff read serves every process of a report."""
         return morty_identity.holder()
 
-    def _foreground(self, place: HerdrPlace) -> herdr.ForegroundPaneAgent | herdr.ObservedEmpty | herdr.UnknownPaneOwner:
-        from scripts.herdr import herdr
+    def _foreground(self, place: HerdrPlace) -> pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner:
+        from scripts.herdr import pane_reader, herdr
 
         try:
             result = herdr.Herdr(place.session).result("pane", "process-info", "--pane", place.pane)
-            return herdr.pane_foreground(place, herdr.json_object(result.get("process_info"), "Codex pane process info"))
+            return pane_reader.pane_foreground(place, pane_reader.json_object(result.get("process_info"), "Codex pane process info"))
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            return herdr.UnknownPaneOwner(place, str(error))
+            return pane_reader.UnknownPaneOwner(place, str(error))
 
-    def _pane_thread(self, place: HerdrPlace, owner: herdr.ProvedCodexForeground
-                     ) -> herdr.ProvedMatch[str] | herdr.UnknownPaneOwner:
-        from scripts.herdr import herdr
+    def _pane_thread(self, place: HerdrPlace, owner: pane_reader.ProvedCodexForeground
+                     ) -> herdr.ProvedMatch[str] | pane_reader.UnknownPaneOwner:
+        from scripts.herdr import pane_reader, herdr
 
         try:
             result = herdr.Herdr(place.session).result("pane", "get", place.pane)
-            pane = herdr.json_object(result.get("pane"), "Codex pane")
-            native = herdr.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
+            pane = pane_reader.json_object(result.get("pane"), "Codex pane")
+            native = pane_reader.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
             return herdr.ProvedMatch(native.current_identity)
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            return herdr.UnknownPaneOwner(place, str(error))
+            return pane_reader.UnknownPaneOwner(place, str(error))
 
     def thread(self, pid: int, environment: Mapping[str, str]
                ) -> herdr.CheckedPane[str] | UnprovedCodexPaneThread | NoStandaloneCodexThread:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
-        place = herdr.process_placement(pid, environment=environment)
-        if isinstance(place, herdr.UnprovedHerdrPlacement):
+        place = pane_reader.process_placement(pid, environment=environment)
+        if isinstance(place, pane_reader.UnprovedHerdrPlacement):
             return UnprovedCodexPaneThread(place.reason)
-        if isinstance(place, herdr.NotInHerdr):
+        if isinstance(place, pane_reader.NotInHerdr):
             try:
-                identity = herdr.codex_resume_thread(pid)
+                identity = pane_reader.codex_resume_thread(pid)
             except (OSError, ValueError):
                 identity = environment.get("CODEX_THREAD_ID", "")
             return herdr.ProvedMatch(identity) if identity else NoStandaloneCodexThread()
         if place not in self.panes:
             self.panes[place] = self._foreground(place)
         owner = self.panes[place]
-        if isinstance(owner, (herdr.ObservedEmpty, herdr.UnknownPaneOwner)):
+        if isinstance(owner, (pane_reader.ObservedEmpty, pane_reader.UnknownPaneOwner)):
             return owner
         if owner.pid != pid:
             return herdr.ProvedOtherOwner(owner)
-        if not isinstance(owner, herdr.ProvedCodexForeground):
-            return herdr.UnknownPaneOwner(place, "the foreground process did not prove a Codex owner")
+        if not isinstance(owner, pane_reader.ProvedCodexForeground):
+            return pane_reader.UnknownPaneOwner(place, "the foreground process did not prove a Codex owner")
         if place not in self.conversations:
             self.conversations[place] = self._pane_thread(place, owner)
         return self.conversations[place]
 
     def check(self, pid: int, identity: str) -> session_staff.ReportProcessIdentity:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         native = identity
         if pid and not native:
             try:
-                result = self.thread(pid, herdr.process_environment(pid))
+                result = self.thread(pid, pane_reader.process_environment(pid))
                 if isinstance(result, herdr.ProvedMatch):
                     native = result.owner
             except (OSError, ValueError, herdr_types.HerdrFailure):
@@ -301,7 +293,7 @@ class _WorkerSources:
         self.native_running: dict[str, dict[str, str]] = {
             identity: {"claude": identity} for identity in self.running}
         from scripts.message import process_table
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         try:
             processes = process_table.snapshot()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -319,18 +311,18 @@ class _WorkerSources:
                     self.codex_scan_incomplete = True
                     _problem(f"Codex process scan: pid {process.pid}", error, pid=process.pid)
                     continue
-                if not herdr.is_codex_process(arguments) or codex_thread_host(arguments):
+                if not herdr.is_codex_process(arguments) or agent_program.codex_thread_host(arguments):
                     continue
                 try:
-                    environment = herdr.process_environment(process.pid)
+                    environment = pane_reader.process_environment(process.pid)
                 except (OSError, herdr_types.HerdrFailure):
                     if process.pid in process_table.snapshot():
                         raise
                     continue
                 match threads.thread(process.pid, environment):
-                    case herdr.ProvedOtherOwner() | herdr.ObservedEmpty():
+                    case herdr.ProvedOtherOwner() | pane_reader.ObservedEmpty():
                         continue
-                    case herdr.UnknownPaneOwner(reason=reason) | UnprovedCodexPaneThread(reason=reason):
+                    case pane_reader.UnknownPaneOwner(reason=reason) | UnprovedCodexPaneThread(reason=reason):
                         self.codex_scan_incomplete = True
                         _problem(f"Codex process {process.pid}", reason, pid=process.pid)
                     case herdr.ProvedMatch(owner=native):

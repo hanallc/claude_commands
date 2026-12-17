@@ -23,8 +23,9 @@ import time
 from typing import BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
-from scripts.buildlog import store
-from scripts.build_queue import admission_records
+from scripts.lib.descendants import reap_exited_children
+from scripts.buildlog import repository, store
+from scripts.build_queue import admission_records, placement
 from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
@@ -41,6 +42,22 @@ class ConfiguredFirstPeak:
 
 
 CONFIGURED_FIRST_PEAK = ConfiguredFirstPeak()
+
+
+@dataclass(frozen=True)
+class ClaudeProgramRow:
+    """The row shows the ~/.claude repository and keeps the verify call of its shell."""
+
+
+@dataclass(frozen=True)
+class RepositoryProgramRow:
+    """The row shows this repository and holds no verify place."""
+    repository: str
+
+
+CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
+_SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
+_NO_CARGO_FOLDER = placement.NoCargoFolder()
 
 
 class ProgramPurpose(Enum):
@@ -424,8 +441,16 @@ class QueuePlace:
             return
         program = self.program
         process = program.process
+
+        def poll_program() -> int | None:
+            status = process.poll()
+            if status is not None and self.purpose == ProgramPurpose.RUNNER:
+                # Cargo's Popen has its status. The CI front owns the adopted children.
+                reap_exited_children()
+            return status
+
         try:
-            completed = process.poll()
+            completed = poll_program()
             config = self.configuration
             deadline = time.monotonic() + config.program_stop_seconds
             if isinstance(program.tracking, ScopedProgram):
@@ -440,12 +465,14 @@ class QueuePlace:
                                 os.kill(pid, number)
                         except ProcessLookupError:
                             pass
-                    _ = process.poll()
+                    _ = poll_program()
                     time.sleep(min(config.program_sample_seconds,
                                    max(0, deadline - time.monotonic())) if number == signal.SIGTERM
                                else config.program_sample_seconds)
                     members = program_members(program.tracking, self.sidecar)
             _ = process.wait()
+            if self.purpose == ProgramPurpose.RUNNER:
+                reap_exited_children()
             if completed is not None and not failed:
                 self.status = completed
             program.record.unlink(missing_ok=True)
@@ -487,7 +514,8 @@ def request_place(request: QueueRequest | RefreshedLaunch, output: admission_cli
 def local_context(local: wire.AdmitRequest) -> wire.LocalAdmissionContext:
     """The local part of a placement request: what a local grant admits."""
     return wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call, local.test_width,
-                                      local.fresh_test, local.token_back_at)
+                                      local.fresh_test, local.token_back_at, trace_sampling=local.trace_sampling,
+                                      memory_kill_retry=local.memory_kill_retry)
 
 
 PlacementEnd = wire.LocalPlacementGranted | wire.Assignment | wire.DispatchStatus | admission_client.LeftQueue
@@ -499,30 +527,29 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
                else admission_records.INFER_FROM_ARGV)
     refreshed = admission_client.step_request(list(local.argv), local.cwd, wire.Owner(request.owner.pid, request.owner.start_time),
                                               request.since, local.sidecar, request.episode, profile, run=request.run)
-    return replace(request, profile=refreshed.profile, local=local_context(refreshed))
+    return replace(request, profile=refreshed.profile,
+                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
 
 
-def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> PlacementEnd:
+def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
+                       team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
+                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
     """Send the placement request until the queue gives it a machine or ends its episode.
 
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
-    gives no machine, and an error, cancel the episode with cancel_reason.
+    gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
+    other waiting runs of its unit through team_hint.
     """
-    output = admission_client.WaitOutput()
+    output = admission_client.WaitOutput(team_hint=team_hint)
     try:
-        with admission_client.placement_acquisition():
+        with admission_client.placement_acquisition(), output.placement_wait():
             while True:
                 answer = admission_client.acquire_placement(request)
-                if isinstance(answer, admission_client.LeftQueue):
+                if not isinstance(answer, wire.PlacementWait):
                     break
                 output.placement_notices(answer, placement_events=False)
-                if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
-                    output.finished(left=isinstance(answer, wire.Assignment))
-                    return answer
-                if isinstance(answer, wire.DispatchStatus):
-                    break
                 if isinstance(answer.wait, wire.Wait):
-                    output(answer.wait)
+                    output(answer.wait, since=answer.since)
                     cause = answer.wait.reason
                     if isinstance(cause, admission_records.HeadAdmissionStatus):
                         cause = cause.cause
@@ -531,6 +558,10 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                 time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+            output.placement_notices(answer, placement_events=False)
+            output.finished(left=isinstance(answer, wire.Assignment))
+            return answer
     except admission_client.RunReplaced:
         # The newer run holds this place now, so this run has no placement left to cancel.
         raise
@@ -541,6 +572,181 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> Pl
     _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
                                                                cancel_reason))
     return answer
+
+
+# List 2710: a caller waits for its placement with no Python process alive between checks.
+# wait.sh runs "queue_place.py place-once" at each check, and a status other than 0 ends its wait.
+WAIT_SCRIPT = Path(__file__).resolve().parents[1] / "lib/wait.sh"
+PLACE_ONCE_PLACED = 10
+PLACE_ONCE_LEFT = 75
+PLACE_ONCE_REFUSED = 2
+
+
+@dataclass(frozen=True)
+class PlaceOnceFiles:
+    """The files of one placement wait: the saved request, and the grant that ends the wait."""
+
+    request: Path
+    assignment: Path
+
+    def _beside(self, suffix: str) -> Path:
+        return self.assignment.with_name(self.assignment.name + suffix)
+
+    @property
+    def notice(self) -> Path:
+        """The wait lines of the earlier checks."""
+        return self._beside(".wait")
+
+    @property
+    def outage(self) -> Path:
+        """The start and the last line time of an outage that an earlier check handed off."""
+        return self._beside(".outage")
+
+    @property
+    def stopped(self) -> Path:
+        """Present after a stop: no later check asks for a place."""
+        return self._beside(".stopped")
+
+    @property
+    def refusal(self) -> Path:
+        """The reason when the queue ends the placement with no machine."""
+        return self._beside(".refused")
+
+    def words(self) -> list[str]:
+        return ["--request-file", str(self.request), "--assignment-file", str(self.assignment)]
+
+
+def placement_wait_command(files: PlaceOnceFiles, request: wire.PlacementRequest, cancel_reason: str, finish: str, *,
+                           team_hint: bool = False) -> list[str]:
+    """Save the request and give the wait.sh command that places it. The caller replaces itself with it (exec).
+
+    finish is the command that wait.sh runs at the end, with WAIT_END set: "step 10" after a grant. read_placement_end
+    reads the result. A stop cancels the placement, and the wait ends with the stop.
+    """
+    atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+    for path in (files.notice, files.outage, files.stopped, files.refusal):
+        path.unlink(missing_ok=True)
+    place = [sys.executable, str(Path(__file__).resolve()), "place-once", *files.words(), "--cancel-reason", cancel_reason]
+    return ["bash", str(WAIT_SCRIPT), "--interval", f"{admission_records.read_memory_config().waiting_pass_seconds:g}",
+            "--step", shlex.join([*place, *(["--team-hint"] if team_hint else [])]),
+            "--on-stop", shlex.join([*place, "--stop"]), "--finish", finish]
+
+
+def read_placement_end(files: PlaceOnceFiles, wait_end: str) -> PlacementEnd:
+    """The end of a placement wait from its WAIT_END and its files."""
+    if wait_end == f"step {PLACE_ONCE_PLACED}":
+        return admission_client.read_assignment(files.assignment)
+    if wait_end == f"step {PLACE_ONCE_REFUSED}" and files.refusal.exists():
+        raise wire.AdmissionUnavailable(files.refusal.read_text().strip() or "the placement ended with no machine")
+    return admission_client.LeftQueue()
+
+
+def _placement_expired(answer: wire.PlacementWait) -> bool:
+    if not isinstance(answer.wait, wire.Wait):
+        return False
+    cause = answer.wait.reason
+    if isinstance(cause, admission_records.HeadAdmissionStatus):
+        cause = cause.cause
+    return isinstance(cause, admission_records.EstimateExpired)
+
+
+def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
+    try:
+        _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner, reason))
+    except wire.AdmissionUnavailable as error:
+        print(f"placement cancel failed: {error.reason}", file=sys.stderr, flush=True)
+
+
+def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = False, stop: bool = False) -> int:
+    """Send the saved request once. 0: the request waits. PLACE_ONCE_PLACED: the grant is in the assignment file.
+
+    A refusal or the end of the placement cancels the episode with cancel_reason. stop cancels it at once,
+    and every later check ends the wait with PLACE_ONCE_LEFT.
+    """
+    if files.stopped.exists():
+        return PLACE_ONCE_LEFT
+    request = wire.parse_request(files.request.read_text())
+    if not isinstance(request, wire.PlacementRequest):
+        raise ValueError("the request file holds no placement request")
+    if stop:
+        files.stopped.touch()
+        _cancel_once(request, cancel_reason)
+        return PLACE_ONCE_LEFT
+    hint = (admission_client.TeamRunsHint(request.run) if team_hint and isinstance(request.run, wire.RunIdentity)
+            else admission_client.NO_TEAM_RUNS_HINT)
+    output = admission_client.WaitOutput(team_hint=hint)
+    if (saved := admission_client.read_wait_notice(files.notice)) is not None:
+        admission_client.resume_wait_output(output, saved)
+    outage = files.outage.read_text().split() if files.outage.exists() else []
+    since, noticed = (float(outage[0]), float(outage[1])) if len(outage) == 2 else (None, None)
+    try:
+        with admission_client.outage_hand_off(since, noticed), output.placement_wait():
+            answer = admission_client.acquire_placement(request)
+            while (isinstance(answer, wire.PlacementWait) and _placement_expired(answer)
+                   and isinstance(request.local, wire.LocalAdmissionContext)):
+                request = refreshed_placement(request, request.local)
+                atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+                answer = admission_client.acquire_placement(request)
+            files.outage.unlink(missing_ok=True)
+            if isinstance(answer, wire.PlacementWait):
+                output.placement_notices(answer, placement_events=False)
+                if isinstance(answer.wait, wire.Wait):
+                    output(answer.wait, since=answer.since)
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                if isinstance(answer.wait, (wire.Wait, wire.PlacementResourceWait)):
+                    admission_client.save_wait_notice(files.notice, output, answer.wait,
+                                                      admission_client.CLOCK.monotonic(), request.episode)
+                return 0
+            if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+                output.placement_notices(answer, placement_events=False)
+                output.finished(left=isinstance(answer, wire.Assignment))
+                admission_client.write_assignment(files.assignment, answer)
+                files.notice.unlink(missing_ok=True)
+                return PLACE_ONCE_PLACED
+    except admission_client.OutageHandOff as handed:
+        atomic_file.write_text_atomic(files.outage, f"{handed.since:.6f} {handed.noticed:.6f}\n", new_file_mode=0o600)
+        return 0
+    except admission_client.RunReplaced as replaced:
+        # The newer run holds this place now, so this run has no placement left to cancel.
+        _ = files.refusal.write_text(f"{replaced}\n")
+        return PLACE_ONCE_REFUSED
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        _cancel_once(request, cancel_reason)
+        _ = files.refusal.write_text(f"{error}\n")
+        return PLACE_ONCE_REFUSED
+    _cancel_once(request, cancel_reason)
+    files.notice.unlink(missing_ok=True)
+    if isinstance(answer, admission_client.LeftQueue):
+        return PLACE_ONCE_LEFT
+    _ = files.refusal.write_text(f"{answer.reason or 'the placement ended with no machine'}\n")
+    return PLACE_ONCE_REFUSED
+
+
+class PlaceOnceArguments(argparse.Namespace):
+    request_file: Path = Path()
+    assignment_file: Path = Path()
+    cancel_reason: str = ""
+    team_hint: bool = False
+    stop: bool = False
+
+
+def place_once_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="queue_place.py place-once",
+                                     description="Send a saved placement request once; wait.sh waits between checks.")
+    _ = parser.add_argument("--request-file", type=Path, required=True)
+    _ = parser.add_argument("--assignment-file", type=Path, required=True)
+    _ = parser.add_argument("--cancel-reason", required=True)
+    _ = parser.add_argument("--team-hint", action="store_true")
+    _ = parser.add_argument("--stop", action="store_true")
+    args = parser.parse_args(argv, namespace=PlaceOnceArguments())
+    files = PlaceOnceFiles(args.request_file, args.assignment_file)
+    try:
+        return place_once(files, args.cancel_reason, team_hint=args.team_hint, stop=args.stop)
+    except (OSError, ValueError) as error:
+        print(f"placement check failed: {error}", file=sys.stderr, flush=True)
+        _ = files.refusal.write_text(f"{error}\n")
+        return PLACE_ONCE_REFUSED
 
 
 def release_place(reservation: str, status: int, timing: wire.CleanupTiming,
@@ -556,22 +762,54 @@ class HeldReservation:
     status: int = 1
 
 
+# A process that execs scripts/lib/wait.sh keeps its grants: the queue knows the holder by pid and start time.
+# This variable carries each grant with a resume key, and the resumed process adopts it instead of a new request.
+HELD_GRANTS_ENV = "WAIT_HELD_GRANTS"
+_held_grants: dict[str, wire.Admitted] = {}
+_inherited_grants: dict[str, wire.Admitted] | None = None
+
+
+def held_grants_value() -> str:
+    """Name each grant held with a resume key for HELD_GRANTS_ENV."""
+    return "\n".join(f"{key}\t{wire.encode_reply(grant)}" for key, grant in sorted(_held_grants.items()))
+
+
+def _inherited_grant(key: str) -> wire.Admitted | None:
+    global _inherited_grants
+    if _inherited_grants is None:
+        _inherited_grants = {}
+        for line in os.environ.get(HELD_GRANTS_ENV, "").splitlines():
+            name, _, text = line.partition("\t")
+            grant = wire.parse_reply(text)
+            if not isinstance(grant, wire.Admitted):
+                raise QueuePlaceRefused(f"{HELD_GRANTS_ENV}: {name} is not an admission grant")
+            _inherited_grants[name] = grant
+    return _inherited_grants.pop(key, None)
+
+
 @contextmanager
 def held_reservation(request: QueueRequest, *,
-                     before_check: Callable[[], None] = no_hold_wait) -> Generator[HeldReservation]:
-    """Wait for admission, then release the grant with the holder's status."""
-    # service_admit sets the service estimate timing on the output.
+                     before_check: Callable[[], None] = no_hold_wait,
+                     resume_key: str = "") -> Generator[HeldReservation]:
+    """Wait for admission, then release the grant with the holder's status.
+
+    With a resume_key, a grant that this process held before it execed wait.sh is used again."""
     output = admission_client.WaitOutput()
-    reply = request_place(request, output, before_check=before_check)
+    inherited = _inherited_grant(resume_key) if resume_key else None
+    # service_admit sets the service estimate timing on the output.
+    reply = inherited if inherited is not None else request_place(request, output, before_check=before_check)
     if isinstance(reply, wire.Refused):
         raise QueuePlaceRefused(reply.reason)
     if not isinstance(reply, wire.Admitted):
         raise QueuePlaceRefused("left the admission queue")
     held = HeldReservation(reply)
+    if resume_key:
+        _held_grants[resume_key] = reply
     try:
         output.finished()
         yield held
     finally:
+        _ = _held_grants.pop(resume_key, None)
         _ = release_place(reply.reservation, held.status, reply.cleanup_timing)
 
 
@@ -612,7 +850,10 @@ class PlaceSetup:
 
 @contextmanager
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
-                sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK
+                sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER,
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -636,7 +877,8 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
     if purpose == ProgramPurpose.BATCH and isinstance(estimate, ConfiguredFirstPeak):
         first = config.program_first_peaks.get(name)
         if first is None:
-            raise QueuePlaceRefused(f"no first peak for {name} in build_admission.conf [memory]; {conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
+            raise QueuePlaceRefused(
+                f"{conf.path('build_admission')}: program_first_peak_gib.{name} is missing or invalid")
         estimate = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
     cleanup_program_starts(config)
     cleanup_queue_place_folders()
@@ -649,15 +891,24 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
         request: Callable[[], wire.AdmitRequest] | None = None
         if purpose == ProgramPurpose.BATCH:
             assert not isinstance(estimate, ConfiguredFirstPeak)
+            shown = row.repository if isinstance(row, RepositoryProgramRow) else str(Path.home() / ".claude")
             profile = (estimate if isinstance(estimate, admission_records.InferFromArgv) else
-                       admission_records.ProgramProfile(name, str(Path.home() / ".claude"), str(repo.resolve()), estimate))
+                       admission_records.ProgramProfile(name, shown, str(repo.resolve()), estimate))
             start = admission_records.process_start_time(pid)
             if start is None:
                 raise QueuePlaceRefused("owner no longer exists")
             owner, episode, since = wire.Owner(pid, start), uuid.uuid4().hex, time.time()
 
             def refresh() -> wire.AdmitRequest:
-                return admission_client.step_request(list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                request = admission_client.step_request(
+                    list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                if isinstance(row, RepositoryProgramRow):
+                    request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
+                if isinstance(cargo_folder, placement.CargoFolder):
+                    # The request carries Cargo's resolved output path, including a path set by the environment.
+                    argv = (*request.argv[:2], "--target-dir", str(cargo_folder.path), *request.argv[2:])
+                    request = replace(request, argv=argv)
+                return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
 
@@ -665,15 +916,39 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
 @contextmanager
 def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
-                before_check: Callable[[], None] = no_hold_wait) -> Generator[QueuePlace]:
+                before_check: Callable[[], None] = no_hold_wait,
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER
+                ) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with place_setup(program, repo, batch=batch, sizing=sizing) as setup, ExitStack() as reservation:
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row,
+                      cargo_folder=cargo_folder) as setup,
+          ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:
             grant = reservation.enter_context(held_reservation(RefreshedRequest(setup.request), before_check=before_check))
         with setup.place(grant) as place:
             yield place
+
+
+@contextmanager
+def admitted_step(repo: Path, argv: Sequence[str]) -> Generator[QueuePlace]:
+    """Hold a queue place for the step argv of the repository repo while the step runs.
+
+    A step with no history takes the first peak of a Cargo build. The row shows the repository name.
+    """
+    try:
+        first = step_estimator.memory_config().program_first_peaks.get("cargo")
+    except conf.Unusable as error:
+        raise QueuePlaceRefused(str(error)) from error
+    if first is None:
+        raise QueuePlaceRefused(f"{conf.path('build_admission')}: program_first_peak_gib.cargo is missing or invalid")
+    sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
+    row = RepositoryProgramRow(repository.repo_name(str(repo)) or repo.name)
+    with queue_place(tuple(argv), repo, sizing=sizing, row=row) as place:
+        yield place
 
 
 class ShellArguments(argparse.Namespace):
@@ -785,9 +1060,38 @@ def shell_wait(args: ShellArguments) -> int:
                 pass
 
 
+WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:start, as the submit reply prints it"
+
+
+def withdraw(argv: list[str]) -> int:
+    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
+    if isinstance(run, wire.NoRun):
+        print(WITHDRAW_USAGE, file=sys.stderr)
+        return 2
+    try:
+        unit = admission_client.step_identity("withdraw", os.getcwd()).unit
+        if not unit:
+            print("Refused: this folder belongs to no unit, so it has no runs to withdraw.", file=sys.stderr)
+            return 2
+        answer = admission_client.withdraw_run(run, unit)
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        print(f"Refused: {error}.", file=sys.stderr)
+        return 2
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    print(f"Withdrawn: run {argv[0]} of {unit} left the line.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run a program in its queue place, or serve a shell step's admit, launch or release."""
+    """Run a program in its queue place, withdraw a waiting run, or serve a shell step's admit, launch or release."""
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["withdraw"]:
+        return withdraw(argv[1:])
+    if argv[:1] == ["place-once"]:
+        return place_once_main(argv[1:])
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):
         return startup.main(argv)

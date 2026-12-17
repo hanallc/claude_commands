@@ -6,13 +6,15 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 from scripts.herdr import herdr_types
 
-from scripts.lib import names
+from scripts.lib import names, ssh_text
 from scripts.lib.test_names import clear_runtime_names, fixture_names, new_command_errors
 from scripts.agents.test_support import write_machine_config
 
+import copy
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,7 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from functools import cached_property
 
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 from unittest import mock
 
 from scripts.production import staff, session_staff
@@ -36,14 +38,16 @@ from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.usage import agents_log
 from scripts.production.staff_test_support import (
-    isolated_staff_file, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
+    isolated_staff_file, private_publication_peer, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
     fixture_worker, fixture_runtime_id, fixture_session, recorded_unit, fixture_member, recorded_showrunner,
 )
 from scripts.astra import design_roles
 from scripts.astra.design_role_test_support import designer_fixture
 from scripts.astra.design_role_test_support import write_empty_binding_record
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import unit_labels
 
 SCRIPTS = Path(__file__).parents[1]
@@ -53,12 +57,13 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.message import process_table
 from scripts.message import roster
 from scripts.accounts import role_map
+from scripts.production.development_roles import TEST_KINDS
 from scripts.message import send
 from scripts.production import unit_lookup
 from scripts.lib import unit_runs
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import fake_herdr
 from scripts.herdr.fake_herdr import CommandResponse, herdr_listener
 from scripts.message import sessions, session_records
@@ -89,7 +94,26 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", root / "astra-runs"))
 
 
+def write_roster_configuration(directory: Path) -> None:
+    write_text_atomic(directory / "direct.conf", "# Worker settings.\n")
+    write_machine_config(directory)
+    write_session_retries_fixture(directory)
+
+
 class RosterTests(unittest.TestCase):
+    # Each test gets the same root path, so the complete roster is built once and copied for each test.
+    class_root: ClassVar[Path] = Path()
+    # The pane world state of the built roster; its own process folder is not part of the state.
+    built_world: ClassVar[dict[str, object] | None] = None
+    built_environment: ClassVar[dict[str, str]] = {}
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.class_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.built_world = None
+
     @cached_property
     def pane_world(self) -> PaneWorld:
         return PaneWorld()
@@ -112,7 +136,9 @@ class RosterTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         # Fixture processes run as this test's own pid: never read the real account it runs on.
         _ = self.enterContext(mock.patch.object(account, "process_config_dir", return_value=None))
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.class_root / "root"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
         bind_private_run_roots(self, self.root / "private-runs")
         self.home = self.root / "home"
         self.sessions = self.root / "sessions"
@@ -135,10 +161,10 @@ class RosterTests(unittest.TestCase):
         fake_ssh = binaries / "ssh"
         _ = fake_ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             + "with open(os.environ['SSH_RECORD'] + '.stdin', 'w') as log: log.write(sys.stdin.read())\n"
-            + "print(os.environ['SSH_SNAPSHOT'])\n"
+            + "print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "raise SystemExit(int(os.environ.get('SSH_STATUS', '0')))\n",
             encoding="utf-8",
         )
@@ -151,16 +177,10 @@ class RosterTests(unittest.TestCase):
         fake_codex.chmod(0o755)
 
         transport_config = self.root / "config"
-        transport_config.mkdir()
-        write_text_atomic(transport_config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(transport_config)
-        config = self.root / "showrunners.json"
-        _ = config.write_text(json.dumps({
-            "threshold_percent": 2,
-            "stall_minutes": 5,
-            "faults_to": "runner",
-            "always": [],
-        }), encoding="utf-8")
+        _ = config_environment(transport_config)
+        write_roster_configuration(transport_config)
+        _ = write_config_fixture(transport_config / "showrunners.conf",
+                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=quota-notices\n")
         self.environment = {
             **os.environ,
             "HOME": str(self.home),
@@ -174,7 +194,6 @@ class RosterTests(unittest.TestCase):
             "CODEX_THREAD_ID": "",
             "NOTIFIER_SESSIONS_DIR": str(self.sessions),
             "NOTIFIER_STATE_DIR": str(self.notifier),
-            "SHOWRUNNERS_CONFIG": str(config),
             "CONF_DIR": str(transport_config),
             "SHOWRUNNERS_SESSIONS": str(Path(__file__).with_name("sessions.py")),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
@@ -194,7 +213,6 @@ class RosterTests(unittest.TestCase):
         _ = self.enterContext(environment_patch)
         _ = self.enterContext(mock.patch.object(unit_runs, "run_roots", return_value=(self.runs,)))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root / "astra-runs"))
-        _ = self.enterContext(mock.patch.object(showrunners, "CONFIG", config))
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.notifier))
         _ = self.enterContext(mock.patch.object(
             showrunners, "SESSIONS", Path(__file__).with_name("sessions.py"),
@@ -202,18 +220,18 @@ class RosterTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(
             process_table, "PS", ["ps", "-eo", "pid=,ppid=,comm=,args="],
         ))
-        _ = self.enterContext(mock.patch.object(herdr, "herdr_binary", return_value=self._herdr_fixture(self._herdr_sessions())))
-        run_program = herdr.run_program
+        _ = self.enterContext(mock.patch.object(pane_reader, "herdr_binary", return_value=self._herdr_fixture(self._herdr_sessions())))
+        run_program = pane_reader.run_program
 
-        def run_fixture(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOUT_SECONDS, *,
+        def run_fixture(argv: list[str], timeout: float = pane_reader.PROGRAM_TIMEOUT_SECONDS, *,
                         environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if argv[0] != str(SCRIPTS / "herdr/fake_herdr.py") or process_boundary_for_case(self):
                 return run_program(argv, timeout, environment=environment)
-            child_environment = herdr.unmarked_environment() if environment is None else herdr.child_environment(environment)
+            child_environment = pane_reader.unmarked_environment() if environment is None else pane_reader.child_environment(environment)
             return invoke_cli(fake_herdr, lambda: fake_herdr.main(argv[1:]), argv[1:],
                               child_environment, Path.cwd())
 
-        _ = self.enterContext(mock.patch.object(herdr, "run_program", new=run_fixture))
+        _ = self.enterContext(mock.patch.object(pane_reader, "run_program", new=run_fixture))
         running_session = session_records.running_session
         def fixture_running(record: sessions.SessionRecord) -> bool:
             return record["pid"] == 991100 or running_session(record)
@@ -221,20 +239,21 @@ class RosterTests(unittest.TestCase):
         self.environment["HERDR_PROC"] = str(self.root / "herdr-proc")
         os.environ["HERDR_PROC"] = self.environment["HERDR_PROC"]
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = unit_membership("alpha", "unit-one")
         self.pane_world.add(unit_membership("alpha", "unit-one"), "w1:p0")
-        native_process = herdr.native_process
-        def fixture_process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+        native_process = pane_reader.native_process
+        def fixture_process(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
             if pid in self.pane_world.processes:
                 return self.pane_world.native_process(pid, kind, reported)
             return native_process(pid, kind, reported)
         pane_patches = [
             cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
-            cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=fixture_process))),
+            cast(object, self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=fixture_process))),
             cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
         ]
         self.addCleanup(pane_patches.clear)
-        self._build_complete_roster()
+        self._complete_roster()
         self._herdr_process(991099, 0, ["herdr", "--session", "native", "server"])
         self._herdr_process(991100, 991099, ["claude"], HERDR_PANE_ID="w1:p1", SHOWRUNNER_UNIT="alpha", SHOWRUNNER_UNIT_ID="unit-one")
 
@@ -334,18 +353,58 @@ class RosterTests(unittest.TestCase):
         run.mkdir(parents=True, exist_ok=True)
         self._publish_workers(run / unit_runs.STATE_FILE, entries)
 
+    def _complete_roster(self) -> None:
+        """Build the complete roster in the first test; copy the built files and pane world in each later test.
+
+        The live session sockets are not part of the copy: each test writes the session files again.
+        The build also points the environment at its fixture account homes; each later test gets the same values.
+        """
+        built = self.class_root / "built"
+        private = ("process_directory", "process_cleanup")
+        if self.built_world is None:
+            before = dict(os.environ)
+            self._build_complete_roster()
+            type(self).built_environment = {name: value for name, value in os.environ.items()
+                                            if before.get(name) != value}
+            _ = shutil.copytree(self.root, built, symlinks=True)
+            type(self).built_world = copy.deepcopy(
+                {name: value for name, value in cast(dict[str, object], vars(self.pane_world)).items()
+                 if name not in private})
+            return
+        # shutil.copy gives each file the time of this copy, as a new build gives it the time of this test.
+        _ = shutil.copytree(built, self.root, symlinks=True, copy_function=shutil.copy, dirs_exist_ok=True)
+        self.production_doc = self.root / "alpha-production.md"
+        self.director_run = self.runs / "director-run"
+        vars(self.pane_world).update(copy.deepcopy(self.built_world))
+        os.environ.update(self.built_environment)
+        # A session socket lives only while its test runs, so each test binds its own.
+        self._write_roster_sessions()
+
+    def _write_roster_sessions(self) -> None:
+        """Write the session files of the complete roster, each with the live socket of this test."""
+        projects = self.home / "projects"
+        self._write_session(str(os.getpid()), "runner", "acd50bad-5afa-5d3d-b155-3766b7d113e0", projects / "runner",
+                            status="ready")
+        self._write_session(
+            "director", "director", "17e44ec4-3e24-5ae1-b10d-5cf30de9455b", projects / "unit-one",
+            status="working", tmux="old-label:@1.%1",
+        )
+        self._write_session(
+            "worker", "claude-worker", WORKER_SESSION_ID, projects / "worker", status="idle"
+        )
+        self._write_session("solo", "solo-director", "22135b22-7da2-5f04-8840-738da7f248ba", projects / "solo",
+                            status="waiting")
+        self._write_session("free-old", "old-free-name", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", projects / "free",
+                            updated=1)
+        self._write_session("free-new", "free-claude", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", projects / "free",
+                            status="ready", updated=2)
+
     def _build_complete_roster(self) -> None:
-        runner_cwd = self.home / "projects" / "runner"
         director_cwd = self.home / "projects" / "unit-one"
-        worker_cwd = self.home / "projects" / "worker"
-        solo_cwd = self.home / "projects" / "solo"
-        free_cwd = self.home / "projects" / "free"
         self.production_doc = self.root / "alpha-production.md"
         _ = self.production_doc.write_text("\n".join((
             "- **User zone:** America/New_York",
             "- **Merge branch:** main",
-            "- **Log:** log.md",
-            f"- **Showrunner checkout:** {runner_cwd}",
         )), encoding="utf-8")
         _ = recorded_unit("alpha", "unit-one", director_cwd, self.production_doc, plan="docs/plan.md")
         self._write_showrunner_timer()
@@ -355,19 +414,9 @@ class RosterTests(unittest.TestCase):
         unit = unit_membership("alpha", "unit-one")
         _ = staff.update_current_session(unit.current_session,
             staff.native_id("17e44ec4-3e24-5ae1-b10d-5cf30de9455b"))
-        self._write_session(str(os.getpid()), "runner", "acd50bad-5afa-5d3d-b155-3766b7d113e0", runner_cwd, status="ready")
-        self._write_session(
-            "director", "director", "17e44ec4-3e24-5ae1-b10d-5cf30de9455b", director_cwd,
-            status="working", tmux="old-label:@1.%1",
-        )
-        self._write_session(
-            "worker", "claude-worker", WORKER_SESSION_ID, worker_cwd, status="idle"
-        )
+        self._write_roster_sessions()
         worker = fixture_worker("alpha-test", unit.id, runtime_id=WORKER_SESSION_ID)
         self.pane_world.add(worker, "w1:p1")
-        self._write_session("solo", "solo-director", "22135b22-7da2-5f04-8840-738da7f248ba", solo_cwd, status="waiting")
-        self._write_session("free-old", "old-free-name", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", free_cwd, updated=1)
-        self._write_session("free-new", "free-claude", "abd1a227-f410-5c76-bc96-a0c77c0f3ef0", free_cwd, status="ready", updated=2)
 
         self.director_run = self.runs / "director-run"
         self.director_run.mkdir()
@@ -835,6 +884,16 @@ class RosterTests(unittest.TestCase):
                      if kind == "claude" and address.startswith("session:") else roster.NoClaudeSession()),
         )
 
+    def test_roster_prints_the_test_kind_for_a_test_unit(self) -> None:
+        runner = fixture_member("test_showrunner", name="i1716-roster-show")
+        unit = fixture_member("test_unit", name="i1716-roster-unit", parent=runner.id)
+        self._write_session("test-unit", "registry-unit", unit.current_session, self.home)
+        result, output, errors = self._run_main(daemon=[])
+        self.assertEqual((result, errors), (0, []))
+        lines = [line.strip() for line in output if unit.name in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(f"test_unit {unit.name} ["), lines[0])
+
     def test_durable_role_roster_uses_holder_reach_after_its_run_folder_is_gone(self) -> None:
         member = designer_fixture(unit_membership("alpha", "unit-one").id,
                                   "lasting-astra-designer", self.root / "codex-home")
@@ -884,6 +943,32 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(entries[0].cwd, str(destination))
         self.assertNotEqual(entries[0].thread, roster.CodexThread(replacement.current_session))
         self.assertEqual(sum(entry.thread == roster.CodexThread(renamed.current_session) for entry in found.entries), 1)
+
+    def test_durable_role_roster_uses_its_snapshot_and_keeps_the_reviewer(self) -> None:
+        identifier = "00000000-0000-4000-8000-000000000048"
+        parent = unit_membership("alpha", "unit-one").id
+        claim = staff.DesignWorkerClaim(identifier, "designer")
+        designer = staff.ensure_worker(staff.native_id(fixture_runtime_id("pending-designer")), "pending-designer", parent,
+                                       design_claim=claim)
+        reviewer = designer_fixture(parent, "active-reviewer", self.root / "codex-home")
+        design = design_roles.HeldDesign(
+            design_roles.DesignPlacement(identifier, "fixture-host", 1), "fixture-repo",
+            str(self.root / "checkout"), str(self.root / "checkout/design.md"), "design",
+            "2026-10-21T12:00:00+00:00", design_roles.DesignUnbound(),
+            (design_roles.RoleInstance("designer", designer.name,
+                                       design_roles.RoleNotOpened("pane-start", "outcome_unknown"), parent=parent),
+             design_roles.RoleInstance("reviewer", reviewer.name, design_roles.RoleOpen(reviewer.id), parent=parent)))
+        design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
+        membership = staff.snapshot()
+        membership = replace(membership, rows=tuple(row for row in membership.rows if row.id != designer.id))
+        self.assertEqual(membership.design_workers[claim], designer.id)
+
+        with mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read staff again")):
+            found = roster.roster(os.environ, roster.ThisMachine(), membership=membership)
+        self.assertEqual(found.warnings, [])
+        entries = [entry for entry in found.entries if isinstance(entry.assignment, roster.HeldDesignRole)]
+        self.assertEqual([(entry.role, entry.thread) for entry in entries],
+                         [("astra-reviewer", roster.CodexThread(reviewer.current_session))])
 
     def test_every_role_and_status_is_returned_with_its_relationships(self) -> None:
         entries = self._entries()
@@ -1473,7 +1558,7 @@ class RosterTests(unittest.TestCase):
         self._write_session("named-freestanding", "registry-name", member.current_session, self.home, status="idle")
         status, lines, errors = self._run_main()
         self.assertEqual((status, errors), (0, []))
-        self.assertIn(f"freestanding registry-name [{address}] — claude, idle, freestanding session, ~",
+        self.assertIn(f"producer registry-name [{address}] — claude, idle, ~",
                       [line.strip() for line in lines])
         status, lines, errors = self._run_main("--json")
         self.assertEqual((status, errors), (0, []))
@@ -1541,6 +1626,8 @@ class RosterTests(unittest.TestCase):
                     fields = cast(dict[str, object], json.loads(bad.read_text()))
                     del fields["repository"]
                     fields["repository_owner"] = "missing-owner"
+                    fields["document"] = "broken-design.md"
+                    fields["binding"] = {"kind": "DesignUnbound"}
                     _ = bad.write_text(json.dumps(fields))
                 code, output, errors = self._run_main('--json')
                 self.assertEqual(code, 0, errors)
@@ -1922,7 +2009,7 @@ class RosterTests(unittest.TestCase):
                 self.assertEqual([entry.name for entry in reviewers],
                                  ["Staff reviewer", "Staff reviewer"] if owned else ["", ""])
 
-    def test_the_roster_recognizes_the_simplify_status_writer(self) -> None:
+    def test_the_roster_reads_an_atomically_written_review_status(self) -> None:
         from scripts.lib.atomic_file import write_text_atomic
 
         write_text_atomic(self.director_run / "review_status_adversary", "reviewing\n")
@@ -2146,9 +2233,7 @@ class RosterTests(unittest.TestCase):
 
     def _herdr_process(self, pid: int, parent: int, argv: list[str], **environment: str) -> None:
         path = Path(os.environ["HERDR_PROC"]) / str(pid)
-        path.mkdir(parents=True)
-        _ = (path / "stat").write_text(f"{pid} (fixture) S {parent} 0 0")
-        _ = (path / "cmdline").write_bytes("\0".join(argv).encode())
+        fake_herdr.write_argv(path.parent, pid, argv, parent=parent)
         _ = (path / "environ").write_bytes("\0".join(f"{key}={value}" for key, value in environment.items()).encode())
         (path / "cwd").symlink_to(self.home)
         if argv[:2] == ["herdr", "--session"] and argv[3:] == ["server"]:
@@ -2176,7 +2261,7 @@ class RosterTests(unittest.TestCase):
         def running(record: sessions.SessionRecord) -> bool:
             return record["pid"] == 991001 or running_session(record)
 
-        with mock.patch.object(herdr, "herdr_binary", return_value=binary), \
+        with mock.patch.object(pane_reader, "herdr_binary", return_value=binary), \
                 mock.patch.object(session_records, "running_session", side_effect=running):
             director = self._entries()["unit-one"]
         self.assertEqual(director.role, "unit director")
@@ -2197,9 +2282,9 @@ class RosterTests(unittest.TestCase):
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": "native"}]),
               mock.patch.object(worker_panes, "agent_inventory", return_value=[agent]),
               mock.patch.object(herdr, "herdr_processes", return_value=[]),
-              mock.patch.object(herdr.Herdr, "result") as read,
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(identity), "1", {"CODEX_HOME": str(home)}))):
+              mock.patch.object(pane_reader.HerdrReader, "result") as read,
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(identity), "1", {"CODEX_HOME": str(home)}))):
             for case in cases:
                 with self.subTest(case=case.name):
                     read.return_value = {"process_info": case.info}
@@ -2240,31 +2325,31 @@ class RosterTests(unittest.TestCase):
         responses["--session native pane list"] = {"code": 0, "stdout": json.dumps({"result": {"panes": [
             {"pane_id": "w1:p1", "workspace_id": "w1"}, {"pane_id": "w1:p3", "workspace_id": "w1"}]}})}
 
-        native_process = herdr.native_process
+        native_process = pane_reader.native_process
 
-        def read_native(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+        def read_native(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
             if pid != 991001:
                 return native_process(pid, kind, reported)
             self.assertEqual(kind, "codex")
             if not reported:
                 raise ValueError("fixture: no thread report")
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(reported), "1", {"CODEX_HOME": str(old)})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(reported), "1", {"CODEX_HOME": str(old)})
 
         def process_home(pid: int) -> account.ProcessCodexHome:
             return account.ProcessCodexHome(old if pid == 991001 else current)
 
         current = self.account_note(2)
         binary = self._herdr_fixture(responses)
-        with (mock.patch.object(herdr, "herdr_binary", return_value=binary),
+        with (mock.patch.object(pane_reader, "herdr_binary", return_value=binary),
               mock.patch.object(account, "process_codex_home", side_effect=process_home) as read_home,
-              mock.patch.object(herdr, "native_process", side_effect=read_native)):
+              mock.patch.object(pane_reader, "native_process", side_effect=read_native)):
             entries = self._entries()
             worker = entries["alpha-impl"].thread
             assert isinstance(worker, roster.CodexThread)
-            response = herdr.decode_object(responses["--session native agent list"]["stdout"], "fixture agent reply")
-            agents = herdr.json_object(response["result"], "fixture agents")
-            records = herdr.json_items(agents["agents"], "fixture agent list")
-            herdr.json_object(records[0], "fixture agent")["agent_session"] = {"kind": "id", "value": worker.thread_id}
+            response = pane_reader.decode_object(responses["--session native agent list"]["stdout"], "fixture agent reply")
+            agents = pane_reader.json_object(response["result"], "fixture agents")
+            records = pane_reader.json_items(agents["agents"], "fixture agent list")
+            pane_reader.json_object(records[0], "fixture agent")["agent_session"] = {"kind": "id", "value": worker.thread_id}
             responses["--session native agent list"]["stdout"] = json.dumps(response)
             _ = self._herdr_fixture(responses)
             without_worker = self._entries()
@@ -2311,8 +2396,8 @@ class RosterTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 responses["--session native pane process-info --pane w1:p5"] = outcome
                 binary = self._herdr_fixture(responses)
-                with (mock.patch.object(herdr, "herdr_binary", return_value=binary),
-                      mock.patch.object(herdr, "native_process", side_effect=world.native_process)):
+                with (mock.patch.object(pane_reader, "herdr_binary", return_value=binary),
+                      mock.patch.object(pane_reader, "native_process", side_effect=world.native_process)):
                     found = roster.roster(os.environ, roster.ThisMachine())
                 pane, reported = [entry for entry in found.entries if isinstance(entry.pane, herdr.HerdrPlace)
                                   and entry.pane.session == "native"]
@@ -2334,7 +2419,7 @@ class RosterTests(unittest.TestCase):
         binary = self._herdr_fixture({"default": {"code": 1, "stdout": json.dumps({
             "error": {"code": "closed", "message": "fixture herdr unavailable"}
         })}})
-        with mock.patch.object(herdr, "herdr_binary", return_value=binary), \
+        with mock.patch.object(pane_reader, "herdr_binary", return_value=binary), \
                 mock.patch.object(codex_daemon, "loaded_sessions", return_value=[]):
             found = roster.roster(os.environ, roster.ThisMachine())
         self.assertTrue(any(entry.name == "unit-one" for entry in found.entries))
@@ -2364,7 +2449,7 @@ class RosterTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 responses["--session broken agent list"] = failure
                 binary = self._herdr_fixture(responses)
-                with mock.patch.object(herdr, "herdr_binary", return_value=binary), \
+                with mock.patch.object(pane_reader, "herdr_binary", return_value=binary), \
                         mock.patch.object(codex_daemon, "loaded_sessions", return_value=[]):
                     found = roster.roster(os.environ, roster.ThisMachine())
                 self.assertEqual([entry.pane for entry in found.entries if isinstance(entry.pane, herdr.HerdrPlace)
@@ -2381,7 +2466,7 @@ class RosterTests(unittest.TestCase):
         worker = cast(dict[str, object], json.loads(worker_path.read_text(encoding="utf-8")))
         worker["cwd"] = str(self.home / "projects" / "unit-one")
         _ = worker_path.write_text(json.dumps(worker), encoding="utf-8")
-        with mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")), mock.patch.object(codex_daemon, "loaded_sessions", return_value=[]):
+        with mock.patch.object(pane_reader, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")), mock.patch.object(codex_daemon, "loaded_sessions", return_value=[]):
             found = roster.roster(os.environ, roster.ThisMachine())
         director = next(entry for entry in found.entries if entry.name == "unit-one")
         worker_entry = next(entry for entry in found.entries if entry.name == "alpha-test")
@@ -2668,6 +2753,19 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(entry.account, roster.AccountLabel("codex1"))
         self.assertEqual(entry.daemon, codex_daemon.CodexDaemon(home, path))
 
+    def test_a_stopped_codex_daemon_is_no_roster_problem(self) -> None:
+        # L848: a stopped workers daemon refused agents add-producer, though it has no live sessions.
+        directory = short_socket_directory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "app-server-control" / "app-server-control.sock"
+        path.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+        with mock.patch.dict(os.environ, {"ROSTER_CODEX_SOCKET": str(path)}):
+            found = roster.roster(os.environ, roster.ThisMachine())
+        self.assertEqual(found.problems, [])
+        self.assertFalse([entry for entry in found.entries if entry.daemon == codex_daemon.CodexDaemon(path.parent.parent, path)])
+
     def test_reviewers_require_a_readable_environment_before_using_the_default_home(self) -> None:
         _ = self.account_note(1)
         _ = self.account_note(2)
@@ -2700,6 +2798,43 @@ class RosterTests(unittest.TestCase):
         self.assertIsInstance(decoded.account, roster.AccountAttributionUnavailable)
         self.assertEqual(decoded.registry_name, roster.NoRegistryName())
 
+    def test_roster_roles_match_staff_kinds_after_snapshot_exchange(self) -> None:
+        members: list[staff.StaffRow] = []
+        for kind in ("producer", "session", *TEST_KINDS):
+            identity = staff.StaffId(fixture_runtime_id(kind))
+            members.append(staff.StaffRow(identity, kind, kind, staff.STAFF_ROOT, current_session=identity))
+        entries = [self._entry(row.name, "freestanding", f"session:{row.current_session}") for row in members]
+        rows = roster._current_owner_entries(entries, staff.StaffSnapshot(tuple(members)))  # pyright: ignore[reportPrivateUsage]
+        expected = {row.name: row.kind for row in members}
+        live = self._entries()
+        for name in ("alpha", "unit-one", "alpha-test"):
+            member = staff.snapshot().by_current_session(roster.native_session_address(live[name]).partition(":")[2])
+            assert member is not None
+            rows.append(live[name])
+            expected[name] = member.kind
+        restored = roster.RosterSnapshot.decode(roster.RosterSnapshot(roster.Roster(rows, [])).encode()).result
+        self.assertEqual({row.name: "unit" if row.role == "unit director" else row.role for row in restored.entries},
+                         expected)
+
+    def test_roster_prints_test_members_under_their_recorded_kinds(self) -> None:
+        members: list[staff.StaffRow] = []
+        for index, kind in enumerate(TEST_KINDS):
+            identity = staff.StaffId(fixture_runtime_id(kind))
+            members.append(staff.StaffRow(identity, kind, f"fixture-{index}", staff.STAFF_ROOT, current_session=identity))
+        entries = [self._entry(row.name, "freestanding", f"session:{row.current_session}") for row in members]
+        rows = roster._current_owner_entries(entries, staff.StaffSnapshot(tuple(members)))  # pyright: ignore[reportPrivateUsage]
+        restored = roster.RosterSnapshot.decode(roster.RosterSnapshot(roster.Roster(rows, [])).encode()).result
+        with mock.patch.object(roster, "roster", return_value=restored):
+            status, lines, errors = self._run_main()
+            json_status, encoded, json_errors = self._run_main("--json")
+        self.assertEqual((status, errors), (0, []))
+        self.assertEqual((json_status, json_errors), (0, []))
+        result = cast(dict[str, list[dict[str, str]]], json.loads("\n".join(encoded)))
+        self.assertEqual({row["name"]: row["role"] for row in result["entries"]},
+                         {row.name: row.kind for row in members})
+        for row in members:
+            self.assertTrue(any(line.lstrip().startswith(f"{row.kind} {row.name} ") for line in lines), lines)
+
     def test_peer_snapshot_timeout_keeps_the_machine_and_failure_reason(self) -> None:
         with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 20)):
             peer = roster.peer_snapshot(os.environ)
@@ -2707,6 +2842,14 @@ class RosterTests(unittest.TestCase):
         assert isinstance(peer, roster.PeerNotReached)
         self.assertTrue(peer.host)
         self.assertIn("timed out", peer.reason)
+
+    def test_peer_roster_marks_a_machine_that_is_not_reached(self) -> None:
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 20)):
+            peer = roster.peer_roster(os.environ)
+        self.assertEqual(peer.entries, [])
+        self.assertEqual(len(peer.problems), 1)
+        self.assertIsInstance(peer.problems[0], roster.PeerNotReachedProblem)
+        self.assertIn("not reached: timed out", peer.problems[0])
 
     def test_here_reads_only_this_machine_without_ssh(self) -> None:
         result, lines, errors = self._run_main("--json")
@@ -2726,13 +2869,28 @@ class RosterTests(unittest.TestCase):
         commands = self.ssh_calls()
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0][:2], ["-o", "BatchMode=yes"])
-        self.assertIn("--here --snapshot", commands[0][-1])
-        authority = roster.PeerAuthority.decode(Path(str(self.ssh_log) + ".stdin").read_text())
+        self.assertIn("--here --snapshot --gzip", commands[0][-1])
+        authority = roster.PeerAuthority.decode(ssh_text.unpack(Path(str(self.ssh_log) + ".stdin").read_text()))
         self.assertEqual(authority.membership, staff.initial_snapshot())
         self.assertEqual(authority.accounts, role_map.read_role_map())
         self.assertEqual(authority.documents, session_staff.RowResolver(authority.membership).production_document_facts())
         self.assertEqual(staff_reads.call_count, 1)
         self.assertIn('"$HOME/.claude/scripts/lib/py"', commands[0][-1])
+
+    def test_peer_roster_request_omits_test_account_routes(self) -> None:
+        peer = replace(self._entry("Mac Claude", "freestanding", "session:mac-id"), machine="mac")
+        self.peer_snapshot(roster.Roster([peer], []))
+        current = role_map.read_role_map()
+        configured = replace(current, test=role_map.TestAccounts(claude="claude9", codex="codex9"))
+        with role_map.supplied_role_map(configured):
+            result = roster.roster(os.environ, roster.AllMachines())
+        self.assertEqual(result.problems, [])
+        self.assertEqual(result.entries[-1], peer)
+        packed = Path(str(self.ssh_log) + ".stdin").read_text()
+        request = ssh_text.unpack(packed)
+        document = cast(dict[str, dict[str, object]], json.loads(request))
+        self.assertNotIn("test", document["role_map"])
+        self.assertEqual(roster.PeerAuthority.decode(request).accounts, current)
 
     def test_unreachable_peer_is_one_problem_while_local_rows_still_print(self) -> None:
         os.environ["SSH_SNAPSHOT"] = "ssh: connection refused"
@@ -2766,6 +2924,23 @@ class RosterTests(unittest.TestCase):
         self.assertNotIsInstance(result.problems[0], roster.UnreadableSessionRecordProblem)
         self.assertIsInstance(result.problems[1], roster.UnreadableSessionRecordProblem)
 
+    def test_peer_snapshot_with_an_unreadable_entry_keeps_the_other_rows(self) -> None:
+        first = replace(self._entry("first", "freestanding", "session:first"), machine="mac")
+        unreadable = replace(first, name="unreadable")
+        last = replace(self._entry("last", "worker", "worker:run/last"), machine="mac",
+                       status="closed", reach=roster.CannotReceiveMessages("closed"),
+                       worker_closure=roster.WorkerClosure.CONFIRMED)
+        snapshot = roster.RosterSnapshot(roster.Roster([first, unreadable, last], [])).encode()
+        document = cast(dict[str, object], json.loads(snapshot))
+        entries = cast(list[dict[str, object]], document["entries"])
+        entries[1]["status"] = 0
+        os.environ["SSH_SNAPSHOT"] = json.dumps(document)
+
+        result = roster.peer_roster(os.environ)
+
+        self.assertEqual(result.entries, [first, last])
+        self.assertEqual(result.problems, ["mac: roster snapshot entry 2: snapshot needs string status"])
+
     def test_snapshot_round_trips_every_relationship_reach_thread_and_session_state(self) -> None:
         base = self._entry("base", "freestanding", "session:base")
         rows = [
@@ -2785,6 +2960,8 @@ class RosterTests(unittest.TestCase):
             replace(base, kind="codex", role="worker", session=roster.NoClaudeSession(),
                     reach=roster.CannotReceiveMessages("between turns; no unit director is running"),
                     assignment=roster.WorkerAssignment("test", "/remote/no-thread")),
+            replace(base, role="worker", reach=roster.CannotReceiveMessages("closed"),
+                    assignment=roster.WorkerAssignment("astra-reviewer", "/remote/old-run")),
             replace(base, role="worker", status="closed", reach=roster.CannotReceiveMessages("closed"),
                     worker_closure=roster.WorkerClosure.CONFIRMED),
             replace(base, role="worker", status="incomplete: closed", reach=roster.CannotReceiveMessages("closed")),
@@ -2899,7 +3076,7 @@ class RosterTests(unittest.TestCase):
         record = staff.snapshot()
         with (mock.patch.object(staff, "snapshot", return_value=record),
               mock.patch.object(sys, "platform", "darwin"),
-              mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")),
+              mock.patch.object(pane_reader, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")),
               mock.patch.object(codex_daemon, "loaded_sessions", return_value=[])):
             result = roster.roster(os.environ, roster.ThisMachine())
         director = next(row for row in result.entries if row.name == "unit-one")
@@ -2923,8 +3100,7 @@ class PaneRosterTests(StaffTestCase):
         world.add(fixture.unit, "w1:p0")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config)}),
               mock.patch.object(worker_panes, "_client", return_value=world),
               mock.patch.object(worker_panes, "observe_parents", return_value={
@@ -2948,10 +3124,9 @@ class PaneRosterTests(StaffTestCase):
         _ = self.session_record(fixture.unit.current_session, "director")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}), \
-             mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")), \
+             mock.patch.object(pane_reader, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")), \
              mock.patch.object(codex_daemon, "read_daemons", return_value=[]):
             found = roster.roster(os.environ, roster.ThisMachine())
         self.assertEqual([problem for problem in found.problems if problem.startswith("pane workers:")],
@@ -2967,6 +3142,7 @@ class PaneRosterTests(StaffTestCase):
                                        worktree=staff.PresentWorktree("mac", self.root / "remote-tree"))
         remote_worker = fixture_worker("remote-worker", remote_parent.id)
         world = PaneWorld()
+        world.bind_process_root(self)
         world.add(fixture.unit, "w1:p0")
         world.add(rows[0], "w1:p1", family="codex")
         world.add(rows[1], "w1:p2", live=False)
@@ -2976,19 +3152,18 @@ class PaneRosterTests(StaffTestCase):
         _ = self.session_record(rows[3].current_session, "unproved-registry-copy")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         before = self.staff_file.read_bytes()
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config), "ROSTER_RUN_ROOT": str(self.root / "runs")}),
               mock.patch.object(worker_panes, "_client", return_value=world),
-              mock.patch.object(herdr, "native_process", side_effect=world.native_process),
+              mock.patch.object(pane_reader, "native_process", side_effect=world.native_process),
               mock.patch.object(herdr, "_startup_processes", side_effect=world.descendants),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
               mock.patch.object(herdr, "Herdr", return_value=world),
               mock.patch.object(herdr, "herdr_processes", return_value=[
                   herdr.HerdrProcess(world.foreground["w1:p1"][0], herdr.HerdrPlace("agents", "w1:p1"),
                                      {"CODEX_THREAD_ID": rows[0].current_session}, "codex", str(fixture.worktree))]),
-              mock.patch.object(herdr, "process_environment", side_effect=ProcessLookupError("process exited")),
+              mock.patch.object(pane_reader, "process_environment", side_effect=ProcessLookupError("process exited")),
               mock.patch.object(codex_daemon, "read_daemons", return_value=[])):
             with mock.patch.object(staff, "snapshot", wraps=staff.snapshot) as reads:
                 result = roster.roster(os.environ, roster.ThisMachine())
@@ -3095,37 +3270,35 @@ class CodexHolderLabelsTests(unittest.TestCase):
             "--session native agent list": {"code": 0, "stdout": '{"ok": true, "result": {"agents": []}}'},
         }))
         doc = self.root / "production.md"
-        write_text_atomic(doc, f"# builds\n- **Merge branch:** main\n- **Log:** log.md\n- **Showrunner checkout:** {self.root}\n")
+        write_text_atomic(doc, "# builds\n- **Merge branch:** main\n")
         _ = recorded_showrunner("builds", doc)
         timer = notifier / "showrunner-builds"
         timer.mkdir()
         _ = (timer / "conf").write_text(f"TARGET=session:{self.runner_id}\nCHECK=zsh /scripts/production_check.sh builds\n")
         run = self.runs / "run-00"
         self.worker_run(run, {"report-test2": {"thread_id": self.thread, "status": "running"}})
-        native_process = herdr.native_process
+        native_process = pane_reader.native_process
 
         def fixture_process(pid: int, family: str,
-                            reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+                            reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
             if pid in self.pane_world.processes:
                 return self.pane_world.native_process(pid, family, reported if isinstance(reported, str) else "")
             return native_process(pid, family, reported)
 
         pane_patches = [
             cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
-            cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=fixture_process))),
+            cast(object, self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=fixture_process))),
             cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
         ]
         self.addCleanup(pane_patches.clear)
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         row = staff.local_snapshot().by_current_session(self.director_id)
         assert row is not None
         _ = staff.set_run(row.id, staff.OpenRun(run))
 
     def process(self, pid: int, parent: int, argv: list[str], environment: str = "") -> None:
         directory = self.root / "proc" / str(pid)
-        directory.mkdir(parents=True)
-        _ = (directory / "stat").write_text(f"{pid} (fixture) S {parent} 0 0")
-        _ = (directory / "cmdline").write_bytes("\0".join(argv).encode())
+        fake_herdr.write_argv(directory.parent, pid, argv, parent=parent)
         _ = (directory / "environ").write_bytes(environment.encode())
         (directory / "cwd").symlink_to(self.root)
 
@@ -3331,7 +3504,7 @@ class UnitLabelsTests(unittest.TestCase):
              mock.patch.object(unit_labels, "registered_showrunners", return_value=registered), \
              mock.patch.object(unit_labels, "live_runs", side_effect=AssertionError("no run scans")) as runs, \
              mock.patch.object(unit_lookup, "every_labeled_session", side_effect=AssertionError("no mark scan")) as marks_read, \
-             mock.patch.object(herdr, "herdr_places", side_effect=AssertionError("no process scan")) as places, \
+             mock.patch.object(pane_reader, "herdr_places", side_effect=AssertionError("no process scan")) as places, \
              mock.patch.object(process_table, "snapshot", side_effect=AssertionError("no process table")) as processes, \
              mock.patch.object(account, "home_account_state", side_effect=AssertionError("no accounts")) as accounts, \
              mock.patch.object(codex_daemon, "loaded_sessions", side_effect=AssertionError("no daemon")) as daemon:

@@ -13,6 +13,8 @@ import re
 import shlex
 import shutil
 from pathlib import Path
+import plistlib
+import select
 import signal
 import socket
 import struct
@@ -30,19 +32,43 @@ import zlib
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
 from scripts.hana_shot import hana_shot
-from scripts.lib import conf, process_group
+from scripts.lib import conf, process_group, process_start
 from scripts.lib import scratch as scratch_folders
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.notify import push_texts
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
 
 
 LAUNCH_RECORDING_PURPOSE = "launch recovery"
+STRIPPED_SCENE = """(
+  resources: {
+    "hana_catalyst::graph::Graph": (
+      input_jacks: [],
+    ),
+  },
+  entities: {
+  },
+)
+"""
+SAVED_SCENE = STRIPPED_SCENE.replace("  entities: {\n", """\
+  entities: {
+    1: (
+      components: {
+        "hana_catalyst::identity::Tool<Fixture>": (
+          id: (1),
+          definition: "hana.output",
+        ),
+      },
+    ),
+""")
 
 SCRIPT = Path(__file__).with_name("hana_shot.py")
+MAC_IOREG_UNLOCKED = SCRIPT.parent / "testdata" / "mac_ioreg_unlocked.plist"
+MAC_IOREG_NO_LOGIN = MAC_IOREG_UNLOCKED.with_name("mac_ioreg_no_login.plist")
 CAMERA_ENTITY = 5
 WINDOW_ENTITY = 3
 NAME = "bevy_ecs::name::Name"
@@ -63,6 +89,8 @@ TOOLS = ((30, GRAYSCALE, 3, "hana.effect.grayscale"), (20, GRAYSCALE, 1, "hana.e
 EXTRA_ENTITY = 77
 SHOT_SIZE = (4, 3)
 REMOTE_HOST = "natemccoy@mac"
+REMOTE_PROBE = ["ssh", "-T", "-o", "BatchMode=yes", "--", REMOTE_HOST]
+IOREG = ["/usr/sbin/ioreg", "-a", "-n", "Root", "-d1"]
 # Fake scp and ssh: the remote host is a local folder, and every call is logged as one JSON line.
 # The keep-awake call answers "awake", then logs "ended" once the script closes its stdin.
 FAKE_REMOTE = """\
@@ -78,8 +106,10 @@ log([name, *sys.argv[1:]])
 if name == "scp":
     if {copies!r}:
         shutil.copyfile(remote / Path(sys.argv[2]).name, sys.argv[3])
-elif sys.argv[2:] == ["uname", "-s"]:
+elif sys.argv[-2:] == ["uname", "-s"]:
     print({system!r})
+elif sys.argv[-len({ioreg!r}):] == {ioreg!r}:
+    sys.stdout.buffer.write(Path({console!r}).read_bytes())
 elif sys.argv[2] == "rm":
     (remote / Path(sys.argv[-1]).name).unlink(missing_ok=True)
 else:
@@ -170,6 +200,7 @@ class Fake:
         self.ray_cast_backfaces_registered: bool = False
         self.fit_moves_camera: bool = False
         self.fit_animation_reads: int = 0
+        self.g_fit_radius: float = 4.0
         self.camera_yaw: float = 0.0
         self.camera_pitch: float = 0.3
         self.camera_radius: float = 6.0
@@ -224,6 +255,14 @@ class Fake:
                 self.camera_yaw = cast(float, fit["yaw"])
                 self.camera_pitch = cast(float, fit["pitch"])
                 self.camera_radius = 6.0 * (1.0 + cast(float, fit["margin"]))
+                self.camera_moving_reads = self.fit_animation_reads
+            if method == "world.mutate_components" and params.get("component") == ORBIT_CAM:
+                orbit = cast(hana_shot.OrbitCamValue, params["value"])
+                self.camera_yaw = orbit["orbit"]["current"]["yaw"]
+                self.camera_pitch = orbit["orbit"]["current"]["pitch"]
+                self.camera_radius = orbit["zoom"]["current"]
+            if method == "hana/invoke_command" and params.get("command") == "camera::focus_target":
+                self.camera_radius = self.g_fit_radius
                 self.camera_moving_reads = self.fit_animation_reads
             if method == "brp_extras/move_mouse":
                 if self.camera_moving_reads:
@@ -337,6 +376,8 @@ def query(fake: Fake, params: dict[str, object]) -> list[SceneEntityFixture]:
             {"entity": entity, "components": {path: {"id": tool_id, "definition": definition}}, "has": {AABB: False}}
             for entity, path, tool_id, definition in fake.tool_entities
         ]
+    elif hana_shot.SELECTED in with_types:
+        rows = [row for row in fake.named_entities if hana_shot.SELECTED in row["components"]]
     elif any(path in data.get("components", []) for path in (NAME, GLOBAL_TRANSFORM, CHILD_OF, hana_shot.DRAWN_BY_SHOW)):
         if fake.named_entity_snapshots:
             fake.named_entities = fake.named_entity_snapshots.pop(0)
@@ -396,13 +437,15 @@ class BuildLogIsolatedTest(unittest.TestCase):
         super().setUp()
         self.scratch = Path(tempfile.mkdtemp(prefix="hana-shot-fixture-")).resolve()
         self.addCleanup(shutil.rmtree, self.scratch)
-        settings = "capture_timeout_seconds=1\nhost=127.0.0.1\ndirty_path_limit=10\n"
+        # List 2628: a fake screenshot answer can take more than 1 s on a loaded host. Only the test of a
+        # screenshot that never answers waits for the capture limit, so only it keeps the short limit.
+        capture = 1 if self._testMethodName == "test_timed_out_screenshot_is_never_resent" else 60
+        settings = f"capture_timeout_seconds={capture}\nhost=127.0.0.1\ndirty_path_limit=10\n"
         if self._testMethodName == "test_screenshot_busy_past_the_resend_limit_fails":
             settings += "resend_seconds=0.05\n"
         _ = write_config_fixture(self.scratch / "config/hana_shot.conf", settings)
         environment = fixture_git_environment(self.scratch)
-        for name in ("BASH_ENV", "STAFF_CONFIG"):
-            _ = environment.pop(name, None)
+        _ = environment.pop("BASH_ENV", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **config_environment(self.scratch / "config"),
@@ -447,6 +490,13 @@ class HanaShotTest(BuildLogIsolatedTest):
     @override
     def setUp(self) -> None:
         super().setUp()
+        if sys.platform == "darwin":
+            probe = hana_shot.probe_mac_console
+
+            def probe_fixture(remote: str | None, timeout: float) -> hana_shot.MacConsole:
+                return hana_shot.MacConsole.UNLOCKED if remote is None else probe(remote, timeout)
+
+            _ = self.enterContext(mock.patch.object(hana_shot, "probe_mac_console", side_effect=probe_fixture))
         self.fake = Fake()
         server = FixtureServer(("127.0.0.1", 0), handler_for(self.fake))
         self.fake_listeners = [server]
@@ -482,8 +532,13 @@ class HanaShotTest(BuildLogIsolatedTest):
 
     def run_script(self, *args: str, session_variables: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         if process_boundary_for_case(self):
+            command = [str(SCRIPT)]
+            if sys.platform == "darwin" and "--remote" not in args:
+                command = ["-c", "import sys; from scripts.hana_shot import hana_shot as shot; "
+                           + "shot.probe_mac_console = lambda remote, timeout: shot.MacConsole.UNLOCKED; "
+                           + "sys.exit(shot.main(sys.argv[1:]))"]
             return subprocess.run(
-                [str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *args],
+                [str(SCRIPT.parents[1] / "lib/py"), *command, *args],
                 cwd=self.scratch, env=self.script_environment(session_variables), capture_output=True, text=True,
                 timeout=TEST_HANG_GUARD_SECS, check=False,
             )
@@ -610,6 +665,7 @@ class FaceShotTests(HanaShotTest):
 
     def test_face_fit_event_uses_target_axis_and_preserves_margin_and_record(self) -> None:
         self.fake.fit_moves_camera = True
+        self.fake.named_entities.append({"entity": 102, "components": {NAME: "Other", hana_shot.SELECTED: {}}})
         result = self.shot("--target", "name:Panel", "--face", "+z", "--mode", "fit", "--margin", "0.2")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -618,10 +674,59 @@ class FaceShotTests(HanaShotTest):
         self.assertAlmostEqual(cast(float, event["yaw"]), math.pi / 4)
         self.assertAlmostEqual(cast(float, event["pitch"]), -math.asin(1 / math.sqrt(3)))
         self.assertEqual(event["margin"], 0.2)
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [])
         [line] = self.timing_lines()
         self.assertEqual(line["face"], "+z")
         [attempt] = cast(list[dict[str, object]], line["attempts"])
         self.assertEqual(attempt["face"], "+z")
+
+    def test_selected_face_fit_sets_orbit_before_invoking_g(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.fit_animation_reads = 2
+        result = self.shot("--target", "name:Panel", "--face", "+z", "--margin", "0.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fit_events(), [])
+        mutation, focus = [call for call in self.fake.calls
+                           if call["method"] in ("world.mutate_components", "hana/invoke_command")]
+        self.assertEqual(mutation["method"], "world.mutate_components")
+        self.assertEqual(mutation["params"]["component"], ORBIT_CAM)
+        pose = cast(hana_shot.OrbitCamValue, mutation["params"]["value"])
+        angles = pose["orbit"]["target"]
+        self.assertAlmostEqual(angles["yaw"], math.pi / 4)
+        self.assertAlmostEqual(angles["pitch"], -math.asin(1 / math.sqrt(3)))
+        self.assertEqual(pose["orbit"]["current"], angles)
+        self.assertEqual(pose["pan"]["current"], [0, 1, 0])
+        self.assertEqual(pose["zoom"]["current"], 6)
+        self.assertEqual(focus, {"method": "hana/invoke_command", "params": {"command": "camera::focus_target"}})
+        self.assertEqual(self.fake.camera_radius, self.fake.g_fit_radius)
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+
+    def test_face_fit_uses_animate_to_fit_for_a_target_in_a_multi_selection(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.named_entities.append({"entity": 102, "components": {NAME: "Other", hana_shot.SELECTED: {}}})
+        self.fake.fit_moves_camera = True
+        result = self.shot("--target", "name:Panel", "--face", "+z", "--margin", "0.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [event] = self.fit_events()
+        self.assertEqual(event["target"], 101)
+        self.assertAlmostEqual(cast(float, event["yaw"]), math.pi / 4)
+        self.assertAlmostEqual(cast(float, event["pitch"]), -math.asin(1 / math.sqrt(3)))
+        self.assertEqual(event["margin"], 0.2)
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [])
+
+    def test_selected_fit_captures_when_g_already_holds_the_view(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.camera_radius = self.fake.g_fit_radius
+        self.fake.camera_pitch = 0.0
+        result = self.shot("--target", "name:Panel")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fit_events(), [])
+        self.assertEqual(self.fake.methods("world.mutate_components"), [])
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [{"command": "camera::focus_target"}])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_face_pose_defaults_focus_to_translation_and_keeps_radius(self) -> None:
         result = self.shot("--target", "name:Panel", "--face", "-z", "--mode", "pose", "--radius", "9")
@@ -1002,6 +1107,49 @@ class LaunchBuildWarningTests(BuildLogIsolatedTest):
         self.assertIn(f"no Hana binary at {self.executable}; build it first (cargo build -p hana)", str(refused.exception))
         self.assertIn("uncommitted edits in crates/ or the root Cargo files will be included by a build: crates/hana/main.rs", str(refused.exception))
 
+    def test_launch_reads_a_binary_replaced_during_the_mac_wait(self) -> None:
+        self.modify_source(3_000_000_000)
+        rebuilt = self.executable.with_name("rebuilt-hana")
+        _ = rebuilt.write_text("#!/bin/sh\nprintf '%s\\n' 'rebuilt Hana'\n")
+        rebuilt.chmod(0o755)
+        os.utime(rebuilt, ns=(4_000_000_000, 4_000_000_000))
+        session = hana_shot.Session(hana_shot.Brp(15797))
+        session.macos = True
+        state_path = self.root / "launch.json"
+
+        with (
+            mock.patch.object(session, "wait_for_mac", side_effect=lambda: rebuilt.replace(self.executable)) as mac_wait,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready"),
+            mock.patch.object(hana_shot, "launch_state_path", return_value=state_path),
+            redirect_stderr(io.StringIO()) as diagnostics,
+        ):
+            state, process = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="rebuilt binary",
+                                              capture_session=session)
+
+        mac_wait.assert_called_once_with()
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        self.assertEqual(Path(state["log"]).read_text(), "rebuilt Hana\n")
+        self.assertIn("so this Hana runs that code: crates/hana/main.rs", diagnostics.getvalue())
+        saved = cast(hana_shot.LaunchState, json.loads(state_path.read_text()))
+        self.assertEqual(saved.get("uncommitted_paths"), ["crates/hana/main.rs"])
+
+    def test_launch_refuses_a_binary_removed_during_the_mac_wait(self) -> None:
+        session = hana_shot.Session(hana_shot.Brp(15797))
+        session.macos = True
+        with (
+            mock.patch.object(session, "wait_for_mac", side_effect=self.executable.unlink) as mac_wait,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(scratch_folders, "new") as make_scratch,
+            self.assertRaises(hana_shot.Refused) as refused,
+        ):
+            _ = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="removed binary",
+                                 capture_session=session)
+
+        mac_wait.assert_called_once_with()
+        self.assertIn(f"no Hana binary at {self.executable}; build it first", str(refused.exception))
+        make_scratch.assert_not_called()
+
     def test_launch_warns_before_start_and_saves_all_uncommitted_paths_with_capped_text(self) -> None:
         paths: list[str] = []
         for index in range(12):
@@ -1119,6 +1267,96 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": fixture_runtime_id("missing-caller")}):
             _ = self.launch_without_starting_hana()
         self.assertIn("HANA_TEST_OWNER=", self.launch_command)
+
+    def test_scene_launch_starts_hana_on_a_stripped_copy_and_its_toolbox(self) -> None:
+        self.stop_fake_listener()
+        saved = self.saved_scene()
+        launch_scratch = self.launch_scene(saved, hana_log="ready\n")
+        config = launch_scratch / "config" / "Hana"
+        self.assertEqual((config / "scene.hana.ron").read_text(), STRIPPED_SCENE)
+        self.assertEqual((config / "toolbox.hana.ron").read_text(), "toolbox")
+        self.assertEqual((saved / "scene.hana.ron").read_text(), SAVED_SCENE)
+        self.assertIn(f"HOME={launch_scratch}", self.launch_command)
+        self.assertIn(f"XDG_CONFIG_HOME={launch_scratch / 'config'}", self.launch_command)
+
+    def test_scene_launch_fails_shuts_down_and_keeps_the_log_when_hana_creates_a_screen(self) -> None:
+        self.stop_fake_listener()
+        kept = self.scratch / "scene-lost"
+        kept.mkdir()
+        hana_log = "ready\nINFO hana: Created Screen.\n"
+        with mock.patch.object(hana_shot, "shutdown") as shutdown, self.assertRaisesRegex(
+            hana_shot.Failure,
+            f"did not keep the saved scene: line 2 shows 'Created Screen': INFO hana: Created Screen. \\(log kept at {kept / 'hana.log'}\\)",
+        ):
+            _ = self.launch_scene(self.saved_scene(), hana_log=hana_log, kept=kept)
+        shutdown.assert_called_once()
+        self.assertEqual((kept / "hana.log").read_text(), hana_log)
+
+    def test_scene_launch_ignores_the_screen_that_the_startup_warm_up_creates(self) -> None:
+        self.stop_fake_listener()
+        with mock.patch.object(hana_shot, "shutdown") as shutdown:
+            _ = self.launch_scene(self.saved_scene(), hana_log="INFO hana::run_log_only: Created Screen.\nready\n")
+        shutdown.assert_not_called()
+
+    def test_scene_launch_without_its_toolbox_refuses_before_starting_hana(self) -> None:
+        self.stop_fake_listener()
+        saved = self.saved_scene()
+        (saved / "toolbox.hana.ron").unlink()
+        with mock.patch.object(subprocess, "Popen") as start, self.assertRaisesRegex(
+            hana_shot.Refused, "--scene needs .*toolbox.hana.ron",
+        ):
+            _ = self.launch_scene(saved, hana_log="")
+        start.assert_not_called()
+
+    def test_plain_launch_keeps_the_callers_home(self) -> None:
+        self.stop_fake_listener()
+        _ = self.launch_without_starting_hana()
+        self.assertFalse([part for part in self.launch_command if part.startswith("HOME=")])
+
+    def saved_scene(self) -> Path:
+        """Write a saved scene and its toolbox."""
+        home = self.scratch / "home"
+        saved = self.scratch / "saved config" / "Hana"
+        saved.mkdir(parents=True)
+        _ = (saved / "scene.hana.ron").write_text(SAVED_SCENE)
+        _ = (saved / "toolbox.hana.ron").write_text("toolbox")
+        home.mkdir(exist_ok=True)
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(home)}))
+        return saved
+
+    def launch_scene(self, saved: Path, *, hana_log: str, kept: Path | None = None) -> Path:
+        """Use the repository stripper and record the log from the fake launch."""
+        launch_scratch = Path(os.environ["SCRATCH_ROOT"]) / f"hana-shot-{self.port}"
+        launch_scratch.mkdir(parents=True)
+        folders = iter((launch_scratch, kept))
+
+        def next_folder(**_: object) -> Path | None:
+            return next(folders)
+        process = cast(subprocess.Popen[bytes], mock.Mock(pid=424242))
+        start_process = subprocess.Popen
+
+        def start(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            if command[0] == sys.executable:
+                self.assertEqual(Path(command[1]), SCRIPT.resolve().with_name("strip_scene.py"))
+                return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
+            if command[-1] == str(self.executable):
+                self.launch_command = command
+                output = kwargs["stdout"]
+                assert isinstance(output, io.BufferedWriter)
+                _ = output.write(hana_log.encode())
+                output.flush()
+            return process
+
+        with (
+            mock.patch.object(hana_shot, "uncommitted_build_paths", return_value=[]),
+            mock.patch.object(scratch_folders, "new", side_effect=next_folder),
+            mock.patch.object(subprocess, "Popen", side_effect=start),
+            mock.patch.object(hana_shot, "wait_ready"),
+            redirect_stderr(io.StringIO()),
+        ):
+            _ = hana_shot.launch(self.port, str(self.root), str(self.executable), purpose=LAUNCH_RECORDING_PURPOSE,
+                                 scene=saved / "scene.hana.ron")
+        return launch_scratch
 
     def stop_fake_listener(self) -> None:
         server = self.fake_listeners[-1]
@@ -1591,6 +1829,24 @@ class LocateTests(HanaShotTest):
     def locate(self, selector: str = "tool:Shape#1", *options: str) -> subprocess.CompletedProcess[str]:
         return self.run_script("locate", "--port", str(self.port), "--target", selector, *options)
 
+    def test_commands_without_capture_skip_the_mac_lock_check(self) -> None:
+        port = ("--port", str(self.port))
+        for command in (
+            ("pose", "get", *port),
+            ("locate", *port, "--target", "tool:Shape#1"),
+            ("targets", *port),
+            ("views", "add", "current", *port, "--mode", "pose", "--from-current",
+             "--views-file", str(self.scratch / "views.toml")),
+        ):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin")),
+                mock.patch.object(hana_shot, "probe_mac_console", side_effect=AssertionError("unexpected lock check")),
+            ):
+                result = self.run_script(*command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fake.methods("brp_extras/screenshot"), [])
+
     def test_locate_prints_logical_pixels_and_json_without_a_move_capture_or_timing(self) -> None:
         result = self.locate()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1675,7 +1931,7 @@ class LocateTests(HanaShotTest):
                 self.assertLess(rect["width"], self.fake.window_physical_size[0])
 
     def test_hover_finds_help_that_spawns_only_on_hover(self) -> None:
-        _ = write_config_fixture(self.scratch / "config/hana_shot.conf", "settle_seconds=0.5\n")
+        _ = write_config_fixture(self.scratch / "config/hana_shot.conf", f"settle_seconds={TEST_HANG_GUARD_SECS}\n")
         self.fake.named_entities[-1]["has"] = {hana_shot.OUTSIDE_FIT_BOUNDS: True}
         help_mesh = self.box(2001, "Help", (2.5, 2, 0), (0.5, 1, 0))
         help_mesh["has"] = {hana_shot.OUTSIDE_FIT_BOUNDS: True}
@@ -1698,7 +1954,7 @@ class LocateTests(HanaShotTest):
         self.assertGreaterEqual(rect["x"] + rect["width"], 960)
 
     def test_hover_reports_a_failed_help_read_as_it_is(self) -> None:
-        _ = write_config_fixture(self.scratch / "config/hana_shot.conf", "settle_seconds=0.5\n")
+        _ = write_config_fixture(self.scratch / "config/hana_shot.conf", f"settle_seconds={TEST_HANG_GUARD_SECS}\n")
         self.fake.fit_moves_camera = True
         self.fake.tooltips_error_on_target = True
 
@@ -2069,10 +2325,10 @@ class LocateTests(HanaShotTest):
 
 class SelectorTests(HanaShotTest):
     def target_queries(self) -> list[dict[str, object]]:
+        other_filters = {EDITOR_CAMERA, PRIMARY_WINDOW, hana_shot.SELECTED}
         return [
             request for request in self.fake.methods("world.query")
-            if EDITOR_CAMERA not in cast(dict[str, list[str]], request.get("filter") or {}).get("with", [])
-            and PRIMARY_WINDOW not in cast(dict[str, list[str]], request.get("filter") or {}).get("with", [])
+            if other_filters.isdisjoint(cast(dict[str, list[str]], request.get("filter") or {}).get("with", []))
         ]
 
     def test_malformed_selectors_are_refused_before_any_call(self) -> None:
@@ -2810,6 +3066,204 @@ class ShotTests(HanaShotTest):
         self.assertEqual(self.timing_lines()[0]["failure_reason"], "no_app")
 
 
+class MacConsoleTests(BuildLogIsolatedTest):
+    def test_mac_console_reads_the_unlocked_sample_and_derived_locked_state(self) -> None:
+        output = MAC_IOREG_UNLOCKED.read_bytes()
+        self.assertIs(hana_shot.mac_console_state(output), hana_shot.MacConsole.UNLOCKED)
+        properties = cast(dict[str, object], plistlib.loads(output))
+        # Derive the locked state until a locked Mac provides a sample.
+        locked = plistlib.dumps(properties | {"IOConsoleLocked": True})
+        self.assertIs(hana_shot.mac_console_state(locked), hana_shot.MacConsole.LOCKED)
+
+    def test_mac_console_uses_only_ioconsolelocked_for_the_lock_state(self) -> None:
+        properties = cast(dict[str, object], plistlib.loads(MAC_IOREG_UNLOCKED.read_bytes()))
+        user, = cast(list[dict[str, object]], properties["IOConsoleUsers"])
+        extra_fields = user | {"DisplayAsleep": True, "CGSSessionScreenIsLocked": True}
+        output = plistlib.dumps(properties | {"IOConsoleUsers": [extra_fields]})
+        self.assertIs(hana_shot.mac_console_state(output), hana_shot.MacConsole.UNLOCKED)
+
+    def test_mac_console_without_login_allows_a_missing_lock_property(self) -> None:
+        properties = cast(dict[str, object], plistlib.loads(MAC_IOREG_NO_LOGIN.read_bytes()))
+        del properties["IOConsoleLocked"]
+
+        self.assertIs(hana_shot.mac_console_state(plistlib.dumps(properties)), hana_shot.MacConsole.LOGIN_REQUIRED)
+
+    def test_mac_console_waits_after_a_failed_ssh_probe(self) -> None:
+        output = MAC_IOREG_UNLOCKED.read_bytes()
+        session = hana_shot.Session(hana_shot.Brp(15703), REMOTE_HOST)
+        session.macos = True
+        timeout = session.settings.number("call_timeout_seconds")
+        unlocked = subprocess.CompletedProcess([], 0, output, b"")
+        failed = subprocess.CompletedProcess([], 255, output, b"no connection")
+        probe = mock.call([*REMOTE_PROBE, *IOREG], stdin=subprocess.DEVNULL,
+                          capture_output=True, check=False, timeout=timeout)
+        for failure in (failed, OSError("ssh failed"), subprocess.TimeoutExpired("ssh", timeout)):
+            sleep = mock.Mock()
+            with (
+                self.subTest(failure=type(failure)),
+                mock.patch.object(subprocess, "run", side_effect=[failure, unlocked]) as run,
+                mock.patch.object(hana_shot, "time", mock.Mock(sleep=sleep)),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                session.wait_for_mac()
+                self.assertEqual(run.call_args_list, [probe, probe])
+                sleep.assert_called_once_with(session.settings.number("resend_seconds"))
+                self.assertEqual(stderr.getvalue(), f"hana_shot: waiting for {REMOTE_HOST} (unavailable)\n")
+
+    def test_mac_console_checks_ioreg_locally(self) -> None:
+        unlocked = subprocess.CompletedProcess([], 0, MAC_IOREG_UNLOCKED.read_bytes(), b"")
+        with mock.patch.object(subprocess, "run", return_value=unlocked) as run:
+            self.assertIs(hana_shot.probe_mac_console(None, 0.5), hana_shot.MacConsole.UNLOCKED)
+        run.assert_called_once_with(IOREG, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=0.5)
+
+    def test_mac_switch_off_stops_the_lock_push_and_ends_an_open_one(self) -> None:
+        """List 2531: enabled.mac=off sends no Mac lock push, and its clear check then passes."""
+        session = cast(hana_shot.Session, mock.Mock(spec=hana_shot.Session, mac_lock_alert_sent=False))
+        with (
+            mock.patch("scripts.mac_test.mac_test.machine_switched_off", return_value=True) as switched_off,
+            mock.patch.object(push_texts, "send_user_push", side_effect=AssertionError("no push")),
+            mock.patch.object(process_start, "process_start", side_effect=AssertionError("no probe")),
+        ):
+            hana_shot.Session.send_mac_lock_alert(session)
+            self.assertTrue(session.mac_lock_alert_sent)
+            self.assertEqual(hana_shot.main(["--mac-lock-cleared", "123", "100", REMOTE_HOST]), 0)
+        switched_off.assert_called_with("mac")
+
+    def test_mac_alert_clear_command_checks_the_process_identity_and_lock(self) -> None:
+        ready, locked, unavailable = (
+            hana_shot.MacConsole.UNLOCKED, hana_shot.MacConsole.LOCKED, hana_shot.MacConsole.UNAVAILABLE,
+        )
+        original, reused = process_start.Started("100"), process_start.Started("200")
+        for identity, console, code, probes_console in (
+            (original, locked, 1, True),
+            (original, unavailable, 1, True),
+            (original, ready, 0, True),
+            (reused, locked, 0, False),
+            (process_start.Zombie("100"), locked, 0, False),
+            (process_start.Gone(), locked, 0, False),
+            (process_start.Unreadable("cannot read"), locked, 1, True),
+        ):
+            with (
+                self.subTest(identity=type(identity), console=console, probes_console=probes_console),
+                mock.patch.object(process_start, "process_start", return_value=identity) as read,
+                mock.patch.object(hana_shot, "probe_mac_console", return_value=console) as probe,
+            ):
+                self.assertEqual(hana_shot.main(["--mac-lock-cleared", "123", "100", REMOTE_HOST]), code)
+                read.assert_called_once_with(123)
+                if probes_console:
+                    probe.assert_called_once_with(REMOTE_HOST, conf.read("hana_shot").number("call_timeout_seconds"))
+                else:
+                    probe.assert_not_called()
+
+    def test_mac_alert_clear_command_reports_invalid_ioreg_output(self) -> None:
+        for output in (b"", b'<?xml version="1.0" encoding="unknown-encoding"?><plist><dict/></plist>'):
+            with (
+                self.subTest(output=output),
+                mock.patch.object(process_start, "process_start", return_value=process_start.Started("100")),
+                mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, b"")),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                status = hana_shot.main(["--mac-lock-cleared", "123", "100", REMOTE_HOST])
+                self.assertEqual(status, 1)
+                self.assertEqual(stderr.getvalue(), "hana_shot: cannot read the Mac lock state: invalid ioreg property list\n")
+
+
+class MacLaunchTests(HanaShotTest):
+    def capture_after_login(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        console = MAC_IOREG_NO_LOGIN.read_bytes()
+        events: list[str] = []
+        (self.scratch / "crates" / "hana").mkdir(parents=True)
+        executable = self.scratch / "hana"
+        executable.touch()
+        start_process = subprocess.Popen
+
+        def read_console(_remote: str | None, _timeout: float) -> hana_shot.MacConsole:
+            return hana_shot.mac_console_state(console)
+
+        def send_alert(*_args: object, **_kwargs: object) -> bool:
+            events.append("alert")
+            return True
+
+        def login(_seconds: float) -> None:
+            nonlocal console
+            events.append("wait")
+            console = MAC_IOREG_UNLOCKED.read_bytes()
+
+        def launch(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            if command[-1] != str(executable):
+                return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
+            if hana_shot.mac_console_state(console) is hana_shot.MacConsole.LOGIN_REQUIRED:
+                raise hana_shot.Failure("Hana cannot start before console login")
+            events.append("launch")
+            self.assertEqual(self.fake.calls, [])
+            return cast(subprocess.Popen[bytes], mock.Mock(pid=424242))
+
+        with (
+            mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=login)),
+            mock.patch.object(hana_shot, "probe_mac_console", side_effect=read_console),
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready"),
+            mock.patch.object(subprocess, "Popen", side_effect=launch),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(push_texts, "send_user_push", side_effect=send_alert) as send,
+            mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
+        ):
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch",
+                                     "--purpose", "verify users can type text into the search field",
+                                     "--owner", "window-unit", "--worktree", str(self.scratch), "--binary", str(executable))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, ["alert", "wait", "launch"])
+        push = cast(push_texts.RenderedPush, send.call_args.args[0])
+        self.assertEqual(push.id, "hana_shot.mac_locked")
+        self.assertEqual(push.values, {"owner": "window-unit"})
+        retire.assert_called_once_with(send.call_args.kwargs["sender"], send.call_args.kwargs["key"])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+        return result
+
+    def test_shot_launch_waits_for_mac_console_login(self) -> None:
+        output = self.scratch / "shot.png"
+        _ = self.capture_after_login("shot", "--mode", "home", "--out", str(output))
+        self.assertTrue(output.is_file())
+
+    def test_views_check_launch_waits_for_mac_console_login(self) -> None:
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text('[views.home]\nmode = "home"\n')
+        with mock.patch.object(hana_shot, "brightest", return_value=0.5):
+            result = self.capture_after_login("views", "check", "--views-file", str(views_path),
+                                               "--out", str(self.scratch / "check"))
+        self.assertIn("PASS home", result.stdout)
+
+    def assert_mac_launch_refused(self, *arguments: str, diagnostic: str) -> None:
+        with (
+            mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin")),
+            mock.patch.object(hana_shot, "probe_mac_console", return_value=hana_shot.MacConsole.LOCKED) as probe,
+            mock.patch.object(hana_shot.Session, "send_mac_lock_alert") as alert,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time,
+                              sleep=mock.Mock(side_effect=AssertionError("Launch waited with invalid arguments")))),
+        ):
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(diagnostic, result.stderr)
+        probe.assert_not_called()
+        alert.assert_not_called()
+
+    def test_mac_launch_refuses_scene_before_waiting_or_alerting(self) -> None:
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text('[views.home]\nmode = "home"\n')
+        for arguments in (
+            ("shot", "--mode", "home"),
+            ("views", "check", "--views-file", str(views_path), "--out", str(self.scratch / "check")),
+        ):
+            with self.subTest(command=arguments[0]):
+                self.assert_mac_launch_refused(*arguments, "--purpose", "invalid scene", "--scene",
+                                               str(self.scratch / "scene.hana.ron"), diagnostic="--scene needs Linux")
+
+    def test_mac_launch_refuses_missing_purpose_before_waiting(self) -> None:
+        self.assert_mac_launch_refused("shot", "--mode", "home", diagnostic="needs --purpose")
+
+
 class RemoteTests(HanaShotTest):
     def fake_remote(self, copies: bool, system: str = "Linux") -> Path:
         """Point the fake Hana's writes at a folder standing in for the remote host, and fake scp and ssh."""
@@ -2818,8 +3272,11 @@ class RemoteTests(HanaShotTest):
         self.fake.remote = remote
         bin_directory = self.scratch / "bin"
         bin_directory.mkdir()
+        console = self.scratch / "mac-console.plist"
+        _ = console.write_bytes(MAC_IOREG_UNLOCKED.read_bytes())
         source = FAKE_REMOTE.format(
             python=sys.executable, remote=str(remote), log=str(self.ssh_log), copies=copies, system=system,
+            ioreg=IOREG, console=str(console),
         )
         for name in ("scp", "ssh"):
             fake = bin_directory / name
@@ -2846,7 +3303,7 @@ class RemoteTests(HanaShotTest):
         remote_path = cast(str, screenshot["path"])
         self.assertRegex(remote_path, r"^/tmp/hana_shot_[0-9]+_1\.png$")
         [uname, copy, removal] = self.ssh_calls()
-        self.assertEqual(uname, ["ssh", REMOTE_HOST, "uname", "-s"])
+        self.assertEqual(uname, [*REMOTE_PROBE, "uname", "-s"])
         self.assertEqual(copy[:3], ["scp", "-q", f"{REMOTE_HOST}:{remote_path}"])
         self.assertEqual(Path(copy[3]).parent, self.scratch)
         self.assertEqual(self.fake.methods("world.mutate_components"), [], "a Linux host keeps its window level")
@@ -2862,9 +3319,10 @@ class RemoteTests(HanaShotTest):
         self.assertEqual(result.returncode, 1, result.stderr)
         [screenshot] = self.fake.methods("brp_extras/screenshot")
         self.assertIn(f"no PNG came back from {REMOTE_HOST}:{screenshot['path']}", result.stderr)
+        uname, copy = self.ssh_calls()
         self.assertEqual(
-            [call[:3] for call in self.ssh_calls()],
-            [["ssh", REMOTE_HOST, "uname"], ["scp", "-q", f"{REMOTE_HOST}:{screenshot['path']}"]],
+            [uname, copy[:3]],
+            [[*REMOTE_PROBE, "uname", "-s"], ["scp", "-q", f"{REMOTE_HOST}:{screenshot['path']}"]],
             "the remote shot is kept",
         )
         self.assertEqual(len(list(remote.iterdir())), 1)
@@ -2882,12 +3340,273 @@ class RemoteTests(HanaShotTest):
         ])
         self.assertEqual(self.fake.window_level, "Normal")
         calls = self.ssh_calls()
-        uname, awake, copy = calls[:3]
-        self.assertEqual(uname, ["ssh", REMOTE_HOST, "uname", "-s"])
+        uname, before_start, awake, before_capture, copy = calls[:5]
+        self.assertEqual(uname, [*REMOTE_PROBE, "uname", "-s"])
+        self.assertEqual(before_start, [*REMOTE_PROBE, *IOREG])
+        self.assertEqual(before_capture, [*REMOTE_PROBE, *IOREG])
         self.assertEqual(awake[:2], ["ssh", REMOTE_HOST])
         self.assertTrue(awake[2].startswith("caffeinate -u "), awake)
         self.assertEqual(copy[0], "scp", "the display is awake before the shot")
         self.assertIn(["ended"], calls, "the keep-awake ends before the run exits")
+
+    def test_invalid_mac_console_stops_before_waiting_or_capture(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        console = self.scratch / "mac-console.plist"
+        properties = cast(dict[str, object], plistlib.loads(console.read_bytes()))
+        user, = cast(list[dict[str, object]], properties["IOConsoleUsers"])
+        for output, cause in (
+            (b"<?xml broken", "invalid ioreg property list"),
+            (b'<?xml version="1.0"?><plist><date>invalid</date></plist>', "invalid ioreg property list"),
+            (b"Permission denied", "invalid ioreg property list"),
+            (plistlib.dumps([properties]), "the ioreg property list must have a top-level dictionary"),
+            (plistlib.dumps({"IOConsoleUsers": [user]}), "IOConsoleLocked is missing"),
+            (plistlib.dumps(properties | {"IOConsoleLocked": 1}), "IOConsoleLocked must be a boolean"),
+            (plistlib.dumps({"IOConsoleLocked": False}), "IOConsoleUsers must be an array"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": {}}), "IOConsoleUsers must be an array"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": ["user"]}), "IOConsoleUsers must contain dictionaries"),
+            (plistlib.dumps(properties | {"IOConsoleLocked": "false", "IOConsoleUsers": []}),
+             "IOConsoleLocked must be a boolean"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": [user | {"kCGSSessionOnConsoleKey": 1}]}),
+             "kCGSSessionOnConsoleKey must be a boolean"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": [user | {"kCGSessionLoginDoneKey": "true"}]}),
+             "kCGSessionLoginDoneKey must be a boolean"),
+            (plistlib.dumps(properties | {"IOConsoleUsers": [user, user]}),
+             "expected one logged-in console user in IOConsoleUsers, found 2"),
+        ):
+            with self.subTest(cause=cause):
+                _ = console.write_bytes(output)
+                probes = len(self.ssh_calls())
+                sleep = mock.Mock(side_effect=AssertionError("invalid ioreg output must not wait"))
+                with mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)):
+                    result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f"hana_shot: cannot read the Mac lock state: {cause}\n")
+                self.assertEqual(self.ssh_calls()[probes:], [[*REMOTE_PROBE, "uname", "-s"], [*REMOTE_PROBE, *IOREG]])
+                self.assertEqual(self.fake.calls, [])
+                self.assertFalse((self.scratch / "shot.png").exists())
+                sleep.assert_not_called()
+
+    def test_shot_alerts_once_and_waits_for_console_login(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        console = self.scratch / "mac-console.plist"
+        unlocked = MAC_IOREG_UNLOCKED.read_bytes()
+        properties = cast(dict[str, object], plistlib.loads(unlocked))
+        user, = cast(list[dict[str, object]], properties["IOConsoleUsers"])
+        for case, output in (
+            ("empty user list", plistlib.dumps(properties | {"IOConsoleUsers": []})),
+            ("user off console", plistlib.dumps(properties | {"IOConsoleUsers": [user | {"kCGSSessionOnConsoleKey": False}]})),
+            ("login not done", MAC_IOREG_NO_LOGIN.read_bytes()),
+        ):
+            self.fake.calls.clear()
+            _ = console.write_bytes(output)
+            after_wait = iter((output, unlocked))
+
+            def advance_console(_seconds: float) -> None:
+                self.assertEqual(self.fake.calls, [])
+                _ = console.write_bytes(next(after_wait))
+
+            sleep = mock.Mock(side_effect=advance_console)
+            with (
+                self.subTest(case=case),
+                mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)),
+                mock.patch.object(push_texts, "send_user_push", return_value=True) as send,
+                mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
+            ):
+                result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                delay = conf.read("hana_shot").number("resend_seconds")
+                self.assertEqual(sleep.call_args_list, [mock.call(delay)] * 2)
+                send.assert_called_once()
+                alert = send.call_args
+                push = cast(push_texts.RenderedPush, alert.args[0])
+                self.assertEqual(push.id, "hana_shot.mac_locked")
+                self.assertEqual(push.values, {"owner": "unknown"})
+                retire.assert_called_once_with(alert.kwargs["sender"], alert.kwargs["key"])
+                self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+
+    def test_views_check_saves_passing_views_before_stopping_on_invalid_mac_console_output(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text(''.join(f'[views.{name}]\nmode = "home"\n' for name in ("first", "second", "third")))
+        read_console = hana_shot.probe_mac_console
+        successful_probes = 0
+
+        def probe(remote: str | None, timeout: float) -> hana_shot.MacConsole:
+            nonlocal successful_probes
+            state = read_console(remote, timeout)
+            successful_probes += 1
+            if successful_probes == 2:
+                _ = (self.scratch / "mac-console.plist").write_bytes(b"")
+            return state
+
+        sleep = mock.Mock(side_effect=AssertionError("invalid ioreg output must not wait"))
+        with (
+            mock.patch.object(hana_shot, "probe_mac_console", side_effect=probe) as checked,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)),
+            mock.patch.object(hana_shot, "brightest", return_value=0.5),
+        ):
+            result = self.views("check", "--port", str(self.port), "--out", str(self.scratch / "check"), "--remote", REMOTE_HOST)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "hana_shot: cannot read the Mac lock state: invalid ioreg property list\n")
+        self.assertIn("PASS first", result.stdout)
+        self.assertEqual(checked.call_count, 3)
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+        views = cast(dict[str, dict[str, object]], tomllib.loads(views_path.read_text())["views"])
+        self.assertIn("verified", views["first"])
+        self.assertNotIn("verified", views["second"])
+        self.assertNotIn("verified", views["third"])
+
+    def test_shot_waits_before_the_camera_read_and_each_capture_retry(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        self.fake.screenshot = "busy-once"
+        ready = hana_shot.MacConsole.UNLOCKED
+        locked = hana_shot.MacConsole.LOCKED
+        states = iter((hana_shot.MacConsole.UNAVAILABLE, locked, locked, ready, ready, locked, ready))
+        observations: list[tuple[bool, int]] = []
+        sleep = mock.Mock(return_value=None)
+
+        def probe(_remote: str | None, _timeout: float) -> hana_shot.MacConsole:
+            observations.append((bool(self.fake.calls), len(self.fake.methods("brp_extras/screenshot"))))
+            return next(states)
+
+        with (
+            mock.patch.object(hana_shot, "probe_mac_console", side_effect=probe) as checked,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)),
+            mock.patch.object(push_texts, "send_user_push", return_value=True) as send,
+            mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
+        ):
+            result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(observations, [(False, 0)] * 4 + [(True, 0), (True, 1), (True, 1)])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 2)
+        settings = conf.read("hana_shot")
+        self.assertEqual(checked.call_args_list, [mock.call(REMOTE_HOST, settings.number("call_timeout_seconds"))] * 7)
+        self.assertEqual(sleep.call_args_list.count(mock.call(settings.number("resend_seconds"))), 4)
+        send.assert_called_once()
+        alert = send.call_args
+        self.assertEqual(cast(push_texts.RenderedPush, alert.args[0]).id, "hana_shot.mac_locked")
+        clears_when = cast(str, alert.kwargs["clears_when"])
+        identity = process_start.process_start(os.getpid())
+        assert isinstance(identity, process_start.Started)
+        self.assertEqual(shlex.split(clears_when), [
+            sys.executable, str(SCRIPT.resolve()), "--mac-lock-cleared", str(os.getpid()), identity.start, REMOTE_HOST,
+        ])
+        retire.assert_called_once_with(alert.kwargs["sender"], alert.kwargs["key"])
+        self.assertTrue((self.scratch / "shot.png").is_file())
+
+    def test_views_check_waits_then_retires_the_alert_before_capture(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        _ = (self.scratch / "views.toml").write_text('[views.home]\nmode = "home"\n')
+        ready = hana_shot.MacConsole.UNLOCKED
+        states = iter((ready, hana_shot.MacConsole.LOCKED, ready))
+
+        def retire_command(_sender: str, _key: str) -> list[str]:
+            self.assertEqual(self.fake.methods("brp_extras/screenshot"), [])
+            return [sys.executable, "-c", ""]
+
+        with (
+            mock.patch.object(hana_shot, "probe_mac_console", side_effect=states) as probe,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=mock.Mock(return_value=None))),
+            mock.patch.object(hana_shot, "brightest", return_value=0.5),
+            mock.patch.object(push_texts, "send_user_push", return_value=True) as send,
+            mock.patch.object(push_texts, "user_retire_argv", side_effect=retire_command) as retire,
+        ):
+            result = self.views("check", "--port", str(self.port), "--out", str(self.scratch / "check"), "--remote", REMOTE_HOST)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS home", result.stdout)
+        self.assertEqual(probe.call_count, 3)
+        send.assert_called_once()
+        retire.assert_called_once_with(send.call_args.kwargs["sender"], send.call_args.kwargs["key"])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+
+    def test_stopping_a_locked_shot_retires_its_alert(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        with (
+            mock.patch.object(hana_shot, "probe_mac_console", return_value=hana_shot.MacConsole.LOCKED),
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=mock.Mock(side_effect=KeyboardInterrupt))),
+            mock.patch.object(push_texts, "send_user_push", return_value=True) as send,
+            mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+
+        send.assert_called_once()
+        retire.assert_called_once_with(send.call_args.kwargs["sender"], send.call_args.kwargs["key"])
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.timing_lines()[0]["exit_code"], 130)
+
+    def test_sigterm_retires_the_alert_while_the_mac_stays_locked(self) -> None:
+        _ = self.fake_remote(copies=True, system="Darwin")
+        retired = self.scratch / "retired.json"
+        child = """
+import json
+from pathlib import Path
+import sys
+from scripts.hana_shot import hana_shot
+from scripts.notify import push_texts
+
+retired = sys.argv.pop(1)
+
+def send(*args, sender, key, **kwargs):
+    print(json.dumps([sender, key]), flush=True)
+    return True
+
+def retire(sender, key):
+    return [sys.executable, "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])",
+            retired, json.dumps([sender, key])]
+
+hana_shot.probe_mac_console = lambda remote, timeout: hana_shot.MacConsole.LOCKED
+push_texts.send_user_push = send
+push_texts.user_retire_argv = retire
+sys.exit(hana_shot.main(sys.argv[1:]))
+"""
+        process: subprocess.Popen[str] = subprocess.Popen(
+            [str(SCRIPT.parents[1] / "lib/py"), "-c", child, str(retired), "shot", "--port", str(self.port),
+             "--out", str(self.scratch / "shot.png"), "--mode", "home", "--remote", REMOTE_HOST],
+            cwd=self.scratch, env=self.script_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self.stop_script, process)
+        stdout = process.stdout
+        assert stdout is not None
+        readable, _, _ = select.select([stdout.fileno()], [], [], TEST_HANG_GUARD_SECS)
+        self.assertTrue(readable, "the Mac lock alert did not arrive")
+        alert = cast(str, stdout.readline()).strip()
+        self.assertTrue(alert, "the child exited before it sent the alert")
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+        self.assertTrue(retired.is_file(), stderr)
+        self.assertEqual(retired.read_text(), alert)
+        self.assertEqual(process.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(self.timing_lines()[0]["exit_code"], 128 + signal.SIGTERM)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_sigterm_during_install_restores_the_previous_handler(self) -> None:
+        def install(signum: int, handler: object) -> signal.Handlers:
+            if handler is hana_shot.terminate_capture:
+                hana_shot.terminate_capture(signum, None)
+            return signal.SIG_IGN
+
+        read_handler = mock.Mock(return_value=signal.SIG_IGN)
+        write_handler = mock.Mock(side_effect=install)
+        signals = mock.Mock(SIGTERM=signal.SIGTERM, getsignal=read_handler, signal=write_handler)
+        with (
+            mock.patch.object(hana_shot, "signal", signals),
+            mock.patch.object(hana_shot, "write_invocation"),
+        ):
+            code = hana_shot.main(["shot", "--port", str(self.port), "--mode", "home"])
+
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        read_handler.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual(write_handler.call_args_list, [
+            mock.call(signal.SIGTERM, hana_shot.terminate_capture),
+            mock.call(signal.SIGTERM, mock.ANY),
+            mock.call(signal.SIGTERM, signal.SIG_IGN),
+        ])
 
     @process_boundary
     def test_remote_mac_shot_restores_an_always_on_bottom_window(self) -> None:
@@ -3005,12 +3724,14 @@ class RemoteTests(HanaShotTest):
         self.assertEqual(self.fake.window_level, "AlwaysOnTop")
         self.assertIn(["ended"], self.ssh_calls())
 
-    def test_remote_host_that_gives_no_system_fails_before_any_shot(self) -> None:
+    def test_remote_host_that_gives_no_system_waits_without_reading_the_camera(self) -> None:
         _ = self.fake_remote(copies=True, system="")
-        result = self.shot("--mode", "home", "--remote", REMOTE_HOST)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(f"ssh {REMOTE_HOST} uname -s gave no answer", result.stderr)
-        self.assertEqual(self.fake.methods("brp_extras/screenshot"), [])
+        sleep = mock.Mock(side_effect=KeyboardInterrupt)
+        with mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=sleep)):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = self.shot("--mode", "home", "--remote", REMOTE_HOST)
+        sleep.assert_called_once_with(conf.read("hana_shot").number("resend_seconds"))
+        self.assertEqual(self.fake.calls, [])
 
     def test_launch_and_shutdown_are_refused_with_remote(self) -> None:
         for flag in ("--launch", "--shutdown"):

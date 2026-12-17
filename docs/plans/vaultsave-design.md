@@ -10,10 +10,17 @@ Pass `core.fsync=committed` per Git command during the first save and scheduled 
 
 1. List changed and deleted tracked paths against `HEAD` and untracked paths from `git ls-files --others --exclude-standard`.
 2. Apply the text rule below at every depth. Keep paths separate with NUL delimiters and use literal Git pathspecs.
-3. Mark eligible new paths with intent to add in one batch. Commit the selected paths together with `git commit --only`.
+3. Mark eligible new paths with intent to add. Commit the selected paths with `git commit --only`.
+   Each Git call that names paths takes at most `PATH_BATCH` (100) of them, so a large save makes one commit per batch.
+   A clean filter starts one process per path. One call for all paths can pass the `vault_git_seconds` limit.
 4. Log the result, the file count, and the commit hash when there is one.
 
-Defer the run when the index has staged changes other than intent-to-add entries.
+A path with a staged change other than intent-to-add stays staged and out of the save; the run saves the other paths.
+A run that leaves changed text uncommitted exits 1 and names the reason and the staged paths.
+Two such runs in a row alert the `vault-save-alerts` duty holder (Alerts page row 78) once for each reason and set of staged paths.
+A run that leaves no changed text uncommitted removes the stop record `.git/vault-save-stop.json`.
+`git commit --only` hashes each path twice: once for the real index, once for the commit. A write between the two leaves the real index older than HEAD.
+After the commits, the save resets the real index entry of each saved path that differs from HEAD. The newer bytes stay in the file for the next run.
 The existing `hanadocs-push` Nix job pushes pending commits to `origin/main` every ten minutes.
 It keeps local commits when credentials are cold or the push fails. The next run retries.
 Use `--no-overwrite-ignore` for the Nix fast-forward. Keep that flag on the Mac merge in `vault_pull.py`.
@@ -25,9 +32,9 @@ Save regular files with these case-insensitive suffixes.
 
 | Types | Suffixes |
 | --- | --- |
-| Notes and text | `.md`, `.txt` |
-| Data and configuration | `.base`, `.json`, `.jsonl`, `.toml`, `.yaml` |
-| Source and pages | `.html`, `.js`, `.py`, `.rs`, `.sh` |
+| Notes and text | `.md`, `.patch`, `.txt` |
+| Data and configuration | `.base`, `.json`, `.jsonl`, `.toml`, `.tsv`, `.yaml` |
+| Source and pages | `.css`, `.html`, `.js`, `.py`, `.rs`, `.sh` |
 
 Include exact basenames `.gitignore`, `.gitattributes`, and `Cargo.lock`.
 Include Markdown backups named `*.md.backup-YYYYMMDDTHHMMSSffffff` with digits in the timestamp.
@@ -69,7 +76,7 @@ Scan checks the live index before removing the previous manifest.
 Fetch `origin/main` if the index is clear.
 The scan and commit use a private temporary folder under `vault-save-work` in the vault's Git folder, beside the manifest.
 Each step removes `vault-save-work` on exit.
-Stage the selected paths in a temporary index and object database. Use the vault's objects as an alternate.
+Stage the selected paths in batches of `PATH_BATCH` in a temporary index and object database. Use the vault's objects as an alternate.
 Copy the file bytes into a temporary folder. Include the staged blob bytes when a Git filter changes them.
 Run Gitleaks on the folder and `origin/main..HEAD` through `nix shell nixpkgs#gitleaks`.
 Write the manifest after both scans pass. Record the history, paths, blob hashes, and source hashes.
@@ -77,11 +84,17 @@ A failed scan leaves the live index unchanged. The scan adds no candidate object
 
 The installed jobs continue their daily commits and pushes of their own generated notes.
 The first-save review does not cover the installed jobs' ongoing output.
-A Gitleaks hit stops the first save. The director tells sdlc the redacted finding.
+A Gitleaks finding stops the first save.
+The scan runs Gitleaks with `--redact=100` and reads the template output from stdout into memory.
+The template emits one JSON object per finding with the file, line, and rule ID.
+The refusal uses only the file, line, and rule ID from each finding.
+The refusal uses the file and rule ID as Gitleaks reports them.
+The scan discards Gitleaks stderr and uses a fixed refusal message for an unreadable report.
+The director tells sdlc the redacted finding.
 The director reports a hit in a job-owned path at once.
 
 Commit takes the lock and checks the source hashes, modes, and filtered blob hashes against the manifest.
-Use `git hash-object` for the filtered hashes. Write the verified blobs after all checks pass.
+Use `git hash-object` for the filtered hashes. Stage the paths in batches of `PATH_BATCH`. Write the verified blobs after all checks pass.
 Build the tree from the scanned `HEAD` and the manifest in a temporary index. Create the commit with `git commit-tree`.
 Use `git update-ref` to advance main only if it still points to the scanned commit.
 Record the reviewed commit hash in the manifest state after main advances. Keep the original manifest hash for retries.
@@ -114,7 +127,10 @@ Use temporary fixture repositories and a local bare remote for all tests.
 | `test_add_producer_writes_media_rules` | New producer folders ignore media at every depth. Git can still add media outside producer folders. |
 | `test_vault_save_keeps_generated_bytes` | The commit contains exact note bytes, including timestamp-only changes. |
 | `test_vault_save_serializes_writers` | Either writer defers when the other holds the vault lock. The next run saves the changes. |
-| `test_vault_save_preserves_staged_changes` | A staged user change defers the save and stays staged. |
+| `test_vault_save_preserves_staged_changes` | A staged user change stays staged; the other text is saved and the run exits 1. |
+| `test_an_index_entry_older_than_head_fails_the_first_run_and_the_other_text_is_saved` | An index entry older than HEAD fails the first run. |
+| `test_a_write_during_the_commit_leaves_no_index_entry_older_than_head` | A write during the commit leaves no staged entry. |
+| `test_a_stop_on_two_runs_in_a_row_alerts_the_duty_holder_once` | The second stopped run alerts the duty holder once; a full save clears the stop. |
 | `test_hanadocs_push_retries` | A rejected push leaves a reviewed commit. A retry publishes the same commit. |
 | `test_vault_save_checks_first_push` | The scan covers outgoing history. A changed file, mode, filter, or manifest hash blocks the first push. |
 | `test_vault_save_rejected_scan_leaves_index_and_objects_unchanged` | A rejected scan preserves the live index and object database. It produces no manifest. |
@@ -127,7 +143,7 @@ Use temporary fixture repositories and a local bare remote for all tests.
 
 ## Configuration
 
-| New key in `config/agent_notes.toml` | Value and range |
+| New key in `config/agent_notes.conf` | Value and range |
 | --- | --- |
 | `parts.vault_save.interval_seconds` | Set to 180 seconds. Accept values from 60 through 3,600. |
 | `parts.vault_save.timeout_seconds` | Set to 60 seconds. Accept finite positive values. The job deadline can end the save sooner. |

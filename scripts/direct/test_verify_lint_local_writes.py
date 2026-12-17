@@ -3,19 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import cast, override
+from typing import cast
 import unittest
 
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 
 
 class VerifyLintLocalWritesTests(VerifyStepRoutesFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        self.fixture.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture.root.parent / "bytecode")
-        _ = self.fixture.environment.pop("PYTHONDONTWRITEBYTECODE", None)
-
     def hold_before_repair(self, tool: str) -> Path:
         self.fixture.environment["TEST_REQUIRE_CLIPPY_FIX"] = "1" if tool == "clippy" else "0"
         self.fixture.environment["TEST_REQUIRE_MEND_FIX"] = "1" if tool == "mend" else "0"
@@ -24,7 +18,8 @@ class VerifyLintLocalWritesTests(VerifyStepRoutesFixture):
         invoke = script.parent.parent / "lint/invoke.sh"
         function = "invoke_mend() {" if tool == "mend" else "invoke_clippy_fix() {"
         self.assertIn(function, invoke.read_text())
-        commands = (("if lint_rewrite invoke_mend --workspace --fix ", "invoke_mend --workspace --fix ")
+        commands = (("VERIFY_STEP_CONTINUATION=finish_lint_mend lint_rewrite invoke_mend --workspace --fix ",
+                     "VERIFY_STEP_CONTINUATION=finish_mac_lint_fix invoke_mend --workspace --fix ")
                     if tool == "mend" else ("lint_rewrite invoke_clippy_fix --workspace ",))
         hold = 'printf held > "$BUILD_HOLD_DIR/other"'
         original = script.read_text()

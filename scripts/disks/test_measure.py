@@ -3,14 +3,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path, PurePath
-from typing import cast
+from typing import TypedDict, cast
 from unittest import mock
 
 from scripts.disks import disks_page, measure
@@ -21,18 +23,24 @@ GIB = 1 << 30
 KEEP = 256 << 20
 
 
-def dust_folder(name: str, size: int, *children: measure.DustFolder) -> measure.DustFolder:
-    return {"name": name, "size": f"{size}B", "children": list(children)}
+class DustFolder(TypedDict):
+    """One folder of the dust -j output, for the comparison with the du walk."""
+
+    name: str
+    size: str
+    children: list[DustFolder]
 
 
-DUST_OUTPUT = json.dumps(dust_folder("/fixture/", 70 * GIB,
-    dust_folder("/fixture/home", 60 * GIB + 100,
-        dust_folder("/fixture/home/natepiano", 60 * GIB,
-            dust_folder("/fixture/home/natepiano/rust", 50 * GIB,
-                dust_folder("/fixture/home/natepiano/rust/target", 40 * GIB)),
-            dust_folder("/fixture/home/natepiano/.cache", 2 * GIB))),
-    dust_folder("/fixture/nix", 5 * GIB + 10,
-        dust_folder("/fixture/nix/store", 5 * GIB))))
+def du_output(*entries: tuple[str, int]) -> str:
+    """The du -0 output: each folder's size in bytes, a tab and its path, ended by a NUL."""
+    return "".join(f"{size}\t{path}\0" for path, size in entries)
+
+
+# du lists each folder after its children, the mount last.
+DU_OUTPUT = du_output(("/fixture/home/natepiano/rust/target", 40 * GIB), ("/fixture/home/natepiano/rust", 50 * GIB),
+                      ("/fixture/home/natepiano/.cache", 2 * GIB), ("/fixture/home/natepiano", 60 * GIB),
+                      ("/fixture/home", 60 * GIB + 100), ("/fixture/nix/store", 5 * GIB), ("/fixture/nix", 5 * GIB + 10),
+                      ("/fixture/", 70 * GIB))
 
 
 def settings(folder: Path, *drives: str) -> measure.MeasureSettings:
@@ -45,7 +53,7 @@ def no_floors(mounts: Sequence[str]) -> dict[int, int | None]:
 
 class TreeTests(unittest.TestCase):
     def tree(self) -> measure.Folder:
-        return measure.folder_tree("/fixture", measure.parse_dust(DUST_OUTPUT), KEEP)
+        return measure.folder_tree("/fixture", measure.parse_du(DU_OUTPUT, 128), KEEP)
 
     def test_each_folder_hangs_from_its_nearest_listed_ancestor_by_size(self) -> None:
         root = self.tree()
@@ -73,16 +81,56 @@ class TreeTests(unittest.TestCase):
         root = measure.folder_tree("/fixture", {"/fixture": 3 * GIB, "/fixture/data": 3 * GIB}, KEEP)
         self.assertEqual([child["name"] for child in root["children"]], ["data"])
 
-    def test_dust_command_runs_at_idle_priority_under_the_memory_cap(self) -> None:
-        config = Path(measure.__file__).with_name("dust.toml")
+    def test_the_line_limit_keeps_the_largest_folders(self) -> None:
+        sizes = measure.parse_du(DU_OUTPUT, 3)
+        self.assertEqual(sizes, {"/fixture": 70 * GIB, "/fixture/home": 60 * GIB + 100, "/fixture/home/natepiano": 60 * GIB})
+
+    def test_walk_command_runs_at_idle_priority_under_the_memory_cap(self) -> None:
         for name in ("", "builds-detached-r1.slice"):
             with self.subTest(slice=name), mock.patch.dict(os.environ, {"DETACHED_RUN_SLICE": name}):
-                command = measure.dust_command("/build", settings(Path("/unused"), "/build"))
+                command = measure.walk_command("/build", settings(Path("/unused"), "/build"))
                 slice_args = [f"--slice={name}"] if name else []
                 self.assertEqual(command, ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                    *slice_args, "-p", "MemoryMax=2G", "--", "nice", "-n", "19", "dust", "-x", "-D", "-j", "-P",
-                    "-o", "b", "-z", str(KEEP - 1), "-d", "7", "-n", "128", "--config", str(config), "/build"])
-        self.assertTrue(config.is_file())
+                    *slice_args, "-p", "MemoryMax=2G", "--", "nice", "-n", "19", "du", "-x", "-B1",
+                    "-t", str(KEEP), "-d", "7", "-0", "/build"])
+
+    @unittest.skipUnless(shutil.which("dust") and shutil.which("du"), "the comparison needs dust and du")
+    def test_the_du_walk_gives_the_same_tree_as_the_dust_walk(self) -> None:
+        # List 914: du replaced dust, because dust holds every file of a drive in memory; the drive card stays the same.
+        keep = 64 << 10
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "drive"
+            for path, size in (("a/b/c/f1", 300_000), ("a/b/f2", 200_000), ("a/d/f3", 50_000), ("e/f4", 400_000),
+                               ("sp ace/f5", 100_000), ("tab\there/f6", 90_000), ("small/f7", 1000)):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                _ = file.write_bytes(os.urandom(size))
+            # Both tools count a hard-linked inode once. They can assign it to different folders.
+            os.link(root / "e/f4", root / "e/hard")
+            with (root / "e/sparse").open("wb") as sparse:
+                _ = sparse.truncate(5_000_000)
+            walk = replace(settings(Path("/unused"), str(root)), keep_bytes=keep, max_depth=1000000, max_lines=1000000)
+            command = measure.walk_command(str(root), walk)
+            du = subprocess.run(command[command.index("--") + 1:], capture_output=True, text=True, check=True)
+            dust = subprocess.run(["dust", "-x", "-D", "-j", "-P", "-o", "b", "-z", str(keep - 1), "-d", "1000000",
+                                   "-n", "1000000", str(root)], capture_output=True, text=True, check=True,
+                                  env={**os.environ, "XDG_CONFIG_HOME": directory, "HOME": directory})
+            dust_sizes: dict[str, int] = {}
+            pending = [cast(DustFolder, json.loads(dust.stdout))]
+            while pending:
+                folder = pending.pop()
+                dust_sizes[os.path.normpath(folder["name"])] = int(folder["size"].removesuffix("B"))
+                pending.extend(folder["children"])
+            du_sizes = measure.parse_du(du.stdout, walk.max_lines)
+            self.assertEqual(du_sizes, dust_sizes)
+            self.assertEqual(measure.folder_tree(str(root), du_sizes, keep), measure.folder_tree(str(root), dust_sizes, keep))
+            self.assertGreater(len(du_sizes), 5)
+            linked_folder = root / "e"
+            blocks_by_inode: dict[tuple[int, int], int] = {}
+            for path in (linked_folder, *linked_folder.rglob("*")):
+                entry = path.stat()
+                blocks_by_inode[entry.st_dev, entry.st_ino] = entry.st_blocks
+            self.assertEqual(du_sizes.get(str(linked_folder)), 512 * sum(blocks_by_inode.values()))
 
 
 class MountTests(unittest.TestCase):
@@ -123,7 +171,7 @@ class MeasureTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 1, "", "walk failed")
 
         self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
-        self.assertEqual(self.data(folder)["drives"][0].get("error"), "dust exited 1: walk failed")
+        self.assertEqual(self.data(folder)["drives"][0].get("error"), "du exited 1: walk failed")
 
     def test_a_measure_publishes_the_next_generation_before_removing_the_active_file(self) -> None:
         folder = self.temporary()
@@ -144,7 +192,7 @@ class MeasureTests(unittest.TestCase):
             self.assertEqual(int(active.read_text()), expected)
             with file_lock.exclusive(folder / disks_page.COORD_FILE, wait=False) as coordination:
                 self.assertIs(coordination, file_lock.LockResult.ACQUIRED)
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
 
         read_generation = disks_page.published_generation
 
@@ -189,7 +237,7 @@ class MeasureTests(unittest.TestCase):
         _ = (folder / disks_page.DATA_FILE).write_text('{"generation":99}')
 
         def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
 
         with mock.patch.object(disks_page, "published_generation", side_effect=AssertionError("generation selected again")):
             self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors,
@@ -222,7 +270,7 @@ class MeasureTests(unittest.TestCase):
 
         def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
             clock[0] = 1056.0
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
 
         with mock.patch("scripts.disks.measure.time.time", side_effect=lambda: clock[0]):
             self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
@@ -239,7 +287,7 @@ class MeasureTests(unittest.TestCase):
             write(path, text, new_file_mode=new_file_mode)
 
         def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
 
         with mock.patch.object(measure, "write_text_atomic", side_effect=publish), \
                 self.assertRaisesRegex(OSError, "cannot publish"):
@@ -268,8 +316,8 @@ class MeasureTests(unittest.TestCase):
 
         def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
             self.assertEqual(timeout, 30)
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP * 2)),
-                                               "Did not have permissions for all directories")
+            return subprocess.CompletedProcess(argv, measure.UNREADABLE_FOLDERS_EXIT, du_output((argv[-1], KEEP * 2)),
+                                               f"du: cannot read directory '{argv[-1]}/private': Permission denied")
 
         self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
         self.assertGreater(self.data(folder)["render_seconds"], 0)
@@ -287,20 +335,21 @@ class MeasureTests(unittest.TestCase):
         def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
             if argv[-1] == str(folder):
                 raise subprocess.TimeoutExpired(list(argv), timeout)
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
 
         self.assertEqual(measure.measure(settings(folder, str(folder), str(second_mount)), runner, no_floors), 0)
         first, second = self.data(folder)["drives"]
         self.assertEqual(first.get("error"), "the measure stopped after 30 seconds")
         self.assertNotIn("error", second)
 
-    def test_a_failed_dust_records_its_last_error_line(self) -> None:
+    def test_a_failed_walk_records_its_last_error_line(self) -> None:
         folder = self.temporary()
         for code, output, error, expected in (
-            (2, "", "first\nMemoryMax: bad value", "dust exited 2: MemoryMax: bad value"),
-            (1, "", "first\nNo such file or directory: /missing", "dust exited 1: No such file or directory: /missing"),
-            (0, "", "", "dust exited 0: no output"),
-            (2, json.dumps(dust_folder(str(folder), KEEP)), "walk failed", "dust exited 2: walk failed"),
+            (2, "", "first\nMemoryMax: bad value", "du exited 2: MemoryMax: bad value"),
+            (1, "", "first\ndu: cannot access '/missing'", "du exited 1: du: cannot access '/missing'"),
+            (0, "", "", "du exited 0: no output"),
+            (2, du_output((str(folder), KEEP)), "walk failed", "du exited 2: walk failed"),
+            (-9, du_output((str(folder), KEEP)), "", "du exited -9: no output"),
         ):
             with self.subTest(code=code, error=error):
                 def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
@@ -319,7 +368,7 @@ class MeasureTests(unittest.TestCase):
         def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
             _ = barrier.wait(timeout=min(timeout, 5))
             size = KEEP if argv[-1] == str(folder) else KEEP * 2
-            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], size)), "")
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], size)), "")
 
         self.assertEqual(measure.measure(settings(folder, str(folder), str(second_mount)), runner, no_floors), 0)
         drives = self.data(folder)["drives"]
@@ -330,11 +379,11 @@ class MeasureTests(unittest.TestCase):
         folder = self.temporary()
 
         def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
-            raise FileNotFoundError(f"dust absent: {argv[-1]} ({timeout} seconds)")
+            raise FileNotFoundError(f"du absent: {argv[-1]} ({timeout} seconds)")
 
         _ = measure.measure(settings(folder, str(folder)), runner, no_floors)
         self.assertEqual(self.data(folder)["drives"][0].get("error"),
-                         f"the measure did not start: dust absent: {folder} (30 seconds)")
+                         f"the measure did not start: du absent: {folder} (30 seconds)")
 
     def test_a_second_measure_exits_while_one_holds_the_lock(self) -> None:
         folder = self.temporary()

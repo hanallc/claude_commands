@@ -12,7 +12,9 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Mapping
 from functools import lru_cache
+from itertools import batched
 import difflib
+import io
 import json
 import os
 import re
@@ -23,9 +25,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
+from unicodedata import normalize
 
-from scripts.lib import build_folders
-from scripts.lib import git_index
 from scripts.style.candidate_generators import boilerplate_allows, mask_source
 
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
@@ -321,19 +322,75 @@ def parse_hunks(patch: str) -> tuple[Hunk, ...]:
     return tuple(hunks)
 
 
+# The text encoding that `git()` output uses: the default of a text stream.
+GIT_TEXT_ENCODING = io.TextIOWrapper(io.BytesIO()).encoding
+
+
+# The object types that `git cat-file --batch` names in a header with content.
+GIT_OBJECT_TYPES = frozenset({b"blob", b"tree", b"commit", b"tag"})
+
+
+def revision_texts(repo: Path, names: list[str]) -> dict[str, str]:
+    """Read each `<revision>:<path>` blob as `git show` text, in one `git cat-file` process."""
+    texts: dict[str, str] = {}
+    batch = [name for name in names if "\n" not in name]
+    if batch:
+        result = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"],
+                                input=("\n".join(batch) + "\n").encode(errors="surrogateescape"),
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise CheckCouldNotRun(result.stderr.decode(errors="replace").strip() or "git cat-file --batch failed")
+        output, offset = result.stdout, 0
+        for name in batch:
+            end = output.index(b"\n", offset)
+            header = output[offset:end].split()
+            offset = end + 1
+            # Only `<object> <type> <size>` has content after it; `<name> missing` can also have three words.
+            if len(header) != 3 or header[1] not in GIT_OBJECT_TYPES or not header[2].isdigit():
+                continue
+            size = int(header[2])
+            if header[1] == b"blob":
+                # The same decoding and newline translation as `git()` text output.
+                texts[name] = (output[offset:offset + size].decode(GIT_TEXT_ENCODING, "surrogateescape")
+                               .replace("\r\n", "\n").replace("\r", "\n"))
+            offset += size + 1
+    for name in names:
+        if name not in texts:
+            # Anything but a plain blob keeps the exact `git show` result or refusal.
+            texts[name] = git(repo, "show", name)
+    return texts
+
+
 def changes_between(repo: Path, base: str, head: str) -> tuple[FileChange, ...]:
     entries = iter(git(repo, "diff", "--no-ext-diff", "--name-status", "-z", "-M", base, head, "--").split("\0"))
-    result: list[FileChange] = []
+    rows: list[tuple[str, str, str]] = []
     for status in entries:
         if not status:
             continue
         old_path = next(entries)
-        path = next(entries) if status.startswith(("R", "C")) else old_path
-        before = "" if status == "A" else git(repo, "show", f"{base}:{old_path}")
-        after = "" if status == "D" else git(repo, "show", f"{head}:{path}")
-        patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--", old_path, path)
+        rows.append((status, old_path, next(entries) if status.startswith(("R", "C")) else old_path))
+    texts = revision_texts(repo, [name for status, old_path, path in rows for name in (
+        *(() if status == "A" else (f"{base}:{old_path}",)), *(() if status == "D" else (f"{head}:{path}",)))])
+    patches = file_patches(repo, base, head, rows)
+    result: list[FileChange] = []
+    for (status, old_path, path), patch in zip(rows, patches, strict=True):
+        before = "" if status == "A" else texts[f"{base}:{old_path}"]
+        after = "" if status == "D" else texts[f"{head}:{path}"]
         result.append(FileChange(FileStatus(status[0]), old_path, path, before, after, parse_hunks(patch)))
     return tuple(result)
+
+
+def file_patches(repo: Path, base: str, head: str, rows: list[tuple[str, str, str]]) -> list[str]:
+    """Split one whole diff into the patch of each name-status row, in the same order.
+
+    A block whose header does not name the row's paths gets its own diff of those paths.
+    """
+    arguments = ("diff", "--no-ext-diff", "--no-textconv", "--unified=0", "-M", base, head, "--")
+    blocks = [block for block in re.split(r"(?m)^(?=diff --git )", git(repo, *arguments) if rows else "") if block]
+    if len(blocks) != len(rows):
+        blocks = [""] * len(rows)
+    return [block if block.startswith(f"diff --git a/{old_path} b/{path}\n") else git(repo, *arguments, old_path, path)
+            for block, (_, old_path, path) in zip(blocks, rows, strict=True)]
 
 
 def select_hunks(change: FileChange, selected: tuple[Hunk, ...]) -> FileChange:
@@ -3011,8 +3068,8 @@ def prove_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) -> 
     """Prove that the change only moves items between module files of the same crate: from each file A to one or
     more files B, and no file is both an A and a B.
 
-    Each moved item keeps its words and comments, and every other edit re-points a path from the old module to the
-    new one or adds or removes a `use` line the move needs. The proof refuses whenever it is not sure.
+    Each moved item keeps its words and comments. Other edits can re-point paths or change the `use` lines.
+    A use that keeps an old path needs a re-export there.
     """
     try:
         return proven_item_moves(changes, sources)
@@ -3368,6 +3425,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                                       + f"associated path in {item.title} can change")
 
     # A still binds each name its other code uses.
+    without_reexport = {name: pair for name, pair in pair_of.items() if name not in reexported}
     for path_a in sorted(sources_of):
         a_names = bare_names(afters[path_a].words, source_use_cuts[path_a])
         for item, _, source, _ in moved:
@@ -3377,9 +3435,6 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 raise MoveRefused(f"{path_a} still names {item.name}, and no use brings it")
             if item.visibility == "" and item.name in source_uses:
                 raise MoveRefused(f"the private item {item.name} is still used outside {pair_of[item.name][1]}")
-            if item.visibility == "pub" and item.name not in reexported and sources.externally_reachable(path_a):
-                raise MoveRefused(f"the public item {item.name} leaves {path_a} without a re-export, and other "
-                                  + f"crates can reach {path_a}")
 
     # Private members change who can see them. The kept code of A holds the items of A's other pairs.
     files = crate_files(sources, crate, changes)
@@ -3413,6 +3468,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
 
     # Every path to a moved item names A before and B after, or A through its re-export.
     sites: list[FileSpan] = []
+    proved_names: dict[str, set[FileSpan]] = {}
     heads: set[str] = set()
     cuts: dict[tuple[str, bool], frozenset[int]] = {}
     for path in sources_of:
@@ -3437,22 +3493,29 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 continue
             for text in texts:
                 blocked: tuple[tuple[int, int], ...] | None = None
-                for first, index, target in path_sites(text, item.name, cuts.get((path, text.after), frozenset())):
+                current = text.after or path not in befores
+                old_module = module_a if current and item.name not in reexported else None
+                for first, index, target in path_sites(text, item.name, cuts.get((path, text.after), frozenset()),
+                                                       old_module=old_module):
                     if target not in {("crate", *module_a), ("crate", *module_b)}:
                         continue
                     if item.visibility == "":
                         raise MoveRefused(f"the private item {item.name} is still used outside {path_b}")
-                    if text.after or path not in befores:
+                    if current:
                         if target == ("crate", *module_a) and item.name not in reexported:
                             raise MoveRefused(f"{item.name} leaves {path_a} without a re-export, and {path} still "
                                               + f"uses its old path")
                     elif target != ("crate", *module_a):
                         raise MoveRefused(f"{path}: a path to {item.name} names {path_b} before the move")
-                    if path not in befores:
-                        continue
                     if blocked is None:
                         blocked = (*attribute_spans(text.words), *macro_spans(text.words, delimiter_ends(text.words)))
-                    if any(start <= index < end for start, end in blocked):
+                    in_expansion = any(start <= index < end for start, end in blocked)
+                    if current and item.name in without_reexport and not in_expansion and (
+                            path in befores or text.words[first:index - 1:2] == ("crate", *module_b)):
+                        proved_names.setdefault(path, set()).add(word_span(text, index, index + 1, " "))
+                    if path not in befores:
+                        continue
+                    if in_expansion:
                         raise MoveRefused(f"{path}: a path to {item.name} is inside a macro or an attribute")
                     if isinstance(module, OutsideCrate) and library is None:
                         raise MoveRefused(f"{path}: cannot read the library name")
@@ -3490,7 +3553,63 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 raise MoveRefused(f"{change.path}: a new file holds more than the moved items and their uses")
         elif canonical_text(old, keywords) != canonical_text(new, keywords):
             raise MoveRefused(f"{change.path}: an edit is not a moved item, a re-pointed path or a use line")
+    if without_reexport:
+        new_modules = {name: ("crate", *module_of[path]) for name, (_, path) in without_reexport.items()}
+        for path, text in afters.items():
+            proved_names.setdefault(path, set()).update(
+                local_move_names(text, new_modules, cuts.get((path, True), frozenset())))
+        refuse_unproved_move_names(sources, afters, without_reexport, proved_names)
     return proof
+
+
+def local_move_names(text: MoveText, modules: Mapping[str, tuple[str, ...]], cut: frozenset[int]) -> tuple[FileSpan, ...]:
+    """Find bare code names and proved imports that bind to the new module."""
+    names = {name for name, module in modules.items() if bound_path(name, text.scope) == (*module, name)}
+    if not names:
+        return ()
+    words = text.words
+    context = import_context(words)
+    imports = use_trees(words, code_item_starts(words))
+    blocked = (*attribute_spans(words), *macro_spans(words, delimiter_ends(words)))
+    spans: list[FileSpan] = []
+    for index, name in enumerate(words):
+        if (name not in names or context.scopes[index].module or name in text.scope.blocks
+                or words[index + 1:index + 2] == ("!",) or any(start <= index < end for start, end in blocked)):
+            continue
+        if index in imports.keywords:
+            prefix = imports.prefixes.get(index)
+            if index not in cut or prefix is None or scoped_path(prefix, text.scope) != modules[name]:
+                continue
+        elif words[index - 1:index] in {("::",), (".",), ("'",)}:
+            continue
+        spans.append(word_span(text, index, index + 1, " "))
+    return tuple(spans)
+
+
+def refuse_unproved_move_names(sources: RevisionTree, afters: Mapping[str, MoveText],
+                              moves: Mapping[str, tuple[str, str]], proved: Mapping[str, set[FileSpan]]) -> None:
+    """Refuse a remaining name in any tracked file after the move."""
+    origins = {normalize("NFC", name): source for name, (source, _) in moves.items()}
+    pattern = re.compile("|".join(map(re.escape, sorted(origins, key=lambda name: (-len(name), name)))))
+
+    def check(path: str, text: str) -> None:
+        spans = tuple(sorted(proved.get(path, ()), key=lambda span: span.start))
+        match = pattern.search(normalize("NFC", edited_text(text, spans)))
+        if match:
+            name = match[0]
+            raise MoveRefused(f"{name} leaves {origins[name]} without a re-export, and {path} may use its old path")
+
+    for path, text in afters.items():
+        check(path, text.text)
+    for paths in batched(sorted(sources.paths - afters.keys()), 128):
+        unread = [f"{sources.revision}:{path}" for path in paths if path not in sources.cache]
+        try:
+            texts = revision_texts(sources.repo, unread)
+        except CheckCouldNotRun as failure:
+            raise MoveRefused(f"cannot read the workspace for the move: {failure}") from failure
+        for path in paths:
+            text = sources.cache[path] if path in sources.cache else texts[f"{sources.revision}:{path}"]
+            check(path, text)
 
 
 def item_level_expansion(words: tuple[str, ...], cut: frozenset[int], keywords: frozenset[str]) -> str | None:
@@ -3816,29 +3935,41 @@ def glob_module_problem(target: tuple[str, ...], files: Mapping[str, CrateModule
 
 
 def path_sites(text: MoveText, name: str,
-               cut: frozenset[int]) -> tuple[tuple[int, int, tuple[str, ...] | UnresolvedPath], ...]:
+               cut: frozenset[int], *,
+               old_module: tuple[str, ...] | None) -> tuple[tuple[int, int, tuple[str, ...] | UnresolvedPath], ...]:
     """Each module path written before `::name` outside cut: its first word, the word of the name and what it names.
 
     A path in a use group, or a path in an inline module that does not start at an anchor, raises MoveRefused.
     """
-    words = text.words
-    found = [index for index, word in enumerate(words) if word == name and index not in cut and index >= 2
-             and words[index - 1] == "::" and words[index + 1:index + 2] != ("!",)]
+    words = plain_words(text.text) if old_module is not None else text.words
+    found = [index for index, word in enumerate(words) if word == name and index not in cut
+             and (old_module is not None or (index >= 2 and words[index - 1] == "::"))
+             and words[index + 1:index + 2] != ("!",)]
     if not found:
         return ()
     context = import_context(words)
     trees = use_trees(words, code_item_starts(words))
     result: list[tuple[int, int, tuple[str, ...] | UnresolvedPath]] = []
     for index in found:
+        inline = tuple(module.split("@")[0] for module in context.scopes[index].module)
+        if index < 2 or words[index - 1] != "::":
+            grouped = trees.prefixes.get(index)
+            if grouped and old_module is not None:
+                target = scoped_path(grouped, text.scope, inline)
+                if target == ("crate", *old_module) or isinstance(target, UnresolvedPath):
+                    raise MoveRefused(f"{text.path}: a use group names {name}")
+            continue
         first = index
         while first >= 2 and words[first - 1] == "::" and IDENTIFIER.fullmatch(words[first - 2]):
             first -= 2
-        if first and words[first - 1] == "::":
-            continue  # A path after a type, `<T>::name`, or after `::`, an extern crate.
         prefix = words[first:index - 1:2]
+        if first and words[first - 1] == "::":
+            if (old_module is not None and isinstance(text.scope.module, OutsideCrate)
+                    and prefix == (text.scope.library, *old_module)):
+                raise MoveRefused(f"{text.path}: an absolute library path names {name}")
+            continue  # The path starts at a type or an external crate.
         if index in trees.prefixes and trees.prefixes[index] != prefix:
             raise MoveRefused(f"{text.path}: a use group names {name}")
-        inline = tuple(module.split("@")[0] for module in context.scopes[index].module)
         target = scoped_path(prefix, text.scope, inline)
         if isinstance(target, UnresolvedPath):
             raise MoveRefused(f"{text.path}: cannot resolve the path {'::'.join(prefix)}::{name}")
@@ -4161,6 +4292,8 @@ _WHOLE_WORKTREE = WholeWorktree()
 
 def worktree_commit(repo: Path, source: WholeWorktree | TicketSourcePaths = _WHOLE_WORKTREE) -> str:
     """Capture source paths through a disposable index without changing the real index."""
+    from scripts.lib import build_folders, git_index
+
     head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
     index = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
     with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-footprint-")) as directory:
@@ -4219,6 +4352,9 @@ def main(argv: list[str] | None = None) -> int:
         changes = changes_between(repo, base, head)
         findings = (Finding(WholeDiff(), changes),) if finding_map is None else finding_groups(finding_map, changes)
         before = RevisionTree(repo, base)
+        # changes_between already read each changed file at base.
+        before.cache.update((change.old_path, change.before) for change in changes
+                            if change.status is not FileStatus.ADDED)
         needs_review = False
         for finding in findings:
             decision = judge(finding, before, approved_documentation)

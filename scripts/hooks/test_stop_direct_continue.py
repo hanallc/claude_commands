@@ -20,11 +20,16 @@ from typing import cast
 from unittest import mock
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 HOOK = Path(__file__).with_name("stop-direct-continue.py")
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
 SESSION = fixture_runtime_id("fixture-director")
 # A 200k window reserves 33k for compaction and 25k for the handoff.
 THRESHOLD = 142_000
@@ -68,7 +73,7 @@ class DirectorStopFixture:
         }) + "\n")
         return path
 
-    def add_merge_worker(self) -> staff.StaffId:
+    def add_worker(self) -> staff.StaffId:
         worker_id = staff.StaffId(fixture_runtime_id("fixture-merge-worker"))
         worker = staff.StaffRow(worker_id, "worker", "TEST-merge-worker", staff.ReportsTo(staff.StaffId(SESSION)),
                                 current_session=worker_id, role=staff.KnownWorkerRole("test"))
@@ -76,6 +81,20 @@ class DirectorStopFixture:
         cast(list[dict[str, object]], document["rows"]).append(worker.to_json())
         _ = self.staff_file.write_text(json.dumps(document))
         return worker_id
+
+    def start_worker_dispatch(self, *, keep_open_phases: bool = False) -> None:
+        worker_id = self.add_worker()
+        fields: dict[str, object] = {"pass": {"test": {"status": "active", "worker_id": worker_id,
+                                                     "instance_id": "fixture-dispatch", "launcher_command": ["assign.sh"]}}}
+        if not keep_open_phases:
+            fields["open_phases"] = []
+        self.update_progress(**fields)
+
+    def update_progress(self, **fields: object) -> None:
+        path = self.run / "progress_history_state.json"
+        state = cast(dict[str, object], json.loads(path.read_text()))
+        state.update(fields)
+        _ = path.write_text(json.dumps(state))
 
     @contextmanager
     def live_runner(self, owner: staff.StaffId) -> Generator[None]:
@@ -143,20 +162,25 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         }), encoding="utf-8")
         config = root / "models.conf"
         _ = write_registry(config, {'claude.context': {'default': '200k'}}, replace_sections=('claude.context',))
+        _ = write_config_fixture(root / "context_usage.conf", "transcript.tail_bytes=524288\n")
+        _ = write_config_fixture(root / "stall_watch.conf")
         from scripts.lib.atomic_file import write_text_atomic
 
         row = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "director", staff.StaffRoot(),
                              current_session=staff.StaffId(SESSION), run=staff.OpenRun(run))
         write_text_atomic(root / "staff.json", json.dumps({"schema": 2, "rows": [row.to_json()]}))
-        environment = {
+        # The startup hook gives the hook starts the dataclass code cache, as scripts/lib/py does.
+        # This environment inherits no PYTHONPATH, so the hook path is the only entry.
+        environment = startup_environment({
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
-            "PYTHONDONTWRITEBYTECODE": "1", "HERDR_BIN": MISSING_HERDR_BIN,
-            "XDG_STATE_HOME": str(root / "state"), 
+            "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
+            "XDG_STATE_HOME": str(root / "state"),
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
+            "UNIT_QUEUE_STATE_DIR": str(root / "unit-queue"),
             "SCRATCH_ROOT": str(root / "scratch"),
-            "CLAUDE_PROBE_SESSION": "0", "MODELS_CONFIG_FILE": str(config),
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k", "STAFF_FILE": str(root / "staff.json"),
-        }
+            "CLAUDE_PROBE_SESSION": "0",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k", "STAFF_FILE": str(root / "staff.json"), "CONF_DIR": str(root),
+        }, inherit=False)
         fixture = DirectorStopFixture(root, run, root / "staff.json", root / "transcript.jsonl", environment)
         fixture.write_usage(160_000)
         yield fixture
@@ -195,7 +219,7 @@ class DirectorStopTests(unittest.TestCase):
 
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
-            _ = fixture.add_merge_worker()
+            _ = fixture.add_worker()
             reason = f"{fixture.run}/progress_history_state.json: Permission denied"
             with mock.patch.object(progress_history, "active_dispatch",
                                    return_value=progress_history.ActiveDispatchUnavailable(reason)):
@@ -211,7 +235,7 @@ class DirectorStopTests(unittest.TestCase):
 
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
-            _ = fixture.add_merge_worker()
+            _ = fixture.add_worker()
             _ = fixture.queue_order(f"staff:{SESSION}")
             with mock.patch.object(progress_history, "active_dispatch",
                                    return_value=progress_history.ActiveDispatchUnavailable("Cannot read the dispatch.")):
@@ -233,7 +257,7 @@ class DirectorStopTests(unittest.TestCase):
     def test_waiting_merge_unit_with_an_open_phase_stops_without_a_wake(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
-            worker_id = fixture.add_merge_worker()
+            worker_id = fixture.add_worker()
             state_path = fixture.run / "progress_history_state.json"
             state = cast(dict[str, object], json.loads(state_path.read_text()))
             state["pass"] = {"test": {"status": "canceled", "worker_id": worker_id}}
@@ -261,44 +285,36 @@ class DirectorStopTests(unittest.TestCase):
     def test_merge_unit_with_a_worker_runner_still_gets_a_wake(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
-            worker_id = fixture.add_merge_worker()
+            worker_id = fixture.add_worker()
             with fixture.live_runner(worker_id):
                 result = fixture.call()
             self.assertEqual(result.returncode, 2)
             self.assertIn("/unit:merge run active", result.stderr)
 
     def test_own_runner_does_not_hide_other_merge_work(self) -> None:
-        for work in ("worker_runner", "worker_dispatch", "background_task", "queued_message"):
+        for work in ("worker_runner", "worker_dispatch", "queued_message"):
             with self.subTest(work=work), director_stop_fixture() as fixture:
                 fixture.set_unit_type("merge")
                 with fixture.live_runner(staff.StaffId(SESSION)):
-                    fields: dict[str, object] = {}
                     if work == "queued_message":
                         _ = fixture.queue_order(f"staff:{SESSION}")
-                    elif work == "background_task":
-                        fields["background_tasks"] = [{"id": "fixture", "status": "running"}]
                     elif work == "worker_dispatch":
-                        worker_id = fixture.add_merge_worker()
-                        path = fixture.run / "progress_history_state.json"
-                        state = cast(dict[str, object], json.loads(path.read_text()))
-                        state["pass"] = {"test": {"status": "active", "worker_id": worker_id,
-                                                 "instance_id": "fixture-dispatch", "launcher_command": ["assign.sh"]}}
-                        _ = path.write_text(json.dumps(state))
+                        fixture.start_worker_dispatch(keep_open_phases=True)
                     else:
-                        worker_id = fixture.add_merge_worker()
+                        worker_id = fixture.add_worker()
                         with fixture.live_runner(worker_id):
                             result = fixture.call()
                         self.assertEqual(result.returncode, 2)
                         self.assertIn("/unit:merge run active", result.stderr)
                         continue
-                    result = fixture.call(**fields)
+                    result = fixture.call()
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("/unit:merge run active", result.stderr)
 
     def test_damaged_record_does_not_hide_a_live_merge_runner(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
-            worker_id = fixture.add_merge_worker()
+            worker_id = fixture.add_worker()
             runs = fixture.run / "detached_runs"
             runs.mkdir()
             damaged = runs / "000-damaged.json"
@@ -359,23 +375,19 @@ class DirectorStopTests(unittest.TestCase):
     def test_merge_unit_with_an_active_dispatch_still_gets_a_wake(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
-            worker_id = fixture.add_merge_worker()
-            state_path = fixture.run / "progress_history_state.json"
-            state = cast(dict[str, object], json.loads(state_path.read_text()))
-            state["open_phases"] = []
-            state["pass"] = {"test": {"status": "active", "worker_id": worker_id,
-                                       "instance_id": "fixture-dispatch", "launcher_command": ["assign.sh"]}}
-            _ = state_path.write_text(json.dumps(state))
+            fixture.start_worker_dispatch()
             result = fixture.call()
             self.assertEqual(result.returncode, 2)
             self.assertIn("/unit:merge run active", result.stderr)
 
-    def test_merge_unit_with_a_background_runner_still_gets_a_wake(self) -> None:
-        with director_stop_fixture() as fixture:
-            fixture.set_unit_type("merge")
-            result = fixture.call(background_tasks=[{"id": "land", "status": "running"}])
-            self.assertEqual(result.returncode, 2)
-            self.assertIn("/unit:merge run active", result.stderr)
+    def test_merge_unit_with_a_background_task_stops_without_a_wake(self) -> None:
+        for active_dispatch in (False, True):
+            with self.subTest(active_dispatch=active_dispatch), director_stop_fixture() as fixture:
+                fixture.set_unit_type("merge")
+                if active_dispatch:
+                    fixture.start_worker_dispatch()
+                self.assert_allowed(fixture.call(background_tasks=[{"id": "land", "status": "running"}]))
+                self.assertFalse((fixture.run / "compaction_wake_line").exists())
 
     def test_merge_unit_with_a_pending_message_still_gets_a_wake(self) -> None:
         for key in (f"staff:{SESSION}", f"session-{SESSION}", "legacy-recipient"):
@@ -407,7 +419,7 @@ class DirectorStopTests(unittest.TestCase):
                 self.assert_allowed(fixture.call())
                 self.assertEqual(queued.read_bytes(), before)
 
-    def test_merge_gate_with_no_open_order_phase_stops_without_a_wake(self) -> None:
+    def test_gate_with_no_open_order_phase_stops_without_a_wake(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
             state_path = fixture.run / "progress_history_state.json"
@@ -416,6 +428,53 @@ class DirectorStopTests(unittest.TestCase):
             state["phase"] = {"id": "1", "instance_id": "fixture-phase", "status": "completed"}
             _ = state_path.write_text(json.dumps(state))
             self.assert_allowed(fixture.call(last_assistant_message="— holding: queue empty"))
+            self.assertFalse((fixture.run / "compaction_wake_line").exists())
+
+    def test_idle_direct_unit_stops_without_a_wake(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            fixture.update_progress(open_phases=[])
+            for status in ("The unit has no work.", "The work queue is empty."):
+                self.assert_allowed(fixture.call(last_assistant_message=status))
+            self.assertFalse((fixture.run / "compaction_wake_line").exists())
+
+    def test_direct_unit_with_an_open_phase_still_wakes(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            self.assert_blocked(fixture.call())
+
+    def test_direct_unit_with_an_active_dispatch_still_wakes(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            fixture.start_worker_dispatch()
+            self.assert_blocked(fixture.call())
+
+    def test_direct_unit_with_a_pending_plan_phase_still_wakes(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            _ = (fixture.root / "plan.md").write_text("## Phase 2 — Check the result · status: todo\n")
+            fixture.update_progress(open_phases=[], plan_doc="plan.md")
+            self.assert_blocked(fixture.call())
+
+    def test_direct_unit_with_queued_work_still_wakes_when_phase_state_is_unknown(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            path = fixture.root / "unit-queue" / f"{SESSION}.json"
+            path.parent.mkdir()
+            _ = path.write_text(json.dumps(["Check the result."]))
+            _ = (fixture.run / "progress_history_state.json").write_text("{")
+            self.assert_blocked(fixture.call())
+
+    def test_unknown_direct_work_state_stops_with_one_anomaly(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            path = fixture.run / "progress_history_state.json"
+            _ = path.write_text("{")
+            result = fixture.call()
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            self.assertEqual(len(result.stderr.splitlines()), 1)
+            self.assertIn("anomaly: stop-direct-continue:", result.stderr)
+            self.assertIn(str(path), result.stderr)
             self.assertFalse((fixture.run / "compaction_wake_line").exists())
 
     def test_live_detached_run_of_the_director_stops_without_a_wake(self) -> None:
@@ -557,6 +616,10 @@ class DirectorStopTests(unittest.TestCase):
     def test_blocked_within_a_sentence_above_the_threshold_wakes(self) -> None:
         with director_stop_fixture() as fixture:
             self.assert_blocked(fixture.call(last_assistant_message="The first test was blocked by a missing fixture."))
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":

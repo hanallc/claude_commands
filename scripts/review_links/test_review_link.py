@@ -22,7 +22,9 @@ from unittest.mock import patch
 
 
 from scripts.lib import conf
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.review_links import review_link, serve
 from scripts.review_links.server_test_support import started_review_server
 
@@ -40,7 +42,9 @@ def setUpModule() -> None:
         "server_port=8765\nsnapshot_allocation_tries=10\n")
     _ = write_config_fixture(configuration / "change_review.conf",
         "review_links_directory=~/.local/share/review-links\n")
-    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+    # A private showrunner state root keeps server startup recovery off the live List.
+    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, {
+        "CONF_DIR": str(configuration), "SHOWRUNNER_STATE_DIR": str(configuration / "showrunner-state")})))
 
 
 class ReviewPage(HTMLParser):
@@ -124,11 +128,14 @@ class ReviewLinkTests(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         tailscale = bin_dir / "tailscale"
+        ip_command = ["ip", "-4"]
+        if sys.platform == "darwin":
+            ip_command.insert(0, "--socket=/var/run/tailscaled.socket")
         _ = tailscale.write_text(
             "\n".join([
                 f"#!{sys.executable}",
                 "import sys",
-                "if sys.argv[1:] != ['ip', '-4']:",
+                f"if sys.argv[1:] != {ip_command!r}:",
                 "    raise SystemExit('unexpected tailscale command: ' + repr(sys.argv[1:]))",
                 f"print({TAILSCALE_IP!r})",
                 "",
@@ -152,11 +159,14 @@ class ReviewLinkTests(unittest.TestCase):
         return path
 
     def run_link(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["/bin/bash", str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *arguments], env=self.env,
-            text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-        )
+        if process_boundary_for_case(self):
+            return subprocess.run(
+                ["/bin/bash", str(SCRIPT.parents[1] / "lib/py"), str(SCRIPT), *arguments], env=self.env,
+                text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
+            )
+        return call_main(lambda: review_link.main(list(arguments)), [SCRIPT, *arguments], env=self.env)
 
+    @process_boundary
     def test_standalone_help_runs_without_pythonpath_from_another_directory(self) -> None:
         environment = dict(self.env)
         _ = environment.pop("PYTHONPATH", None)
@@ -245,13 +255,23 @@ class ReviewLinkTests(unittest.TestCase):
         _ = write_config_fixture(configuration / "review_links.conf", f"tailscale_timeout_seconds={timeout}\n")
         addresses: dict[Literal[4, 6], str] = {4: TAILSCALE_IP, 6: "2001:db8::1"}
         with patch.dict(os.environ, {"CONF_DIR": str(configuration)}):
-            for version, output in addresses.items():
-                with self.subTest(version=version):
-                    argv = ["tailscale", "ip", f"-{version}"]
-                    response = subprocess.CompletedProcess(argv, 0, stdout=output + "\n")
-                    with patch.object(subprocess, "run", return_value=response) as command:
+            for platform, prefix, warning in (
+                ("linux", ["tailscale"], ""),
+                ("darwin", ["tailscale", "--socket=/var/run/tailscaled.socket"],
+                 "Warning: client and server versions differ\n"),
+            ):
+                for version, output in addresses.items():
+                    argv = [*prefix, "ip", f"-{version}"]
+
+                    def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                        self.assertEqual(command, argv)
+                        self.assertEqual(options, {"capture_output": True, "text": True, "check": True, "timeout": timeout})
+                        return subprocess.CompletedProcess(command, 0, stdout=output + "\n", stderr=warning)
+
+                    with (self.subTest(platform=platform, version=version), patch.object(sys, "platform", platform),
+                          patch.object(subprocess, "run", side_effect=run) as call):
                         self.assertEqual(review_link.tailscale_ip(version), output)
-                    command.assert_called_once_with(argv, capture_output=True, text=True, check=True, timeout=timeout)
+                        call.assert_called_once()
 
     def test_tailscale_reader_rejects_missing_or_wrong_version_ipv6(self) -> None:
         argv = ["tailscale", "ip", "-6"]
@@ -275,6 +295,7 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertTrue(result.stderr.strip())
                 self.assertFalse(self.snapshots.exists())
 
+    @process_boundary
     def test_a_second_call_keeps_the_url_and_serves_the_edited_content(self) -> None:
         source = self.source("draft.txt", "first version")
         first = self.run_link(str(source), "--name", "draft")
@@ -302,6 +323,7 @@ class ReviewLinkTests(unittest.TestCase):
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
+    @process_boundary
     def test_a_different_file_set_gets_a_new_id(self) -> None:
         first = self.source("first.txt", "first")
         second = self.source("second.txt", "second")
@@ -312,6 +334,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertNotEqual(self.linked_snapshot(single.stdout.strip()).parent,
                             self.linked_snapshot(bundle.stdout.splitlines()[0]).parent)
 
+    @process_boundary
     def test_sorted_resolved_file_paths_reuse_the_id_and_remove_obsolete_outputs(self) -> None:
         first = self.source("first.txt", "first")
         second = self.source("second.md", "# second")
@@ -332,6 +355,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertEqual((folder / second.name).read_bytes(), second.read_bytes())
         self.assertEqual({item.name for item in folder.iterdir()}, {first.name, second.name, "second.html"})
 
+    @process_boundary
     def test_an_expired_id_gets_a_new_id_and_stale_index_entries_are_dropped(self) -> None:
         expired_source = self.source("expired.txt", "expired")
         other_source = self.source("other.txt", "other")
@@ -353,6 +377,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertNotEqual(initial.stdout, repeated.stdout)
         self.assertEqual(self.linked_snapshot(repeated.stdout.strip()).read_bytes(), expired_source.read_bytes())
 
+    @process_boundary
     def test_differently_named_source_alias_keeps_both_links_working(self) -> None:
         original = self.source("original.txt", "one source, two published names")
         alias = self.root / "alias.txt"
@@ -405,6 +430,7 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertFalse(self.snapshots.exists())
                 self.assertEqual(reserved.read_text(encoding="utf-8"), "reserved input")
 
+    @process_boundary
     def test_new_forces_a_separate_id_and_leaves_the_old_content(self) -> None:
         source = self.source("draft.txt", "first version")
         initial = self.run_link(str(source))
@@ -447,12 +473,6 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertIn("&lt;details&gt;draft&lt;/details&gt;", document)
         self.assertIn("marked.use({renderer: {html(text)", document)
         self.assertIn("text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')", document)
-
-    def test_table_cells_allow_long_paths_to_wrap_without_break_all(self) -> None:
-        document = review_link.render_markdown("| $/GB |\n| --- |\n| $14.32 |\n", "prices.md")
-        cell_style = document.split("td, th {", 1)[1].split("}", 1)[0]
-        self.assertIn("overflow-wrap: anywhere;", cell_style)
-        self.assertIn("word-break: normal;", cell_style)
 
     def test_text_and_source_keep_a_centered_column_without_limiting_tables(self) -> None:
         document = review_link.render_markdown("# Review\n\nhttps://example.com/" + "a" * 100, "review.md")

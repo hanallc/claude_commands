@@ -17,7 +17,8 @@ from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts
-from scripts.lib import conf, file_lock, models_registry
+from scripts.lib import conf, file_lock, models_registry, session_folder
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send
 from scripts.notify import push_texts
 from scripts.notify.user_action import ActionRequired
@@ -29,8 +30,14 @@ class MacFallbackTokenTests(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         notes = home / "agents"
         notes.mkdir()
+        config = home / "config" / "accounts.conf"
+        age_hours = 5
+        max_age = timedelta(hours=age_hours)
+        interval = max_age / 2
+        _ = write_config_fixture(config, f"note_observation_max_age_hours={age_hours}\n")
         made = datetime(2026, 10, 1, 19, 23, tzinfo=timezone.utc)
-        with (patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes)}, clear=True),
+        with (patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes), "CONF_DIR": str(config.parent)},
+                         clear=True),
               patch.object(mac_fallback_token, "on_mac", return_value=True),
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
             path = mac_fallback_token.encrypted_path()
@@ -45,14 +52,16 @@ class MacFallbackTokenTests(unittest.TestCase):
             assert isinstance(token.checked_at, datetime)
             mac_fallback_token.publish_metadata(now=token.checked_at + timedelta(hours=1, seconds=1))
             self.assertEqual(mac_fallback_token.read(), token)
-            mac_fallback_token.publish_metadata(now=token.checked_at + mac_fallback_token.OBSERVATION_INTERVAL)
+            mac_fallback_token.publish_metadata(now=token.checked_at + interval)
             self.assertEqual(mac_fallback_token.read(), token)
-            self.assertLess(mac_fallback_token.OBSERVATION_INTERVAL, mac_fallback_token.OBSERVATION_MAX_AGE)
-            next_check = token.checked_at + mac_fallback_token.OBSERVATION_INTERVAL + timedelta(seconds=1)
+            next_check = token.checked_at + interval + timedelta(seconds=1)
             mac_fallback_token.publish_metadata(now=next_check)
             refreshed = mac_fallback_token.read()
             assert isinstance(refreshed, mac_fallback_token.MacFallbackToken)
             self.assertEqual(refreshed.checked_at, next_check)
+            self.assertTrue(refreshed.recently_checked(next_check + max_age))
+            _ = write_config_fixture(config, f"note_observation_max_age_hours={age_hours - 1}\n")
+            self.assertFalse(refreshed.recently_checked(next_check + max_age))
 
     def test_waiting_failure_survives_a_newer_success_that_gets_the_lock_first(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -151,6 +160,7 @@ class MacFallbackTokenTests(unittest.TestCase):
         made = datetime(2026, 10, 1, 19, 23, tzinfo=timezone.utc)
         os.utime(token_file, (made.timestamp(), made.timestamp()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes),
+            session_folder.ROOT_ENV: str(home / "session"),
             "CLAUDE_PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": str(binaries) + os.pathsep + os.environ["PATH"], **(env or {})}, clear=True)))
         _ = self.enterContext(patch.object(mac_fallback_token, "on_mac", return_value=True))
@@ -238,6 +248,7 @@ class MacTokenRenewalTests(unittest.TestCase):
         config.mkdir()
         self.config = config / "showrunners.conf"
         _ = self.config.write_text(f"mac_token.account=claude2\nmac_token.gpg_recipient={self.RECIPIENT}\n")
+        _ = write_config_fixture(config / "accounts.conf", "note_observation_max_age_hours=5\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(home), "CONF_DIR": str(config), "AGENT_NOTES_DIR": str(notes),
             "USER_ZONE": "America/New_York", "TZ": "UTC", "TERM_PROGRAM": "Apple_Terminal",

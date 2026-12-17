@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, without_user_test_manager)
 
@@ -9,7 +10,6 @@ from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from dataclasses import dataclass
 import errno
-from itertools import product
 import json
 import math
 import os
@@ -27,6 +27,7 @@ from unittest.mock import patch
 
 
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib import build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -37,6 +38,120 @@ from scripts.test_times.gate_record import ModuleTimes
 from scripts.test_times.module_run import FixtureMeasure, TestMeasure
 
 RUNNER = Path(__file__).with_name("module_run.py").resolve()
+
+
+class ModuleToolProfileTests(unittest.TestCase):
+    def test_local_host_kind_accepts_the_configured_machine_alias(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (root / "machines.conf").write_text("aliases=fixture-workstation\nfixture-workstation.platform=linux\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(root)}):
+            self.assertIs(cast(object, getattr(module_run.ModuleHostKind, "FIXTURE-WORKSTATION")),
+                          module_run.ModuleHostKind.LOCAL)
+
+    def test_profile_refuses_interpreter_overrides(self) -> None:
+        repo = RUNNER.parents[2]
+        for variable in ("CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "__PYVENV_LAUNCHER__"):
+            with (self.subTest(variable=variable), patch.dict(os.environ, {variable: sys.executable}),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "version", ""))
+                  as probe):
+                self.assertIs(module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.LOCAL),
+                              module_run.UnknownModuleInput.UNKNOWN)
+                probe.assert_not_called()
+
+    def test_profile_detects_interpreter_edits_with_the_same_python_version(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        launcher = repo / "scripts/lib/py"
+        launcher.parent.mkdir(parents=True)
+        _ = launcher.write_text("shim implementation\n")
+        launcher.chmod(0o700)
+        interpreter = repo / "python3"
+        _ = interpreter.write_text("first implementation\n")
+        interpreter.chmod(0o700)
+
+        def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            output = f"{interpreter}\nPython 3.13.1\n" if args[0] == str(launcher) else "same version"
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        with (patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
+              patch.object(subprocess, "run", side_effect=version)):
+            host = module_run.ModuleHostKind.LOCAL
+            before = module_run.read_module_tool_profile(repo, host)
+            assert isinstance(before, module_run.ModuleToolProfile)
+            self.assertEqual(before.versions.python, "Python 3.13.1")
+            assert before.python_interpreter is not None
+            self.assertEqual(before.python_interpreter.path, str(interpreter.resolve()))
+            _ = interpreter.write_text("second implementation\n")
+            after = module_run.read_module_tool_profile(repo, host)
+            self.assertIsInstance(after, module_run.ModuleToolProfile)
+            self.assertNotEqual(before, after)
+            interpreter.unlink()
+            self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_profile_uses_the_gate_launchers_and_refuses_a_failed_version(self) -> None:
+        repo = RUNNER.parents[2]
+        tools = {
+            "git": "git version 2.51.0",
+            "/fixture/checker": "basedpyright 1.31.0",
+            "node": "v22.0.0",
+            "google-chrome": "Chromium 141.0.0",
+        }
+        bootstrap = str(repo / "scripts/lib/py")
+        interpreter_version = "Python 3.13.2"
+
+        def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            if args[0] == bootstrap:
+                self.assertEqual(args[1:3], ["-I", "-c"])
+                return subprocess.CompletedProcess(args, 0, f"{sys.executable}\n{interpreter_version}\n", "")
+            self.assertEqual(args[1:], ["--version"])
+            output = tools[args[0]]
+            if not output:
+                return subprocess.CompletedProcess(args, 1, "version output", "probe failure")
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        with (patch.dict(os.environ, {"GATE_BASEDPYRIGHT": "/fixture/checker"}, clear=True),
+              patch.object(subprocess, "run", side_effect=version) as probe):
+            host = module_run.ModuleHostKind.LOCAL
+            profile = module_run.read_module_tool_profile(repo, host)
+            assert isinstance(profile, module_run.ModuleToolProfile)
+            self.assertEqual(profile.versions, module_run.ModuleToolVersions(interpreter_version, *tools.values()))
+            self.assertTrue(profile.complete())
+            self.assertEqual(probe.call_count, len(tools) + 1)
+            tools["node"] = ""
+            with redirect_stderr(StringIO()) as errors:
+                self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
+            self.assertIn("stderr: probe failure\nstdout: version output", errors.getvalue())
+
+FORK_AUDIT_CASES = """\
+from contextlib import ExitStack
+import gc
+import json
+import os
+from pathlib import Path
+import sys
+
+gc.disable()
+# Preload removal_guard for cleanup of each runner's private folders.
+from scripts.lib import conf_reads, descendants, removal_guard, testing_folders
+from scripts.test_times import module_run
+
+start_dir = sys.argv[1]
+cases = json.load(sys.stdin)
+for pattern, output in cases:
+    child = os.fork()
+    if child == 0:
+        # Keep each case's output separate from the exit statuses.
+        with Path(output).with_suffix(".stderr").open("w", encoding="utf-8") as log:
+            os.dup2(log.fileno(), sys.stderr.fileno())
+            os.dup2(log.fileno(), sys.stdout.fileno())
+        sys.argv = [module_run.__file__, start_dir, pattern]
+        os.environ["TEST_TIMES_OUT"] = output
+        owner = module_run.runner_folder_owner(Path(start_dir).resolve())
+        with ExitStack() as cleanup:
+            module_run.run_with_descendant_cleanup(owner, cleanup)
+        sys.exit("The audit runner returned without an exit status.")
+    _, status = os.waitpid(child, 0)
+    print(os.waitstatus_to_exitcode(status), flush=True)
+"""
 
 OUTCOMES = '''\
 import os
@@ -217,7 +332,7 @@ class SenderRequest(unittest.TestCase):
             fake = Path(__file__).with_name("fake_sender.py")
             fake.write_text("print('fake sender ran')\\n")
             with mock.patch.object(session_send, "SEND_SCRIPT", fake):
-                result = subprocess.run(session_send.session_send_argv("fixture"),
+                result = subprocess.run(session_send.session_send_argv("fixture", urgent=False),
                                         capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, "fake sender ran\\n")
         elif MODE == "cleared_environment":
@@ -292,7 +407,7 @@ def run_fixture(root: Path, name: str, source: str) -> FixtureRun:
     _ = (folder / "test_fixture.py").write_text(textwrap.dedent(source), encoding="utf-8")
     output = root / f"{name}.json"
     _ = output.write_text("stale output\n", encoding="utf-8")
-    env = dict(os.environ)
+    env = direct_test_fixture_environment(root)
     for key in ("TEST_TIMES_OUT", "PYTHONPATH", "PYTHONWARNINGS", "TEST_SENDER_GUARD"):
         _ = env.pop(key, None)
     temporary = root / f"{name}_temporary"
@@ -317,6 +432,115 @@ def run_fixture(root: Path, name: str, source: str) -> FixtureRun:
 
 
 class LiveConfigGuardTests(unittest.TestCase):
+    def test_isolated_child_records_git_config_recovery(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = root / "demo.conf"
+        _ = config.write_text("value=7\n")
+        for args in (("init", "-q"), ("add", "demo.conf"),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "-qm", "Valid configuration")):
+            _ = subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+        _ = config.write_text("value=invalid\n")
+        log = root / "config-reads"
+        code = (f"import sys; sys.path.insert(0, {str(RUNNER.parents[2])!r}); from scripts.lib import conf; "
+                "print(conf.read('demo').origin('value', int).value)")
+        environment = {**direct_test_fixture_environment(root), "CONF_DIR": str(root), "CONF_READ_LOG": str(log),
+                       "CONF_INPUT_SCOPE": json.dumps([str(RUNNER.parents[2]), str(root)])}
+        result = subprocess.run([sys.executable, "-I", "-c", code], cwd=root, env=environment,
+                                check=True, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.stdout.strip(), "7")
+        self.assertIn("@recovery", log.read_text().splitlines())
+
+    def test_used_reads_refuse_config_recovery_from_git(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = root / "config"
+        config.mkdir()
+        live = config / "demo.conf"
+        _ = live.write_text("value=7\n")
+        for args in (("init", "-q"), ("add", "config/demo.conf"),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "-qm", "Valid configuration")):
+            _ = subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+        startup = root / "startup"
+        startup.mkdir()
+        log = root / "config-reads"
+        read = "from scripts.lib import conf; print(conf.read('demo').origin('value', int).value)"
+        pinned = root / "demo.conf"
+        _ = pinned.write_text("value=7\n")
+        read_pinned = ("from pathlib import Path; from scripts.lib import conf; "
+                       f"print(conf.read(Path({str(pinned)!r})).origin('value', int).value)")
+        import_checkout = f"import sys; sys.path.insert(0, {str(RUNNER.parents[2])!r}); "
+        runner = f"""import subprocess, sys
+from pathlib import Path
+from scripts.test_times import module_run
+with module_run.guard_live_config(Path({str(config)!r}), Path({str(startup)!r}), Path({str(root / 'violations')!r})):
+    subprocess.run([sys.executable, '-c', sys.argv[1]], check=True)
+"""
+        environment = {**direct_test_fixture_environment(root), "CONF_DIR": str(config),
+                       "CONF_READ_LOG": str(log), "CONF_INPUT_SCOPE": json.dumps([str(RUNNER.parents[2]), str(config)])}
+        for case, value, command, marker in (("live", "7", read, "@input "), ("recovered", "invalid", read, "@recovery"),
+                                             ("pinned", "7", read_pinned, "@unknown")):
+            with self.subTest(case=case):
+                _ = live.write_text(f"value={value}\n")
+                if case == "recovered":
+                    _ = subprocess.run(["git", "-C", str(root), "-c", "user.name=Fixture",
+                                        "-c", "user.email=fixture@example.invalid", "commit", "-qam",
+                                        "Invalid configuration"], check=True, capture_output=True)
+                _ = log.write_text("")
+                result = subprocess.run([str(RUNNER.parents[1] / "lib/py"), "-c", runner, import_checkout + command], cwd=root,
+                                        env=environment, capture_output=True, text=True, check=False,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "7")
+                self.assertTrue(any(row.startswith(marker) for row in log.read_text().splitlines()))
+
+    def test_shift_log_covers_the_module_and_keeps_setup_and_test_logs(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = """
+import os
+import unittest
+from pathlib import Path
+from scripts.lib import conf_reads
+
+def record(phase):
+    name = Path(os.environ.get("CONF_SHIFT_READ_LOG", "")).name
+    print(phase, conf_reads.shift_reads_enabled(), name)
+
+record("import")
+unittest.addModuleCleanup(record, "module cleanup")
+
+def setUpModule():
+    record("module setup")
+
+def tearDownModule():
+    record("module teardown")
+
+class Reads(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        record("class setup")
+        cls.addClassCleanup(record, "class cleanup")
+
+    def test_reads(self):
+        record("test")
+
+    @classmethod
+    def tearDownClass(cls):
+        record("class teardown")
+"""
+        fixture = run_fixture(root, "shift_lifecycle", source)
+        self.assertEqual(fixture.timed.returncode, 0, fixture.timed.stderr)
+        self.assertEqual(fixture.timed.stdout.splitlines(), [
+            "import True shift-module",
+            "module setup True shift-fixture-0",
+            "class setup True shift-fixture-1",
+            "test True shift-1",
+            "class teardown True shift-module",
+            "class cleanup True shift-module",
+            "module teardown True shift-module",
+            "module cleanup True shift-module",
+        ])
+
     def test_child_guard_allows_private_cleanup_and_relative_open(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         protected, private, alias = (root / name for name in ("config", "private", "alias"))
@@ -612,6 +836,87 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
 
 
 class ModuleRunnerFolderTests(unittest.TestCase):
+    def test_gate_root_hold_excludes_module_creation_and_cleanup(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        gate = root / "gate"
+        parent = gate / "suite"
+        parent.mkdir(parents=True)
+        folder = parent / "case"
+        stage = parent / ".removing-1-0123456789abcdef"
+        environment = direct_test_fixture_environment(root)
+        home = root / "home"
+        home.mkdir()
+        environment["HOME"] = str(home)
+        owner = module_run.GateModuleLease(parent)
+        hold = build_folders.hold_publication_names
+
+        with (patch.dict(os.environ, environment, clear=True),
+              conf_fixture.host_account_home(home),
+              patch.object(build_folders, "gate_module_mount", return_value=gate),
+              patch.object(build_folders, "removal_stage_path", return_value=stage),
+              build_folders.independent_publications()):
+            with build_folders.host_publications(), hold((build_folders.PublicationName(gate, folder),)):
+                with (build_folders.independent_publications(),
+                      self.assertRaises(build_folders.PublicationNameHeld), module_run.runner_folder(owner, folder.name)):
+                    self.fail("the module created its folder under a competing hold")
+            self.assertFalse(folder.exists())
+            with module_run.runner_folder(owner, folder.name):
+                for name in (folder, stage):
+                    with (build_folders.host_publications(), self.assertRaises(build_folders.PublicationNameHeld),
+                          hold((build_folders.PublicationName(gate, name),))):
+                        self.fail(f"{name} was free during module use")
+            self.assertFalse(folder.exists())
+
+    def test_gate_runner_holds_the_folder_and_stage_during_setup_and_cleanup(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        parent = root / "build" / "module"
+        parent.mkdir(parents=True)
+        folder = parent / "case"
+        stage = parent / ".removing-1-0123456789abcdef"
+        environment = direct_test_fixture_environment(root)
+        home = root / "home"
+        home.mkdir()
+        environment.update(HOME=str(home), GATE_MODULE_TEMP_DIR=str(root), CONF_READ_LOG=str(folder / "reads"))
+        remove = build_folders.remove_build_folder
+        mkdir = os.mkdir
+        observed: list[str] = []
+
+        def require_holds(event: str) -> None:
+            names = build_folders.path_change_names((folder, stage))
+            self.assertEqual(len(names), 2)
+            for name in names:
+                with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                        (name,), borrow=False):
+                    self.fail(f"{name.path} was available")
+            observed.append(event)
+
+        def checked_mkdir(path: str | Path, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            if path == folder.name and dir_fd is not None:
+                require_holds("mkdir")
+            mkdir(path, mode, dir_fd=dir_fd)
+
+        def checked_remove(path: Path, **kwargs: object) -> bool:
+            self.assertEqual(kwargs["reserved_stage"], stage)
+            require_holds("cleanup")
+            parent_proof = cast(build_folders.AuthorizedRemovalParent, kwargs["parent"])
+            expected = cast(os.stat_result, kwargs["expected"])
+            return remove(path, parent=parent_proof, expected=expected, repair_access=True, reserved_stage=stage)
+
+        # The gate fixture uses the host record. A private account home keeps the live gate roots out (List 2628).
+        with (patch.dict(os.environ, environment, clear=True), conf_fixture.host_account_home(home),
+              patch.object(os, "mkdir", checked_mkdir),
+              patch.object(build_folders, "removal_stage_path", return_value=stage),
+              patch.object(build_folders, "remove_build_folder", side_effect=checked_remove) as cleanup):
+            with module_run.runner_folder(module_run.GateModuleLease(parent), folder.name) as allocated:
+                self.assertEqual(allocated, folder)
+                self.assertTrue(allocated.is_dir())
+                unrelated = build_folders.path_change_names((parent / "other-case",))
+                with build_folders.hold_publication_names(unrelated):
+                    self.assertTrue(unrelated)
+            cleanup.assert_called_once()
+        self.assertEqual(observed, ["mkdir", "cleanup"])
+        self.assertFalse(folder.exists())
+
     def test_runner_recovers_an_ended_owners_folder_and_keeps_a_held_folder(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         checkout = root / "worktrees/claude/verify/work"
@@ -739,6 +1044,22 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(first.returncode, 0, stdout + stderr)
         self.assertEqual(list((output / "test-runs").iterdir()), [])
 
+    def test_gate_runner_uses_one_directory_after_a_symlink_and_parent_step(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            actual = root / "actual"
+            (actual / "nested").mkdir(parents=True)
+            alias = root / "alias"
+            alias.symlink_to(actual / "nested", target_is_directory=True)
+            owner = module_run.GateModuleLease(alias / "..")
+
+            with module_run.runner_folder(owner, "module") as folder:
+                self.assertEqual(folder, actual / "module")
+                self.assertTrue(folder.is_dir())
+                self.assertFalse((root / "module").exists())
+
+            self.assertFalse(folder.exists())
+
     def test_runner_folders_use_the_checkout_output(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         checkout = root / "worktrees/claude/verify/work"
@@ -787,6 +1108,45 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 class ModuleRunnerTests(unittest.TestCase):
+    def test_child_private_config_log_marks_module_inputs_unknown(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "module-reads"
+        private = root / "child-reads"
+        scope = conf_reads.ConfigInputScope(root, root)
+        command = ("import os; from pathlib import Path; "
+                   "Path(os.environ['CONF_READ_LOG']).write_text(os.environ.get('CONF_INPUT_SCOPE', 'private'))")
+        with conf_reads.record_reads(log, scope), module_run.preserve_child_shift_log(conf_reads.shift_child_environment):
+            for environment in ({"CONF_READ_LOG": str(private)}, {b"CONF_READ_LOG": os.fsencode(private)}):
+                _ = log.write_text("")
+                _ = subprocess.run([sys.executable, "-I", "-c", command], env=cast(dict[str, str], environment), check=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
+                self.assertTrue(private.is_file())
+                self.assertEqual(private.read_text(), "private")
+                private.unlink()
+                self.assertEqual(set(log.read_text().splitlines()), {"@unknown"})
+
+    def test_daily_read_recording_keeps_the_repository_fixture_cache(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "config-reads").mkdir()
+        repository = root / "config" / "accounts.conf"
+        repository.parent.mkdir()
+        _ = repository.write_text("# whole: 0..\ncount=42\n")
+        owner = module_run.GateModuleLease(root)
+
+        def use_config(log: Path, _run_root: Path, _violation_log: Path) -> None:
+            for _ in range(2):
+                self.assertEqual(conf.read_or_repository("accounts").whole("count"), 43)
+            self.assertEqual(set(log.read_text().splitlines()), {"accounts"})
+
+        with (patch.dict(os.environ, {"CONF_DIR": str(root / "live"), "USED_READS_LOG": str(root / "used-reads")}),
+              patch.object(conf, "repository_root", return_value=root),
+              patch.object(conf, "read_bytes", wraps=conf.read_bytes) as raw_read,
+              patch.object(conf_fixture, "config_lines", wraps=conf_fixture.config_lines) as parse,
+              patch.object(module_run, "run_module", side_effect=use_config)):
+            module_run.main(owner, root)
+            raw_read.assert_not_called()
+            parse.assert_called_once()
+
     outcomes: ClassVar[FixtureRun]
     empty: ClassVar[FixtureRun]
     success: ClassVar[FixtureRun]
@@ -805,7 +1165,7 @@ class ModuleRunnerTests(unittest.TestCase):
         folder.mkdir()
         _ = (folder / "test_boundaries.py").write_text(DISCOVERY_BOUNDARIES, encoding="utf-8")
         cls.discovery_output = root / "discovery.json"
-        env = {**os.environ, "TEST_TIMES_OUT": str(cls.discovery_output),
+        env = {**direct_test_fixture_environment(root), "TEST_TIMES_OUT": str(cls.discovery_output),
                "HOME": str(root / "home"), "CONF_DIR": str(root / "config"),
                "BUILDLOG_DIR": str(root / "buildlog"), "PYTHONDONTWRITEBYTECODE": "1"}
         env["PYTHONPATH"] = os.pathsep.join((str(root), str(folder)))
@@ -852,9 +1212,8 @@ class Reads(unittest.TestCase):
                     _ = fixture_path.write_text(source + f"""
         import json
         from pathlib import Path
-        module = Path(os.environ['TMPDIR'])
+        module = Path(os.environ['TMPDIR']).resolve()
         self.assertNotIn('GATE_PARENT_PID', os.environ)
-        self.assertNotIn('MERGE_GATE_PARENT_PID', os.environ)
         self.assertNotIn('MERGE_GATE_MODULE_DIR', os.environ)
         paths = [Path(os.environ[name]) for name in ('SCRATCH_ROOT', 'ASTRA_REVIEW_DIR', 'CONF_READ_LOG')]
         scratch, review, config_log = paths
@@ -953,6 +1312,7 @@ shutil.rmtree(path)""", []),
             ("import system", "import import_only", []),
             ("outside", "os.listdir(OUTSIDE)", []),
             ("child", "subprocess.run([sys.executable, '-c', \"import os; os.listdir('listed')\"], cwd=ROOT, check=True)", []),
+            ("clean process", "pass", []),
         )
         with tempfile.TemporaryDirectory() as directory:
             outside = Path(directory)
@@ -971,25 +1331,61 @@ shutil.rmtree(path)""", []),
             (root / "__pycache__").mkdir()
             _ = (root / "__pycache__/saved.bin").write_bytes(b"fixture")
             _ = (outside / "outside.txt").write_text("fixture\n")
-            environment = {**os.environ, "HOME": str(outside / "home"), "PYTHONPATH": str(library / "python_startup"),
+            environment = {**direct_test_fixture_environment(outside), "HOME": str(outside / "home"),
+                           "PYTHONPATH": str(library / "python_startup"),
                            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
             for arguments in (("init", "--quiet"), ("add", "listed", "commands", "docs")):
                 _ = subprocess.run(["git", *arguments], cwd=root, env=environment, check=True,
                                    capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-            for name, action, expected in cases:
+            clean_process = {"scandir", "child", "clean process"}
+            start_dir = root / "tests"
+            prepared: list[tuple[str, str, Path, list[str]]] = []
+            for index, (name, action, expected) in enumerate(cases):
+                pattern = f"test_listing_{index}.py"
+                output = outside / f"times-{index}.json"
+                source = ("import os, shutil, subprocess, sys, unittest\nfrom pathlib import Path\nfrom unittest import mock\n"
+                          + f"ROOT = Path({str(root)!r})\nOUTSIDE = Path({str(outside)!r})\n"
+                          + "class Listing(unittest.TestCase):\n    def test_listing(self):\n"
+                          + textwrap.indent(action, "        ") + "\n")
+                _ = (start_dir / pattern).write_text(source)
+                prepared.append((name, pattern, output, expected))
+
+            fork_cases = {pattern: str(output) for name, pattern, output, _ in prepared if name not in clean_process}
+            request = outside / "fork-cases.json"
+            helper_stdout = outside / "helper.stdout"
+            helper_stderr = outside / "helper.stderr"
+            _ = request.write_text(json.dumps(list(fork_cases.items())), encoding="utf-8")
+            with (request.open("rb") as cases_file, helper_stdout.open("wb") as statuses_file,
+                  helper_stderr.open("wb") as log,
+                  launch_process([sys.executable, "-c", FORK_AUDIT_CASES, str(start_dir)], cwd=root, env=environment,
+                                 stdin=cases_file, stdout=statuses_file, stderr=log) as helper):
+                helper_status = helper.wait(TEST_HANG_GUARD_SECS)
+            statuses = helper_stdout.read_text(encoding="utf-8").splitlines()
+            helper_diagnostic = helper_stderr.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(helper_status, 0, helper_diagnostic)
+            self.assertEqual(len(statuses), len(fork_cases), helper_diagnostic)
+            fork_status = dict(zip(fork_cases, map(int, statuses), strict=True))
+
+            for name, pattern, output, expected in prepared:
                 with self.subTest(case=name):
-                    output = outside / "times.json"
-                    source = ("import os, shutil, subprocess, sys, unittest\nfrom pathlib import Path\nfrom unittest import mock\n"
-                              + f"ROOT = Path({str(root)!r})\nOUTSIDE = Path({str(outside)!r})\n"
-                              + "class Listing(unittest.TestCase):\n    def test_listing(self):\n"
-                              + textwrap.indent(action, "        ") + "\n")
-                    _ = (root / "tests/test_listing.py").write_text(source)
-                    result = subprocess.run([sys.executable, str(runner), str(root / "tests"), "test_listing.py"],
-                                            cwd=root, env={**environment, "TEST_TIMES_OUT": str(output)},
-                                            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(read_times(output).get("folder_scans"), expected)
-                    self.assertEqual(read_times(output).get("content_reads"), ["listed/item.txt"] if name == "read file" else [])
+                    if name in clean_process:
+                        result = subprocess.run([sys.executable, str(runner), str(start_dir), pattern],
+                                                cwd=root, env={**environment, "TEST_TIMES_OUT": str(output)},
+                                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                        stderr = result.stderr
+                        self.assertEqual(result.returncode, 0, result.stdout + stderr)
+                    else:
+                        case_stderr = output.with_suffix(".stderr")
+                        stderr = (case_stderr.read_text(encoding="utf-8", errors="replace")
+                                  if case_stderr.exists() else helper_diagnostic)
+                        self.assertEqual(fork_status[pattern], 0, stderr)
+                    diagnostic = f"{name} stderr:\n{stderr}"
+                    try:
+                        times = read_times(output)
+                    except (OSError, ValueError, AssertionError) as error:
+                        self.fail(f"{name}: cannot read the timing report: {error}\n{diagnostic}")
+                    self.assertEqual(times.get("folder_scans"), expected, diagnostic)
+                    self.assertEqual(times.get("content_reads"), ["listed/item.txt"] if name == "read file" else [], diagnostic)
 
     def sender_fixture(self, mode: str) -> FixtureRun:
         with tempfile.TemporaryDirectory() as directory:
@@ -1098,6 +1494,19 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(normalized_output(fixture.timed.stderr), normalized_output(fixture.standard.stderr))
         self.assertEqual(fixture.times["tests_run"], 1)
 
+    def test_tests_run_with_garbage_collection_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = run_fixture(Path(directory), "collection", """import gc
+import unittest
+class Collection(unittest.TestCase):
+    def test_collector_is_enabled(self):
+        self.assertTrue(gc.isenabled())
+""")
+        self.assertEqual(fixture.standard.returncode, 0, fixture.standard.stderr)
+        self.assertEqual(fixture.timed.returncode, 0, fixture.timed.stderr)
+        self.assertEqual(fixture.times["tests_run"], 1)
+        self.assertEqual(fixture.times["tests"][0]["status"], "pass")
+
     def test_a_class_without_an_imported_module_keeps_the_standard_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = run_fixture(Path(directory), "absent_module", """import unittest
@@ -1195,7 +1604,7 @@ class FixtureCPU(unittest.TestCase):
                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
             )
             self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertEqual(result.stderr, "usage: module_run.py <start_dir> <pattern>\n")
+            self.assertEqual(result.stderr, "usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]\n")
 
     def test_output_and_exit_status_match_unittest(self) -> None:
         for fixture, status in ((self.outcomes, 1), (self.empty, 5), (self.success, 0)):
@@ -1205,7 +1614,8 @@ class FixtureCPU(unittest.TestCase):
                 self.assertEqual(fixture.timed.stdout, fixture.standard.stdout)
                 self.assertEqual(normalized_output(fixture.timed.stderr), normalized_output(fixture.standard.stderr))
         self.assertIn("DeprecationWarning: fixture warning", self.outcomes.timed.stderr)
-        with tempfile.TemporaryDirectory() as directory:
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as outside_directory):
             root = Path(directory)
             runner = root / "scripts/test_times/module_run.py"
             copy_test_runner(root)
@@ -1221,9 +1631,9 @@ class FixtureCPU(unittest.TestCase):
                 + "        self.assertNotIn('test_package_name', sys.modules)\n"
                 + "        self.assertEqual(sibling.VALUE, 42)\n", encoding="utf-8")
             output = root / "times.json"
-            environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(folder), str(root))),
+            environment = {**direct_test_fixture_environment(root), "PYTHONPATH": os.pathsep.join((str(folder), str(root))),
                            "TEST_TIMES_OUT": str(output)}
-            for working_directory in (root, folder, Path("/home")):
+            for working_directory in (root, folder, Path(outside_directory)):
                 with self.subTest(case="package name", cwd=working_directory):
                     result = subprocess.run(
                         [str(root / "scripts/lib/py"), str(runner), str(folder), "test_package_name.py"],
@@ -1232,6 +1642,29 @@ class FixtureCPU(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual([row["test"] for row in read_times(output)["tests"]],
                                      ["PackageImport.test_package_name"])
+
+    def test_a_test_process_that_ends_inside_a_test_fails_the_module(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            copy_test_runner(root)
+            folder = root / "scripts" / "fixture"
+            folder.mkdir(parents=True)
+            _ = (folder / "test_early_end.py").write_text(
+                "import os, unittest\n"
+                + "class EarlyEnd(unittest.TestCase):\n"
+                + "    def test_a_passes(self):\n"
+                + "        pass\n"
+                + "    def test_b_ends_the_process(self):\n"
+                + "        os._exit(0)\n"
+                + "    def test_c_fails(self):\n"
+                + "        self.fail('never runs')\n", encoding="utf-8")
+            result = subprocess.run(
+                [str(root / "scripts/lib/py"), str(root / "scripts/test_times/module_run.py"), str(folder),
+                 "test_early_end.py"],
+                cwd=root, env=direct_test_fixture_environment(root), capture_output=True, text=True,
+                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("module_run.py: the test process ended before its tests finished", result.stderr)
 
     def test_each_parent_has_one_outcome_with_error_precedence(self) -> None:
         rows = self.outcomes.times["tests"]
@@ -1316,7 +1749,14 @@ class GateParent(unittest.TestCase):
 """, encoding="utf-8")
         environment = direct_test_fixture_environment(root)
         environment.update(GATE_PARENT_PID=str(os.getpid()), HOME=str(root / "home"), PYTHONPATH=str(root))
-        entry = "import runpy, sys; sys.platform = 'darwin'; runpy.run_path(sys.argv.pop(1), run_name='__main__')"
+        entry = """
+import runpy, sys
+from types import SimpleNamespace
+from scripts.lib import build_folders, removal_guard
+build_folders.sys = removal_guard.sys = SimpleNamespace(**vars(sys))
+sys.platform = 'darwin'
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
         result = subprocess.run(
             [str(gate.python_shim(RUNNER.parents[2])), "-c", entry, str(RUNNER), str(root), case.name],
             cwd=RUNNER.parents[2], env=gate.test_module_environment(module, environment),
@@ -1331,9 +1771,8 @@ class ModuleProcessCleanupTests(unittest.TestCase):
         from scripts.lib import build_folders
 
         cases = ("standalone", "unleased TMPDIR", "gate")
-        parent_names = ("GATE_PARENT_PID", "MERGE_GATE_PARENT_PID")
-        for runner_case, parent_name in product(cases, parent_names):
-            with self.subTest(runner=runner_case, parent_name=parent_name), ExitStack() as cleanup:
+        for runner_case in cases:
+            with self.subTest(runner=runner_case), ExitStack() as cleanup:
                 root = Path(cleanup.enter_context(tempfile.TemporaryDirectory())).resolve()
                 processes = OwnedTestProcesses()
                 environment = processes.environment(direct_test_fixture_environment(root))
@@ -1366,10 +1805,7 @@ class ParentDeath(unittest.TestCase):
                 repository = RUNNER.parents[2]
                 log = root / "runner.log"
                 shim = repository / "scripts/lib/py"
-                entry = ("import os, sys; "
-                         + "name = sys.argv.pop(1); os.environ[name] = os.environ.pop('GATE_PARENT_PID'); "
-                         + "os.execv(sys.argv[1], sys.argv[1:])")
-                arguments = [str(shim), "-c", entry, parent_name, str(shim), str(RUNNER), str(root), case.name]
+                arguments = [str(shim), str(RUNNER), str(root), case.name]
                 source = f"""import os, sys
 from pathlib import Path
 from scripts.production import gate
@@ -1454,10 +1890,8 @@ class InheritedSignal(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGCHLD), signal.SIG_IGN)
 """,
             encoding="utf-8")
-        environment = {**os.environ, "HOME": str(root / "home"), "CONF_DIR": str(root / "config"),
+        environment = {**direct_test_fixture_environment(root), "HOME": str(root / "home"),
                        "BUILDLOG_DIR": str(root / "buildlog")}
-        for name in ("TEST_TIMES_OUT", "PYTHONPATH"):
-            _ = environment.pop(name, None)
         environment["PYTHONPATH"] = str(root)
         launcher = ("import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
                     "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])")
@@ -1478,10 +1912,9 @@ class InheritedSignal(unittest.TestCase):
         environment = processes.environment(direct_test_fixture_environment(root))
         environment.update(HOME=str(root / "home"), BUILDLOG_DIR=str(root / "buildlog"),
                            PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
-        process: subprocess.Popen[str] = subprocess.Popen([str(RUNNER.parents[1] / "lib/py"), str(RUNNER), str(root), "test_orphan.py"],
+        process: ManagedProcess[str] = self.enterContext(launch_process([str(RUNNER.parents[1] / "lib/py"), str(RUNNER), str(root), "test_orphan.py"],
             cwd=root, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, start_new_session=True)
-        processes.track(process)
+            stderr=subprocess.PIPE, text=True))
         output = process.stdout
         self.assertIsNotNone(output)
         if output is None:
@@ -1493,7 +1926,10 @@ class InheritedSignal(unittest.TestCase):
         self.addCleanup(os.close, descriptor)
         if terminate:
             send_process_group(process.pid, signal.SIGTERM)
-        stdout, stderr = process.communicate(input="x", timeout=TEST_HANG_GUARD_SECS)
+        else:
+            assert process.stdin is not None
+            _ = process.stdin.write("x")
+        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         expected = -signal.SIGTERM if terminate else 1 if fail else 0
         self.assertEqual(process.returncode, expected, stdout + stderr)
         # POLLHUP means the process was reaped, rather than left as a zombie.

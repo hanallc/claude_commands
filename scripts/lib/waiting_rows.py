@@ -9,29 +9,41 @@ except FileNotFoundError:
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, conf, conf_reads, git_index, registry_rows
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
-from scripts.production.production_doc import require_no_live_file_conflicts
 
 WAITING_PATHS = ":(glob)config/*.conf"
 REGISTRY_PATH = "config/models.conf"
+ROLE_CONFIGURATION_PATHS = (REGISTRY_PATH, "config/cli.conf")
 ORDER_PATH = "config/settings-orders.json"
-LEGACY_GATE_STEM = "merge_gate"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
+CLI_TIER_LIMIT = "# one of: fast, flex, default, pace"
+CLI_TIER_COMMENT = "# Codex service tier for this CLI task."
+
+
+class SaveAction(StrEnum):
+    SET = "set"
+    INHERIT = "inherit"
+
+
+def cli_tier_key(stem: str, key: str) -> bool:
+    return stem == "cli" and re.fullmatch(r"[a-z][a-z0-9_]*\.codex\.service_tier", key) is not None
 
 
 def model_color_host(key: str) -> str:
@@ -48,11 +60,10 @@ def model_color_key(stem: str, key: str) -> bool:
         return False
     model = key.removeprefix("model.")
     if model.startswith("gpt-"):
-        override = os.environ.get("MODELS_CONFIG_FILE")
-        source = Path(override) if override else conf.path("models")
+        source = registry_rows.registry_path()
         try:
-            if not override and not source.exists():
-                source = Path(__file__).resolve().parents[2] / REGISTRY_PATH
+            if not os.environ.get("MODELS_CONFIG_FILE") and not source.exists():
+                source = conf.repository_root() / REGISTRY_PATH
             registry = registry_rows.parse_registry(conf_reads.read_text(source))
         except (OSError, UnicodeError):
             return False
@@ -89,6 +100,27 @@ def append_setting(source: str, key: str, value: str) -> str:
     return _append_line(source, f"{key}={value}")
 
 
+def cli_tier_text(source: str, key: str, value: str, action: SaveAction) -> str:
+    setting = conf.settings(source).get(key)
+    if action == SaveAction.SET:
+        if setting is not None:
+            return replace_value(source, setting.line, value)
+        separator = "" if not source or source.endswith("\n\n") else "\n"
+        return _append_line(source, f"{separator}{CLI_TIER_COMMENT}\n{CLI_TIER_LIMIT}\n{key}={value}")
+    if setting is None:
+        return source
+    lines = source.splitlines(keepends=True)
+    first = setting.line
+    if first and lines[first - 1].strip() == CLI_TIER_LIMIT:
+        first -= 1
+    if first and lines[first - 1].strip() == CLI_TIER_COMMENT:
+        first -= 1
+    if first and not lines[first - 1].strip():
+        first -= 1
+    del lines[first:setting.line + 1]
+    return "".join(lines)
+
+
 def named_row(source: str, key: str, value: str, comment: str) -> str:
     """Write a named row with its current name comment at the end of the line."""
     row = f"{key} = {value}  {comment}"
@@ -111,6 +143,7 @@ class WaitingChange:
     message: str
     publish_on_main: bool = True
     save_order: int = 0
+    action: SaveAction = SaveAction.SET
 
 
 class WaitingChangeRecord(TypedDict):
@@ -120,11 +153,12 @@ class WaitingChangeRecord(TypedDict):
     message: str
     publish_on_main: NotRequired[bool]
     save_order: NotRequired[int]
+    action: NotRequired[SaveAction]
 
 
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
-    return ("gate" if stem == LEGACY_GATE_STEM else stem), key.lower()
+    return stem, conf.current_setting_key(stem, key.lower())
 
 
 def journal_path() -> Path:
@@ -143,6 +177,7 @@ class AcceptedSave(AcceptedOrder):
 
     value: str
     legacy_base: str | None = None
+    action: SaveAction = SaveAction.SET
 
 
 type SaveOrders = dict[str, dict[str, int]]
@@ -152,6 +187,7 @@ class AcceptedSaveRecord(TypedDict):
     order: int
     value: NotRequired[str | None]
     legacy_base: NotRequired[str | None]
+    action: NotRequired[SaveAction]
 
 
 class SettingsJournalRecord(TypedDict):
@@ -191,6 +227,10 @@ class LockedJournal:
     def restore(self, checkout: Path, head: str) -> None:
         """Recover the move and apply pending values to the live files."""
         recover_move(checkout, head)
+        self.restore_rows(checkout, head)
+
+    def restore_rows(self, checkout: Path, head: str) -> None:
+        """Apply pending values after the move has recovered."""
         if (checkout / "config").resolve() != conf.directory().resolve():
             return
         orders = published_orders(checkout, head)
@@ -211,8 +251,10 @@ class LockedJournal:
                     self.last_order = max(self.last_order, current.order)
                 else:
                     text = files[path] if path in files else live_text(conf.path(stem)) or ""
-                    setting = conf.settings(text).get(key)
-                    files[path] = replace_value(text, setting.line, save.value) if setting else append_setting(text, key, save.value)
+                    if cli_tier_key(stem, key):
+                        files[path] = cli_tier_text(text, key, save.value, save.action)
+                    else:
+                        files[path] = _saved_setting_text(text, stem, key, save.value)
         _restore_legacy_rows(checkout, head, legacy_keys, files)
         if changed or self.migrating:
             self.save()
@@ -233,7 +275,8 @@ class LockedJournal:
             if not row.save_order:
                 row = replace(row, save_order=self.last_order + 1)
             if row.save_order > self.order(row.stem, row.key):
-                accepted_order |= self.accept(row.stem, row.key, AcceptedSave(row.save_order, row.value))
+                accepted_order |= self.accept(
+                    row.stem, row.key, AcceptedSave(row.save_order, row.value, action=row.action))
             self.changes.append(row)
         return accepted_order or old != self.changes
 
@@ -283,7 +326,7 @@ def _read_journal(path: Path) -> LockedJournal:
                                                       if (*migrated_setting_name(stem, key), row["order"]) in waiting else None)
                                for key, row in keys.items()} for stem, keys in record.get("accepted", {}).items()}
         accepted: dict[str, dict[str, AcceptedOrder]] = {
-            stem: {key: AcceptedSave(row["order"], value, row.get("legacy_base"))
+            stem: {key: AcceptedSave(row["order"], value, row.get("legacy_base"), row.get("action", SaveAction.SET))
                    if (value := row.get("value")) is not None else AcceptedOrder(row["order"])
                    for key, row in keys.items()} for stem, keys in register.items()
         }
@@ -309,13 +352,15 @@ def locked_journal(path: Path) -> Generator[LockedJournal]:
         yield _read_journal(path)
 
 
-def replace_value(source: str, index: int, value: str) -> str:
-    """Keep the selected line's key, spacing, comment, and line ending."""
+def replace_value(source: str, index: int, value: str, *, new_key: str | None = None) -> str:
+    """Replace the value and optional key. Keep the spacing, comment, and line ending."""
     lines = source.splitlines(keepends=True)
     line = lines[index]
     body = line.rstrip("\r\n")
     ending = line[len(body):]
     key, _, right = body.partition("=")
+    if new_key is not None:
+        key = key.replace(key.strip(), new_key, 1)
     # The equals sign precedes the value, so only whitespace can start its comment.
     parts = re.split(r"(?<=\s)#", right, maxsplit=1)
     old = parts[0]
@@ -327,6 +372,25 @@ def replace_value(source: str, index: int, value: str) -> str:
         leading = ""
     lines[index] = f"{key}={leading}{value}{trailing}{comment}{ending}"
     return "".join(lines)
+
+
+def _previous_setting(stem: str, settings: dict[str, conf.Setting], key: str) -> conf.Setting | None:
+    return next((setting for name, setting in settings.items()
+                 if name != key and conf.current_setting_key(stem, name) == key), None)
+
+
+def _saved_setting_text(source: str, stem: str, key: str, value: str) -> str:
+    settings = conf.settings(source)
+    current = settings.get(key)
+    previous = _previous_setting(stem, settings, key)
+    if previous is None:
+        return replace_value(source, current.line, value) if current else append_setting(source, key, value)
+    # An earlier restore can leave the current AWS key without its limit.
+    if current is not None and current.limit.startswith("# whole:"):
+        text = _without_rows(replace_value(source, current.line, value), (previous.line,))
+        return _keep_legacy_comment(text, key, source.splitlines()[previous.line])
+    text = replace_value(source, previous.line, value, new_key=key)
+    return _without_rows(text, (current.line,)) if current else text
 
 
 def _replay_inline_comment(lines: list[str], setting: conf.Setting | None, local_line: str, value: str) -> None:
@@ -343,15 +407,15 @@ def _replay_inline_comment(lines: list[str], setting: conf.Setting | None, local
 
 def publish_setting_text(head: str, local: str, change: WaitingChange) -> str:
     """Apply one Save to HEAD with the inline comment that replay keeps."""
-    setting = conf.settings(head).get(change.key)
-    text = (replace_value(head, setting.line, change.value) if setting
-            else append_setting(head, change.key, change.value))
+    if cli_tier_key(change.stem, change.key):
+        return cli_tier_text(head, change.key, change.value, change.action)
+    text = _saved_setting_text(head, change.stem, change.key, change.value)
     local_setting = conf.settings(local).get(change.key)
     if local_setting is None or local_setting.value != change.value:
         return text
     lines = text.splitlines(keepends=True)
     local_line = local.splitlines(keepends=True)[local_setting.line]
-    _replay_inline_comment(lines, setting or conf.settings(text).get(change.key), local_line, change.value)
+    _replay_inline_comment(lines, conf.settings(text).get(change.key), local_line, change.value)
     return "".join(lines)
 
 
@@ -387,6 +451,7 @@ class WaitingRows:
     index_after_give: str
     index_after_git: str
     entries: str
+    matching_files: dict[str, FileVersion | None]
     plan: MovePlan
 
 
@@ -467,38 +532,6 @@ def _keep_legacy_comment(text: str, key: str, legacy_line: str) -> str:
     return "".join(lines)
 
 
-def _restore_legacy_gate_link(checkout: Path, head: str, keys: set[str], files: dict[str, str]) -> None:
-    relative = f"config/{LEGACY_GATE_STEM}.conf"
-    path = checkout / relative
-    if path.is_symlink() or not path.is_file():
-        return
-    text = live_text(path) or ""
-    rows = _legacy_row_lines(LEGACY_GATE_STEM, text, keys)
-    if not rows:
-        return
-    restored = _without_rows(text, rows.values())
-    gate_path = "config/gate.conf"
-    gate = tree_text(checkout, head, gate_path) or ""
-    absent = {migrated_setting_name(LEGACY_GATE_STEM, key)[1] for key in rows} - conf.settings(text).keys()
-    expected = _without_rows(gate, (setting.line for key, setting in conf.settings(gate).items() if key in absent))
-    entry = index_entry(checkout, head, relative)
-    if not entry.startswith("120000 ") or show(checkout, head, relative) != "gate.conf" or restored != expected:
-        raise OSError(f"{relative} has local edits other than replayed settings")
-    live = files[gate_path] if gate_path in files else live_text(checkout / gate_path) or ""
-    repaired = live
-    lines = text.splitlines(keepends=True)
-    for key, index in rows.items():
-        repaired = _keep_legacy_comment(repaired, migrated_setting_name(LEGACY_GATE_STEM, key)[1], lines[index])
-    if repaired != live:
-        write_files(checkout, {gate_path: repaired})
-        _ = files.pop(gate_path, None)
-    with tempfile.TemporaryDirectory(prefix="restore-gate-link-", dir=path.parent) as folder:
-        link = Path(folder) / path.name
-        link.symlink_to("gate.conf")
-        _ = link.replace(path)
-        sync_folder(path.parent)
-
-
 def _legacy_keys(pending: LockedJournal) -> dict[str, set[str]]:
     keys = {stem: {key for key, save in saves.items() if isinstance(save, AcceptedSave)}
             for stem, saves in pending.accepted.items()}
@@ -524,8 +557,6 @@ def _restore_legacy_rows(checkout: Path, head: str, keys: dict[str, set[str]], f
                     repaired = _keep_legacy_comment(repaired, migrated_setting_name(stem, key)[1], lines[index])
                 write_files(checkout, {relative: repaired})
                 _ = files.pop(relative, None)
-    if gate_keys := keys.get("gate"):
-        _restore_legacy_gate_link(checkout, head, gate_keys, files)
 
 
 def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str, AcceptedOrder]]:
@@ -536,7 +567,8 @@ def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str,
 
 
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
-         replace_registry: bool, replay_registry: RegistryReplay) -> MovePlan:
+         replace_registry: bool, replay_registry: RegistryReplay,
+         configuration_pair: bool = False) -> MovePlan:
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
     changed = changed_paths(checkout, move.head, target, WAITING_PATHS)
@@ -544,6 +576,8 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
     orders = published_orders(checkout, target)
     plan = MovePlan(source=move.head, target=target, before={}, after={})
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
+    if configuration_pair:
+        forced.update(ROLE_CONFIGURATION_PATHS)
     touched = (changed & set(waiting_files(checkout))) | managed.keys() | forced
     for path in sorted(touched):
         stem, saves = Path(path).stem, managed.get(path, {})
@@ -556,7 +590,11 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         head = tree_text(checkout, move.head, path)
         local = live_text(checkout / path)
         plan["before"][path] = local
-        if path == REGISTRY_PATH and incoming is not None:
+        if configuration_pair and path in ROLE_CONFIGURATION_PATHS:
+            if local != head:
+                raise worktree_edit(path)
+            plan["after"][path] = incoming
+        elif path == REGISTRY_PATH and incoming is not None:
             plan["after"][path] = incoming if replace_registry else replay_registry(head or "", local or "", incoming)
         else:
             plan["after"][path] = replay_settings(path, head or "", local or "", incoming, saves, settled)
@@ -565,6 +603,15 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
 
 def replay_settings(path: str, head: str, local: str, target: str | None,
                     saves: dict[str, AcceptedOrder], settled: dict[str, int]) -> str | None:
+    stem = Path(path).stem
+    for key, save in saves.items():
+        if not isinstance(save, AcceptedSave):
+            continue
+        if cli_tier_key(stem, key) and (save.action == SaveAction.INHERIT or key not in conf.settings(head)):
+            head = cli_tier_text(head, key, "", SaveAction.INHERIT)
+            local = cli_tier_text(local, key, "", SaveAction.INHERIT)
+        elif key in conf.settings(local) and _previous_setting(stem, conf.settings(head), key):
+            head = _saved_setting_text(head, stem, key, save.value)
     before, incoming = conf.settings(head), conf.settings(target or "")
     lines = local.splitlines(keepends=True)
     head_lines = head.splitlines(keepends=True)
@@ -574,6 +621,7 @@ def replay_settings(path: str, head: str, local: str, target: str | None,
         old, new = before.get(key), incoming.get(key)
         if isinstance(save := saves.get(key), AcceptedSave):
             line = lines[setting.line]
+            new = new or _previous_setting(stem, incoming, key)
             same_save = new and new.value == save.value and settled.get(key) == save.order
             if key not in settled or same_save:
                 _replay_inline_comment(target_lines, new, line, save.value)
@@ -596,7 +644,7 @@ def replay_settings(path: str, head: str, local: str, target: str | None,
 
 
 def give(checkout: Path, rows: WaitingRows, environment: dict[str, str] | None = None) -> None:
-    """Give Git the target's blobs for waiting rows and refresh the index."""
+    """Give Git the checked index entries and refresh the index."""
     if rows.entries:
         _ = git(checkout, "update-index", "-z", "--index-info", input_text=rows.entries, environment=environment)
     refresh_index(checkout, environment)
@@ -705,8 +753,15 @@ def staged_overlap(path: str) -> OSError:
 
 
 def recover_move(checkout: Path, head: str) -> None:
-    """Recover only changes that the move recorded."""
+    """Recover an interrupted move with the journal lock held."""
     marker = move_marker(checkout)
+    if os.path.lexists(marker):
+        with checkout_move_lock.exclusive():
+            _recover_move(checkout, head, marker)
+
+
+def _recover_move(checkout: Path, head: str, marker: Path) -> None:
+    """Recover only changes that the move recorded."""
     if (record := live_text(marker)) is None:
         return
     plan = cast(MovePlan, json.loads(record))
@@ -717,6 +772,8 @@ def recover_move(checkout: Path, head: str) -> None:
         return
     if head not in (plan["source"], plan["target"]):
         raise OSError("HEAD is outside the pending settings move")
+    # production_doc costs about 40 percent of this file's start, so only a move loads it.
+    from scripts.production.production_doc import require_no_live_file_conflicts
     require_no_live_file_conflicts(checkout, plan["source"])
     if plan["target"] != plan["source"]:
         require_no_live_file_conflicts(checkout, plan["target"])
@@ -755,6 +812,60 @@ def index_entry(checkout: Path, tree: str, path: str) -> str:
     return git(checkout, "--literal-pathspecs", "ls-tree", "-z", tree, "--", path)
 
 
+def matching_worktree_entries(repo: Path, target: str, paths: set[str],
+                              pass_fds: tuple[int, ...] = ()) -> dict[str, str]:
+    """Return target index entries, including deletions, that match the worktree."""
+    if not paths:
+        return {}
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    _ = environment.pop("GIT_INDEX_FILE", None)
+    cwd = repo
+
+    def read(*arguments: str, data: bytes = b"") -> bytes:
+        result = subprocess.run(["git", *arguments], cwd=cwd, input=data or None, env=environment,
+                                capture_output=True, pass_fds=pass_fds, check=False)
+        if result.returncode:
+            raise OSError(f"git {arguments[0]}: {os.fsdecode(result.stderr).strip()}")
+        return result.stdout
+
+    cwd = Path(os.fsdecode(read("rev-parse", "--show-toplevel").removesuffix(b"\n"))).resolve()
+    target_entries: dict[str, str] = {}
+    for entry in os.fsdecode(read("ls-tree", "-rz", "--full-tree", target)).split("\0")[:-1]:
+        name = entry.split("\t", 1)[1]
+        if name in paths:
+            target_entries[name] = entry + "\0"
+
+    matches: dict[str, str] = {}
+    regular: dict[str, str] = {}
+    for name in sorted(paths):
+        entry = target_entries.get(name, "")
+        path = cwd / name
+        if path.parent.resolve() != path.parent:
+            continue
+        try:
+            file_mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            if not entry:
+                matches[name] = ""
+            continue
+        mode, _, blob = entry.split("\t", 1)[0].split() if entry else ("", "", "")
+        if mode == "120000" and stat.S_ISLNK(file_mode):
+            if read("cat-file", "blob", blob) == os.fsencode(os.readlink(path)):
+                matches[name] = entry
+        elif stat.S_ISREG(file_mode) and mode == ("100755" if file_mode & stat.S_IXUSR else "100644"):
+            regular[name] = blob
+
+    if regular:
+        # Git accepts C-quoted paths, including paths with line breaks.
+        quoted = "".join('"' + "".join(f"\\{byte:03o}" for byte in os.fsencode(name)) + '"\n' for name in regular)
+        hashes = read("hash-object", "--stdin-paths", data=quoted.encode("ascii")).decode("ascii").splitlines()
+        if len(hashes) != len(regular):
+            raise ValueError("Git returned an incomplete list of worktree hashes")
+        matches.update((name, target_entries[name]) for (name, blob), digest in zip(regular.items(), hashes)
+                       if blob == digest)
+    return matches
+
+
 def merge_index_entry(checkout: Path, current: str, base: str, other: str, path: str) -> str:
     """Keep the staged edit when Git can merge it with the move."""
     if current in (base, other):
@@ -787,7 +898,7 @@ def write_index_tree(checkout: Path, tree: str, entries: Mapping[str, str],
 
 
 def rollback_move(checkout: Path, plan: MovePlan, writes: MoveWrites) -> None:
-    """Reverse the recorded index changes and any files that Git wrote."""
+    """Reverse the recorded writes while the move lock is held."""
     with tempfile.TemporaryDirectory(prefix="waiting-rows-rollback-") as directory:
         index = Path(directory) / "index"
         trial = {**os.environ, "GIT_INDEX_FILE": str(index)}
@@ -836,8 +947,10 @@ def tree_without(checkout: Path, tree: str, paths: Iterable[str], environment: d
 
 def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
                replace_registry: bool = False, registry_move: bool = False,
+               configuration_pair: bool = False,
                replay_registry: RegistryReplay = registry_rows.replay_pending) -> WaitingRows:
     """Check the move on a private index before Git changes the checkout."""
+    from scripts.production.production_doc import require_no_live_file_conflicts
     require_no_live_file_conflicts(checkout, move.tip)
     index = index_path(checkout)
     folder = (build_folders.tool_folder("models-ff-index") if registry_move
@@ -847,8 +960,11 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         environment = {**os.environ, "GIT_INDEX_FILE": str(trial)}
         git_index.private_copy(index, trial)
         index_before = git(checkout, "write-tree", environment=environment).strip()
-        staged = changed_paths(checkout, move.head, index_before, WAITING_PATHS)
-        plan = hold(checkout, move, pending, replace_registry=replace_registry, replay_registry=replay_registry)
+        staged = changed_paths(checkout, move.head, index_before)
+        if configuration_pair and (overlap := staged.intersection(ROLE_CONFIGURATION_PATHS)):
+            raise staged_overlap(min(overlap))
+        plan = hold(checkout, move, pending, replace_registry=replace_registry, replay_registry=replay_registry,
+                    configuration_pair=configuration_pair)
         target_entries = {path: index_entry(checkout, move.tip, path) for path in plan["after"]}
         merged_entries: dict[str, str] = {}
         for path in sorted(staged & target_entries.keys()):
@@ -862,9 +978,18 @@ def check_move(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
         target_entries.update(merged_entries)
         removed = [path for path, entry in target_entries.items() if not entry]
         source = tree_without(checkout, move.head, removed, environment) if removed else move.head
-        entries = index_changes(target, target_entries)
+        dirty = set(git(checkout, "diff-files", "--name-only", "--no-renames", "-z", "--").split("\0"))
+        # Git skips these entries in diff-files but checks them during the move.
+        flags = git(checkout, "ls-files", "-v", "-z").split("\0")
+        hidden = {item[2:] for item in flags if item and (item[0].islower() or item[0] == "S")}
+        candidates = (changed_paths(checkout, move.head, move.tip) & (dirty | hidden)) - staged - target_entries.keys()
+        versions = {name: file_version(checkout / name) for name in candidates}
+        matches = matching_worktree_entries(checkout, move.tip, candidates,
+                                           build_folders.held_build_folder_descriptors())
+        entries = index_changes(target, {**target_entries, **matches})
         git_index.private_copy(index, trial)
-        rows = WaitingRows(source, target, index_before, index_before, index_before, entries, plan)
+        rows = WaitingRows(source, target, index_before, index_before, index_before, entries,
+                           {name: versions[name] for name in matches}, plan)
         give(checkout, rows, environment)
         gave = git(checkout, "write-tree", environment=environment).strip()
         _ = git(checkout, "read-tree", "--dry-run", "-m", "-u", source, target, environment=environment)
@@ -879,28 +1004,33 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
     source, target = plan["source"], plan["target"]
     marker = move_marker(checkout)
     paths = changed_paths(checkout, source, target) | plan["before"].keys()
-    before = {path: file_version(checkout / path) for path in paths}
-    writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
-    write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
-    if changed := staged_paths(checkout, rows.index_before):
-        raise staged_overlap(min(changed))
-    plan["writes"] = writes
-    try:
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        give(checkout, rows)
-        writes["index_after_give"] = rows.index_after_give
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
-        writes["index_after_git"] = rows.index_after_git
-        written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
-        writes["files_written_by_git"] = {
-            path: version for path in (written_paths & before.keys()) - plan["before"].keys()
-            if (version := file_version(checkout / path)) != before[path]
-        }
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
-    finally:
-        pending.restore(checkout, "HEAD")
+    with checkout_move_lock.exclusive():
+        before = {path: file_version(checkout / path) for path in paths}
+        for path, version in rows.matching_files.items():
+            if before[path] != version:
+                raise worktree_edit(path)
+        writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
+        write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
+        if changed := staged_paths(checkout, rows.index_before):
+            raise staged_overlap(min(changed))
+        plan["writes"] = writes
+        try:
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            give(checkout, rows)
+            writes["index_after_give"] = rows.index_after_give
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            writes["index_after_git"] = rows.index_after_git
+            written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
+            writes["files_written_by_git"] = {
+                path: version for path in (written_paths & before.keys()) - plan["before"].keys()
+                if (version := file_version(checkout / path)) != before[path]
+            }
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+        finally:
+            _recover_move(checkout, "HEAD", marker)
+            pending.restore_rows(checkout, "HEAD")
 
 
 def move_to(checkout: Path, target: str, *, fast_forward: bool = False, expected_head: str = "") -> None:

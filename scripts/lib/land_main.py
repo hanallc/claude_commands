@@ -15,8 +15,8 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 import hashlib
@@ -27,9 +27,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 
-from scripts.lib import main_push_lock
+from scripts.lib import build_folders, main_push_lock, output_sweep_request, public_items
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.production import behavior_check
 
 
 HOOK_PATH = ".claude/config/post_push.sh"
@@ -121,13 +123,23 @@ def _git_config_environment(git_config: Sequence[str]) -> dict[str, str] | None:
     return environment
 
 
+def default_branch(origin_head: str) -> str:
+    """Read the advertised HEAD. Use main when the remote has no HEAD branch."""
+    for line in origin_head.splitlines():
+        ref, _, name = line.partition("\t")
+        if name == "HEAD" and ref.startswith("ref: refs/heads/"):
+            return ref.removeprefix("ref: refs/heads/")
+    return "main"
+
+
 def run_git(checkout: Path, *arguments: str,
             time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
             environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(["git", "-C", str(checkout), *arguments],
-                              capture_output=True, text=True, check=False, env=environment,
-                              timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
+        with build_folders.child_publication_descriptors(()) as descriptors:
+            return subprocess.run(["git", "-C", str(checkout), *arguments], pass_fds=descriptors,
+                                  capture_output=True, text=True, check=False, env=environment,
+                                  timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
     except subprocess.TimeoutExpired as error:
         details = "; ".join(output.decode(errors="replace").strip()
                             for output in (error.stderr, error.stdout) if output)
@@ -145,6 +157,23 @@ def checked_git(checkout: Path, *arguments: str,
                 environment: dict[str, str] | None = None) -> str:
     return git_output(run_git(checkout, *arguments, time_limit=time_limit, environment=environment),
                       arguments[0]).strip()
+
+
+def push_to_origin(checkout: Path, refspec: str, run_push: Callable[[Path, str, str, str], str]) -> str:
+    """Submit the sweep after a successful push to main."""
+    if refspec == "main":
+        refspec = "main:refs/heads/main"
+    output = run_push(checkout, "push", "origin", refspec)
+    source, separator, destination = refspec.removeprefix("+").partition(":")
+    if source and (destination if separator else source) in ("main", "refs/heads/main"):
+        output_sweep_request.submit_unused_folder_sweep(checkout)
+    return output
+
+
+def direct_push(checkout: Path, _operation: str, remote: str, refspec: str) -> str:
+    """Preserve the Git output and status for a direct branch push."""
+    _ = subprocess.run(["git", "-C", str(checkout), "push", remote, refspec], check=True)
+    return ""
 
 
 def remote_branch_commit(checkout: Path, remote: str, branch: str, *,
@@ -174,14 +203,22 @@ def remote_branch_tip(checkout: Path, remote: str, branch: str | RemoteDefaultBr
     ref = "HEAD" if default else f"refs/heads/{branch}"
     query = run_git(checkout, "ls-remote", "--symref" if default else "--refs", "--", remote, ref,
                     time_limit=time_limit, environment=environment)
+    return _advertised_branch_tip(checkout, remote, branch, ref, git_output(query, "ls-remote"),
+                                  time_limit=time_limit, environment=environment)
+
+
+def _advertised_branch_tip(checkout: Path, remote: str, branch: str | RemoteDefaultBranch,
+                           ref: str, advertisement: str, *, time_limit: CommandTimeLimit | NoTimeLimit,
+                           environment: dict[str, str] | None) -> AdvertisedBranchTip:
     targets: list[str] = []
     matching_shas: list[str] = []
-    for row in git_output(query, "ls-remote").splitlines():
+    for row in advertisement.splitlines():
         value, _, advertised_ref = row.partition("\t")
         if not advertised_ref or "\t" in advertised_ref:
             raise LandError(f"{remote}: malformed ls-remote output for {ref}")
-        if default and advertised_ref == ref and value.startswith("ref: refs/heads/"):
-            targets.append(value.removeprefix("ref: refs/heads/"))
+        if advertised_ref == "HEAD" and value.startswith("ref: "):
+            if value.startswith("ref: refs/heads/"):
+                targets.append(value.removeprefix("ref: refs/heads/"))
             continue
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
             raise LandError(f"{remote}: malformed ls-remote output for {ref}")
@@ -211,8 +248,9 @@ def remote_branch_tip(checkout: Path, remote: str, branch: str | RemoteDefaultBr
 
 def land(checkout: Path, commit: str, branch: str = "main", *,
          time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
-         retry_source: Path | None = None, git_config: Sequence[str] = ()) -> Landed:
-    """Push only a fast-forward and run any pending default-branch hook."""
+         retry_source: Path | None = None, git_config: Sequence[str] = (),
+         install_checkout: Callable[[], None] | None = None) -> Landed:
+    """Check the land, install the checkout if requested, and publish a fast-forward."""
     environment = _git_config_environment(git_config)
 
     def git(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -221,28 +259,61 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
     def checked(*arguments: str) -> str:
         return checked_git(checkout, *arguments, time_limit=time_limit, environment=environment)
 
+    def read_blobs(identities: set[str]) -> dict[str, bytes]:
+        timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
+        return public_items.read_blobs(checkout, identities, timeout=timeout, environment=environment)
+
     with main_push_lock.main_push_lock(checkout):
         sha = checked("rev-parse", "--verify", f"{commit}^{{commit}}")
-        origin = remote_branch_commit(checkout, "origin", branch, time_limit=time_limit, environment=environment)
-        pushed: Pushed | AlreadyLanded
-        if origin == sha:
-            pushed = AlreadyLanded()
-        elif not git("merge-base", "--is-ancestor", sha, origin).returncode:
-            return Landed(sha, branch, AlreadyLanded(), HookSkipped())
-        else:
-            if git("merge-base", "--is-ancestor", origin, sha).returncode:
+        ref = f"refs/heads/{branch}"
+        advertisement = checked("ls-remote", "--symref", "--", "origin", "HEAD", ref)
+        origin = _advertised_branch_tip(checkout, "origin", branch, ref, advertisement,
+                                        time_limit=time_limit, environment=environment).commit
+        remote_default = default_branch(advertisement)
+        # One merge-base call answers both ancestry questions: it names sha when origin contains sha,
+        # and origin when sha fast-forwards origin.
+        base = git("--no-replace-objects", "merge-base", sha, origin) if origin != sha else None
+        base_commit = base.stdout.strip() if base is not None and base.returncode == 0 else ""
+        contained = origin != sha and base_commit == sha
+        needs_push = origin != sha and not contained
+        lease: tuple[str, ...] = ()
+        if needs_push:
+            if base_commit != origin:
                 raise NotFastForward(f"origin/{branch} does not fast-forward to {sha}")
-            _ = checked("push", "origin", f"{sha}:refs/heads/{branch}")
+            try:
+                public_review = public_items.check(checked, read_blobs, ref, origin, sha)
+            except (public_items.PublicCheckError, OSError, UnicodeError) as error:
+                raise LandError(str(error)) from error
+            if isinstance(public_review, public_items.WaitingPromotion):
+                raise LandError(public_review.message())
+            if isinstance(public_review, public_items.ApprovedPromotion):
+                lease = (f"--force-with-lease={ref}:{origin}",)
+            if branch == remote_default:
+                git_timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
+                try:
+                    behavior_check.require_review(behavior_check.GitRange(checkout, origin, sha), timeout=git_timeout)
+                except (behavior_check.BehaviorCheckError, OSError) as error:
+                    raise LandError(str(error)) from error
+        if install_checkout is not None:
+            install_checkout()
+        if contained:
+            return Landed(sha, branch, AlreadyLanded(), HookSkipped())
+        pushed: Pushed | AlreadyLanded = AlreadyLanded()
+        if needs_push:
+            def push(path: Path, operation: str, remote: str, refspec: str) -> str:
+                return checked_git(path, operation, *lease, remote, refspec, time_limit=time_limit,
+                                   environment=environment)
+
+            _ = push_to_origin(checkout, f"{sha}:{ref}", push)
             pushed = Pushed()
-        default = git("symbolic-ref", "refs/remotes/origin/HEAD")
-        default_branch = default.stdout.strip().removeprefix("refs/remotes/origin/") if not default.returncode else "main"
-        root = Path(checked("rev-parse", "--show-toplevel"))
-        hook = root / HOOK_PATH
-        if branch != default_branch:
+        if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
+        top, common = checked("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir").splitlines()
+        root = Path(top)
+        hook = root / HOOK_PATH
         if not hook.is_file():
             return Landed(sha, branch, pushed, HookAbsent())
-        record = Path(checked("rev-parse", "--path-format=absolute", "--git-common-dir")) / "post-push-completed"
+        record = Path(common) / "post-push-completed"
         return Landed(sha, branch, pushed, run_hook(root, hook, record, sha, branch, retry_source or root,
                                                     git_config=git_config))
 
@@ -264,8 +335,9 @@ def run_hook(root: Path, hook: Path, record: Path, sha: str, branch: str,
     try:
         digest = hashlib.sha256(hook.read_bytes()).hexdigest()
         rerun += f" --hook-digest {digest}"
-        result = subprocess.run(["bash", str(hook)], cwd=root,
-                                env={**os.environ, "LANDED_SHA": sha, "LANDED_BRANCH": branch}, check=False)
+        with build_folders.child_publication_descriptors(()) as descriptors:
+            result = subprocess.run(["bash", str(hook)], cwd=root, pass_fds=descriptors,
+                                    env={**os.environ, "LANDED_SHA": sha, "LANDED_BRANCH": branch}, check=False)
         if result.returncode:
             return HookFailed(result.returncode, rerun)
         write_text_atomic(record, sha + "\n")
@@ -305,8 +377,12 @@ def commit_order(source: Path, current: str, requested: str, *,
 def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                         environment: dict[str, str] | None = None) -> Generator[Path]:
     """Supply the tracked hook and files from the recorded commit."""
-    with tempfile.TemporaryDirectory(prefix="promotion-hook-") as folder:
-        exact = Path(folder) / "checkout"
+    folder = Path(tempfile.gettempdir()).resolve() / ("promotion-hook-" + uuid4().hex)
+    exact = folder / "checkout"
+    with (build_folders.child_publication_descriptors((source, folder), repository=source),
+          ExitStack() as cleanup):
+        folder.mkdir(mode=0o700)
+        _ = cleanup.callback(folder.rmdir)
         _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
                         environment=environment)
         try:
@@ -368,6 +444,7 @@ def hook_report(hook: HookAbsent | HookDone | HookSkipped | HookFailed) -> str:
 class LandCommand(argparse.Namespace):
     checkout: Path = Path()
     commit: str = ""
+    push_ref: str = ""
     branch: str = "main"
     retry_hook: bool = False
     hook_digest: str = ""
@@ -378,12 +455,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--checkout", type=Path, required=True)
     _ = parser.add_argument("--commit")
+    _ = parser.add_argument("--push-ref")
     _ = parser.add_argument("--retry-hook", action="store_true")
     _ = parser.add_argument("--hook-digest", default="")
     _ = parser.add_argument("--branch", default="main")
     _ = parser.add_argument("--git-config", action="append", default=[])
     args = parser.parse_args(namespace=LandCommand())
     try:
+        if args.push_ref:
+            _ = push_to_origin(args.checkout, args.push_ref, direct_push)
+            return 0
         if args.retry_hook:
             hook = retry_hook(args.checkout.resolve(), os.environ.get("LANDED_SHA", ""),
                               os.environ.get("LANDED_BRANCH", "main"), args.hook_digest, git_config=args.git_config)
@@ -392,6 +473,8 @@ def main() -> int:
         if not args.commit:
             parser.error("--commit is required to land a commit")
         result = land(args.checkout, args.commit, args.branch, git_config=args.git_config)
+    except subprocess.CalledProcessError as error:
+        return error.returncode
     except (LandError, OSError) as error:
         print(f"land_main: {error}", file=sys.stderr)
         return 1

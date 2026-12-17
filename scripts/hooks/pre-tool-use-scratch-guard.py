@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import TypedDict, cast, override
 
 
-from scripts.lib import build_folders, copy_record, git_files, session_folder
+from scripts.lib import copy_record, session_folder
 
 PUNCTUATION = ";&|(){}\n"
 HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -152,6 +152,8 @@ def managed_creation(path: Path, *, repository_copy: bool = False) -> Path | Non
     if path.is_relative_to(source):
         parts = path.relative_to(source).parts
         if len(parts) >= 3 and not repository_copy:
+            # Only a path in a worktree root needs these two imports.
+            from scripts.lib import build_folders, git_files
             try:
                 checkout = source / Path(*parts[:3])
                 expected = build_folders.worktree_path(*parts[:3]).resolve()

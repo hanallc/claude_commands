@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from scripts.production.development_roles import base_kind
 from scripts.lib.transcripts import open_transcript, transcript_paths
 from typing import Literal, TypedDict, cast
 
@@ -26,10 +27,11 @@ from scripts.whoami import account
 from scripts.agents import remote
 from scripts.lib import unit_runs
 from scripts.lib.probe_session import PROBE_ENV
-from scripts.herdr import herdr
+from scripts.lib.showrunner_state import Showrunner
+from scripts.herdr import pane_reader, herdr
 from scripts.message import sessions
 from scripts.message.sessions import process_start as _process_start
-from scripts.production import showrunners, staff, session_staff
+from scripts.production import staff, session_staff
 from scripts.direct.worker_state import worker_status_path
 from scripts.lib.resume_message import ClaudeChildResume, Resumable, Idle, Unavailable, WorkerResume
 from scripts.production import unit_lookup
@@ -362,7 +364,7 @@ def showrunner_registrations() -> ShowrunnerRegistrations:
 def unregistered_showrunners(
     listed: Sequence[ListedSession] | Literal["read sessions"] = "read sessions", *,
     registrations: ShowrunnerRegistrations | Literal["read timers"] = "read timers",
-) -> list[showrunners.Showrunner]:
+) -> list[Showrunner]:
     """Return registrations whose target session is absent from the live inventory."""
     try:
         timers = showrunner_registrations() if isinstance(registrations, str) else registrations
@@ -370,7 +372,7 @@ def unregistered_showrunners(
     except OSError:
         return []
     live_ids = {entry.session_id for entry in entries}
-    return [showrunners.Showrunner(name=timer.name, doc=timer.doc, session="", socket="", zone="")
+    return [Showrunner(name=timer.name, doc=timer.doc, session="", socket="", zone="")
             for timer in timers.entries if timer.session_id not in live_ids]
 
 
@@ -405,7 +407,7 @@ def _active_run_directories() -> dict[str, list[Path]]:
 
 def _worker_owners(run_directories: dict[str, list[Path]], session_ids: set[str]) -> dict[str, str]:
     membership = staff.local_snapshot()
-    return {row.current_session: parent.current_session for row in membership.find(kind="worker")
+    return {row.current_session: parent.current_session for row in (*membership.find(kind="worker"), *membership.find(kind="test_worker"))
             if row.current_session in session_ids and (parent := membership.parent_of(row)) is not None
             and parent.current_session in run_directories}
 
@@ -431,7 +433,7 @@ def _newest_unit_plans() -> dict[str, str]:
         event = cast(dict[str, object], value)
         reference = event.get(unit_runs.OWNER_FIELD)
         owner = record.by_id(staff.StaffId(reference)) if isinstance(reference, str) else None
-        if owner is None or owner.kind != "unit":
+        if owner is None or base_kind(owner.kind) != "unit":
             continue
         session_id = owner.current_session
         plan = _string(event.get("plan_doc")) or _string(event.get("plan"))
@@ -445,7 +447,7 @@ def _newest_unit_plans() -> dict[str, str]:
 def _process_environment(pid: int) -> dict[str, str]:
     if sys.platform == "darwin":
         try:
-            return herdr.darwin_process_environment(pid)
+            return pane_reader.darwin_process_environment(pid)
         except (herdr_types.HerdrFailure, subprocess.TimeoutExpired):
             return {}
     try:
@@ -567,12 +569,12 @@ def _host(
             ),
         }
 
-    place = herdr.herdr_place_of(session.get("pid", 0))
+    place = pane_reader.herdr_place_of(session.get("pid", 0))
     if isinstance(place, herdr.HerdrPlace):
         clients = herdr.attached_clients(place.session)
         return {"kind": "herdr", "herdr_session": place.session, "pane_id": place.pane,
                 "presentation": "attached window" if isinstance(clients, herdr.ClientsAttached) else "detached"}
-    if isinstance(place, herdr.UnprovedHerdrPlacement):
+    if isinstance(place, pane_reader.UnprovedHerdrPlacement):
         return {"kind": "unknown"}
     desktop: Desktop = {"kind": "not in snapshot"}
     return _terminal_host(session.get("pid", 0), desktop)
@@ -663,48 +665,6 @@ def _checkouts(folders: Sequence[str]) -> dict[str, CheckoutState]:
             for folder, identity in identities.items()}
 
 
-_LAST_STEP_BYTES = 262_144
-_STEP_FIELDS = ("description", "command", "file_path", "pattern", "url", "prompt")
-_STEP_TEXT = 200
-
-
-def last_tool_call(config_dir: Path, session_id: str) -> str:
-    """Name the transcript's last tool call as `<tool>: <its first descriptive input>`, or "" when none shows."""
-    path = transcript_path(config_dir, session_id)
-    if path is None:
-        return ""
-    try:
-        with open_transcript(path) as transcript:
-            size = transcript.seek(0, os.SEEK_END)
-            _ = transcript.seek(max(0, size - _LAST_STEP_BYTES))
-            lines = transcript.read().decode("utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-    for line in reversed(lines):
-        try:
-            entry = cast(object, json.loads(line))
-        except ValueError:
-            continue
-        if not isinstance(entry, dict) or cast(dict[str, object], entry).get("type") != "assistant":
-            continue
-        message = cast(dict[str, object], entry).get("message")
-        content = cast(dict[str, object], message).get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in reversed(cast(list[object], content)):
-            if not isinstance(block, dict) or cast(dict[str, object], block).get("type") != "tool_use":
-                continue
-            call = cast(dict[str, object], block)
-            name = call.get("name")
-            arguments = call.get("input")
-            detail = next((value for field in _STEP_FIELDS
-                           if isinstance(arguments, dict)
-                           and isinstance(value := cast(dict[str, object], arguments).get(field), str) and value), "")
-            text = f"{name}: {detail}" if isinstance(name, str) and detail else name if isinstance(name, str) else ""
-            return " ".join(text.split())[:_STEP_TEXT]
-    return ""
-
-
 def transcript_path(config_dir: Path, session_id: str) -> Path | None:
     """Find the newest main transcript, without visiting subagent directories."""
     newest: Path | None = None
@@ -768,7 +728,7 @@ def _launcher_command(pid: int) -> list[str]:
     """Read the nearest live launcher ancestor and preserve argument boundaries."""
     visited: set[int] = set()
     try:
-        darwin = {process.pid: process for process in herdr._darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}  # pyright: ignore[reportPrivateUsage]
+        darwin = {process.pid: process for process in pane_reader.darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}
         while pid > 1 and pid not in visited and len(visited) < 64 and _pid_alive(pid):
             visited.add(pid)
             if sys.platform == "linux":
@@ -778,7 +738,7 @@ def _launcher_command(pid: int) -> list[str]:
                 parent = int(fields[1])
             else:
                 process = darwin.get(pid)
-                if process is None or isinstance(process.arguments, herdr.UnreadableProcessArguments):
+                if process is None or isinstance(process.arguments, pane_reader.UnreadableProcessArguments):
                     return []
                 parent = process.parent
                 argv = list(process.arguments.argv)
@@ -792,7 +752,7 @@ def _launcher_command(pid: int) -> list[str]:
 
 def worker_resumes(parent: staff.StaffRow, membership: staff.StaffSnapshot) -> list[WorkerResume]:
     """Return one resume result for each Claude child."""
-    children = [child for child in membership.find(kind="worker", parent=parent.id)
+    children = [child for child in membership.children(parent.id, "worker")
                 if isinstance(membership.backends.get(child.id), staff.ClaudeBackend)]
     if not children:
         return []
@@ -848,11 +808,11 @@ def _listed_session(
         return {"pid": pid, "name": name, "reason": "account unreadable"}
     session_id = _string(record.get("sessionId"))
     member = membership.by_current_session(session_id)
-    kind: staff.Kind | Literal["top-level"] = member.kind if member is not None else (
+    kind: staff.Kind | Literal["top-level"] = member.kind if member is not None and member.kind != "session" else (
         "worker" if record.get("kind") == "bg" else "top-level")
     name = member.name if member is not None else ""
     owner = member
-    while owner is not None and owner.kind != "showrunner":
+    while owner is not None and base_kind(owner.kind) != "showrunner":
         owner = membership.parent_of(owner)
     production = owner.name if owner is not None else ""
     doc = str(owner.doc.path) if owner is not None and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
@@ -971,8 +931,8 @@ def _session_details(record: SessionFile, entry: ListedSession, *, directories: 
         "timers": timers, "host": host,
         "kind": entry.kind,
     }
-    if entry.kind == "showrunner":
+    if entry.kind in ("showrunner", "test_showrunner"):
         common.update(production=entry.production, doc=entry.doc)
-    elif entry.kind == "worker":
+    elif entry.kind in ("worker", "test_worker"):
         common["owner"] = worker_owner
     return parse_session(common, "observed session")

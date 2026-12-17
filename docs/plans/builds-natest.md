@@ -51,13 +51,13 @@ The feedback: verify's Phase 41 cut `test_verify_mac_arguments.py` from 56.0 to 
   - `scripts/lib/terminal_cells.py` — terminal cell widths for aligned tables
   - `commands/build/status.md` — the form of a command that runs one script and shows its lines unchanged
   - `docs/as-built/merge-gate-and-test-speed.md` — the gate's as-built and its test rules: no live state, no wall-clock thresholds, no fixed waits in the code under test, few process launches, no trivial tests
-  - `~/.local/state/merge-gate/module_history.json` — the gate's last 5 wall times for each module, with no times of day; it seeds the first sort only
+  - `~/.local/state/gate/module_history.json` stores up to five recent durations for each module. The gate uses these durations to detect slow runs.
 - **Test lanes:** none as `tests/` folders. Each module's tests sit beside it as `scripts/<folder>/test_<name>.py`; the `test` worker writes those files.
 - **Build:** none (Python).
 - **Test:** for each named test file, `python3 -m unittest discover -s scripts/<folder> -p '<file>'` from the worktree root; always also `python3 -m unittest discover -s scripts/lib`. A worker's verification lists every test module that calls a changed function, unchanged callers and subprocess fixtures included (Phase 18: a caller's adjacency test was missed). Checkpoint gate: merge origin's merge branch first, then the targeted test: `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/targeted_test.py --checkout <tree>` (main's copy). Until Phase 36 is on main, main has only `merge_gate.py --checkout <tree> --tests-only`, which runs all modules.
 - **Lint:** `basedpyright <changed Python files>` passes when its output has the `0 errors, 0 warnings, 0 notes` line; the exit status says nothing.
 - **Invariants:**
-  - Tests use fixtures. They never read or write live state: `~/.claude` main, `~/.local/state/buildlog`, `~/.local/state/merge-gate`, `/tmp/claude` (the gate's as-built).
+  - Tests use fixtures. Keep test reads and writes out of live state under `~/.claude`, `~/.local/state/buildlog`, `~/.local/state/gate`, and `/tmp/claude`.
   - Python is typed throughout, with no `Any` and no file-level type ignores (user, `~/.claude/CLAUDE.md`).
   - All text uses Simplified Technical English (user, 2026-10-18).
   - One place for each thing (user, 2026-10-30): reuse the build log store and index, `conf.py`, `user_zone.py`, `terminal_cells.py` and the gate's `discover_test_modules`; never copy a reader, a parser or a module list.
@@ -291,7 +291,8 @@ The feedback: verify's Phase 41 cut `test_verify_mac_arguments.py` from 56.0 to 
 
 - The index file is `index-<sha256>.sqlite` in the store root. The hash covers `SCHEMA_VERSION` and every schema statement (tables, columns, indexes), so a tree with another schema opens its own file and rebuilds nothing of a peer's.
 - `index.index_path()` names the file in `store.root()`; `index.index_path_in(root)` names it in a given root; `index.read_only_uri(root)` gives the quoted read-only URI. Every reader calls one of these. `store.INDEX_NAME` is gone.
-- `index.update()` rebuilds when any `TABLES` name is missing, and sets the current file's mtime when it is more than one day old. `cleanup_unused_indexes` deletes another schema's file only when `max(st_atime, st_mtime)` is older than `INDEX_UNUSED_DAYS` from `config/buildlog.conf` (30).
+- `index.update()` rebuilds when any `TABLES` name is missing. After each update with a complete current file, `cleanup_unused_indexes` deletes every other index file, its sidecars and its build files (List 2758).
+- Only the installed `index.py` that this process loaded writes the index of the live record (`index.may_write`). A checkout copy, or an installed process that started before a new install, builds and updates nothing there. Its gate readers use `index.gate_history_reader`: the current file, else the newest complete file with the same gate tables, else an empty schema.
 - `store.locked_rows` reads the bytes under the shared lock, releases it, then decodes and yields the rows.
 - A dropped gate table is rebuilt by `update()`. `show.py` keeps the one-line missing-table diagnostic for a table still missing after `update()`.
 
@@ -1880,9 +1881,14 @@ The build queue shows each step by its configured name. `config/build_steps.conf
 
 #### As-built
 
-On a shared machine, a merge gate stops a test module whose own memory sample (resident plus swapped memory of the module and its descendants) goes above `merge_gate_governor_gib` (4 GiB). The stop uses the time-limit path: `killed_for` names the peak and the limit, and `stop_gate_jobs` ends the module. The module runs again alone up to `memory_stop_reruns` times (`config/merge_gate.conf`, 1). These reruns do not count toward `RERUN_LIMIT`, and a further overrun fails the gate. A stopped run records no peak in `module_peak_mib.json`.
+On a shared machine, a merge gate stops a test module if its memory use exceeds `merge_gate_governor_gib` (4 GiB).
+The sample includes resident and swapped memory for the module and its descendants.
+`killed_for` records the peak and the limit. `stop_gate_jobs` ends the module.
+`memory_stop_reruns` in `config/gate.conf` lets the module run again alone once.
+The `rerun.max_failed_modules` setting controls ordinary failures only.
+A further memory overrun fails the gate. A stopped run records no peak in `module_peak_mib.json`.
 
-Each stop sends sdlc one message through `session_send.send_argv`, after the result is known. It names the gate mode, branch and checkpoint, the module, its peak, the limit, and "runs again alone" or "the gate fails". A failed send prints one line and does not change the gate result.
+After the result is known, each stop sends one message to the `gate-alerts` duty holder through `session_send.send_argv`. The message gives the gate mode, branch, checkpoint, module, peak, and limit. It says whether the module runs again alone or the gate fails. A failed send prints one line and preserves the gate result.
 
 **Files:**
 - `scripts/production/merge_gate.py` — the stop in the sampling loop, `tell_memory_stop`, `can_retry_memory_stop`, the memory rerun pass
@@ -4491,7 +4497,7 @@ Checkpoint 2cfdd87f1. Changed `scripts/message/test_notifier.py` (launcher stubs
 - `gate.py` run as a script puts itself in `sys.modules["scripts.production.gate"]` before its imports, so `cloud_gate` keeps the targeted selection (review F001).
 - `SuiteMode.GATE` and `SuiteMode.TARGETED`; `MERGE_GATE` and `TARGETED_TEST` stay as Enum aliases for callers outside `scripts/production` until chunk 6. Stored values unchanged until chunk 4.
 - The two support files and 14 test modules moved to gate names; `test_targeted_test.py` is `test_gate_targeted.py`.
-- The five matchers know `gate.py` by its exact base name; `ADMISSION_CODE_PATHS` gained `production/gate.py`, so the admission code version changes at merge. `checkpoint_gate.runs_merge_gate` accepts both names.
+- The five matchers know `gate.py` by its exact base name; `ADMISSION_CODE_PATHS` gained `production/gate.py`, so the admission code version changes at merge. `checkpoint_gate.runs_gate` accepts both names.
 - `config/fast_track.conf` `refused_paths` lists `gate.py` beside `merge_gate.py` (/tune on main 935154e9c). The sensitive-path test requires the `refused path:` text (review F002).
 - Config keys, helper and test method names that hold `merge_gate` are chunk 3 work. Checkpoint 0e19e746f; main merged at 935154e9c.
 

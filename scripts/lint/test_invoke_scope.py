@@ -6,12 +6,16 @@ from __future__ import annotations
 import errno
 import os
 import select
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from dataclasses import dataclass
 from typing import cast
@@ -20,6 +24,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lint.memory_test_support import config_environment, memory_gate_shell_environment, write_config_fixture
 from scripts.lib import test_hang_guard
+from scripts.build_queue import step_unit
 
 from scripts.buildlog.cgroup_test_support import write_cgroup
 from scripts.buildlog.test_memory_window import write_lint_config
@@ -28,6 +33,7 @@ from scripts.buildlog.test_memory_window import write_lint_config
 INVOKE = Path(__file__).with_name("invoke.sh")
 LINT_CONFIG_READER = INVOKE.with_name("lint_config.sh")
 OOM_SCORE_ADJ = "/proc/self/oom_score_adj"
+UNIT_STEP_LIMIT_SECS = 30
 COPY_LEASE_DESCRIPTOR_VARIABLES = (
     "COPIES_COMMAND_LEASE_FDS",
     "COPIES_MIRROR_LEASE_FDS",
@@ -95,7 +101,7 @@ def configured_scope_command(root: Path, config: Path, *,
     result = BuildAdmissionTests(methodName="runTest").run_invoke(
         root, 'printf "%s" "$BUILDLOG_SCOPE_SH"', [], environment={
             "LINT_CONFIG_READER": str(reader),
-            "LINT_CONFIG_FILE": str(config), "CONF_DIR": str(Path(config).parent),
+            "CONF_DIR": str(config.parent),
         },
     )
     if result.returncode != 0:
@@ -140,7 +146,7 @@ class BuildOomScoreAdjReaderTests(unittest.TestCase):
     def read_config(self, config: Path, command: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             command, capture_output=True, text=True, check=False,
-            env={**os.environ, "HOME": str(config.parent), "LINT_CONFIG_FILE": str(config), "CONF_DIR": str(Path(config).parent),
+            env={**os.environ, "HOME": str(config.parent), "CONF_DIR": str(config.parent),
                  "PYTHONPATH": str(INVOKE.resolve().parents[1] / "lib/python_startup")},
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
@@ -170,15 +176,32 @@ class BuildOomScoreAdjReaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assert_readers(Path(directory) / "lint.conf", 500, warns=False)
 
+    def test_shell_reads_and_writes_the_selected_lint_file(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = root / "fixture/lint.conf"
+        live = root / ".claude/config/lint.conf"
+        _ = write_config_fixture(fixture, "mend=on\n")
+        _ = write_config_fixture(live, "mend=off\n")
+        command = (
+            'source "$1"; lint_config_enabled mend; _lint_config_set mend off; '
+            'unset CONF_DIR; if lint_config_enabled mend; then exit 1; fi; _lint_config_set mend on'
+        )
+        result = subprocess.run(["bash", "-euc", command, "lint-config-test", str(LINT_CONFIG_READER)],
+                                env={**os.environ, "HOME": str(root), "CONF_DIR": str(fixture.parent),
+                                     "LINT_CONFIG_FORCE": "0"},
+                                capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mend=off\n", fixture.read_text())
+        self.assertIn("mend=on\n", live.read_text())
+
     def test_absent_key_uses_default_silently(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = write_lint_config(Path(directory), 650, include_adjustment=False)
-            override = config.rename(config.with_name("override.conf"))
             reads = Path(directory) / "config-reads"
             _ = reads.write_text("")
             with patch.dict(os.environ, {"CONF_READ_LOG": str(reads)}):
-                self.assert_readers(override, 500, warns=False)
-            self.assertEqual(reads.read_text().splitlines(), [override.stem])
+                self.assert_readers(config, 500, warns=False)
+            self.assertEqual(reads.read_text().splitlines(), [config.stem])
 
     def test_python_reader_recovers_committed_values_and_refuses_without_history(self) -> None:
         from scripts.lint.memory_test_support import commit_config_fixture
@@ -448,7 +471,8 @@ buildlog_sample_anon "$1" "$2" "$$"
                     shell.kill()
                     _ = shell.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                 if sampler_pid and self.process_running(sampler_pid):
-                    os.kill(sampler_pid, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        os.kill(sampler_pid, signal.SIGKILL)
                 if shell.stdout is not None:
                     shell.stdout.close()
 
@@ -460,13 +484,11 @@ buildlog_sample_anon "$1" "$2" "$$"
             return False
         except PermissionError:
             return True
-        stat = Path(f"/proc/{pid}/stat")
-        if stat.exists():
-            try:
-                return stat.read_text().rsplit(") ", 1)[1][0] != "Z"
-            except FileNotFoundError:
-                return False
-        return True
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            # With procfs, a missing stat file means that the process was reaped after the signal check.
+            return not Path("/proc/self/stat").exists()
 
     def test_unreserved_scoped_step_removes_cgroup_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -499,6 +521,63 @@ buildlog_sample_anon "$1" "$2" "$$"
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(list(root.glob("*.peak.cgroup")), [])
+
+
+    def test_a_step_with_a_unit_runs_as_that_transient_unit(self) -> None:
+        # List 2681: the queue reads the status of a lint step from this unit, not from the caller.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shell = (
+                'BUILDLOG_UNIT_SH=wrapper; BUILDLOG_PEAK="$TMPDIR/step.peak"; '
+                'BUILDLOG_STEP_UNIT=build-step-fixture.service; export STEP_FIXTURE_VALUE=imported; '
+                # The bash of nix develop has no compgen; an exported function is no variable.
+                'enable -n compgen; step_fixture_function() { :; }; export -f step_fixture_function; '
+                'systemd-run() { printf "%s\\n" "$@" > "$TMPDIR/unit-argv"; '
+                'while [[ "$1" != -- ]]; do shift; done; shift 5; : > "$BUILDLOG_PEAK"; "$@" || true; return 1; }; '
+                'systemctl() { printf "%s\\n" "$*" > "$TMPDIR/systemctl-argv"; printf "ExecMainCode=1\\nExecMainStatus=7\\n"; }; '
+                'buildlog_exec sh -c \'exit 7\''
+            )
+            result = BuildAdmissionTests(methodName="runTest").run_invoke(root, shell, [])
+            self.assertEqual(result.returncode, 7, "the step status comes from the unit, not from systemd-run: "
+                             + result.stdout + result.stderr)
+            self.assertEqual((root / "systemctl-argv").read_text(),
+                             "--user show -p ExecMainCode -p ExecMainStatus -- build-step-fixture.service\n")
+            argv = (root / "unit-argv").read_text().splitlines()
+            options, command = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+            for option in ("--user", "--pipe", "--wait", "--unit=build-step-fixture.service",
+                           'ExecStopPost=/bin/sh -c "exit 1"'):
+                self.assertIn(option, options)
+            self.assertNotIn("RemainAfterExit=yes", options, "an active ended unit keeps systemd-run --wait waiting")
+            imports = {options[index + 1] for index, option in enumerate(options) if option == "-E"}
+            self.assertNotIn("compgen", result.stderr)
+            self.assertLessEqual({"STEP_FIXTURE_VALUE", "PATH"}, imports, "the unit takes the caller's environment")
+            self.assertFalse([name for name in imports if name.startswith("BASH_FUNC_")], imports)
+            self.assertEqual(command, ["/bin/sh", "-c", "wrapper", str(root / "step.peak"), "sh", "-c", "exit 7"])
+
+    @unittest.skipUnless(Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"), "systemd/private").is_socket()
+                         and shutil.which("systemd-run") and shutil.which("busctl"), "needs a systemd user manager")
+    def test_a_lint_step_unit_returns_after_its_step_exits_and_keeps_its_status(self) -> None:
+        # builds 12-12 line stop: with RemainAfterExit=yes a step that exited 0 kept systemd-run --wait waiting.
+        # The last step proves that an exported value reaches the unit from a bash with no compgen.
+        imported = ("sh", "-c", 'test "$STEP_FIXTURE_VALUE" = imported || exit 9')
+        for step, status in ((("true",), 0), (("sh", "-c", "exit 7"), 7), (imported, 0)):
+            unit = f"build-step-test-{uuid.uuid4().hex}.service"
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                shell = (f'enable -n compgen; export STEP_FIXTURE_VALUE=imported; '
+                         f'BUILDLOG_PEAK="$TMPDIR/step.peak"; BUILDLOG_STEP_UNIT={unit}; '
+                         f'buildlog_exec_unit {shlex.join(step)} && echo "status=0" || echo "status=$?"')
+                try:
+                    started = time.monotonic()
+                    result = BuildAdmissionTests(methodName="runTest").run_invoke(
+                        Path(directory), shell, [], environment={"DETACHED_RUN_SLICE": "build-step-test.slice"})
+                    self.assertLess(time.monotonic() - started, UNIT_STEP_LIMIT_SECS)
+                    self.assertIn(f"status={status}", result.stdout, result.stdout + result.stderr)
+                    reading = step_unit.read(unit)
+                    self.assertIsInstance(reading, step_unit.UnitExit, "the queue reads the ended unit")
+                    self.assertEqual(cast(step_unit.UnitExit, reading).status, status)
+                    self.assertTrue(step_unit.ran_command(cast(step_unit.UnitExit, reading), step))
+                finally:
+                    step_unit.remove(unit)
 
 
 @dataclass(frozen=True)
@@ -649,8 +728,8 @@ sweep_after_step test-step
             tool = tools / "systemd-cat"
             _ = tool.write_text("#!/bin/sh\nexec cat >/dev/null\n")
             tool.chmod(0o755)
-            lint_config = root / "lint.conf"
-            _ = lint_config.write_text(f"sweep={state}\n")
+            lint_config = root / "config/lint.conf"
+            _ = write_config_fixture(lint_config, f"sweep={state}\n")
             reader, writer = os.pipe()
             try:
                 command = ('source "$1"; run_once() { printf "%s\\n" "${2##*/}" >&"$SWEEP_TEST_FD"; }; '
@@ -661,7 +740,7 @@ sweep_after_step test-step
                     env={**invoke_test_environment(), **config_environment(root / "config"), "HOME": directory,
                          "TMPDIR": directory, "XDG_RUNTIME_DIR": str(runtime), "BUILD_HOLD_DIR": str(root / "hold"),
                          "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "LINT_INVOKE_SOURCED": "",
-                         "LINT_SKIP_SWEEP": "", "LINT_CONFIG_FORCE": "1", "LINT_CONFIG_FILE": str(lint_config),
+                         "LINT_SKIP_SWEEP": "", "LINT_CONFIG_FORCE": "1",
                          "SWEEP_TEST_FD": str(writer)})
                 os.close(writer)
                 writer = -1
@@ -724,7 +803,7 @@ sweep_after_step() { :; }
 '''
         return self.run_invoke(root, shell, [command], environment={
             "PATH": str(root) + os.pathsep + os.environ["PATH"],
-            "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "LINT_CONFIG_FILE": str(config),
+            "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "CONF_DIR": str(config.parent),
             "LINT_INVOKE_SOURCED": "", "BUILDLOG_MEM_RESERVATION": "",
             "CARGO_MAKEFLAGS": "cargo-pool", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
         })

@@ -20,13 +20,15 @@ from threading import Barrier
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import final, override
+from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.whoami import agent_accounts, usage_store
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.whoami.account_test_support import FABLE_LIMIT
 from scripts.whoami.agent_accounts import command_json
+from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES
 
 
 def folder_service(folder: Path) -> str:
@@ -240,10 +242,230 @@ class SharedUsageReadTests(unittest.TestCase):
     def test_usage_http_request_reads_the_account_timeout(self) -> None:
         config = self.enterContext(scratch_accounts_config()) / "accounts.conf"
         _ = config.write_text(config.read_text().replace("claude_usage_timeout_seconds=15", "claude_usage_timeout_seconds=23"))
-        with patch.object(urllib.request, "urlopen", return_value=self.response(
-                urllib.request.Request("https://example.invalid"), timeout=15)) as request:
+        install = self.home / ".local"
+        command = install / "bin" / "claude"
+        command.parent.mkdir(parents=True)
+        for entry, version in (("share/claude/versions/2.1.999", "2.1.999"),
+                               ("lib/node_modules/@anthropic-ai/claude-code/cli.js", "2.1.998")):
+            with self.subTest(entry=entry):
+                program = install / entry
+                program.parent.mkdir(parents=True)
+                _ = program.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\nprintf '%s\\n' '{version} (Claude Code)'\n")
+                program.chmod(0o700)
+                command.unlink(missing_ok=True)
+                command.symlink_to(program)
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=self.response(
+                        urllib.request.Request("https://example.invalid"), timeout=15)) as request:
+                    self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+                self.assertEqual(request.call_args.kwargs["timeout"], 23)
+                outbound = cast(urllib.request.Request, request.call_args.args[0])
+                self.assertEqual(outbound.get_header("User-agent"), f"claude-cli/{version} (external, cli)")
+
+    def test_claude_usage_reads_normal_and_fable_reset_counts(self) -> None:
+        cases: tuple[tuple[dict[str, object], tuple[int | None, int | None]], ...] = (
+            ({"cedar_ember": {"grants": [
+                {"type": "full", "resets_left": 2},
+                {"type": "weekly", "resets_left": 8},
+                {"type": "full", "gives_back_weekly": False, "resets_left": 7},
+                {"type": "full", "gives_back_weekly": True, "resets_left": 1},
+            ]}}, (8, 10)),
+            ({"cedar_ember": {"grants": [{"resets_left": 2}]}}, (None, None)),
+            ({"cedar_ember": {"grants": [
+                {"type": "weekly", "resets_left": 2},
+                {"type": "weekly", "resets_left": "4"},
+                {"type": "full", "resets_left": 7},
+                {"type": "weekly", "resets_left": 3},
+            ]}}, (None, 7)),
+            ({"cedar_ember": {"grants": [
+                {"type": "weekly", "resets_left": 8},
+                {"type": "full", "resets_left": -1},
+            ]}}, (8, None)),
+            ({"cedar_ember": {"grants": []}}, (0, 0)),
+            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, (0, 0)),
+            ({"cedar_ember": {"ineligible_reason": "cli_version", "grants": [
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 2},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 3},
+            ]}}, (5, 0)),
+            ({"cedar_ember": {"grants": {}}}, (None, None)),
+            ({"cedar_ember": False}, (None, None)),
+            ({}, (None, None)),
+        )
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                self.now += timedelta(minutes=2)
+                payload = {**fields, "seven_day": {"utilization": 25, "resets_at": "2026-10-25T12:00:00Z"}}
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                    report = self.read()
+                request.assert_called_once()
+                weekly, fable = expected
+                unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE
+                self.assertEqual(report.claude_reset_counts, agent_accounts.ClaudeResetCounts(
+                    weekly=unavailable if weekly is None else weekly, fable=unavailable if fable is None else fable))
+                self.assertIsNone(report.limit_reset_count)
+                self.assertEqual(report.weekly_remaining, 75)
+                stored, = usage_store.load().values()
+                self.assertEqual((stored.get("weekly_reset_count"), stored.get("fable_reset_count")), expected)
+
+    def test_claude_reset_counts_require_a_recognized_type_for_every_grant(self) -> None:
+        known = [{"type": "weekly", "resets_left": 3}, {"type": "full", "resets_left": 5}]
+        for grant in (None, {"resets_left": 2}, {"type": 0}, {"type": ""}, {"type": "other"}):
+            with self.subTest(grant=grant):
+                usage = {"cedar_ember": {"grants": [*known, grant]}}
+                self.assertEqual(agent_accounts.claude_reset_counts(usage), agent_accounts.ClaudeResetCounts())
+        empty = agent_accounts.claude_reset_counts({"cedar_ember": {"grants": []}})
+        self.assertEqual(empty, agent_accounts.ClaudeResetCounts(weekly=0, fable=0))
+
+    def test_claude_reset_counts_name_each_unavailable_count(self) -> None:
+        unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE
+        counts = agent_accounts.claude_reset_counts({})
+        self.assertEqual(counts, agent_accounts.ClaudeResetCounts(weekly=unavailable, fable=unavailable))
+        for invalid in (True, 1.0, None):
+            with self.subTest(invalid=invalid):
+                counts = agent_accounts.claude_reset_counts({"cedar_ember": {"grants": [
+                    {"type": "weekly", "resets_left": 0},
+                    {"type": "full", "resets_left": invalid},
+                ]}})
+                self.assertEqual(counts.weekly, 0)
+                self.assertIs(counts.fable, unavailable)
+
+    def test_claude_credit_usage_comes_from_the_same_response_as_weekly_usage(self) -> None:
+        for case in CLAUDE_CREDIT_CASES:
+            with self.subTest(case=case.name):
+                self.now += timedelta(minutes=2)
+                payload = {**case.response, "seven_day": {"utilization": 25, "resets_at": "2026-10-25T12:00:00Z"}}
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                    report = self.read()
+                request.assert_called_once()
+                self.assertEqual(report.claude_credits, case.credit_usage)
+                self.assertEqual(report.weekly_remaining, 75)
+                stored, = usage_store.load().values()
+                assert "claude_credits" in stored
+                self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), case.credit_usage)
+
+    def test_claude_credit_omission_replaces_a_reading_and_request_failure_keeps_it(self) -> None:
+        with patch.object(urllib.request, "urlopen",
+                          return_value=io.BytesIO(b'{"spend":{"enabled":true,"currency":"USD","balance":42}}')):
+            self.assertEqual(self.read().claude_credits,
+                             agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, balance_usd=42))
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(b"{}")):
+            unknown = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
+            self.assertEqual(self.read().claude_credits, unknown)
+        stored, = usage_store.load().values()
+        self.assertEqual(stored.get("claude_credits"), {
+            "provider_use": "unknown", "credits_can_pay": "unknown", "at": self.now.isoformat(),
+        })
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("fixture request failed")):
+            self.assertEqual(self.read().claude_credits, agent_accounts.NoClaudeCreditReading())
+        after, = usage_store.load().values()
+        self.assertEqual(after.get("claude_credits"), stored.get("claude_credits"))
+
+    def test_unrecognized_credit_payment_values_are_unknown(self) -> None:
+        values: tuple[object, ...] = (None, 0, 1, "YES", "false", "", [], {})
+        for value in values:
+            with self.subTest(value=value):
+                usage = agent_accounts.claude_credit_usage({"extra_usage": {"is_enabled": True, "credits_can_pay": value}})
+                self.assertEqual(usage, agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED))
+
+    def test_claude_credit_amounts_refuse_bad_values(self) -> None:
+        for invalid in (True, -1, "100", float("inf"), float("nan"), 10 ** 999,
+                        {"amount_minor": 100, "currency": "USD", "exponent": True},
+                        {"amount_minor": 100, "currency": "USD", "exponent": -2},
+                        {"amount_minor": 100, "currency": "EUR", "exponent": 2}):
+            with self.subTest(value=invalid):
+                self.assertEqual(agent_accounts.claude_credit_usage({"spend": {"balance": invalid}}),
+                                 agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN))
+        non_usd = {"spend": {"balance": 100}, "extra_usage": {"currency": "EUR"}}
+        self.assertEqual(agent_accounts.claude_credit_usage(non_usd),
+                         agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN))
+
+    def test_malformed_usage_response_records_a_failed_read(self) -> None:
+        with patch.object(urllib.request, "urlopen", side_effect=self.response):
             self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
-        self.assertEqual(request.call_args.kwargs["timeout"], 23)
+        observed = self.now.isoformat(timespec="seconds")
+        for payload in (b"[]", b"null", b'{"seven_day":[]}', b'{"seven_day":{"utilization":"25"}}',
+                        b'{"seven_day":{"utilization":50},"five_hour":{"resets_at":1e100}}'):
+            with self.subTest(payload=payload):
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+                    report = self.read()
+                self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.ERROR)
+                self.assertEqual(report.quotas, [])
+                stored, = usage_store.load().values()
+                self.assertEqual(stored.get("attempt_outcome"), agent_accounts.UsageReadOutcome.ERROR)
+                assert "weekly" in stored
+                self.assertEqual((stored["weekly"]["at"], stored["weekly"]["left"]), (observed, 75))
+
+    def test_usage_read_ignores_optional_weekly_fields_that_are_not_windows(self) -> None:
+        payload = (b'{"seven_day":{"utilization":25,"resets_at":"2026-10-25T12:00:00Z"},'
+                   b'"seven_day_metadata":42,"seven_day_other_metadata":{"resets_at":"garbled"},'
+                   b'"seven_day_opus":{"utilization":50,"resets_at":null}}')
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+            report = self.read()
+        self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        self.assertEqual([quota.label for quota in report.quotas], ["Weekly", "Weekly opus"])
+        self.assertEqual(report.weekly_remaining, 75)
+
+    def test_fable_window_comes_from_the_fable_entry_of_the_limits_list(self) -> None:
+        weekly_all: dict[str, object] = {**FABLE_LIMIT, "kind": "weekly_all", "percent": 59, "scope": None, "is_active": True}
+        other_model: dict[str, object] = {**FABLE_LIMIT, "percent": 90, "scope": {"model": {"id": None, "display_name": "Opus"}}}
+        fable = agent_accounts.claude_fable_weekly({"limits": [weekly_all, other_model, {**FABLE_LIMIT, "percent": 31}]})
+        assert isinstance(fable, agent_accounts.Quota)
+        self.assertEqual(fable.used_percent, 31)
+        for limits in ([weekly_all, other_model], {"weekly_scoped": FABLE_LIMIT}, None):
+            with self.subTest(limits=limits):
+                self.assertIsInstance(agent_accounts.claude_fable_weekly({"limits": limits}), agent_accounts.NoFableQuota)
+
+    def test_usage_read_preserves_saved_resets_when_a_window_has_an_invalid_reset(self) -> None:
+        good_reset = "2026-10-25T12:00:00+00:00"
+        weekly: dict[str, object] = {"utilization": 25, "resets_at": good_reset}
+        fable: dict[str, object] = {**FABLE_LIMIT, "percent": 35, "resets_at": good_reset}
+        good = {"seven_day": weekly, "limits": [fable]}
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(good).encode())):
+            self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        before, = usage_store.load().values()
+        self.assertIn("weekly_fable", before)
+        for invalid in (
+            {**good, "seven_day": {**weekly, "resets_at": "garbled"}},
+            {**good, "seven_day": {**weekly, "resets_at": "2026-10-26T12:00:00"}},
+            {**good, "seven_day_opus": {**weekly, "resets_at": ""}},
+            {**good, "five_hour": {**weekly, "resets_at": False}},
+            {**good, "limits": [{**fable, "resets_at": "garbled"}]},
+            {**good, "limits": [{**fable, "percent": None, "resets_at": "garbled"}]},
+        ):
+            with self.subTest(response=invalid):
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(invalid).encode())):
+                    report = self.read()
+                self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.ERROR)
+                self.assertEqual(report.quotas, [])
+                stored, = usage_store.load().values()
+                self.assertEqual(stored.get("attempt_outcome"), agent_accounts.UsageReadOutcome.ERROR)
+                self.assertEqual(stored.get("weekly"), before.get("weekly"))
+                self.assertEqual(stored.get("weekly_fable"), before.get("weekly_fable"))
+
+    def test_checked_usage_account_rejects_a_changed_sign_in_before_claiming_a_read(self) -> None:
+        folder = self.home / ".claude2"
+        folder.mkdir()
+        expected = agent_accounts.NumberedAccount("claude2", folder, "shared@example.invalid")
+        identity_file = folder / ".claude.json"
+        _ = identity_file.write_text(json.dumps({"oauthAccount": {"emailAddress": "other@example.invalid"}}))
+        with (patch.object(agent_accounts, "claude_credentials", return_value={
+                  "claudeAiOauth": {"accessToken": "fixture", "subscriptionType": "max"}}),
+              patch.object(agent_accounts, "command_json", side_effect=AssertionError("unexpected CLI call")),
+              patch.object(urllib.request, "urlopen", side_effect=self.response) as read):
+            rejected = agent_accounts.claude_live(expected)
+            self.assertEqual(rejected.usage_read_outcome, agent_accounts.UsageReadOutcome.CREDENTIALS_UNAVAILABLE)
+            self.assertIsNone(rejected.email)
+            self.assertEqual(usage_store.load(), {})
+            read.assert_not_called()
+            _ = identity_file.write_text(json.dumps({"oauthAccount": {"emailAddress": expected.login.upper()}}))
+            accepted = agent_accounts.claude_live(expected)
+        read.assert_called_once()
+        self.assertEqual(accepted.usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+        self.assertEqual(accepted.source, agent_accounts.ClaudeDirectorySource(folder))
 
     def test_signed_out_cli_exit_preserves_the_last_good_reading(self) -> None:
         folder = self.home / ".claude2"

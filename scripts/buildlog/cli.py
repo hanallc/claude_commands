@@ -15,7 +15,7 @@
   buildlog ci                       record new GitHub Actions run attempts
   buildlog launches                 collect example build and start times from Claude Code
   buildlog disk                     measure disk usage for the next report
-  buildlog sample                   record memory counters, check for idle Mac test waits, save machine facts
+  buildlog sample                   record memory counters, check machine waits and memory stops, save machine facts
   buildlog snapshot                 record slice and zram counters now
   buildlog memory START END         report memory between offset-bearing instants
   buildlog usage-hours [YYYY-MM-DD]  measured memory, CPU, disk and free pool tokens over 24 h
@@ -149,6 +149,11 @@ def schema() -> int:
         for name, kind, about in columns:
             print(f"  {name.ljust(width)}  {kind.split()[0]:<7}  {about}")
         print()
+    print(f"TABLE gate_read_sets -- {index.READ_SETS_ABOUT}")
+    print("  id      INTEGER  gate_modules.folder_scans_set or gate_modules.content_reads_set")
+    print("  digest  BLOB     SHA-256 of value")
+    print("  value   TEXT     sorted JSON list")
+    print()
     print("VIEWS")
     for view, (about, _) in index.VIEWS.items():
         print(f"  {view}: {about}")
@@ -219,7 +224,8 @@ def moments_report(args: list[str]) -> int:
         return 2
     connection = index.read_only()
     try:
-        print("\n".join(report.moments_section(connection, day)))
+        classes = report.RebuildClasses()
+        print("\n".join(report.moments_section(connection, day, classes)))
     finally:
         connection.close()
     return 0
@@ -243,9 +249,10 @@ def aws_snapshot() -> int:
 
 
 def aws_page() -> int:
+    from scripts.alerts import aws_reads
     from scripts.aws_target import aws_page
 
-    return aws_page.publish_configured()
+    return aws_page.publish_configured(notice_sender=aws_reads.send_notice)
 
 
 def hourly() -> int:
@@ -318,6 +325,46 @@ def run_in_user_zone() -> None:
                 f"{zone.key!r}: process offset {process_offset} differs from zoneinfo offset "
                 + f"{expected_offset} at {at.isoformat()}"
             )
+
+
+def sample_pass() -> None:
+    """Take one sample and run the natedev watches. Each pass reads each config file and step record once."""
+    from scripts.buildlog import ci
+    from scripts.buildlog import machine_watch
+    from scripts.buildlog import sample
+    from scripts.buildlog import store
+    from scripts.direct import step_record
+    from scripts.lib import conf
+
+    with conf.one_read_per_file(), step_record.saved_reads(store.root() / "step_reads.json"):
+        taken = sample.sample()
+        if taken.host == "natedev":
+            try:
+                machine_watch.watch_once(machine_watch.watch_paths(), taken.at)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"buildlog sample: machine watch failed: {error}", file=sys.stderr)
+            from scripts.build_queue import head_stall
+
+            try:
+                _ = head_stall.watch_once(head_stall.default_paths(), taken.at)
+            except (OSError, ValueError) as error:
+                print(f"buildlog sample: head-stall check failed: {error}", file=sys.stderr)
+            from scripts.buildlog import machine_facts
+
+            try:
+                _ = machine_facts.sample_once(machine_facts.state_path(), taken.at)
+            except OSError as error:
+                print(f"buildlog sample: machine facts not saved: {error}", file=sys.stderr)
+            from scripts.buildlog import memory_stop
+
+            try:
+                memory_stop.watch_once(taken.host, taken.at)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"buildlog sample: memory stop check failed: {error}", file=sys.stderr)
+            try:
+                ci.check_runner_losses()
+            except (OSError, ValueError) as error:
+                print(f"buildlog sample: CI rerun check failed: {error}", file=sys.stderr)
 
 
 def main(argv: list[str]) -> int:
@@ -408,37 +455,32 @@ def main(argv: list[str]) -> int:
     if command == "disk":
         from scripts.buildlog import disk
 
+        from scripts.lib import conf
+        from scripts.lint import sweep
+
         try:
             disk.write_snapshot(disk.snapshot())
         except disk.InvalidFloor as error:
             print(f"buildlog disk: {error}", file=sys.stderr)
             return 1
+        # The floor alert reads the new measurement for its folder list. The check removes nothing.
+        try:
+            sweep.check_floor()
+        except (conf.Unusable, OSError) as error:
+            print(f"buildlog disk: floor check: {error}", file=sys.stderr)
+            return 1
+        # Low build disk is one more trigger of the one unused-folder sweep (L2828 item c).
+        try:
+            _ = sweep.start_low_disk_sweep()
+        except (conf.Unusable, OSError, ValueError) as error:
+            print(f"buildlog disk: low-disk sweep: {error}", file=sys.stderr)
+            return 1
         return 0
     if command == "sample":
-        from scripts.buildlog import sample
-        from scripts.buildlog import machine_watch
-
         if rest:
             print("usage: buildlog sample", file=sys.stderr)
             return 2
-        taken = sample.sample()
-        if taken.host == "natedev":
-            try:
-                machine_watch.watch_once(machine_watch.watch_paths(), taken.at)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"buildlog sample: machine watch failed: {error}", file=sys.stderr)
-            from scripts.build_queue import head_stall
-
-            try:
-                _ = head_stall.watch_once(head_stall.default_paths(), taken.at)
-            except (OSError, ValueError) as error:
-                print(f"buildlog sample: head-stall check failed: {error}", file=sys.stderr)
-            from scripts.buildlog import machine_facts
-
-            try:
-                _ = machine_facts.sample_once(machine_facts.state_path(), taken.at)
-            except OSError as error:
-                print(f"buildlog sample: machine facts not saved: {error}", file=sys.stderr)
+        sample_pass()
         return 0
     if command == "snapshot":
         from scripts.buildlog import memory

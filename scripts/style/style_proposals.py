@@ -10,44 +10,59 @@ except FileNotFoundError:
 import argparse
 import hashlib
 import json
+import os
 import re
+import sqlite3
+import stat
 import subprocess
 import sys
+import time
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import Enum
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from types import UnionType
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
 from urllib.parse import quote
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.style import coverage_report
 from scripts.style import rules, style_config
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.style.approved_renames import (ApprovedRename, BindingRename, BindingScope, NoAppliedCheck, RenameNotApplied,
                               approved_rename, binding_rename, BindingScopeReader)
-from scripts.style.add_style import NoStyleProduction, StandingStyleProduction, configured_style_production
-from scripts.style.declarations import declaration_line
+from scripts.style.declarations import Declaration, declaration_line
 from scripts.production.issues import Issue, frontmatter, plain
-from scripts.production import session_staff, staff, unit_config, unit_lookup
+from scripts.production import proposal_issue, record_store, session_staff, staff, unit_config, unit_lookup
 from scripts.production.proposal_issue import (GOAL, INHERITED_FIELDS, STAR, ApprovedDecision, DecisionNotFiled, DeclinedDecision, Refusal,
                             UnansweredDecision, staff_reference, approve_unanswered, decision_answer, decision_file, fill_ranking,
                             proposal_store_issues, refresh_decision, require_generated_body)
 from scripts.style.unit_files import file_text, git, unit_file_holders
 from scripts.style.unit_plans import PilotScope, crate_in_scope, family_pilot_scopes
-from scripts.lib import build_folders
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.lib.user_zone import user_zone
+
+if TYPE_CHECKING:
+    from scripts.style.add_style import NoStyleProduction, StandingStyleProduction
 
 
 def proposal_command(*arguments: str) -> None:
+    if len(arguments) == 2 and arguments[0] == "start":
+        path = Path(arguments[1]).expanduser()
+        today = datetime.now(user_zone()).date()
+        try:
+            _ = proposal_issue.edit(path, {"stage": proposal_issue.IN_PROGRESS_STAGE}, today)
+        except (ValueError, OSError, UnicodeError) as error:
+            raise style_ledger.LedgerError(f"stderr: proposal_issue: {error}".rstrip()) from error
+        return
     result = subprocess.run(
         [str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/proposal_issue.py"), *arguments],
         capture_output=True, text=True, check=False,
@@ -56,11 +71,56 @@ def proposal_command(*arguments: str) -> None:
         raise style_ledger.LedgerError(failure_detail(result))
 
 
-def renumber() -> None:
-    result = subprocess.run([str(SCRIPTS / "lib/py"), str(SCRIPTS / "prioritize/renumber.py"), "--apply"],
-                            capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise style_ledger.LedgerError(failure_detail(result))
+def _ranking_inputs() -> str:
+    """Stamp the issue membership, goals, export and ranking program."""
+    from scripts.prioritize.renumber import GOALS_PATH, ISSUES_PATH, RANKINGS_FILENAME, VAULT_PATH
+
+    try:
+        if not stat.S_ISDIR(ISSUES_PATH.lstat().st_mode):
+            return ""
+        notes = (GOALS_PATH, *sorted(path for path in ISSUES_PATH.iterdir() if path.name.endswith(".md")))
+        if any(not stat.S_ISREG(path.lstat().st_mode) or not os.access(path, os.R_OK) for path in notes):
+            return ""
+        paths = (*notes, VAULT_PATH / RANKINGS_FILENAME, SCRIPTS / "prioritize/renumber.py",
+                 SCRIPTS / "prioritize/writer_lock.py",
+                 *(SCRIPTS.parent / path for path in STARTUP_FILES), Path(sys.executable))
+        stamps = tuple((str(path), record_store.file_stamp(path)) for path in paths)
+    except OSError:
+        return ""
+    launcher = (os.environ.get("CLAUDE_PYTHON"), os.environ.get("PATH"), sys.version)
+    return hashlib.sha256(repr((stamps, launcher)).encode()).hexdigest()
+
+
+class RankingUnverified(Enum):
+    INPUTS_UNVERIFIED = "inputs unverified"
+
+
+@overload
+def renumber(*, remember: Literal[False] = False) -> None: ...
+
+
+@overload
+def renumber(*, remember: Literal[True]) -> str | RankingUnverified: ...
+
+
+def renumber(*, remember: bool = False) -> str | RankingUnverified | None:
+    """Renumber the issues and return a stamp only for verified inputs."""
+    command = [str(SCRIPTS / "lib/py"), str(SCRIPTS / "prioritize/renumber.py")]
+    stamp = _ranking_inputs() if remember else ""
+    current = subprocess.run([*command, "--check"], capture_output=True, text=True, check=False)
+    if current.returncode:
+        result = subprocess.run([*command, "--apply"], capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise style_ledger.LedgerError(failure_detail(result))
+        if remember:
+            stamp = _ranking_inputs()
+            if stamp:
+                current = subprocess.run([*command, "--check"], capture_output=True, text=True, check=False)
+    if not remember:
+        return
+    if stamp and current.returncode == 0 and stamp == _ranking_inputs():
+        return stamp
+    return RankingUnverified.INPUTS_UNVERIFIED
 
 
 def is_decision(issue: Issue) -> bool:
@@ -133,6 +193,8 @@ def duplicate_line(duplicate: style_ledger.BareDuplicate) -> str:
 
 
 def workspace_directories(ledger: style_ledger.Ledger) -> tuple[str, ...]:
+    from scripts.style import coverage_report
+
     return tuple(member.directory for member in coverage_report.workspace(ledger, ledger.synced_commit()))
 
 
@@ -202,17 +264,38 @@ def batch_name(key: DecisionKey) -> str:
 DEFAULT_GOAL = "1 - Ship Hana"
 
 
+@dataclass
+class ProjectGoals:
+    """Read the project goals once for a group of decision writes."""
+
+    proposals: Path
+    owner: staff.StaffId | None
+    _goals: dict[str, str] = field(default_factory=dict, init=False)
+
+    @cached_property
+    def _counts(self) -> dict[str, Counter[str]]:
+        counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for issue in proposal_store_issues(self.proposals, owner=self.owner):
+            if issue.value("status") != "open" or "style" in issue.fields.get("tags", []):
+                continue
+            goal = plain(issue.value("backlog_goal"))
+            if GOAL.fullmatch(goal):
+                counts[plain(issue.value("project"))][goal] += 1
+        return counts
+
+    def goal(self, project: str) -> str:
+        if project not in self._goals:
+            counts = self._counts.get(plain(project))
+            if counts:
+                self._goals[project] = min(counts, key=lambda goal: (-counts[goal], int(goal.split(" - ", 1)[0]), goal))
+            else:
+                print(f"goal: no ranked {project} issue; default {DEFAULT_GOAL}")
+                self._goals[project] = DEFAULT_GOAL
+        return self._goals[project]
+
+
 def project_goal(proposals: Path, project: str, *, owner: staff.StaffId | None = None) -> str:
-    counts: Counter[str] = Counter()
-    for issue in proposal_store_issues(proposals, owner=owner):
-        goal = plain(issue.value("backlog_goal"))
-        if (issue.value("status") == "open" and "style" not in issue.fields.get("tags", [])
-                and plain(issue.value("project")) == plain(project) and GOAL.fullmatch(goal)):
-            counts[goal] += 1
-    if counts:
-        return min(counts, key=lambda goal: (-counts[goal], int(goal.split(" - ", 1)[0]), goal))
-    print(f"goal: no ranked {project} issue; default {DEFAULT_GOAL}")
-    return DEFAULT_GOAL
+    return ProjectGoals(proposals, owner).goal(project)
 
 
 def proposed_ranking(kind: style_ledger.FindingKind, finding_count: int, goal: str) -> str:
@@ -274,7 +357,7 @@ class RuleLinker:
 
 
 def link_rules(ledger: style_ledger.Ledger, proposals: Path) -> None:
-    owner = _style_owner(configured_style_production(ledger.repo))
+    owner = _configured_style_owner(ledger.repo)
     linker = RuleLinker(ledger.repo)
     linked = already = skipped = 0
     for issue in proposal_store_issues(proposals, owner=owner):
@@ -335,12 +418,7 @@ class DecisionWriter:
     repository: str
     standing: StandingStyleProduction | NoStyleProduction
     owner: staff.StaffId | None
-    goals: dict[str, str] = field(default_factory=dict)
-
-    def goal(self, project: str) -> str:
-        if project not in self.goals:
-            self.goals[project] = project_goal(self.proposals, project, owner=self.owner)
-        return self.goals[project]
+    goals: ProjectGoals
 
     def text(self, key: DecisionKey, findings: tuple[style_ledger.HeldFinding, ...]) -> str:
         crate = key.crate if key.crate != "." else self.repository
@@ -372,6 +450,8 @@ class DecisionWriter:
                 or isinstance(decision_answer(Issue(Path(), {name: [value] for name, value in inherited.items()})),
                               ApprovedDecision)):
             return {}
+        from scripts.style.add_style import StandingStyleProduction
+
         units = family_units(self.standing.doc) if isinstance(self.standing, StandingStyleProduction) else {}
         unit = units.get(definition.approval.family)
         if unit is None:
@@ -393,10 +473,13 @@ class DecisionWriter:
 
     def create(self, key: DecisionKey, findings: tuple[style_ledger.HeldFinding, ...],
                inherited: Mapping[str, str]) -> Path:
+        from scripts.lib import build_folders
+
         issue = self.proposals / batch_name(key)
         approval = self.rule_approval(key, inherited)
         project = issue_project(self.ledger.repo, self.repository, key.crate, self.proposals.parent)
-        ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings), self.goal(project.project))
+        ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings),
+                                   self.goals.goal(project.project))
         caller = staff.snapshot().by_current_session(staff.caller_identity())
         proposed_by = caller.id if caller is not None and caller.kind == "unit" else self.standing.name
         with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-decision-")) as scratch:
@@ -409,7 +492,8 @@ class DecisionWriter:
                              "--rule", key.rule, "--crate", key.crate, "--rule-blob", key.blob,
                              "--count", str(len(findings)), "--body-file", str(body),
                              "--proposed-ranking", ranking, "--initial-fields", json.dumps({**inherited, **approval}),
-                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path))
+                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path),
+                             "--report-after-style-update")
             issue = Path(filed_path.read_text(encoding="utf-8"))
         if approval:
             print(f"approved {issue}: rule {key.rule} is always approved")
@@ -420,7 +504,7 @@ class DecisionWriter:
         key = DecisionKey(decision.value("style_rule"), decision.value("style_crate"), decision.value("style_rule_blob"))
         findings = issue_findings(self.ledger, decision.path)
         ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings),
-                                   self.goal(plain(decision.value("project"))))
+                                   self.goals.goal(plain(decision.value("project"))))
         _ = refresh_decision(decision.path, len(findings), self.text(key, findings), ranking,
                              datetime.now(user_zone()).date())
 
@@ -429,17 +513,28 @@ def _style_owner(standing: StandingStyleProduction | NoStyleProduction) -> staff
     try:
         return staff_reference(standing.name, "showrunner").id
     except Refusal:
+        from scripts.style.add_style import StandingStyleProduction
+
         if isinstance(standing, StandingStyleProduction):
             raise
         return None
 
 
+def _configured_style_owner(repo: Path) -> staff.StaffId | None:
+    from scripts.style.add_style import configured_style_production
+
+    return _style_owner(configured_style_production(repo))
+
+
 def decision_writer(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> DecisionWriter:
+    from scripts.style.add_style import StandingStyleProduction, configured_style_production
+
     standing = configured_style_production(ledger.repo)
     holders = unit_file_holders(ledger.repo, standing.doc, ledger) if isinstance(standing, StandingStyleProduction) else {}
+    owner = _style_owner(standing)
     return DecisionWriter(ledger, proposals, parent, {rule.rule_id: rule for rule in rules.load_rules(ledger.repo)},
                           holders, RuleLinker(ledger.repo), ledger.git_common_directory(ledger.repo).parent.name, standing,
-                          _style_owner(standing))
+                          owner, ProjectGoals(proposals, owner))
 
 
 def find_decision(proposals: Path, key: DecisionKey, *, owner: staff.StaffId | None = None) -> Path | DecisionNotFiled:
@@ -582,6 +677,8 @@ class GitProposalReader:
             return ""
 
     def crate_directories(self, commit: str) -> tuple[str, ...]:
+        from scripts.style import coverage_report
+
         return tuple(member.directory for member in coverage_report.workspace(self.ledger, commit))
 
 
@@ -652,6 +749,35 @@ class FilingResult:
     skipped: tuple[Path, ...]
 
 
+@dataclass
+class FilingTimes:
+    started: float
+    part: str | None = "open"
+    part_started: float = field(init=False)
+    seconds: dict[str, float] = field(default_factory=dict[str, float])
+    findings: int = 0
+    decisions: int = 0
+
+    def __post_init__(self) -> None:
+        self.part_started = self.started
+
+    def start_part(self, part: str | None) -> None:
+        now = time.monotonic()
+        if self.part is not None:
+            self.seconds[self.part] = now - self.part_started
+        self.part = part
+        self.part_started = now
+
+    def line(self) -> str:
+        self.start_part(None)
+        seconds = self.seconds
+        return (f"style_proposals: file times open {seconds.get('open', 0):.1f} s, "
+                f"follow {seconds.get('follow', 0):.1f} s, withdrawal {seconds.get('withdrawal', 0):.1f} s, "
+                f"read {seconds.get('read', 0):.1f} s, write {seconds.get('write', 0):.1f} s "
+                f"({self.findings} findings in {self.decisions} decisions), "
+                f"refresh {seconds.get('refresh', 0):.1f} s, total {self.part_started - self.started:.1f} s")
+
+
 @dataclass(frozen=True)
 class WaiveWithAnswer:
     """The user declined the decision. Its words waive each finding that joins it."""
@@ -715,24 +841,54 @@ class DecisionFiling:
     action: JoinAction
 
 
+def confirm_list_report(issue: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
+    """Confirm the List report before any finding changes its state or destination."""
+    try:
+        proposal_issue.ensure_decision_list_report(issue, folder, owner=owner)
+    except (ValueError, OSError, UnicodeError) as error:
+        raise style_ledger.LedgerError(str(error)) from error
+
+
 def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_ledger.HeldFinding, ...]) -> DecisionFiling:
     """File the findings or waive them when their decision is declined."""
     existing = find_decision(writer.proposals, key, owner=writer.owner)
     issue = writer.create(key, items, {}) if isinstance(existing, DecisionNotFiled) else existing
     action = join_action(writer.ledger, issue)
-    apply_answer(writer.ledger, issue, action, tuple(finding.finding_id for finding in items))
-    if not isinstance(action, WaiveWithAnswer):
+    finding_ids = tuple(finding.finding_id for finding in items)
+    if isinstance(action, ReopenBuiltDecision):
+        apply_answer(writer.ledger, issue, action, finding_ids)
+    elif isinstance(action, JoinOpenDecision) and isinstance(existing, Path):
+        writer.approve_by_rule(Issue(issue, frontmatter(issue)))
+    confirm_list_report(issue, writer.proposals, owner=writer.owner)
+    if isinstance(action, WaiveWithAnswer):
+        apply_answer(writer.ledger, issue, action, finding_ids)
+    else:
         for finding in items:
             writer.ledger.file_held(finding.finding_id, issue)
     return DecisionFiling(issue, action)
 
 
-def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) -> FilingResult:
+def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, *, times: FilingTimes | None = None) -> FilingResult:
+    if times is None:
+        times = FilingTimes(time.monotonic(), part=None)
+    with ledger.on_demand_tip_facts(limit_trees=True):
+        return _file_proposals(ledger, proposals, parent, times)
+
+
+def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, times: FilingTimes) -> FilingResult:
+    from scripts.style.add_style import StandingStyleProduction
+
     writer = decision_writer(ledger, proposals, parent)
     # Filing never puts a site whose declaration moved or is gone in a decision. Its left lines wait for a person.
+    times.start_part("follow")
     follow = run_follow(writer, unfiled_and_filed(ledger), dry_run=False)
+    times.start_part(None)
     print(follow_totals(follow))
-    skipped = [*follow.skipped, *run_withdrawal(writer, dry_run=False)]
+    times.start_part("withdrawal")
+    follow_skipped = follow.skipped
+    del follow
+    skipped = [*follow_skipped, *run_withdrawal(writer, dry_run=False)]
+    times.start_part("read")
     directories = workspace_directories(ledger)
     waiting = ledger.held_findings(style_ledger.UnfiledFindingsFromOpenTickets())
     for ticket, count in sorted(Counter(finding.ticket for finding in waiting).items()):
@@ -775,6 +931,7 @@ def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) ->
     for line in sorted(waits):
         print(line)
     written: list[Path] = []
+    times.start_part("write")
     for key, items in sorted(batches.items()):
         issue = proposals / batch_name(key)
         try:
@@ -784,6 +941,8 @@ def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) ->
                 print(f"waived {len(items)} findings in {issue}: declined: {action.words}")
             else:
                 written.append(issue)
+                times.decisions += 1
+                times.findings += len(items)
                 print(f"filed {issue}")
         except (style_ledger.LedgerError, Refusal) as error:
             skipped.append(issue)
@@ -791,6 +950,7 @@ def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) ->
     # Also finish a refresh interrupted after all ledger moves reached disk.
     # Only an open decision can get new findings, so a closed one needs no repair.
     # An open decision filed before its rule was always approved leaves the user's list here, whatever its blob.
+    times.start_part("refresh")
     for decision in _open_store_issues(proposals, "style", owner=writer.owner):
         if decision.path not in skipped and is_decision(decision):
             try:
@@ -801,6 +961,7 @@ def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str) ->
             except (style_ledger.LedgerError, Refusal) as error:
                 skipped.append(decision.path)
                 print(skip_line(decision.path, error))
+    times.start_part(None)
     return FilingResult(tuple(written), tuple(skipped))
 
 
@@ -809,10 +970,10 @@ def skip_line(issue: Path, error: ValueError) -> str:
 
 
 def rank_proposals(ledger: style_ledger.Ledger, proposals: Path) -> None:
-    owner = _style_owner(configured_style_production(ledger.repo))
+    owner = _configured_style_owner(ledger.repo)
     definitions = {rule.rule_id: rule for rule in rules.load_rules(ledger.repo)}
     directories = workspace_directories(ledger)
-    goals: dict[str, str] = {}
+    goals = ProjectGoals(proposals, owner)
     ranked = 0
     for issue in _open_store_issues(proposals, "style", owner=owner):
         if not is_decision(issue):
@@ -826,10 +987,8 @@ def rank_proposals(ledger: style_ledger.Ledger, proposals: Path) -> None:
                 raise style_ledger.LedgerError(f"unknown rule {unknown[0]}")
             if len({crate_for(directories, finding.path) for finding in findings}) != 1:
                 raise style_ledger.LedgerError("findings do not form one proposal batch")
-            project = plain(issue.value("project"))
-            if project not in goals:
-                goals[project] = project_goal(proposals, project, owner=owner)
-            ranking = proposed_ranking(decision_kind(findings, definitions), len(findings), goals[project])
+            ranking = proposed_ranking(decision_kind(findings, definitions), len(findings),
+                                       goals.goal(plain(issue.value("project"))))
             if fill_ranking(issue.path, ranking):
                 ranked += 1
                 print(f"ranked {issue.path}")
@@ -897,6 +1056,17 @@ class MovedSites:
         return self.lines[key]
 
 
+def _decision_for_completion(issue: Path) -> Issue:
+    return Issue(issue, frontmatter(issue, keys=frozenset({
+        "status", "tags", "style_rule", "style_crate", "style_rule_blob", "style_answer", "style_answer_words", "unit",
+    })))
+
+
+def _decision_can_close(decision: Issue) -> bool:
+    return (is_decision(decision) and decision.value("status") == "open"
+            and isinstance(decision_answer(decision), ApprovedDecision))
+
+
 def close_finished_decision(ledger: style_ledger.Ledger, issue: Path) -> bool:
     """Close an open, approved decision when every one of its findings is built, waived or withdrawn. True when it closes.
 
@@ -906,15 +1076,12 @@ def close_finished_decision(ledger: style_ledger.Ledger, issue: Path) -> bool:
     """
     if not issue.is_file():
         return False
-    decision = Issue(issue, frontmatter(issue))
-    if (not is_decision(decision) or decision.value("status") != "open"
-            or not isinstance(decision_answer(decision), ApprovedDecision)):
+    if not _decision_can_close(_decision_for_completion(issue)):
         return False
     findings = issue_findings(ledger, issue)
     if not findings or left_to_build(findings):
         return False
-    tickets = sorted(ticket["id"] for ticket in ledger.proposal_tickets()
-                     if ticket["state"] == "merged" and issue in ledger.ticket_proposals(ticket["id"]))
+    tickets = ledger.merged_proposal_ticket_ids(issue)
     if tickets:
         reason = BUILT_REASON + ", ".join(tickets)
     else:
@@ -934,12 +1101,65 @@ def close_finished_decision(ledger: style_ledger.Ledger, issue: Path) -> bool:
     return True
 
 
+def _completion_issue_stamp(issue: Path) -> str:
+    try:
+        stamp = record_store.file_stamp(issue)
+    except OSError:
+        return ""
+    if not stat.S_ISREG(stamp[0]) or not os.access(issue, os.R_OK):
+        return ""
+    return repr(stamp)
+
+
 def complete(ledger: style_ledger.Ledger) -> None:
-    closed = [issue for issue in ledger.proposal_paths() if close_finished_decision(ledger, issue)]
-    # Complete and refill both close decisions. A close whose renumber failed is not seen again,
-    # so any merged build renumbers once more.
-    if closed or any(ticket["state"] == "merged" for ticket in ledger.proposal_tickets()):
-        renumber()
+    # Only proposals with resolved findings can close. The writer checks the current state before closing.
+    with closing(sqlite3.connect(ledger.database.resolve().as_uri() + "?mode=ro", uri=True,
+                                 timeout=style_ledger.BUSY_TIMEOUT_SECONDS)) as connection:
+        candidates = cast(list[tuple[str]], connection.execute(
+            "SELECT proposal FROM held_findings WHERE proposal<>'' AND state<>'withdrawn' "
+            + "GROUP BY proposal HAVING MIN(state IN ('built','waived')) ORDER BY proposal"
+        ).fetchall())
+        merged = connection.execute(
+            "SELECT 1 FROM tickets WHERE kind='proposal' AND state='merged' LIMIT 1"
+        ).fetchone() is not None
+    memo = ledger.database.with_name("proposal-completion-v1.json")
+    try:
+        stored = cast(dict[str, object], json.loads(memo.read_text()))
+        previous = {key: value for key, value in stored.items() if isinstance(value, str)}
+    except (AttributeError, OSError, ValueError):
+        previous = {}
+    checked: dict[str, str] = {}
+    closed = False
+    for (path,) in candidates:
+        issue = Path(path)
+        key = "issue:" + path
+        stamp = _completion_issue_stamp(issue)
+        if stamp and previous.get(key) == stamp:
+            checked[key] = stamp
+            continue
+        closed_now = close_finished_decision(ledger, issue)
+        closed |= closed_now
+        if closed_now:
+            stamp = _completion_issue_stamp(issue)
+        if stamp:
+            decision = _decision_for_completion(issue)
+            if decision.value("status") and not _decision_can_close(decision) and stamp == _completion_issue_stamp(issue):
+                checked[key] = stamp
+
+    if closed or merged:
+        ranking = _ranking_inputs() if merged and not closed else ""
+        # A failed renumber leaves no new proof, so a merged build retries it.
+        if not ranking or ranking != previous.get("ranking"):
+            verified = renumber(remember=True)
+            ranking = verified if isinstance(verified, str) else ""
+        if ranking:
+            checked["ranking"] = ranking
+    if checked != previous:
+        try:
+            style_ledger.atomic_write(memo, json.dumps(checked, sort_keys=True).encode())
+        except OSError:
+            # The next refill can repeat the checks if the memo cannot be saved.
+            pass
 
 
 def decline(ledger: style_ledger.Ledger, issue: Path, words: str) -> None:
@@ -957,8 +1177,8 @@ def decline(ledger: style_ledger.Ledger, issue: Path, words: str) -> None:
 
 
 def unwaive(ledger: style_ledger.Ledger, proposals: Path, names: tuple[str, ...], person: style_ledger.WaiveUndoneBy) -> None:
-    owner = _style_owner(configured_style_production(ledger.repo))
     """Set waived findings back to unfiled. Refuse all of them when a declined decision would waive one again at the next file."""
+    owner = _configured_style_owner(ledger.repo)
     directories = workspace_directories(ledger)
     for finding in ledger.named_held(names):
         issue = find_decision(proposals, decision_key(finding, directories), owner=owner)
@@ -1006,6 +1226,8 @@ class LegacyIssue:
 
 def off_rule_issues(ledger: style_ledger.Ledger, proposals: Path) -> tuple[Path, ...]:
     """The open issues that a style unit filed by hand through `/issue`, by name. Migrate never writes them."""
+    from scripts.style.add_style import configured_style_production
+
     proposer = configured_style_production(ledger.repo).name
     owner = staff_reference(proposer, "showrunner")
     filers = {owner.id, *(row.id for row in staff.snapshot().find(kind="unit", parent=owner.id))}
@@ -1075,8 +1297,8 @@ class MovePlan:
 
 
 def plan_moves(ledger: style_ledger.Ledger, proposals: Path, issues: list[Issue], scope: MoveScope) -> MovePlan:
-    owner = _style_owner(configured_style_production(ledger.repo))
     """Plan the move of the findings scope takes from each old issue into their decisions, and each open issue's close."""
+    owner = _configured_style_owner(ledger.repo)
     all_findings = {finding.finding_id: finding for finding in ledger.held_findings(style_ledger.AllHeldFindings())}
     open_tickets = tuple(ticket for ticket in ledger.proposal_tickets()
                          if ticket["state"] not in style_ledger.FINAL_TICKET_STATES)
@@ -1214,6 +1436,10 @@ def run_moves(ledger: style_ledger.Ledger, proposals: Path, parent: str, plan: M
     for duplicate in plan.duplicates:
         say(duplicate_line(duplicate))
     if not dry_run:
+        destinations = dict.fromkeys([*(move.issue for move in plan.moves),
+                                      *(duplicate.decision for duplicate in plan.duplicates)])
+        for issue in destinations:
+            confirm_list_report(issue, proposals, owner=writer.owner)
         if plan.refile:
             ledger.return_to_filed(plan.refile)
         for source in plan.sources:
@@ -1237,7 +1463,7 @@ def run_moves(ledger: style_ledger.Ledger, proposals: Path, parent: str, plan: M
 
 
 def migrate(ledger: style_ledger.Ledger, proposals: Path, parent: str, *, dry_run: bool = False) -> None:
-    owner = _style_owner(configured_style_production(ledger.repo))
+    owner = _configured_style_owner(ledger.repo)
     plan = plan_moves(ledger, proposals, list(_open_store_issues(proposals, "style", owner=owner)), ResumeMigration())
     _ = run_moves(ledger, proposals, parent, plan, print, dry_run=dry_run)
     off_rule = off_rule_issues(ledger, proposals)
@@ -1425,7 +1651,7 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
             continue
         if finding.finding_id in verdicts.applied:
             # The check is certain when the old name is still declared, so it refuses a verdict of applied.
-            if isinstance(ledger.applied_check(finding, commit), RenameNotApplied):
+            if isinstance(ledger.proposal_applied_check(finding, commit), RenameNotApplied):
                 raise style_ledger.LedgerError(
                     f"{issue}: finding {finding.finding_id}: the check finds the rename not applied; use --finding")
             applied.append(finding)
@@ -1437,7 +1663,7 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
         # A person who read the code of a built finding settled it, so the check does not judge it again.
         if isinstance(finding.state, style_ledger.Built) and isinstance(finding.reading, style_ledger.ReadByPerson):
             continue
-        check = ledger.applied_check(finding, commit)
+        check = ledger.proposal_applied_check(finding, commit)
         if isinstance(check, RenameNotApplied):
             unbuilt.append(finding)
         elif isinstance(check, NoAppliedCheck) and isinstance(finding.state, style_ledger.Built):
@@ -1472,6 +1698,7 @@ def file_again(ledger: style_ledger.Ledger, source: Issue, parent: str, unbuilt:
             # Open the decision first: a stop before the findings are filed again leaves it built, so complete closes it.
             if source.value("status") != "open":
                 proposal_command("reopen", str(issue))
+            confirm_list_report(issue, issue.parent, owner=_configured_style_owner(ledger.repo))
             ledger.return_to_filed(built)
     else:
         listed = set(source.fields.get("style_findings", []))
@@ -1701,42 +1928,93 @@ DeclarationChange = (style_ledger.DeclarationMoved | style_ledger.DeclarationRem
 def follow_line(outcome: DeclarationChange, tip: str) -> str:
     """The line that names what the step does to the finding."""
     finding = outcome.finding
-    site = f"{finding.finding_id} {finding.rule} {finding.path}:{finding.line}"
+    render = FollowLine(finding.finding_id, finding.rule, finding.path, finding.line).render
     if isinstance(outcome, style_ledger.FindingSite):
         match outcome.evidence:
             case style_ledger.UnchangedSite(path, line):
-                return f"follow {site} -> {path}:{line}: unchanged source site"
+                return render(FollowMessage.UNCHANGED, path=path, line=line)
             case style_ledger.NeedsJudgment(reason):
-                return f"left {site}: needs judgment: {reason}"
+                return render(FollowMessage.NEEDS_JUDGMENT, reason=reason)
             case style_ledger.FilingEligibleWithoutHistory():
-                return f"left {site}: eligible for filing without source history"
-    suffix = (style_ledger.outside_evidence_suffix(outcome.evidence)
-              if isinstance(outcome, (style_ledger.DeclarationRemoved, style_ledger.DeclarationGoneFromFile,
-                                      style_ledger.DeclaredInSeveralFiles, style_ledger.DeclaredInAnotherCrate))
-              and isinstance(outcome.evidence, style_ledger.OutsideRenameNotProven) else "")
+                return render(FollowMessage.FILING_ELIGIBLE_WITHOUT_HISTORY)
     match outcome:
         case style_ledger.OutsideRenameUnresolved():
-            return f"left {site}: {style_ledger.outside_evidence_line(outcome.evidence)}"
+            return render(FollowMessage.OUTSIDE_RENAME_UNRESOLVED, refusal=outcome.evidence)
         case style_ledger.DeclarationMoved():
-            return f"follow {site} -> {outcome.path}:{outcome.line}: {declaration_line(outcome.declaration)}"
+            return render(FollowMessage.MOVED, declaration=outcome.declaration, path=outcome.path, line=outcome.line)
         case style_ledger.DeclarationRemoved():
-            return (f"withdraw {site}: {declaration_line(outcome.declaration)} "
-                    + style_ledger.withdrawn_line(style_ledger.DeclarationGone(tip)) + suffix)
+            return render(FollowMessage.REMOVED, declaration=outcome.declaration,
+                          reason=style_ledger.DeclarationGone(tip), outside=outcome.evidence)
         case style_ledger.DeclaredInSeveralFiles():
-            return f"left {site}: {declaration_line(outcome.declaration)} declared in {', '.join(outcome.paths)}" + suffix
+            return render(FollowMessage.DECLARED_IN_SEVERAL_FILES, declaration=outcome.declaration,
+                          paths=outcome.paths, outside=outcome.evidence)
         case style_ledger.TraitIdentityUncertain():
-            return f"left {site}: {declaration_line(outcome.declaration)} trait identity uncertain"
+            return render(FollowMessage.TRAIT_IDENTITY_UNCERTAIN, declaration=outcome.declaration)
         case style_ledger.StatementNotFollowed():
-            return f"left {site}: {declaration_line(outcome.declaration)} moved to {outcome.path}; {outcome.reason}"
+            return render(FollowMessage.STATEMENT_NOT_FOLLOWED, declaration=outcome.declaration,
+                          path=outcome.path, reason=outcome.reason)
         case style_ledger.DeclaredInAnotherCrate():
-            return f"left {site}: {declaration_line(outcome.declaration)} declared in another crate: {outcome.path}" + suffix
+            return render(FollowMessage.DECLARED_IN_ANOTHER_CRATE, declaration=outcome.declaration,
+                          path=outcome.path, outside=outcome.evidence)
         case style_ledger.DeclarationRenamed():
-            return (f"built {site}: {declaration_line(outcome.declaration)} renamed to {outcome.renamed.name} "
-                    + f"in {outcome.path}:{outcome.line}")
+            return render(FollowMessage.RENAMED, declaration=outcome.declaration, name=outcome.renamed.name,
+                          path=outcome.path, line=outcome.line)
         case style_ledger.DeclarationGoneFromFile():
-            return f"left {site}: {declaration_line(outcome.declaration)} declaration gone; waive it or declare it again" + suffix
+            return render(FollowMessage.GONE_FROM_FILE, declaration=outcome.declaration, outside=outcome.evidence)
         case style_ledger.KeptForOpenBuild():
-            return f"kept {site}: open ticket {outcome.ticket} builds it"
+            return render(FollowMessage.KEPT_FOR_OPEN_BUILD, ticket=outcome.ticket)
+
+
+class FollowMessage(Enum):
+    UNCHANGED = "follow {site} -> {path}:{line}: unchanged source site"
+    NEEDS_JUDGMENT = "left {site}: needs judgment: {reason}"
+    FILING_ELIGIBLE_WITHOUT_HISTORY = "left {site}: eligible for filing without source history"
+    OUTSIDE_RENAME_UNRESOLVED = "left {site}: {refusal}"
+    MOVED = "follow {site} -> {path}:{line}: {declaration}"
+    REMOVED = "withdraw {site}: {declaration} {reason}{outside_suffix}"
+    DECLARED_IN_SEVERAL_FILES = "left {site}: {declaration} declared in {paths}{outside_suffix}"
+    TRAIT_IDENTITY_UNCERTAIN = "left {site}: {declaration} trait identity uncertain"
+    STATEMENT_NOT_FOLLOWED = "left {site}: {declaration} moved to {path}; {reason}"
+    DECLARED_IN_ANOTHER_CRATE = "left {site}: {declaration} declared in another crate: {path}{outside_suffix}"
+    RENAMED = "built {site}: {declaration} renamed to {name} in {path}:{line}"
+    GONE_FROM_FILE = "left {site}: {declaration} declaration gone; waive it or declare it again{outside_suffix}"
+    KEPT_FOR_OPEN_BUILD = "kept {site}: open ticket {ticket} builds it"
+
+
+FollowMessageField = str | int | tuple[str, ...] | Declaration | style_ledger.DeclarationGone | style_ledger.OutsideRenameNotProven
+
+_NO_OUTSIDE_EVIDENCE = style_ledger.NoOutsideEvidence()
+
+
+@dataclass(frozen=True)
+class FollowLine:
+    finding_id: str
+    rule: str
+    path: str
+    line: int
+
+    def render(self, message: FollowMessage, *,
+               outside: style_ledger.NoOutsideEvidence | style_ledger.OutsideRenameNotProven = _NO_OUTSIDE_EVIDENCE,
+               **fields: FollowMessageField) -> str:
+        """Render one follow message with fields from either selection reader."""
+        suffix = style_ledger.outside_evidence_suffix(outside) if isinstance(outside, style_ledger.OutsideRenameNotProven) else ""
+        site = f"{self.finding_id} {self.rule} {self.path}:{self.line}"
+        return message.value.format(site=site, outside_suffix=suffix,
+                                    **{name: _follow_message_field(field) for name, field in fields.items()})
+
+
+def _follow_message_field(field: FollowMessageField) -> str | int:
+    match field:
+        case Declaration():
+            return declaration_line(field)
+        case style_ledger.DeclarationGone():
+            return style_ledger.withdrawn_line(field)
+        case style_ledger.OutsideRenameNotProven():
+            return style_ledger.outside_evidence_line(field)
+        case tuple():
+            return ", ".join(field)
+        case _:
+            return field
 
 
 def approved_decision(issue: Path) -> bool:
@@ -1769,7 +2047,9 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     """
     ledger = writer.ledger
     ids = tuple(finding.finding_id for finding in findings)
-    planned = ledger.declaration_reading(ids, approved_decision)
+    del findings
+    with ledger.follow_outcomes():
+        planned = ledger.declaration_reading(ids, approved_decision)
     skipped: list[Path] = []
     for issue in sorted({outcome.finding.state.proposal for outcome in planned.outcomes
                          if (isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRemoved))
@@ -1797,16 +2077,16 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
                if isinstance(outcome.finding.state, style_ledger.Filed) and outcome.finding.state.proposal in skipped}
     # Built means approved and in the code, so the ledger builds a rename only when its decision is approved, reading
     # the answer again under its write lock. The first step after the approval builds it.
-    if dry_run:
-        reading = style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
-                                                                   if outcome.finding.finding_id not in refused))
-    elif any(isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
-             or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
-             for outcome in planned.outcomes):
-        reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
-                                             planned.tip, approved_decision)
-    else:
-        reading = planned
+    reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
+                                                                 if outcome.finding.finding_id not in refused))
+               if refused else planned)
+    if not dry_run and any(
+            isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
+            or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
+            for outcome in reading.outcomes):
+        with ledger.follow_outcomes():
+            reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
+                                                 reading.tip, approved_decision, reading=reading)
     for outcome in reading.outcomes:
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):
@@ -1846,6 +2126,7 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
 
 
 def main(argv: list[str]) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     filing = sub.add_parser("file")
@@ -1906,13 +2187,15 @@ def main(argv: list[str]) -> int:
         parser.error("unwaive --id requires a finding id")
     if args.command == "unwaive" and not args.by.strip():
         parser.error("unwaive --by requires a name")
+    times = FilingTimes(started) if args.command == "file" else None
     try:
         source = (style_ledger.preview_ledger(args.repo) if args.command in ("migrate", "reopen", "withdraw", "follow", "drop-duplicates")
                   and args.dry_run
                   else style_ledger.open_ledger(args.repo))
         with source as ledger:
-            if args.command == "file":
-                result = file_proposals(ledger, args.proposals.expanduser().resolve(), args.parent)
+            if times is not None:
+                proposals = args.proposals.expanduser().resolve()
+                result = file_proposals(ledger, proposals, args.parent, times=times)
                 if result.skipped:
                     print(f"style_proposals: skipped {len(result.skipped)} decisions", file=sys.stderr)
                     return 1
@@ -1978,6 +2261,9 @@ def main(argv: list[str]) -> int:
     except (ValueError, OSError) as error:
         print(f"style_proposals: {error}", file=sys.stderr)
         return 2
+    finally:
+        if times is not None:
+            print(times.line(), file=sys.stderr)
 
 
 class ProposalArguments(argparse.Namespace):

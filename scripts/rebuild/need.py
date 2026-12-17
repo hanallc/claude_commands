@@ -340,8 +340,13 @@ def active_system(output: str, log: str = "") -> ActiveSystem | None:
             if len(fields) != 5:
                 return unknown
             at, action, _, revision, store = fields
-            # A log entry in the same second cannot establish order.
-            if (action == "switch" and store == running and datetime.fromisoformat(at) > active_at
+            logged_at = datetime.fromisoformat(at)
+            # Compare whole-second log entries at whole-second precision.
+            if "." in at or "," in at:
+                time_matches = logged_at > active_at
+            else:
+                time_matches = logged_at >= active_at.replace(microsecond=0)
+            if (action == "switch" and store == running and time_matches
                     and REVISION.fullmatch(revision.removesuffix("-dirty"))):
                 return ActiveSystem(running, revision, line)
             return unknown

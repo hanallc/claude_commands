@@ -27,11 +27,11 @@ from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner, unit_membership
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @dataclass(frozen=True)
@@ -193,10 +193,10 @@ class CoverageReportTests(unittest.TestCase):
                                "value", "count", definition.blob, "40001").finding_id
 
     def staff_units(self, *units: str) -> None:
-        doc = self.repo / ".git/tool-based-ui-production.md"
+        doc = self.repo / ".fixture-tool-based-ui-production.md"
         doc.parent.mkdir(parents=True, exist_ok=True)
         _ = doc.write_text(f"# Style production\n- **Kind:** style\n- **Branch point:** main\n"
-                           + f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.repo}\n")
+                           + "- **Merge branch:** style/main\n")
         assignments = tuple(style_config.StyleUnitAssignment(
             next((unit for unit in units if unit == family or unit.endswith("-" + family)), f"sample-style-{family}"),
             (family,)) for family in cast(tuple[rules.Family, ...], ("names", "types", "values", "modules")))
@@ -222,7 +222,7 @@ class CoverageReportTests(unittest.TestCase):
         with style_ledger.open_ledger(self.repo) as ledger:
             self.assertEqual(coverage_report.production(ledger, self.tip).units, ())
             self.staff_units("cargo-liner-style")
-            doc = self.repo / ".git/tool-based-ui-production.md"
+            doc = self.repo / ".fixture-tool-based-ui-production.md"
             write_style_units(doc, (style_config.StyleUnitAssignment(
                 "cargo-liner-style", ("names", "types", "values", "modules")),))
             for kind in ("style", "product"):

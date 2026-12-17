@@ -12,6 +12,7 @@ from scripts.direct.verify_token_wait_test_support import VerifyTokenWaitFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
+_PROC_ROOT = Path("/proc")
 
 
 class VerifyTokenOwnershipFixture(VerifyTokenWaitFixture):
@@ -33,7 +34,7 @@ class VerifyTokenOwnershipFixture(VerifyTokenWaitFixture):
         if sys.platform != "linux":
             return super().live_group_processes(group)
         found: list[int] = []
-        for entry in Path("/proc").iterdir():
+        for entry in _PROC_ROOT.iterdir():
             if not entry.name.isdecimal():
                 continue
             pid = int(entry.name)
@@ -45,14 +46,15 @@ class VerifyTokenOwnershipFixture(VerifyTokenWaitFixture):
                 fields = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            if fields[0] != "Z" and group in (int(fields[2]), int(fields[3])):
+            if fields[0] not in ("Z", "X", "x") and group in (int(fields[2]), int(fields[3])):
                 found.append(pid)
         return found
 
-    def wait_for_group_exit(self, group: int, timeout: float = TEST_HANG_GUARD_SECS) -> None:
+    def wait_for_group_exit(self, group: int, timeout: float = TEST_HANG_GUARD_SECS,
+                            *, guardian: int = 0) -> None:
         """Observe exits without killing anything: the verifier must clean up."""
         deadline = time.monotonic() + timeout
-        while members := self.live_group_processes(group):
+        while members := [pid for pid in self.live_group_processes(group) if pid != guardian]:
             descriptors: list[int] = []
             try:
                 for pid in members:
