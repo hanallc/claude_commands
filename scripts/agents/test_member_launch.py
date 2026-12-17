@@ -132,6 +132,7 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/shot_report/shot_report.py": {  # Report sources.
         ('_host_coverage', 'else frozenset(("codex", "timings")))'),
+        ('_scan_locked', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
         ('_mac_evidence', 'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:'),
         ('report', '("codex", "Codex transcripts"),'),
         ('scan', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
