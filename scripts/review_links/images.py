@@ -232,12 +232,14 @@ def _caption_fields(title: str, look_for: tuple[str, ...], limit: int) -> ImageC
     return ImageCaption(title, lines)
 
 
-def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int) -> ConsoleDraft:
-    title, *lines = draft.text.splitlines()
+def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int, extra: str) -> ConsoleDraft:
+    if not draft.text.endswith(extra):
+        raise ValueError("Keep the picture names and review answers.")
+    title, *lines = draft.text.removesuffix(extra).splitlines()
     if any(not line.startswith("Look for:") for line in lines):
         raise ValueError("The caption needs a title and Look for lines.")
     caption = _caption_fields(title, tuple(line.removeprefix("Look for:") for line in lines), limit)
-    return ConsoleDraft(caption.text)
+    return ConsoleDraft(caption.text + extra)
 
 
 def register(image: Path, title: str, owner: staff.StaffId, subject: str,
@@ -273,9 +275,14 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     files = (image, *(path for path, _ in sequence), *((before,) if before is not None else ()))
     key = console_text.draft_key("image-caption", str(directory), owner, list_item or "", layout,
                                  *(str(path.resolve()) for path in files))
-    console_text.require(names, "list field")
-    console_text.require(caption.text, "image caption", identity=key, caption_layout=layout,
-                         prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit))
+    lines = [f"Name: {name}" for name in names]
+    if review_brief:
+        for field in ("purpose", "changes", "decision"):
+            if answer := review_brief.get(field, "").strip():
+                lines.append(f"{field.capitalize()}: {answer}")
+    extra = "".join(f"\n{line}" for line in lines)
+    console_text.require(caption.text + extra, "image caption", identity=key, caption_layout=layout, list_item=list_item,
+                         prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit, extra))
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
         record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,

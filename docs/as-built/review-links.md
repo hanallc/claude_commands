@@ -3915,6 +3915,9 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
 ~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--purpose "PURPOSE"] [--changes "CHANGES"] [--decision "DECISION"] [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
 ```
 
+- The Console checks the title, Look for lines, picture names, and three review answers as one caption.
+  Each line describes what Nate does and sees without prior knowledge.
+  The fixed check refuses other List numbers, phase IDs, and internal terms before model review.
 - Name the action and its result in the title. Give one `--look-for` for each additional point the user needs to check.
 - Supply the answers to **What is this for?**, **What changes?**, and **What do you decide?**.
   The record stores these answers as `purpose`, `changes`, and `decision` in `review_brief`.
