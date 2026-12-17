@@ -3103,7 +3103,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.relayed.clear()
 
     @contextmanager
-    def large_key_file(self) -> Iterator[None]:
+    def large_key_file(self) -> Generator[None]:
         path = send.STATE / "keys.json"
         old = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
         name = 'old:"\n雪'
