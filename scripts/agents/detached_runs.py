@@ -562,6 +562,29 @@ def _queue_delivery(path: Path) -> None:
             raise
 
 
+def _waiting_job(path: Path) -> Path:
+    return path.with_suffix(".delivery-wait")
+
+
+def _wake_delivery(path: Path, *, queued_only: bool = False) -> bool:
+    """Publish a new job generation under the same lock that retires the old one."""
+    with record_lock(path):
+        job = _delivery_job(path)
+        waiting = _waiting_job(path)
+        if queued_only and not (job.is_symlink() or waiting.exists()):
+            return False
+        if job.is_symlink():
+            if job.readlink() != path:
+                raise FileExistsError(job)
+            replacement = job.with_suffix(".wake")
+            replacement.unlink(missing_ok=True)
+            replacement.symlink_to(path)
+            _ = replacement.replace(job)
+        else:
+            _queue_delivery(path)
+        return True
+
+
 def _finish_records() -> list[Path]:
     pending: set[Path] = set()
     queue = _finish_queue()
@@ -1592,6 +1615,8 @@ class OrphanReapResult:
 
 def reap_orphan(path: Path) -> None:
     """Recover one run while keeping other records available for comparison."""
+    if not _local_run_path(path):
+        return
     record = worker_lifecycle.read_json_object(path)
     if not _is_run_record(record):
         return
@@ -2044,7 +2069,7 @@ def _complete_worker_dispatch(record: RunRecord, pane_wait: CompletionPaneWait) 
     return CompletionReplay.HANDLED
 
 
-_RUN_FILES = ("{}.log", "{}.stop-staged", "{}.exit", "{}.command-active", "{}" + HELD_RESULT_SUFFIX,
+_RUN_FILES = ("{}.log", "{}.delivery-wait", "{}.stop-staged", "{}.exit", "{}.command-active", "{}" + HELD_RESULT_SUFFIX,
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", ".{}.alert.lock", ".{}.retry.lock",
@@ -2053,7 +2078,7 @@ _RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", "
 
 def prune_finished(runs: Path) -> list[str]:
     """Delete the folder's finished runs that no reader needs; the user keeps no old run files."""
-    if not runs.is_dir():
+    if not _local_run_path(runs) or not runs.is_dir():
         return []
     with (runs / ".start.lock").open("a") as admission:
         fcntl.flock(admission, fcntl.LOCK_EX)
@@ -2146,6 +2171,18 @@ def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRe
             and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
 
 
+def _mark_prefix(transcript: BinaryIO, offset: int) -> str:
+    """Sample both ends of the saved prefix without reading a large transcript again."""
+    from hashlib import sha256
+
+    length = min(offset, 4096)
+    _ = transcript.seek(0)
+    digest = sha256(transcript.read(length))
+    _ = transcript.seek(max(length, offset - length))
+    digest.update(transcript.read(offset - transcript.tell()))
+    return digest.hexdigest()
+
+
 def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
     """Check the saved prefixes and later replies in one transcript read."""
     from hashlib import sha256
@@ -2162,18 +2199,21 @@ def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultRece
         if same and size == info.st_size and saved.get("mtime") == info.st_mtime_ns:
             return set()
         with open_transcript(source) as transcript:
-            if same and isinstance(size, int) and isinstance(offset, int) and size < info.st_size and source.suffix != ".zst":
+            if (same and isinstance(size, int) and isinstance(offset, int) and size < info.st_size
+                    and source.suffix != ".zst" and saved.get("prefix") == _mark_prefix(transcript, offset)):
                 _ = transcript.seek(offset)
                 pending = set(keys)
                 replied: set[str] = set()
             else:
+                _ = transcript.seek(0)
                 pending, replied = _verify_pane_prefixes(transcript, receipts)
             if pending and any(_is_final_reply(entry) for entry in _prune_transcript_records(transcript)):
                 replied.update(pending)
                 pending.clear()
             if pending:
                 data = {"file": [info.st_dev, info.st_ino], "size": info.st_size, "mtime": info.st_mtime_ns,
-                        "offset": transcript.tell(), "receipts": {key: keys[key] for key in pending}}
+                        "offset": transcript.tell(), "prefix": _mark_prefix(transcript, transcript.tell()),
+                        "receipts": {key: keys[key] for key in pending}}
                 write_text_atomic(mark, json.dumps(data))
             else:
                 mark.unlink(missing_ok=True)
@@ -4864,6 +4904,8 @@ def _save_delivery(path: Path, delivery: str, *, if_current: str | None = None, 
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         if not held:
             index.unlink(missing_ok=True)
+        if not _worker_result_pending(delivery):
+            _waiting_job(path).unlink(missing_ok=True)
     return delivery
 
 
@@ -5027,7 +5069,7 @@ def resume_pending_worker_results(run: Path, identity: staff.StaffId) -> None:
         for record in pending:
             path = runs / f"{record['run_id']}.json"
             if path != _SUPERVISED_RECORD.get() and not _supervisor_alive(path, record):
-                _queue_delivery(path)
+                _ = _wake_delivery(path)
                 queued.append(path)
         if queued:
             _ = _wake_finisher(record=queued[0])
@@ -5056,7 +5098,7 @@ def _resume_orphan_result(path: Path, *, replay_completion: bool = False, after_
         return
     if _held_worker_result(record.get("delivery", "")) and not (replay_completion and _needs_completion(record)):
         return
-    if _delivery_job(path).is_symlink():
+    if _wake_delivery(path, queued_only=True):
         _ = _wake_finisher(record=path)
         return
     from threading import Thread
@@ -5450,6 +5492,9 @@ def command_deliver_deferred(args: argparse.Namespace) -> int:
     path = Path(str(getattr(args, "record", "")))
     with run_file_lock(path, path.with_name(f".{path.stem}.retry.lock"), blocking=False) as claimed:
         if not claimed:
+            if path.exists():
+                _ = _wake_delivery(path)
+                _ = _wake_finisher(record=path)
             return 0
         record = _read_record_if_present(path)
         if record is None or record["status"] != "finished" or _supervisor_alive(path, record):
@@ -5851,7 +5896,8 @@ def command_deliver_finished(args: argparse.Namespace) -> int:
     with run_file_lock(path, path.with_name(f".{path.stem}.retry.lock"), blocking=False) as claimed:
         if not claimed:
             return FINISH_RETRY
-        if not job.is_symlink():
+        generation = _queue_stamp(job)
+        if generation == (0, 0):
             return 0
         owned = _SUPERVISED_RECORD.set(path)
         try:
@@ -5872,7 +5918,15 @@ def command_deliver_finished(args: argparse.Namespace) -> int:
                 elif status in (FINISH_RETRY_NOW, os.EX_CONFIG):
                     return status
                 _remove_waiter_pin(record.get("waiter_pin", {}))
-            job.unlink(missing_ok=True)
+            with record_lock(path):
+                current = _read_record_if_present(path)
+                if current is not None and _waits_for_worker(current):
+                    if generation != _queue_stamp(job):
+                        return FINISH_RETRY_NOW
+                    _waiting_job(path).touch()
+                else:
+                    _waiting_job(path).unlink(missing_ok=True)
+                job.unlink(missing_ok=True)
             return 0
         finally:
             _SUPERVISED_RECORD.reset(owned)
@@ -6027,10 +6081,10 @@ def command_finish_pending(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _drain_saved_exits(paths: Sequence[Path]) -> None:
+def _drain_saved_exits(paths: Sequence[Path], blocked: set[Path]) -> None:
     queue = _finish_queue()
     for path in paths:
-        if not path.with_suffix(".exit").is_file() or (queue / f"{path.stem}.signaled").is_file():
+        if path.parent in blocked or not path.with_suffix(".exit").is_file() or (queue / f"{path.stem}.signaled").is_file():
             continue
         try:
             with run_file_lock(path.parent, path.parent / FOLDER_FINISH_LOCK, blocking=False) as claimed:
@@ -6038,7 +6092,8 @@ def _drain_saved_exits(paths: Sequence[Path]) -> None:
                     continue
                 record = _read_record_if_present(path)
                 if record is None or not _supervisor_alive(path, record):
-                    _ = _finish_queued(path)
+                    if _finish_queued(path) == os.EX_CONFIG:
+                        blocked.add(path.parent)
         except (OSError, ValueError, SystemExit) as error:
             print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
 
@@ -6089,23 +6144,24 @@ def command_drain_results(_args: argparse.Namespace) -> int:
         delay = settings.number("result_push_retry_seconds")
         children: dict[Path, subprocess.Popen[bytes]] = {}
         launched: set[Path] = set()
+        blocked: set[Path] = set()
         with local_release_waiter(queue, queue) as changes:
             while True:
                 changes.arm()
                 paths = _finish_records()
-                _drain_saved_exits(paths)
                 for folder, child in list(children.items()):
                     status = child.poll()
                     if status is not None:
                         del children[folder]
                         if status == os.EX_CONFIG:
-                            launched.update(path for path in paths if path.parent == folder)
+                            blocked.add(folder)
+                _drain_saved_exits(paths, blocked)
                 with cancellation.deferred_stops():
                     for path in paths:
                         cancellation.check()
                         if len(children) >= limit:
                             break
-                        if path in launched or path.parent in children:
+                        if path in launched or path.parent in children or path.parent in blocked:
                             continue
                         if not (_delivery_job(path).is_symlink() or (queue / f"{path.stem}.signaled").is_file()
                                 or path.with_suffix(".exit").is_file() and (queue / path.name).is_symlink()):
@@ -6160,17 +6216,20 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 changes.wake_files = tuple(file for path in paths for file in (
                     _delivery_job(path), queue / f"{path.stem}.signaled"))
             for path in paths:
+                if delivery_blocked:
+                    break
                 if path in blocked:
                     continue
                 exit_file = path.with_suffix(".exit")
                 job = _delivery_job(path)
                 queued = (queue / path.name).is_symlink()
-                if not (queued or job.is_symlink()):
+                waiting = _waiting_job(path)
+                if not (queued or job.is_symlink() or waiting.exists()):
                     _ = records.pop(path, None)
                     continue
                 try:
                     signaled = queue / f"{path.stem}.signaled"
-                    stamp = tuple(_queue_stamp(file) for file in (job, exit_file, queue / path.name, signaled))
+                    stamp = tuple(_queue_stamp(file) for file in (job, waiting, exit_file, queue / path.name, signaled))
                     cached = records.get(path)
                     if cached and cached[0] == stamp:
                         record = cached[1]
@@ -6190,7 +6249,11 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             active = True
                             continue
                         if exit_file.is_file():
-                            if _finish_queued(path):
+                            status = _finish_queued(path)
+                            if status == os.EX_CONFIG:
+                                delivery_blocked = True
+                                break
+                            if status:
                                 blocked.add(path)
                                 continue
                             record = _read_record_if_present(path)
@@ -6198,7 +6261,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                         if queued and not exit_file.is_file():
                             (queue / path.name).unlink(missing_ok=True)
                             signaled.unlink(missing_ok=True)
-                        if job.is_symlink():
+                        if job.is_symlink() or waiting.exists():
                             owner = record["staff_id"] or record["worker"]
                             candidate = (record.get("finished_at", ""), path)
                             if owner not in ready or candidate < ready[owner]:
@@ -6206,15 +6269,21 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 except (OSError, ValueError, SystemExit) as error:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
                     active = True
+            completed = False
             for owner, child in list(deliveries.items()):
                 status = child.poll()
                 if status is None:
                     continue
                 del deliveries[owner]
+                completed = True
                 if status == os.EX_CONFIG:
                     delivery_blocked = True
                 elif status not in (0, FINISH_RETRY_NOW):
                     delivery_due[owner] = time.monotonic() + delay
+            if completed:
+                continue
+            # The oldest result keeps its place while it waits for a worker event.
+            ready = {owner: item for owner, item in ready.items() if _delivery_job(item[1]).is_symlink()}
             if not delivery_blocked:
                 for owner, (_, path) in ready.items():
                     if owner in deliveries:

@@ -31,6 +31,7 @@ import unittest
 from weakref import ref
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
@@ -1683,6 +1684,19 @@ class DetachedRunsTests(unittest.TestCase):
         assert isinstance(backend, staff.CodexBackend)
         path = self.finished_run("outside-pass", delivery="already delivered: outside-pass", pane_dispatch_id="")
         self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
+
+    def test_prune_checks_the_prefix_after_a_transcript_regrows_on_the_same_inode(self) -> None:
+        transcript = self.save_pass_stage()
+        path = self.finished_run("regrown", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+        original = transcript.read_bytes()
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        _ = transcript.write_bytes(original.replace(b"End your final reply", b"End this final reply", 1))
+        append_transcript_message(transcript, "assistant", "This reply belongs to another prompt.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        _ = transcript.write_bytes(original)
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
 
     def test_prune_keeps_a_pane_result_when_the_transcript_prefix_changes(self) -> None:
         transcript = self.save_pass_stage()
@@ -10461,6 +10475,38 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 deliver.assert_not_called()
             delay.assert_not_called()
 
+    def test_a_worker_wake_before_job_removal_retries_the_deferred_result_once(self) -> None:
+        row = self.fixture.worker(family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id="",
+                      delivery=detached_runs.WORKER_READINESS_PENDING)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        queue = Path(os.environ["DEVTOOLS_TEST_RUN_FOLDER"]) / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        job = queue / path.with_suffix(".delivery-job").name
+        job.symlink_to(path)
+        pending = send.WorkerResultNotReady("retry", "worker is not ready for input")
+
+        def wake_before_removal(pin: dict[str, str]) -> None:
+            self.assertEqual(pin, {})
+            self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"),
+                             detached_runs.WORKER_READINESS_PENDING)
+            # The worker event comes from outside the delivery process.
+            Context().run(detached_runs.resume_pending_worker_results, self.run_dir, row.id)
+
+        with (patch.object(send, "deliver_worker_text", side_effect=[pending, send.Result("sent", "received")]) as push,
+              patch.object(detached_runs, "_wake_finisher") as wake):
+            with patch.object(detached_runs, "_remove_waiter_pin", new=wake_before_removal):
+                self.assertEqual(detached_runs.main(["deliver-finished", str(path), "--automatic"]),
+                                 detached_runs.FINISH_RETRY_NOW)
+            wake.assert_called_once_with(record=path)
+            self.finish_retries(path)
+            self.assertEqual(push.call_count, 2)
+            self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"), "sent: received")
+            self.assertFalse(job.is_symlink())
+
     def test_a_waiting_worker_result_reads_no_transcript_and_attempts_once_per_event(self) -> None:
         row = self.fixture.worker(family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
@@ -10514,11 +10560,10 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             self.finish_retries(path)
             self.assertEqual(push.call_count, 3)
             alert.assert_called_once()
-            with patch.object(subprocess, "Popen") as spawn:
+            with patch.object(detached_runs, "_wake_finisher") as resume:
                 detached_runs.resume_pending_worker_results(self.run_dir, row.id)
-            spawn.assert_called_once()
-            argv = cast(list[str], spawn.call_args.args[0])
-            self.assertEqual(detached_runs.main(argv[2:]), 0)
+            resume.assert_called_once_with(record=path)
+            self.finish_retries(path)
             self.assertEqual(push.call_count, 4)
             alert.assert_called_once()
             self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: received")

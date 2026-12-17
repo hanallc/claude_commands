@@ -648,7 +648,29 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
             self.assertEqual((queue / path.name).readlink(), path)
 
-    def test_a_result_waiting_for_a_worker_releases_the_folder_for_the_next_result(self) -> None:
+    def test_direct_cleanup_cannot_reap_or_prune_outside_the_private_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            caller = root / "caller"
+            gate = root / "gate"
+            entry = self.delivery_fixture(gate, "pass")
+            queue = caller / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            path = self.queue_exit(caller, queue, entry, "outside")
+            before = path.read_bytes()
+            with patch.dict(os.environ, private_run_roots(gate)), patch.object(subprocess, "Popen") as launch:
+                detached_runs.reap_orphan(path)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
+                record = detached_run_record.read_detached_record(path)
+                record.update(status="finished", exit_code=23, delivery="sent: fixture")
+                write_text_atomic(path, json.dumps(record))
+                self.assertEqual(detached_runs.prune_finished(path.parent), [])
+                self.assertEqual(detached_run_record.read_detached_record(path), record)
+                self.assertFalse((path.parent / ".start.lock").exists())
+                launch.assert_not_called()
+
+    def test_a_worker_receives_the_waiting_result_before_its_next_result(self) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
@@ -665,13 +687,39 @@ if path.stem == "first" and not record.get("delivery"):
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
             with (patch.dict(os.environ, private_run_roots(root)), patch.object(detached_runs, "__file__", str(entry)),
                   fixture_launchers()):
-                paths = [self.queue_exit(root, queue, entry, name) for name in ("first", "second")]
-                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
-                self.wait_for_folder_cleanup(paths, queue)
-                self.assertEqual((root / "order").read_text().splitlines(), ["first", "second"])
-                self.assertEqual((root / "delivered").read_text().splitlines(), ["second"])
+                owner = staff.StaffId("fixture")
+                paths = [self.queue_exit(root, queue, entry, name, owner=owner) for name in ("first", "second")]
+                _ = subprocess.run([sys.executable, str(entry), "drain-results"], check=True, timeout=30)
+                self.assertEqual((root / "order").read_text().splitlines(), ["first"])
+                self.assertFalse((root / "delivered").exists())
                 self.assertEqual(detached_run_record.read_detached_record(paths[0]).get("delivery"),
                                  detached_runs.WORKER_READINESS_PENDING)
+                detached_runs.resume_pending_worker_results(root, owner)
+                self.wait_for_folder_cleanup(paths, queue)
+                self.assertEqual((root / "order").read_text().splitlines(), ["first", "first", "second"])
+                self.assertEqual((root / "delivered").read_text().splitlines(), ["first", "second"])
+
+    def test_a_finish_configuration_error_stops_other_workers_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            entry = self.delivery_fixture(root, "pass")
+            first = self.queue_exit(root, queue, entry, "first", owner="one")
+            second = self.queue_exit(root, queue, entry, "second", owner="two")
+            runs = first.parent
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(CONFIG.parent)}),
+                  (runs / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+                  patch.object(detached_runs, "_finish_queued", return_value=os.EX_CONFIG) as finish,
+                  patch.object(detached_runs, "_wake_finisher") as launch):
+                self.assertEqual(detached_runs.main(["finish-folder", str(runs), str(lock.fileno())]), os.EX_CONFIG)
+                finish.assert_called_once_with(first)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                finish.reset_mock()
+                self.assertEqual(detached_runs.main(["drain-results"]), 0)
+                finish.assert_called_once_with(first)
+                launch.assert_not_called()
+                self.assertEqual(second.with_suffix(".exit").read_text(), "23\n")
 
     def test_a_folder_wake_reads_only_the_changed_delivery_job(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -774,7 +822,7 @@ def deliver(path, record):
 {indent(attempt, "    ")}
     with Path({str(root / "delivered")!r}).open('a') as out:
         out.write(path.stem + chr(10))
-    detached_runs._save_delivery(path, 'delivered to fixture', if_current='')
+    detached_runs._save_delivery(path, 'delivered to fixture', if_current=record.get('delivery', ''))
     return 0
 detached_runs._attempt_finished_delivery = deliver
 raise SystemExit(detached_runs.main(sys.argv[1:]))
