@@ -3668,11 +3668,21 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
         item = list_records.load(keeper, record.path.stem)
         if not item.question_registration or item.conversation is None:
             raise ListError(f"{item.id} has no question registration.")
+        if record.guard_action is not None and (reason := _staff_question_followup_refusal(item, keeper, record)):
+            raise update_registration.RegistrationFailure(record.guard_action, reason)
         pending = record.item.get("followup")
+        if record.answer_words:
+            saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+                                 action=list_exchange.ConversationAction.ANSWER, words=record.answer_words,
+                                 reply_to=item.conversation.first, request=f"answer/{item.id}",
+                                 locked_store=locked)
+            if saved is None:
+                raise ListError("Cannot save the answer.")
+            item = saved.item
         if record.status == "closed" and item.state is not ItemState.CLOSED:
             item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
-        elif pending is not None and "review_submission" not in record.item and not any(
-                message.local_question and message.words == pending["text"]
+        elif pending is not None and item.conversation is not None and not any(
+                message.recipient is not None and message.words == pending["text"]
                 and message.id not in item.conversation.replies() and message.id not in item.conversation.cancelled
                 for message in item.conversation.messages):
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
@@ -3702,23 +3712,37 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
               record_store.keep_file_on_error(receipt)):
             _save_exchange_reservation(source.reservation, destination, "new")
             write_text_atomic(link, f"{route.keeper}/{record.path.name}\n", new_file_mode=0o600)
-            write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
             _ = _save_new_exchanges(store, number, record.item["text"], record.asker, route,
                                     (exchange,), QuestionFiling.LIVE, members, closing_source="the List",
-                                    registration=update_registration.question_metadata(record))
+                                    registration=update_registration.question_metadata(record),
+                                    reviews=(update_registration.staff_question_source_key(record),)
+                                    if "review_submission" in record.item else ())
+        write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
+
+
+def repair_question_receipt(record: update_registration.QuestionRecord) -> None:
+    key = update_registration.staff_question_source_key(record)
+    with lock_exchange_source(key) as source:
+        linked = refusal_studio_item(record, require_receipt=False)
+        if linked is None:
+            raise ListError("Cannot verify the saved refusal.")
+        destination, item = linked
+        receipt = source.reservation.with_suffix(".saved")
+        lines = [_exchange_receipt_line(destination, entry) for entry in item.filed_exchanges if entry.source_key == key]
+        write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
 
 
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
                         route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
                         members: staff.StaffSnapshot, *,
-                        closing_source: str, registration: str = "") -> ListItem:
+                        closing_source: str, registration: str = "", reviews: tuple[str, ...] = ()) -> ListItem:
     first = exchanges[0]
     kind = native_question_kind(first)
     requested_by: ListRequester = RequestedBy.NATE
     if kind is QuestionItemKind.TO_NATE and (asker := _native_prompt(exchanges).asker) is not list_exchange.Nate.USER:
         requested_by = filing_requester(asker, members)
     item = _new_item(number, title, owner, store.owner, PAGE_SOURCE,
-                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by)
+                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by, reviews=reviews)
     _require_active_producers((item.producer,), staff.authority_snapshot())
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,

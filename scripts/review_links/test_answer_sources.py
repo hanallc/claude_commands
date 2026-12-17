@@ -499,6 +499,8 @@ class AnswerSourceTests(unittest.TestCase):
         exchange, = row.filed_exchanges
         self.assertEqual(exchange.source_key, update_registration.staff_question_source_key(record))
         self.assertEqual(again.path, record.path)
+        self.assertEqual(record.path, saved_path)
+        self.assertFalse(list(record_store.default_question_folder(record.owner).glob("*.md")))
         self.assertEqual(sorted(folder.glob("L*.md")), [damaged, saved_path])
         self.assertEqual(damaged.read_text(), words)
         self.assertEqual(saved_path.read_bytes(), before_retry)
@@ -1646,6 +1648,20 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual({question.path.name for question in saved}, {"L1.md", "L2.md"})
         self.assertFalse(list(record_store.default_question_folder(parent.id).glob("*.md")))
 
+    def test_old_number_finds_a_reply_target_without_a_list_item(self) -> None:
+        key = self.native("legacy", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+            "review_id": "Q19", "followup": {"text": "How long?", "sent": "2026-11-24T15:00", "recipient": OWNER.id}})
+        target = review_items.read_reply_target(self.review, f"{OWNER.name}/Q19", MEMBERS)
+        self.assertEqual(target.key, key)
+        assert isinstance(target.source, review_items.QuestionSource)
+        self.assertEqual(the_list.records(KEEPER.id), [])
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply_record(target.source.record, "Two minutes.", OWNER.name,
+                                              identities=update_registration.QuestionStaff.for_record(MEMBERS))
+        item, = the_list.records(KEEPER.id)
+        assert item.conversation is not None
+        self.assertEqual(item.conversation.messages[-1].words, "Two minutes.")
+
     def test_old_number_finds_a_reply_target_after_filing(self) -> None:
         key = self.native("legacy", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
             "review_id": "Q19", "followup": {"text": "How long?", "sent": "2026-11-24T15:00", "recipient": OWNER.id}})
@@ -1659,6 +1675,31 @@ class AnswerSourceTests(unittest.TestCase):
         item, = the_list.records(KEEPER.id)
         assert item.conversation is not None
         self.assertEqual(item.conversation.messages[-1].words, "Two minutes.")
+
+    def registered_staff_question(self) -> update_registration.QuestionRecord:
+        entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",
+                                                    asked_by=OWNER.id)
+        update_registration.store_questions(update_registration.ProducerQuestions(OWNER), [entry],
+            update_registration.QuestionStaff.for_record(MEMBERS), last=(entry,))
+        saved = update_registration.numbered_question(OWNER.id, "Q1")
+        assert saved is not None
+        return saved
+
+    def test_staff_withdraw_retires_the_notice_without_a_second_list_lock(self) -> None:
+        saved = self.registered_staff_question()
+        with patch("scripts.notify.question_pushes.answer_saved") as retire:
+            update_registration.withdraw(update_registration.ProducerQuestions(OWNER), saved.item["text"])
+        retire.assert_called_once_with(saved.path)
+        self.assertEqual(update_registration.read_question_record(saved.path, OWNER.id).status, "closed")
+
+    def test_queue_answer_saves_the_words_on_the_list(self) -> None:
+        saved = self.registered_staff_question()
+        question = change_browser.WaitingQuestion(review_items.question_record_key(saved), OWNER.name,
+                                                   saved, OWNER, OWNER.id, OWNER.name)
+        _ = change_browser.submit_question(question, "answer", "Plan A.", change_page.DeliveryStatus(self.review))
+        row = list_records.load(KEEPER.id, saved.path.stem)
+        assert row.conversation is not None
+        self.assertEqual(row.conversation.replies()[row.conversation.first].words, "Plan A.")
 
     def test_staff_question_starts_on_the_list_and_keeps_the_reply_number(self) -> None:
         entry = update_registration.OutstandingItem(since=FILED, text="Choose a plan", question="Which plan?",
@@ -1703,6 +1744,10 @@ class AnswerSourceTests(unittest.TestCase):
         current = list_records.load(KEEPER.id, item.id)
         assert current.conversation is not None
         self.assertEqual([message.words for message in current.conversation.messages], ["Which plan?", "Plan A."])
+        current_record = update_registration.read_review_question(saved.path, OWNER.id)
+        self.assertNotIn("followup", current_record.item)
+        update_registration.review_sent_question(current_record, update_registration.ProducerQuestions(OWNER), "read", "")
+        self.assertEqual(update_registration.read_review_question(saved.path, OWNER.id).status, "closed")
 
     def test_list_ask_accepts_the_original_staff_reply_command(self) -> None:
         scope = update_registration.ProducerQuestions(OWNER)
@@ -1724,6 +1769,7 @@ class AnswerSourceTests(unittest.TestCase):
         if isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob):
             delivery.job.release()
         with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(scope, entry["text"], "Two minutes.")
             update_registration.reply(scope, entry["text"], "Two minutes.")
         current = list_records.load(KEEPER.id, item.id)
         assert current.conversation is not None

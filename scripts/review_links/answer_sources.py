@@ -2160,6 +2160,8 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                         required: bool = False) -> None:
     if update_registration.list_question_path(record.path):
+        if "permission_refusals" in record.item and the_list.refusal_needs_filing(record):
+            the_list.repair_question_receipt(record)
         return
     filing = _LiveFiling.BEST_EFFORT
     if required:
@@ -2272,11 +2274,11 @@ def conversation_source(
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                       words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
     """Accept a reply after its original command verifies the source and target."""
-    source = conversation_source(record, members, allow_import=allow_import)
+    source = conversation_source(record, members, create=allow_import, allow_import=allow_import)
     if source is None:
         return None
-    if update_registration.list_question_path(record.path) and "review_submission" not in record.item:
-        matches = [entry for entry in source.conversation.messages if entry.local_question and entry.words == prompt
+    if update_registration.list_question_path(record.path):
+        matches = [entry for entry in source.conversation.messages if entry.recipient is not None and entry.words == prompt
                    and entry.id not in source.conversation.replies() and entry.id not in source.conversation.cancelled]
         if len(matches) != 1:
             return None

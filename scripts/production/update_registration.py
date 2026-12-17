@@ -1198,6 +1198,9 @@ class QuestionRecord:
     read_snapshot: Outstanding | ParseQuestionFromFields = field(
         default=ParseQuestionFromFields(), repr=False, compare=False)
 
+    answer_words: str = field(default="", compare=False)
+    guard_action: QuestionAction | None = field(default=None, compare=False)
+
     def parsed_snapshot(self) -> Outstanding:
         """Reuse the parse from the record read."""
         if isinstance(self.read_snapshot, ParseQuestionFromFields):
@@ -1229,7 +1232,8 @@ def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None)
 
 def question_metadata(record: QuestionRecord) -> str:
     fields = dict(record.item)
-    _ = fields.pop("question", None)
+    for name in ("question", "followup", "followups"):
+        _ = fields.pop(name, None)
     return json.dumps([record.owner, record.status, fields], ensure_ascii=False)
 
 
@@ -1242,15 +1246,21 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
     fields["question"] = conversation.messages[0].words
     if conversation.turn is list_exchange.ConversationTurn.CLOSED:
         status = "closed"
-    if "review_submission" not in fields:
-        replies = conversation.replies()
-        pending = next((message for message in reversed(conversation.messages)
-                        if message.local_question and message.recipient and message.id not in replies
-                        and message.id not in conversation.cancelled), None)
-        if pending is not None and isinstance(pending.time, datetime):
-            fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"), "recipient": pending.recipient}
-        else:
-            _ = fields.pop("followup", None)
+    replies = conversation.replies()
+    asks = {message.id: message for message in conversation.messages
+            if message.action is list_exchange.ConversationAction.ASK and message.recipient is not None}
+    pending = next((message for message in reversed(asks.values())
+                    if message.id not in replies and message.id not in conversation.cancelled), None)
+    if pending is not None and isinstance(pending.time, datetime):
+        fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"), "recipient": pending.recipient}
+    else:
+        _ = fields.pop("followup", None)
+    exchanges = [{"followup": asks[key].words, "reply": reply.words} for key, reply in replies.items() if key in asks]
+    if exchanges:
+        fields["followups"] = exchanges
+        latest = next(reply for key, reply in reversed(replies.items()) if key in asks)
+        if isinstance(latest.time, datetime):
+            fields["answered_at"] = latest.time.isoformat()
     return Issue(path, {"record_type": ["question"], "status": [status], "production_id": [owner],
                         "asked_by": [str(fields["asked_by"])], "registration": [json.dumps(fields)]})
 
@@ -1797,8 +1807,13 @@ def _refusal_paths_by_owner(asker: staff.StaffId) -> Iterator[tuple[staff.StaffI
     def prefix_match(name: str) -> bool:
         return name.startswith(prefix)
 
-    for owner in dict.fromkeys(staff.StaffId(folder.parent.name) for folder in folders):
-        paths = tuple(dict.fromkeys(_matching_question_paths((record_store.default_question_folder(owner),), prefix_match)))
+    # List 2973 phase 5 removes the old refusal folders.
+    links = state_root() / "list-question-links"
+    owners = dict.fromkeys(staff.StaffId(folder.parent.name) for folder in folders)
+    if links.is_dir():
+        owners.update(dict.fromkeys(staff.StaffId(folder.name) for folder in links.iterdir() if folder.is_dir()))
+    for owner in owners:
+        paths = tuple(list_question_paths(owner)) + tuple(dict.fromkeys(_matching_question_paths((record_store.default_question_folder(owner),), prefix_match)))
         if paths:
             yield owner, paths
 
@@ -2092,9 +2107,13 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
     item = OutstandingItem(since=now.astimezone(timezone.utc).isoformat(timespec="minutes"), text=title, asked_by=asker.id,
                            permission_refusals=[draft.identity], question=body, refusal_card=card.fields())
     record = QuestionRecord(path, owner, asker.id, item, "open")
-    with wrap_question_locks(owner, wait=False):
-        # TEMPORARY: removed in List 2973 phase 2
-        _ = _publish_question(record, wait=False)
+    members = staff.snapshot()
+    with wrap_question_locks(owner, wait=False), question_numbers(wait=False) as numbers:
+        identity = numbers.next_id(path.parent)
+        record.item["review_id"] = identity
+        record = _allocate_question(record, members)
+        with numbers.write(record.path, identity, owner, folder=path.parent, new_record=True):
+            _create_question(record, members)
     console_text.clear_refusal(key)
     return record
 
@@ -2188,7 +2207,10 @@ def _write_question_text(record: QuestionRecord, text: str | None,
     if list_question_path(record.path):
         if not preview:
             save = cast(Callable[[QuestionRecord], None], _list_module().save_question_registration)
-            save(record)
+            with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
+                save(record)
+                if record.status == "closed":
+                    committed.append(record.path)
         return
     write = write_text_atomic if write is None else write
     with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
@@ -2357,8 +2379,8 @@ def record_review_log(source: Path | QuestionRecord, words: str, who: str = "nat
                       owner: staff.StaffId | None = None, check: Callable[[], object] | None = None) -> None:
     """Keep the user's action on the canonical question record."""
     if isinstance(source, Path):
-        fields = record_store.read_header(source, strict=True)
-        record, = _question_records([Issue(source, fields)], legacy_owner=owner or "")
+        # List 2973 phase 5 removes the legacy path reader.
+        record = read_question_record(source, owner or "")
     else:
         record = source
     if owner is not None and record.owner != owner:
@@ -3256,16 +3278,16 @@ def current_open_question(record: QuestionRecord, action: QuestionAction) -> Que
 def write_selected_item(selected: OpenItemRecord, production: QuestionScope, action: QuestionAction,
                         change: Callable[[OutstandingItem, datetime], None], *, close: bool = False,
                         history: Callable[[Path, OutstandingItem, datetime], None] | None = None,
-                        closed_by: str = "", protect_followup: bool = False) -> OutstandingItem:
+                        closed_by: str = "", protect_followup: bool = False, answer_words: str = "") -> OutstandingItem:
     """Write one selected Question or reminder under its owner's lock."""
     return _write_selected_item(selected, production.zone, action, change, close=close, history=history,
-                                closed_by=closed_by, protect_followup=protect_followup)
+                                closed_by=closed_by, protect_followup=protect_followup, answer_words=answer_words)
 
 
 def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: QuestionAction,
                          change: Callable[[OutstandingItem, datetime], None], *, close: bool,
                          history: Callable[[Path, OutstandingItem, datetime], None] | None,
-                         closed_by: str = "", protect_followup: bool = False) -> OutstandingItem:
+                         closed_by: str = "", protect_followup: bool = False, answer_words: str = "") -> OutstandingItem:
     path = state_root() / "outstanding" / f"{selected.owner}.json"
     suffix = ".answered.jsonl" if action == "answer" else ".history.jsonl"
     retained_history = (nullcontext() if history is None
@@ -3274,7 +3296,7 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
         now = datetime.now(zone)
         if isinstance(selected, QuestionRecord):
             followup_check: AbstractContextManager[Callable[[QuestionRecord], str] | None] = nullcontext(None)
-            if protect_followup:
+            if protect_followup and not list_question_path(selected.path):
                 locked_followup = cast(Callable[[str], AbstractContextManager[Callable[[QuestionRecord], str]]],
                                        import_module("scripts.production.the_list").locked_staff_question_followup_check)
                 followup_check = locked_followup(f"question/{selected.owner}/{selected.path.name}")
@@ -3286,7 +3308,8 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                 if close and closed_by:
                     current.item["closed_by"] = closed_by
                 save_history = None if history is None else lambda: history(path, current.item, now)
-                saved = replace(current, status="closed") if close else current
+                saved = replace(current, status="closed" if close else current.status,
+                                guard_action=action if protect_followup else None, answer_words=answer_words)
                 # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
@@ -3769,7 +3792,13 @@ def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) 
     except (RegistrationFailure, OSError):
         return False
     exchanges = current.item.get("followups", [])
-    if current.status != "open" or "followup" in current.item or not exchanges:
+    if current.status != "open" or not exchanges:
+        return False
+    if list_question_path(current.path):
+        conversation = list_records.load(staff.StaffId(current.path.parent.parent.name), current.path.stem).conversation
+        if conversation is None or conversation.messages[-1].action is not list_exchange.ConversationAction.REPLY:
+            return False
+    elif "followup" in current.item:
         return False
     return exchanges[-1]["reply"] == console_text.saved_form(text.strip(), reply_review_key(current, question_id))
 
