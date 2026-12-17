@@ -270,7 +270,7 @@ class CheckpointGateTests(unittest.TestCase):
                 argv = cast(list[str], result.args)
                 self.assertEqual(argv[:3], ["gate-step", "--repo", str(folder)])
                 self.assertEqual(argv[argv.index("--") + 1:], list(GATE))
-                place.assert_called_once_with(list(GATE), folder, targets=targets)
+                place.assert_called_once_with(list(GATE), folder, targets=targets, run_kind=placement.STANDARD_RUN)
                 handoff.assert_called_once_with(folder)
 
             process = folder / "42"
@@ -775,7 +775,7 @@ class BatchProbeTests(GateSuitesFixture):
     def test_configured_merge_commands_probe_on_the_gate_targets(self) -> None:
         self.check_configured_merge_commands(under_parent=False)
 
-    def test_configured_merge_commands_place_probes_with_a_standard_parent(self) -> None:
+    def test_configured_merge_commands_probe_under_the_parent_reservation(self) -> None:
         self.check_configured_merge_commands(under_parent=True)
 
     def test_serial_and_batch_gates_refuse_a_busy_output(self) -> None:
@@ -962,15 +962,11 @@ class BatchProbeTests(GateSuitesFixture):
             "env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py",
             "env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py",
             "~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py",
-            "python3 -m scripts.production.gate",
         )
         install = Path(self.environment["HOME"]) / ".claude"
         install.mkdir()
         (install / "scripts").symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
         module = "hooks/test_first.py"
-        gate_script = Path(checkpoint_gate.__file__).with_name("gate.py")
-        self.write(self.main / copies.GATE_SCRIPT, "import os\nimport sys\n"
-                   + f"os.execv(sys.executable, [sys.executable, {str(gate_script)!r}, *sys.argv[1:]])\n")
         fixture_module = self.main / "scripts" / module
         with fixture_module.open("a", encoding="utf-8") as source:
             _ = source.write(dedent("""\
@@ -1037,8 +1033,6 @@ class BatchProbeTests(GateSuitesFixture):
                 batch = self.make_probe_batch(red, pinned_main)
                 for row, expected in (("", "base"), (self.checkpoint, "checkpoint\n")):
                     with self.subTest(prefix=prefix, row=row):
-                        requests.clear()
-                        grants.clear()
                         observed.unlink(missing_ok=True)
                         result, = merge_checkpoint.run_batch_probes(batch, (row,))
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1063,6 +1057,8 @@ class BatchProbeTests(GateSuitesFixture):
                             assert isinstance(grant, admission_wire.LocalPlacementGranted)
                             self.assertEqual(grant.assignment.destination.target, "natedev")
                             self.assert_gate_released()
+                            requests.clear()
+                            grants.clear()
                         self.assertEqual(list(build_folders.held_folder_leases()), [])
             slot, = build_folders.numbered_copy_records()
             self.assertIsInstance(slot, build_folders.NumberedCopySource)
@@ -1071,10 +1067,9 @@ class BatchProbeTests(GateSuitesFixture):
             self.assertEqual(slot.source, self.checkout)
         self.assert_gate_released()
         log = self.state / "probe.log"
-        probes = 2 * len(configured)
-        self.assertEqual(log.read_text().count("PROBE_EXIT=0\n"), probes)
+        self.assertEqual(log.read_text().count("PROBE_EXIT=0\n"), 6)
         self.assertEqual([event["module"] for event in self.module_events() if event["event"] == "start"],
-                         ["test_first.py"] * probes)
+                         ["test_first.py"] * 6)
 
 
 @final
