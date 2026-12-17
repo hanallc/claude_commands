@@ -1851,7 +1851,10 @@ def _agent_scope_helper(*arguments: str) -> list[str]:
 
 
 class Herdr(pane_reader.HerdrReader):
-
+    def __init__(self, session: str) -> None:
+        super().__init__(session)
+        self.restore_placeholders: set[str] = set()
+        self.created_workspaces: dict[str, str] = {}
 
     def label_pane(self, pane: str, text: str) -> None:
         """Keep the pane label independent of its agent lifecycle."""

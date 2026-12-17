@@ -5807,6 +5807,8 @@ const refresh = createPageRefresh(tick);
             "scripts.build_queue.admission_service",
             "scripts.build_targets.mac_linux",
             "scripts.copies.copies",
+            "scripts.herdr.herdr",
+            "scripts.mac_test.offload",
             "scripts.production.the_list",
             "scripts.review_links.console",
         }

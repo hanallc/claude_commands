@@ -334,8 +334,6 @@ class HerdrReader:
     def __init__(self, session: str) -> None:
         self.binary: str = herdr_binary()
         self.session: str = session
-        self.restore_placeholders: set[str] = set()
-        self.created_workspaces: dict[str, str] = {}
 
     def argv(self, *arguments: str) -> list[str]:
         """The outside-pane targeting form verified with herdr 0.9.0."""
