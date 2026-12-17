@@ -1537,6 +1537,8 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
+The heading and attention table use the group name. Each count uses its own singular or plural form.
+
 The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
 Each running row's result cell shows **Show** and a compact progress bar.

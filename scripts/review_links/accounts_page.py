@@ -2084,11 +2084,13 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
     if not rows:
         return ""
     count = len(rows)
-    needs = "1 unit needs" if count == 1 else f"{count} units need"
+    group = html.escape(move.group)
+    singular = group.removesuffix("s")
+    needs = f"1 {singular} needs" if count == 1 else f"{count} {group} need"
     batch = html.escape(move.batch_id, quote=True)
     return (f'<details class="mv-attention" data-move-details="{batch}" open><summary>{needs} attention</summary>'
-            '<div class="scroll"><table aria-label="Units that need attention"><thead><tr>'
-            '<th scope="col" class="left">unit</th><th scope="col" class="left">status</th>'
+            f'<div class="scroll"><table aria-label="{group.capitalize()} that need attention"><thead><tr>'
+            f'<th scope="col" class="left">{singular}</th><th scope="col" class="left">status</th>'
             '<th scope="col" class="left">time</th><th scope="col" aria-label="action"></th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div></details>')
 

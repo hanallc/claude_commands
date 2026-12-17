@@ -283,6 +283,16 @@ class MovesBoardTests(unittest.TestCase):
                     if isinstance(row.state, moves.MemberMoveFailed)]
         self.assertEqual(failures, [(moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED)] * 2)
 
+    def test_one_producer_and_two_producers_use_the_group_name(self) -> None:
+        move = move_progress_fixture()
+        row = move.members[1]
+        for count, words in ((1, "1 producer needs"), (2, "2 producers need")):
+            rows = (row, replace(row, member=moves.MoveMember("other", "bob")))[:count]
+            card = accounts_page.moves_board((replace(move, group="producers", members=rows),), AT, timezone.utc)
+            self.assertIn(f"<summary>{words} attention</summary>", card)
+            self.assertIn(f"<small>{words.rsplit(' ', 1)[0]} ·", card)
+            self.assertIn('class="left">producer</th>', card)
+
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"),
@@ -639,7 +649,7 @@ class MovesBoardTests(unittest.TestCase):
                                                   shown_after_end=timedelta(minutes=3))
                 self.assertIn('<section class="card mv-card" aria-label="Moves">', board)
                 self.assertIn(f"Ended {end:%a %H:%M} UTC", board)
-                self.assertIn("<summary>1 unit needs attention</summary>", board)
+                self.assertIn("<summary>1 producer needs attention</summary>", board)
                 self.assertEqual(accounts_page.moves_board((move,), end + timedelta(minutes=3), timezone.utc,
                                                            shown_after_end=timedelta(minutes=3)), "")
         self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
