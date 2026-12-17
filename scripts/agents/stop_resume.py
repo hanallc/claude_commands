@@ -4703,6 +4703,30 @@ class RowHeld:
     blocker: SlotLockHolder | RestartRowHolder | QueueClaim | UnprovedRowHolder
 
 
+def _waiting_job(row: RowHeld) -> str:
+    """Keep the job name without its path or arguments."""
+    if isinstance(row.blocker, RestartRowHolder):
+        return "restart"
+    if isinstance(row.blocker, QueueClaim):
+        return "the earlier move"
+    command = row.holder.partition(": ")[2] if row.holder.startswith("pid ") else row.holder
+    try:
+        arguments = shlex.split(command)
+    except ValueError:
+        arguments = []
+    if not arguments:
+        return "another job"
+    name = Path(arguments[0]).name
+    if name in ("stop_resume.py", "agents"):
+        return _holder_operation(command)
+    return name or "another job"
+
+
+def _show_row_wait(batch: MoveBatch, row: RowHeld, account: str) -> None:
+    state = moves.MemberWaiting(datetime.now(timezone.utc), _waiting_job(row), account)
+    _write_move_progress(batch, row.session, state)
+
+
 def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: str, reason: str, holder: str,
               blocker: SlotLockHolder | RestartRowHolder | QueueClaim | UnprovedRowHolder, *, row_locked: bool = False
               ) -> RowHeld | moves.MoveSuperseded | moves.MoveStoppedByUser:
@@ -5124,8 +5148,9 @@ def _update_move_progress(batch: MoveBatch, session: str,
     row = next((row for row in progress.members if row.member.reference == reference), None)
     if row is None or not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving, moves.MemberWaiting)):
         return
-    if isinstance(row.state, moves.MemberWaiting) and not batch.members[session].test_role:
-        return
+    if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
+        if row.state.holder == result.holder and row.state.target == result.target:
+            return
     if isinstance(result, MemberStopConfirmed):
         if not isinstance(row.state, moves.MemberMoving):
             return
@@ -5173,6 +5198,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
     target = moves.move_destination(batch.target)
     updated = replace(progress, target=target if isinstance(target, str) else progress.target,
                       members=tuple(replace(item, state=state, resume_command=resume_command,
+                                            waited_for=state.holder if isinstance(state, moves.MemberWaiting) else item.waited_for,
                                             resume_message=moves.MoveResumeMessage.PENDING if resume_command else None,
                                             source_account=batch.source_accounts.get(session, item.source_account))
                                     if item is row else item for item in progress.members))
@@ -5985,10 +6011,6 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
     def handoff(chosen: Mapping[str, str], account: str) -> None:
         watch.cancel()
         watch.set_deadline()
-        for session in chosen:
-            row = held.get(session)
-            if row is not None and row.member.test_role:
-                _write_move_progress(batch, session, moves.MemberWaiting(datetime.now(timezone.utc), row.holder, account))
         _hand_over(_handoff_locked_moves(chosen, locks, account, why, warn_seconds, cause, source_accounts), held)
 
     with ExitStack() as cleanup:
@@ -6004,6 +6026,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
             began = monotonic()
             row = _lock_move_row(session, target, cleanup, admitted, user_command=batch.user_command)
             if isinstance(row, RowHeld):
+                _show_row_wait(batch, row, target)
                 watch.record(session, row)
                 continue
             batch.record_member_step(session, moves.MoveStep.ROW_LOCK, began)

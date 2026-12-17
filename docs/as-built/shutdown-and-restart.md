@@ -419,6 +419,9 @@ Only a user command sets the user-command flag:
 
 A detached `move workers --follow-role` run gets the cause and the flag of the swap that started it.
 The move cause is only a label for the move journal; it does not set the flag.
+The move record names the job that holds the row. It omits the path and arguments.
+The same member changes from waiting to moving and keeps the job name in its result.
+
 A user command takes a row that another operation holds:
 
 1. The command moves the free rows at once, and keeps no lock on a held row.

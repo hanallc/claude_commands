@@ -1628,7 +1628,7 @@ class MemberRetainedOnAccount(MemberMoveFailed):
 
 @dataclass(frozen=True)
 class MemberWaiting:
-    """A move by hand waits for the task that holds the group lock, then starts."""
+    """A job holds the member or group lock."""
 
     started: datetime
     holder: str
@@ -1711,6 +1711,7 @@ class MoveMemberProgress:
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
     resume_message: MoveResumeMessage | None = field(default=None, kw_only=True)
     resume_command: str = field(default="", kw_only=True)
+    waited_for: str = field(default="", kw_only=True)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):
@@ -2643,6 +2644,9 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     source_account = fields.get("source_account")
     if source_account is not None and not isinstance(source_account, str):
         raise ValueError("invalid source account")
+    waited_for = fields.get("waited_for", "")
+    if not isinstance(waited_for, str):
+        raise ValueError("invalid move holder")
     state = fields.get("state")
     destination = move_destination(fields["target"]) if "target" in fields else target
     step_times = _decode_step_times(fields.get("step_times"))
@@ -2650,11 +2654,11 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         return MoveMemberProgress(member, MoveQueued(), kind, source_account, step_times=step_times)
     if state == "waiting" and isinstance(holder := fields.get("holder"), str) and holder:
         return MoveMemberProgress(member, MemberWaiting(_progress_time(fields.get("started")), holder, destination),
-                                  kind, source_account, step_times=step_times)
+                                  kind, source_account, step_times=step_times, waited_for=waited_for)
     if state == "moving":
         return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination,
                                                        fields.get("stopped") is True), kind, source_account,
-                                  step_times=step_times)
+                                  step_times=step_times, waited_for=waited_for)
     elapsed = fields.get("elapsed")
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
@@ -2679,7 +2683,7 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     else:
         raise ValueError("invalid move member state")
     return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
-                              resume_message=message, resume_command=command)
+                              resume_message=message, resume_command=command, waited_for=waited_for)
 
 
 def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
@@ -2690,6 +2694,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         fields["step_times"] = _encode_step_times(row.step_times)
     if row.resume_message is not None:
         fields["resume_message"] = row.resume_message.value
+    if row.waited_for:
+        fields["waited_for"] = row.waited_for
     if row.resume_command:
         fields["resume_command"] = row.resume_command
     state = row.state

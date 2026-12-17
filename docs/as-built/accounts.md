@@ -1537,6 +1537,9 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
+The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
+The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
+
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
 The card estimates the longest remaining parallel start. It uses successful session durations for the group on the same machine.

@@ -324,13 +324,26 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn("mv-attention", board)
         self.assertFalse(actions)
 
+    def test_a_held_member_waits_for_a_named_job_then_moves(self) -> None:
+        move = move_progress_fixture()
+        row = replace(move.members[1], state=moves.MemberWaiting(AT, "herdr_upkeep.py", "claude1"))
+        waiting = replace(move, members=(row,), initiator=moves.MoveInitiator.AUTOMATIC)
+        card = accounts_page.moves_board((waiting,), AT, timezone.utc)
+        self.assertIn("praxis waits for herdr_upkeep.py to end.", card)
+        self.assertNotIn("failed", card)
+        self.assertNotIn('class="error"', card)
+        done = replace(row, state=move.members[0].state, waited_for="herdr_upkeep.py")
+        card = accounts_page.moves_board((replace(waiting, members=(done,)),), AT, timezone.utc)
+        self.assertIn("praxis moved.", card)
+        self.assertNotIn("waits for", card)
+
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"),
                                          {(move.batch_id, "member-2")})
         self.assertIn("units → claude1", board)
         self.assertIn("by hand · brain session · Started Sun 07:00 PST", board)
-        self.assertIn('aria-label="1 waiting, 1 stopping, 1 running, 1 failed"', board)
+        self.assertIn('aria-label="1 waiting, 1 stopping, 1 running, 1 not moved"', board)
         self.assertIn("<summary>1 unit needs attention</summary>", board)
         self.assertIn('<td class="left">praxis</td>', board)
         self.assertIn("Did not start.</strong> The session did not become ready.", board)
@@ -381,7 +394,7 @@ class MovesBoardTests(unittest.TestCase):
         move = replace(move, members=(*move.members[:2], stopped, stopping))
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc,
                                          shown_after_end=timedelta(minutes=10))
-        self.assertIn('aria-label="1 stopping, 1 starting, 1 running, 1 failed"', board)
+        self.assertIn('aria-label="1 stopping, 1 starting, 1 running, 1 not moved"', board)
         self.assertIn('data-move-stage="starting" style="width:25.000%"', board)
         self.assertIn('data-move-stage="stopping" style="width:25.000%"', board)
         two_starting = replace(move, members=(*move.members[:3], replace(stopping, state=stopped.state)))
@@ -389,7 +402,7 @@ class MovesBoardTests(unittest.TestCase):
         two_card = accounts_page.moves_board((two_starting,), AT + timedelta(seconds=60), timezone.utc,
                                             shown_after_end=timedelta(minutes=10))
         for view in (two_dialog, two_card):
-            self.assertIn('aria-label="2 starting, 1 running, 1 failed"', view)
+            self.assertIn('aria-label="2 starting, 1 running, 1 not moved"', view)
         self.assertNotIn("fastest", board)
         self.assertNotIn("report", board)
         self.assertIn('<div class="mv-current" data-move-active>', board)
@@ -1126,17 +1139,17 @@ window.fetch=(path,options)=>{
   close?.click();
   check(card()?.hidden && dot(),'Hide the card and keep the move running.');
   icon.click();
-  check(dialog.open && bar()?.getAttribute('aria-label')==='1 waiting, 1 stopping, 1 running, 1 failed','Show the bar in the result cell.');
+  check(dialog.open && bar()?.getAttribute('aria-label')==='1 waiting, 1 stopping, 1 running, 1 not moved','Show the bar in the result cell.');
   check(row()?.cells[3].textContent?.includes('1 running'),'Show the count in the result cell.');
   check(row() && !row().querySelector('[data-clear-move]'),'Keep Clear off the running row.');
   check(row() && !row().querySelector('[data-stop-move]'),'Keep Stop move off the compact row.');
   await refresh(1);
   check(card()?.hidden && dot(),'Keep the card closed during a refresh.');
-  check(bar()?.getAttribute('aria-label')==='1 stopping, 2 running, 1 failed','Update the bar while the card is closed.');
+  check(bar()?.getAttribute('aria-label')==='1 stopping, 2 running, 1 not moved','Update the bar while the card is closed.');
   show()?.click();
   check(!dialog.open && card()?.hidden===false,'Show opens the full card.');
   check(card()?.querySelector('[data-stop-move="units"]')?.textContent==='Stop move','Show Stop move on the full card.');
-  check(card()?.querySelector('.mv-bar')?.getAttribute('aria-label')==='1 stopping, 2 running, 1 failed','Show the same progress in the card.');
+  check(card()?.querySelector('.mv-bar')?.getAttribute('aria-label')==='1 stopping, 2 running, 1 not moved','Show the same progress in the card.');
   icon.click();
   await refresh(2);
   check(dialog.open && !dot() && icon.title==='Moves','Remove the dot when the move ends.');
@@ -7300,7 +7313,7 @@ window.fetch=async(path,options)=>{
   resultRows=[pending,failure];
   await send(accountPreview);
   check(dialog.open && alert.textContent===failure.reason && receipt(unitMembers[0],'pending') &&
-   receipt(unitMembers[3],'failed') && counts()==='1 pending · 1 failed' &&
+   receipt(unitMembers[3],'failed') && counts()==='1 pending · 1 not moved' &&
    mark(unitMembers[0])==='pending' && mark(unitMembers[3])==='failed','Results and member rows show the same failure.');
   cancel.click();openRole();await flush();
   const beforeRetry=previews.length;

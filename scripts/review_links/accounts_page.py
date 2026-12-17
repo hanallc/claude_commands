@@ -1985,6 +1985,7 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
 
 def _move_counts(move: moves.MoveProgress) -> Counter[str]:
     counts: Counter[str] = Counter()
+    active = move.active
     for row in move.members:
         if row.kind is moves.MoveMemberKind.REQUEST:
             continue
@@ -2001,7 +2002,7 @@ def _move_counts(move: moves.MoveProgress) -> Counter[str]:
                 counts["stopping"] += 1
             case moves.MoveQueued() | moves.MemberWaiting():
                 counts["waiting"] += 1
-            case moves.MemberMoveFailed(stopped=True):
+            case moves.MemberMoveFailed(stopped=True) if not active:
                 counts["failed"] += 1
             case moves.MemberMoveFailed():
                 counts["not moved"] += 1
@@ -2047,6 +2048,7 @@ def _move_stage(move: moves.MoveProgress, zone: tzinfo) -> str:
 
 def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
+    active = move.active
     ended = move.ended_at is not None or move.writer_dead
     for row in move.members:
         state = row.state
@@ -2069,7 +2071,8 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
                 if state.failure_kind is moves.MoveFailureKind.MOVE_ENDED:
                     detail = "The move ended after it stopped this session."
                 detail = detail or "The session did not become ready."
-                status = f'<strong class="error">Did not start.</strong> {html.escape(detail)}'
+                tone = "" if active else ' class="error"'
+                status = f'<strong{tone}>Did not start.</strong> {html.escape(detail)}'
             elif (state.failure_kind is moves.MoveFailureKind.USER_STOP and move.stopped is not None
                   and (source := row.account_if_skipped(move.stopped.source))):
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(source)}.'
@@ -2121,6 +2124,24 @@ def _move_time_left(move: moves.MoveProgress, history: Sequence[moves.MoveProgre
     return f"about {ceil(remaining)} s{suffix}"
 
 
+def _move_member_lines(move: moves.MoveProgress) -> str:
+    lines: list[str] = []
+    for row in move.members:
+        if row.kind is moves.MoveMemberKind.REQUEST:
+            continue
+        state = row.state
+        if isinstance(state, moves.MemberWaiting):
+            text = f"waits for {html.escape(state.holder)} to end."
+        elif row.waited_for and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
+            text = "moved."
+        elif row.waited_for and isinstance(state, moves.MemberMoving):
+            text = "starts." if state.stopped else "stops."
+        else:
+            continue
+        lines.append(f'<p class="mv-line">{html.escape(row.member.name)} {text}</p>')
+    return "".join(lines)
+
+
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
                   time_left: str = "") -> str:
     counts = _move_counts(move)
@@ -2140,7 +2161,7 @@ def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[
     estimate = f'<small>{time_left}</small>' if time_left else ""
     status = f'<p class="mv-status"><strong>{_move_stage(move, zone)}</strong>{_move_count_text(counts)}{estimate}{action}</p>'
     stopped = _stopped_move_card(move, move.stopped) if move.stopped is not None else ""
-    return head + status + _move_bar(counts) + _move_attention(move, zone, retryable) + stopped
+    return head + status + _move_bar(counts) + _move_member_lines(move) + _move_attention(move, zone, retryable) + stopped
 
 
 def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
