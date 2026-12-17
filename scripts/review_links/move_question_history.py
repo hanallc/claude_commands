@@ -74,13 +74,21 @@ def archive(root: Path, output: Path) -> list[Path]:
     return files
 
 
+@dataclass(frozen=True)
+class DeliveryQuestion:
+    words: str
+    answer: str = ""
+    message_id: str = ""
+    slot_id: str = ""
+
+
 @dataclass
 class Row:
     keeper: staff.StaffId
     item: list_records.ListItem
     records: dict[str, str] = field(default_factory=dict)
     exchanges: dict[str, ex.FiledExchange] = field(default_factory=dict)
-    slots: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    slots: dict[str, DeliveryQuestion] = field(default_factory=dict)
     intents: dict[str, tuple[ex.SendIntent, str]] = field(default_factory=dict)
 
     def include(self, value: ex.Exchange) -> None:
@@ -94,6 +102,28 @@ class Row:
             raise ValueError(f"Conflicting words for {key}")
         if not isinstance(saved.answer, ex.ExchangeAnswer):
             self.exchanges[key] = saved.updated(value)
+
+    def verify_deliveries(self, messages: tuple[ex.Message, ...]) -> None:
+        """Reserve identified Asks before matching legacy slots by their words."""
+        available = {m.id: m for m in messages if m.action is ex.ConversationAction.ASK}
+        replies = {(m.reply_to, m.words) for m in messages
+                   if m.action in (ex.ConversationAction.ANSWER, ex.ConversationAction.REPLY)}
+        by_slot = {m.source_slot: m.id for m in available.values() if m.source_slot}
+
+        def required_id(slot: DeliveryQuestion) -> str:
+            return slot.message_id or by_slot.get(slot.slot_id, "")
+
+        # An unanswered slot can match more Asks than a slot with a saved answer.
+        for name, slot in sorted(self.slots.items(), key=lambda pair: (
+                not required_id(pair[1]), not pair[1].answer)):
+            identity = required_id(slot)
+            match = next((m.id for m in available.values()
+                          if (m.id == identity if identity else not m.source_slot)
+                          and m.words.split() == slot.words.split()
+                          and (not slot.answer or (m.id, slot.answer) in replies)), None)
+            if match is None:
+                raise ValueError(f"Missing conversation words for {name}")
+            del available[match]
 
     def save(self) -> bool:
         before = self.item
@@ -160,11 +190,7 @@ class Row:
                         raise ValueError("Two messages have the same time without a reply link.")
             elif len(ordered) > 1 and not (len(ordered) == 2 and ordered[1].reply_to == ordered[0].id):
                 raise ValueError("Cannot prove the message order.")
-        for name, (identity, words, answer) in self.slots.items():
-            if not any(m.action is ex.ConversationAction.ASK and (not identity or m.id == identity)
-                    and m.words.split() == words.split() and (not answer or any(
-                    reply.reply_to == m.id and reply.words == answer for reply in ordered)) for m in ordered):
-                raise ValueError(f"Missing conversation words for {name}")
+        self.verify_deliveries(ordered)
         if (old.messages if old else ()) == ordered and before.question_history == encoded:
             return False
         the_list.save_question_history(self.keeper, before, encoded, ordered, origin, frozenset(cancelled))
@@ -257,7 +283,13 @@ class Move:
                 prompts = [event for event in events if event.who == "nate" and event.words == "question: " + exchange.question]
                 if len(prompts) == 1 and sum(e.question == exchange.question for e in saved) == 1:
                     row.exchanges[ex.exchange_message_id(exchange)] = replace(exchange, asked_at=prompts[0].time)
-        accepted = answer_sources.ExchangeVerifier(record, user_zone(), self.members, saved).resolve(key, ())
+        unresolved: list[tuple[str, int]] = []
+        accepted = answer_sources.ExchangeVerifier(record, user_zone(), self.members, saved).resolve(key, (), unresolved)
+        if unresolved or accepted.conflicting_ids:
+            count = sum(number for _, number in unresolved)
+            conflicts = ", ".join(sorted(accepted.conflicting_ids))
+            detail = f" (conflicting exchanges: {conflicts})" if conflicts else ""
+            raise ValueError(f"{key} has {count} unresolved replies{detail}")
         for exchange in accepted:
             row.include(exchange)
         if "review_submission" in record.item:
@@ -398,15 +430,16 @@ class Move:
                     response, binding=ex.ExchangeBinding(ex.QuestionSlot(identity),
                         ex.ReplyWithoutEvent.SLOT if answer else ex.ReplyWithoutEvent.NO_ANSWER)))
         if slot and slot.get("kind") != "feedback":
-            row.slots[name] = "", str(slot["text"]), str(slot.get("answer") or "")
+            row.slots[name] = DeliveryQuestion(str(slot["text"]), str(slot.get("answer") or ""),
+                                               slot_id=str(slot.get("question_id", "")))
         for slot_id, text in fields(data.get("earlier_questions", {})).items():
-            row.slots[f"{name}#earlier/{slot_id}"] = "", str(text), ""
+            row.slots[f"{name}#earlier/{slot_id}"] = DeliveryQuestion(str(text), slot_id=slot_id)
         if attempt:
             identity = str(source["question_id"])
             if source.get("item_id") != row.item.id:
                 identity = f"image/{source['item_id']}/{identity}"
             words = str(source["words"])
-            row.slots[name + "#attempt"] = identity, words, ""
+            row.slots[name + "#attempt"] = DeliveryQuestion(words, message_id=identity)
             if attempt.get("state") not in ("sent", "failed"):
                 intent = ex.SendIntent(staff.StaffId(str(attempt["recipient_id"])), str(attempt["message_id"]))
                 pending = intent, words

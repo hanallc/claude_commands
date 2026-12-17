@@ -186,7 +186,11 @@ The tool saves these records only in `question_history` as evidence.
 - Answer receipts, feedback records and picture answer files
 - Delivery metadata and the original Review logs
 
-The tool checks each delivery question and its answer against the conversation before it counts the move.
+Each delivery question must match a separate Ask in the conversation.
+The tool checks message IDs and slot IDs first. It compares words for older records without a matching ID.
+Only an Answer or Reply to that Ask can confirm the answer.
+The tool lists unresolved staff replies and conflicting exchange IDs in `failures.json`.
+It skips the entire List item when a linked note fails this check.
 It keeps a superseded original question in the conversation as a closed question.
 A saved reply link proves the order of a single question and answer when the times are missing.
 A record without a verified message order stays in the archive if the writer cannot save the item.

@@ -186,6 +186,49 @@ registration: {json.dumps(entry)}
     def test_delivery_requires_conversation_questions(self) -> None:
         self.check_missing_question({"earlier_questions": {"old": "Earlier?"}})
 
+    def ask(self, request: str, words: str) -> None:
+        saved = the_list.save_message(KEEPER.id, self.item.stem, sender=ex.Nate.USER, recipient=OWNER.id,
+                                      action=ex.ConversationAction.ASK, words=words, request=request)
+        self.assertIsNotNone(saved)
+
+    def test_repeated_slots_need_distinct_questions(self) -> None:
+        self.ask("first", "Which plan?")
+        delivery: dict[str, object] = {"earlier_questions": {"old": "Which plan?"},
+                    "question": {"question_id": "new", "text": "Which plan?"}}
+        self.check_missing_question(delivery)
+        self.ask("second", "Which plan?")
+        repaired = history.move(self.home, self.output)
+        self.assertEqual(repaired.failures, {})
+        self.assertEqual(repaired.counts["merged"], 1)
+        self.assertEqual(history.move(self.home, self.output).counts["items_written"], 0)
+
+    def test_followup_ask_cannot_supply_an_answer(self) -> None:
+        self.ask("first", "Which plan?")
+        self.ask("second", "Plan A?")
+        self.check_missing_question({"question": {"question_id": "Q1", "text": "Which plan?", "answer": "Plan A?"}})
+
+    def test_unmatched_staff_reply_blocks_the_note(self) -> None:
+        log = [{"time": "2026-11-24T14:00+00:00", "who": OWNER.id, "words": "Answer: Plan A."}]
+        self.check_unresolved_note({"review_log": json.dumps(log)}, "unresolved")
+
+    def test_conflicting_staff_replies_name_both_exchanges(self) -> None:
+        replies = [{"followup": words, "reply": "Yes.", "replied_at": "2026-11-24T14:00+00:00"}
+                   for words in ("Plan A?", "Plan B?")]
+        self.check_unresolved_note({"followups": replies}, "followup:1, followup:2")
+
+    def check_unresolved_note(self, extra: dict[str, object], reason: str) -> None:
+        path = self.note(history.VAULT, "question-reply.md")
+        prefix, registration = path.read_text().split("registration: ")
+        entry = history.read(registration.splitlines()[0])
+        entry.update(extra)
+        _ = path.write_text(prefix + "registration: " + json.dumps(entry) + "\n---\n")
+        self.link(self.item, f"question/{OWNER.id}/{path.name}")
+        before = self.item.read_bytes()
+        result = history.move(self.home, self.output)
+        self.assertIn(reason, result.failures.get(result.name(path), ""))
+        self.assertEqual(result.counts["moved"] + result.counts["merged"], 0)
+        self.assertEqual(self.item.read_bytes(), before)
+
     def test_sent_attempt_requires_conversation_question(self) -> None:
         self.check_missing_question({"question_attempt": {"state": "sent", "source": {
             "path": str(self.item), "item_id": self.item.stem, "question_id": "Q9", "words": "Missing?"}}})
