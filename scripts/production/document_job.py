@@ -9,7 +9,7 @@ import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.accounts import accounts
 from scripts.agents import remote
@@ -17,7 +17,7 @@ from scripts.astra import astra_work, design_roles
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
-from scripts.production import staff, worker_admission
+from scripts.production import plan_write, staff, worker_admission
 from scripts.production.development_roles import document_job_caller_kind, is_test_kind
 from scripts.whoami import quota_state
 
@@ -72,6 +72,24 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path, *,
     return environment, arguments
 
 
+def check_plan_writer(home: Path, checkout: Path, arguments: list[str]) -> None:
+    """Codex merges server settings. Refuse an inherited server before launch."""
+    from scripts.lib.agent_program import resolve_program
+
+    try:
+        result = subprocess.run([resolve_program("codex", include_home_installation=False), *arguments,
+                                 "mcp", "list", "--json"], cwd=checkout, env={**os.environ, "CODEX_HOME": str(home)},
+                                capture_output=True, text=True, check=True, timeout=10)
+        servers = cast(object, json.loads(result.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise ValueError("Codex could not verify the plan writer.") from error
+    match servers:
+        case [{"name": "plan_write", "enabled": True}]:
+            return
+        case _:
+            raise ValueError("The Codex account must enable only the plan_write server.")
+
+
 def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
                          caller_kind: staff.Kind) -> tuple[astra_work.JobProfile, dict[str, str], list[str]]:
     from scripts.agents import member_launch
@@ -97,29 +115,29 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
                      "--mcp-config", worker_panes.CLAUDE_REVIEW_MCP, "--disable-slash-commands", "-n", job.name]
     else:
         key = "CODEX_HOME"
-        sandbox = "workspace-write" if job.brief.role == "designer" else "read-only"
         context_path = folder / "context.md"
         documents: list[str] = []
         for name in ("full-brief.md", "documents.md"):
             source = folder / name
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
-        options = ["-c", "mcp_servers={}"]
         if job.brief.role == "designer":
-            options.extend(("--disable", "shell_tool", "--disable", "unified_exec"))
+            options = ["-c", plan_write.codex_config(folder)]
         else:
             from scripts.astra import host_diagnostics
 
             # Every Astra consult reads host processes and locks (List 3004); the server only reads.
-            options.extend(("-c", host_diagnostics.codex_config()))
+            options = ["-c", "mcp_servers={}", "-c", host_diagnostics.codex_config()]
         if documents:
             context = "\n\n".join(documents)
             _ = atomic_file.create_text_atomic(context_path, context)
             if context_path.read_text(encoding="utf-8") != context:
                 raise ValueError("The saved document job context changed.")
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
-        arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox,
-                                                  trust_folder=checkout).arguments
+        arguments = member_launch.codex_command(options, settings=settings, sandbox="read-only",
+                                                 trust_folder=checkout).arguments
+        if job.brief.role == "designer":
+            check_plan_writer(home, checkout, arguments)
     return profile, {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
@@ -132,19 +150,20 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
         raise ValueError("The native client did not select the saved account home.")
     required = {"--model": profile.model}
     if profile.family == "codex":
-        required.update({"--sandbox": "workspace-write" if job.brief.role == "designer" else "read-only",
+        required.update({"--sandbox": "read-only",
                          "--ask-for-approval": "never"})
         context = folder / "context.md"
         if context.is_file() and f"model_instructions_file={json.dumps(str(context))}" not in arguments:
             raise ValueError("The native client did not select the saved document job context.")
-        if "mcp_servers={}" not in arguments:
+        if job.brief.role == "designer":
+            writer = plan_write.codex_config(folder)
+            servers = [arg for arg in arguments if arg.removeprefix("--config=").removeprefix("-c").lstrip().startswith("mcp_servers")]
+            if servers != [writer] or ("-c", writer) not in zip(arguments, arguments[1:]):
+                raise ValueError("The designer requires only the plan_write server for this job.")
+        elif "mcp_servers={}" not in arguments:
             raise ValueError("The native document job has MCP servers enabled.")
         if f"model_reasoning_effort={json.dumps(profile.effort)}" not in arguments:
             raise ValueError("The native client did not select the job's effort.")
-        if job.brief.role == "designer" and not {"shell_tool", "unified_exec"}.issubset(
-            value for flag, value in zip(arguments, arguments[1:]) if flag == "--disable"
-        ):
-            raise ValueError("The native document job has shell tools enabled.")
     else:
         required.update({"--effort": profile.effort,
                          "--permission-mode": "acceptEdits" if job.brief.role == "designer" else "plan",

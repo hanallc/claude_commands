@@ -24,7 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
-from scripts.production import document_job, staff, worker_admission
+from scripts.production import document_job, plan_write, staff, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 from scripts.usage import collect
@@ -675,22 +675,24 @@ class DocumentJobCleanupTests(StaffTestCase):
             agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
             clients.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
             if family == "codex":
+                self.assertNotIn("shell_tool", options)
+                self.assertNotIn("unified_exec", options)
+                sandbox = options.index("--sandbox") + 1
+                self.assertEqual(options[sandbox], "read-only")
+                self.assertEqual(options[options.index("--ask-for-approval") + 1], "never")
                 unsafe = options.copy()
-                if current.brief.role == "designer":
-                    self.assertIn("shell_tool", options)
-                    self.assertIn("unified_exec", options)
-                    index = unsafe.index("shell_tool")
-                    del unsafe[index - 1:index + 1]
-                    refusal = "The native document job has shell tools enabled."
-                else:
-                    self.assertNotIn("shell_tool", options)
-                    self.assertNotIn("unified_exec", options)
-                    sandbox = options.index("--sandbox") + 1
-                    self.assertEqual(options[sandbox], "read-only")
-                    unsafe[sandbox] = "workspace-write"
-                    refusal = "required --sandbox"
-                with self.assertRaisesRegex(ValueError, refusal):
+                unsafe[sandbox] = "workspace-write"
+                with self.assertRaisesRegex(ValueError, "required --sandbox"):
                     verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
+                if current.brief.role == "designer":
+                    writer = plan_write.codex_config(folder)
+                    self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], [writer])
+                    index = options.index(writer)
+                    for invalid in ([*options[:index], "mcp_servers={}", *options[index + 1:]],
+                                    [*options, "-c", 'mcp_servers.extra={command="other"}'],
+                                    [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
+                        with self.assertRaisesRegex(ValueError, "plan_write"):
+                            verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)
@@ -759,6 +761,7 @@ class DocumentJobCleanupTests(StaffTestCase):
               patch.object(member_launch, "document_job_account", side_effect=account),
               patch.object(accounts, "configured_launch_account", side_effect=selected_account),
               patch.object(codex_hooks, "document_job_hooks", side_effect=job_hooks),
+              patch.object(document_job, "check_plan_writer"),
               patch.object(document_job, "verify_document_job_policy", wraps=verify_policy) as policy,
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),

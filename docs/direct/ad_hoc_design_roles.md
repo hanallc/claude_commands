@@ -32,6 +32,8 @@ The native client uses the selected account home.
 Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 
 A designer can edit only the canonical plan paths in the saved job.
+A Codex designer reads the checkout through its read-only shell.
+It uses `edit_plan` and `write_plan` to edit only its listed plan files.
 A reviewer has read-only access.
 The launcher checks the native permissions before it delivers the brief.
 
