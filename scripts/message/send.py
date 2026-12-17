@@ -9863,11 +9863,19 @@ def keep_after_busy_lock(message: Message, options: Options, director: staff.Sta
 
 
 def kept_key_status(entry: QueuedMessage, state: KeyState, addresses: Iterable[str]) -> ClaimGranted | RepeatAccepted | RepeatPending:
-    """Check the original key for evidence of delivery after the queue entry was saved."""
+    """Check the original key for delivery to this recipient."""
     if "acknowledged" in state:
         return RepeatAccepted(ONCE_ACCEPTED)
     pending = pending_deliveries(state)
     status: ClaimGranted | RepeatPending = ClaimGranted()
+    # A review key identifies one attempt across retries. A batch can record delivery
+    # under the staff ID before another copy enters the staff mailbox.
+    owner = _saved_mailbox_key(entry)
+    key = entry["key"]
+    review_owner = (owner.removeprefix(STAFF_PREFIX)
+                    if key and key.startswith("review:") and owner.startswith(STAFF_PREFIX) else None)
+    if review_owner:
+        addresses = (*addresses, review_owner)
     for address in addresses:
         attempt = pending.get(address)
         reservation = attempt.get("postmaster") if attempt is not None else None
@@ -9878,7 +9886,8 @@ def kept_key_status(entry: QueuedMessage, state: KeyState, addresses: Iterable[s
                 status = RepeatPending(POSTMASTER_UNCONFIRMED)
                 continue
         last = state["last"].get(address)
-        if (last is not None and last >= entry["time"] and accepted_wait(state, address, last) is None
+        if (last is not None and (address == review_owner or last >= entry["time"])
+                and accepted_wait(state, address, last) is None
                 and (attempt is None or attempt["started"] != last)):
             return RepeatAccepted(ONCE_ACCEPTED)
     return status

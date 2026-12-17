@@ -14458,6 +14458,41 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(message.text, "Kept and urgent.")
         self.assertTrue(message.urgent)
 
+    def test_kept_review_honors_the_batch_receipt_under_the_staff_id(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        owner = send.staff_queue_key(member.id)
+        at = send.now()
+        for minutes in (-15, 15):
+            with self.subTest(minutes=minutes):
+                key = f"review:owner-{minutes}"
+                message = send.Message(member.name, "change_page", "", "New bug I495.", key)
+                send.enqueue(message, "busy", at, recipient=send.StableRecipient(owner), kept_after_busy=True)
+                saved = review_hold.ReviewMessage(message.sender, at.timestamp(), message.text,
+                                                  key=key, key_recipient=member.id)
+                send.record_released_acceptances((saved,), owner, (at + timedelta(minutes=minutes)).timestamp())
+                with mock.patch.object(repeat_guard, "check", wraps=repeat_guard.check) as guard:
+                    self.assertEqual(send.deliver_kept(member.id), 0)
+                    self.assertEqual(send.deliver_kept(member.id), 0)
+                    guard.assert_not_called()
+                self.assertEqual(self.kept_entries(member), [])
+                self.assertEqual(self.relayed, [])
+
+    def test_kept_review_still_delivers_after_a_queue_handoff_or_another_owner_receipt(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        key = "review:another-owner"
+        at = send.now()
+        message = send.Message(member.name, "change_page", "", "New report.", key)
+        send.enqueue(message, "busy", at, recipient=send.StableRecipient(send.staff_queue_key(member.id)),
+                     kept_after_busy=True)
+        send.record_acceptance(replace(message, to=member.id), at, wait=send_result.HandoffWait.QUEUED)
+        send.record_acceptance(replace(message, to="another-owner"), at)
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual([item.key for item in self.relayed], [key])
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_a_keyed_notice_retried_during_a_busy_lock_delivers_one_kept_copy(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
