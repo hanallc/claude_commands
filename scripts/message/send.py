@@ -1079,6 +1079,10 @@ class WorkerResultUnconfirmed(Result):
     """The prompt may have sent input, and the transcript receipt is missing."""
 
 
+class WorkerResultMissing(WorkerResultUnconfirmed):
+    """A complete scan of the same transcript found no result after the submission."""
+
+
 @dataclass(frozen=True)
 class WorkerResultHolderRelay:
     """The holder can receive the result after the worker lock releases."""
@@ -8539,12 +8543,36 @@ def _confirm_worker_result(worker: staff.StaffRow, pane: str, terminal: str, tex
             assert scan.before is not None
             found.append((scan.receipt(), replace(scan.before, record=scan.chain)))
     scan.boundary().save()
+    if not found and saved is not None and scan.position >= saved.position:
+        return WorkerResultMissing(*missing)
     if len(found) != 1:
         return missing
     receipt, before = found[0]
     before.save(receipt.prefix)
     return WorkerResultSubmitted(worker.id, worker.current_session, pane, terminal, worker.name, receipt,
                                  worker_panes.worker_input_digest(submitted))
+
+
+def _submitted_result(worker: staff.StaffRow, pane: str, terminal: str, text: str,
+                      boundary: ResultByteCursor | NoResultTranscript,
+                      transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript,
+                      timeout: float) -> WorkerResultSubmitted | WorkerResultUnconfirmed:
+    """Codex can publish the input after the prompt returns. Watch the file before the second scan."""
+    confirm = partial(_confirm_worker_result, worker, pane, terminal, text, boundary)
+    result = confirm()
+    if (not isinstance(result, WorkerResultMissing) or not isinstance(transcript, WorkerResultTranscript)
+            or not isinstance(staff.backend(worker), staff.CodexBackend) or timeout <= 0):
+        return result
+    deadline = time.monotonic() + operation_deadline.remaining(min(timeout, 2.0))
+    watch = worker_lifecycle.KqueueFileChanges if sys.platform == "darwin" else worker_lifecycle.LinuxFileChanges
+    reader, writer = socket.socketpair()
+    with reader, writer, closing(watch({transcript.path})) as changes:
+        while True:
+            result = confirm()
+            if not isinstance(result, WorkerResultMissing):
+                return result
+            if changes.wait(reader, deadline) is worker_lifecycle.WaitDeadlineExpired.EXPIRED:
+                return confirm()
 
 
 def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffSnapshot, run_id: str,
@@ -8827,7 +8855,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
                     try:
                         if isinstance(receipt, WorkerResultSubmission):
-                            confirmed = _confirm_worker_result(worker, state.pane, state.terminal, review_text or text, boundary)
+                            confirmed = _submitted_result(worker, state.pane, state.terminal, review_text or text,
+                                                          boundary, transcript, 0 if reason else timeout)
                             if isinstance(confirmed, WorkerResultSubmitted) or not reason:
                                 return confirmed
                         elif receipt.received(worker, membership):
