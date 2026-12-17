@@ -492,6 +492,7 @@ class ToolAccess(Enum):
     SHOWRUNNER_REVIEW = "permit Claude read tools only"
     BOUND_DESIGN = "permit edits to the bound plan files"
     DOCUMENT_REVIEW = "permit access to review inputs"
+    HOST_DIAGNOSTICS = "add the read-only host diagnostics tools"
 
 
 @dataclass(frozen=True)
@@ -1911,9 +1912,9 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
-    """Use the supplied review settings with fixed read-only Codex access."""
+    """Use the supplied review settings with read-only Codex access and the host diagnostics tools."""
     settings = models_registry.LaunchSettings("codex", model, effort, "")
-    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", ())
+    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", (), tools=ToolAccess.HOST_DIAGNOSTICS)
 
 
 def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
@@ -2001,7 +2002,11 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
 
 def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str) -> list[str]:
     if policy.settings.kind == "codex":
-        return member_launch.codex_command(operation="resume" if identity else "start", identity=identity,
+        from scripts.astra import host_diagnostics
+
+        # The sandbox hides host processes; the MCP server runs outside it and only reads.
+        tools = ("-c", host_diagnostics.codex_config()) if policy.tools is ToolAccess.HOST_DIAGNOSTICS else ()
+        return member_launch.codex_command(tools, operation="resume" if identity else "start", identity=identity,
             settings=policy.settings, sandbox=policy.sandbox, trust_folder=directory).arguments
     launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
