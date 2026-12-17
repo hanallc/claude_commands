@@ -622,6 +622,7 @@ BUILD_CONTEXTS = frozenset({"fake_cargo_output_roots"})
 TARGET_STATE_VARIABLES = frozenset({"BUILD_TARGETS_STATE_DIR", "MAC_TEST_STATE_DIR"})
 # These fixtures install environment or staff patches during setup.
 STAFF_CASES = frozenset({
+    "RetireUnitFixture", "StandingCopyFixture",
     "StaffTestCase", "ShutdownTestCase", "ShutdownRepositoryFixture", "RestartTestCase",
     "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
@@ -631,6 +632,7 @@ STAFF_CASES = frozenset({
     "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture",
 })
 CONFIG_CASES = frozenset({
+    "RetireUnitFixture", "MemoryFeedFixture", "StandingCopyFixture",
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
     "ReviewLinksServerTests",
@@ -638,6 +640,8 @@ CONFIG_CASES = frozenset({
     "ListPageFixture",
 })
 PRIVATE_CASE_PATHS = {
+    "WorktreeLifecycleFixture": ("self.root", "self.home", "self.trees"),
+    "StandingCopyFixture": ("self.base", "self.source"),
     **dict.fromkeys(("NixFixture", "ChangePageTests", "WorkerPaneTests", "FolderRenameFixture"),
                     ("self.root", "self.home", "self.temporary")),
     "MergeGateFixture": ("self.root",),
@@ -904,8 +908,13 @@ def case_fixture(qualified: str, frame: Frame, receiver: str = "self") -> None:
     if receiver:
         for path in PRIVATE_CASE_PATHS.get(name, ()):
             frame.paths[receiver + path.removeprefix("self")] = frozenset({Origin.PRIVATE})
-    if name in {"NixFixture", "FolderRenameFixture", "VerifyStepRoutesFixture"}:
+        if name == "WorktreeLifecycleFixture":
+            # The fixture prepares a mapping. Only patch.dict installs the configuration that layout_fixture writes.
+            frame.bindings[receiver + ".environment"] = ast.Dict(keys=[], values=[])
+    if name in {"NixFixture", "FolderRenameFixture", "VerifyStepRoutesFixture", "StandingCopyFixture"}:
         frame.isolation.private_build = True
+    if name == "StandingCopyFixture":
+        frame.isolation.covered.update({Access.HOME, Access.TEMPORARY})
     if name == "NixFixture":
         frame.isolation.covered.update({Access.HOME, Access.STATE})
     if name in {"StaffTestCase", "HeldRolePaneCase", "ChangePageTests", "WorkerCommandTests"}:
