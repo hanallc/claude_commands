@@ -259,11 +259,11 @@ If any message is urgent, the group is urgent.
 After delivery, the process settles the original keys and removes the rows.
 After a failure, the rows stay in the queue for the next attempt or `send.py pending`.
 The process sets the mark again for the next unlock.
-Send saves the notice deadline in each kept row.
+Send sets `kept_notice_at` in each new kept row to the send time plus `session_batch_minutes`.
 A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
-For older rows, the worker uses the original send time and the current `session_batch_minutes` setting.
+The worker delivers older rows without `kept_notice_at` but sends no late notices for them.
 The worker checks the notice deadline even if the conversation lock stays busy.
-After `session_batch_minutes`, it sends one failure notice per late row to its sender.
+At each saved deadline, it sends one failure notice to the sender if the row is still late.
 Each notice has its own key to prevent duplicate notices.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.

@@ -10045,13 +10045,6 @@ def deliver_kept_group(member: staff.StaffRow, paths: list[Path], entries: list[
     return 0
 
 
-def kept_notice_deadline(entry: QueuedMessage) -> float:
-    if "kept_notice_at" in entry:
-        return entry["kept_notice_at"]
-    # Older rows saved only the original send time.
-    return datetime.fromisoformat(entry["time"]).timestamp() + conf.read("send").number("session_batch_minutes") * 60
-
-
 def restore_kept_notices() -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
     notices: dict[staff.StaffId, float] = {}
@@ -10064,13 +10057,14 @@ def restore_kept_notices() -> dict[staff.StaffId, float]:
         for row in rows:
             if not isinstance(row, ReadableQueueRow) or not row.message.get("kept_after_busy"):
                 continue
+            deadline = row.message.get("kept_notice_at")
+            if deadline is None:
+                continue
             owner = _saved_mailbox_key(row.message)
             if not owner.startswith(STAFF_PREFIX) or (row.message["key"] or "").startswith("group-delay:"):
                 continue
             identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
-            with suppress(ValueError, OverflowError, OSError):
-                deadline = kept_notice_deadline(row.message)
-                notices[identity] = min(notices.get(identity, deadline), deadline)
+            notices[identity] = min(notices.get(identity, deadline), deadline)
     return notices
 
 
@@ -10090,7 +10084,8 @@ def report_late_kept(member: staff.StaffRow, entries: list[QueuedMessage]) -> fl
     due: list[float] = []
     states = read_key_states(require_readable=True)
     for entry in entries:
-        if (entry["key"] or "").startswith("group-delay:"):
+        deadline = entry.get("kept_notice_at")
+        if deadline is None or (entry["key"] or "").startswith("group-delay:"):
             continue
         with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
             address = (staff_queue_key(entry["sender_staff_id"]) if "sender_staff_id" in entry
@@ -10106,7 +10101,6 @@ def report_late_kept(member: staff.StaffRow, entries: list[QueuedMessage]) -> fl
             if any((state := states.get(key)) and (state.get("once_accepted") or state.get("once_confirmed"))
                    for key in (notice_key, entry.get("kept_receipt", ""))):
                 continue
-            deadline = kept_notice_deadline(entry)
             if deadline > at:
                 due.append(deadline)
                 continue

@@ -14174,6 +14174,36 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 self.assertEqual(pending.count("Second report."), 1)
                 self.assertEqual(send.pending(None), "")
 
+    def test_only_the_new_row_gets_a_notice_and_both_rows_arrive(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        self.session("id-1", "id-1")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        at = send.now()
+        owner = send.staff_queue_key(member.id)
+        path = send.queue_path(owner)
+        path.parent.mkdir(exist_ok=True)
+        old: dict[str, object] = {"to": owner, "stable_recipient": owner, "from": "id-1", "sender_native_id": "session:id-1",
+               "summary": "", "time": (at - timedelta(days=1)).isoformat(), "text": "Old report.",
+               "kept_after_busy": True, "key": None, "reason": "busy"}
+        write_text_atomic(path, json.dumps(old) + "\n")
+        self.assertNotIn(member.id, send.restore_kept_notices())
+        self.assertIsNone(send.check_kept_notices(member))
+        message = send.Message(member.name, "id-1", "", "New report.", None, stamp=send.ClaudeSender("id-1"))
+        send.enqueue(message, "busy", at, recipient=send.StableRecipient(owner), kept_after_busy=True)
+        self.assertEqual(send.restore_kept_notices()[member.id], at.timestamp() + 60)
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
+            self.assertIsNone(send.check_kept_notices(member))
+            self.assertIsNone(send.check_kept_notices(member))
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        notice, delivery = self.relayed
+        self.assertIn("New report.", notice.text)
+        self.assertNotIn("Old report.", notice.text)
+        self.assertIn("Old report.", delivery.text)
+        self.assertIn("New report.", delivery.text)
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_late_kept_rows_each_notify_the_sender_once(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
