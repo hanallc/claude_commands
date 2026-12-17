@@ -161,6 +161,30 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(page["read_at"], 200_000)
         self.assertEqual(page["read_error"], "queue unavailable")
 
+    def test_cost_read_failures_keep_the_feed_alive_and_preserve_the_last_costs(self) -> None:
+        saved = aws_costs.empty_costs(AWS_COST_TIME)
+        saved["read_at"] = AWS_COST_TIME
+        reports: list[dict[str, object]] = []
+        errors = io.StringIO()
+
+        def advance(_seconds: float) -> None:
+            report = (self.output / memory_feed.REPORT_NAME).read_text()
+            reports.append(cast(dict[str, object], json.loads(report)))
+            if len(reports) == 3:
+                raise FeedStopped
+            self.assertEqual(memory_feed.main(["refresh-report"]), 0)
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(aws_costs, "read_saved_costs", side_effect=[
+                  ledger.LedgerUnavailable("first read"), saved, ledger.LedgerUnavailable("later read")]) as costs,
+              mock.patch.object(time, "sleep", side_effect=advance), redirect_stderr(errors),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+        first = cast(int, costs.call_args_list[0].args[0])
+        self.assertEqual([report["aws_costs"] for report in reports], [aws_costs.empty_costs(first), saved, saved])
+        self.assertEqual(errors.getvalue().count("cannot read AWS costs"), 2)
+
     def test_missing_pressure_has_a_named_state(self) -> None:
         pressure = memory_feed.read_stalls()
         self.assertIsInstance(pressure["some"], memory_feed.PressureNotRecorded)
@@ -4304,6 +4328,33 @@ class MemoryFeedTests(MemoryFeedFixture):
         # fixture-1 keeps a gate_job that says the job is not recorded, so its mode does not name a job.
         self.assertEqual([(run["id"], run["job"]) for run in billed["runs_list"]],
                          [("fixture-0", "test all"), ("fixture-1", None), ("fixture-2", "test affected")])
+
+    def test_builds_reads_all_days_when_cost_files_change_on_both_attempts(self) -> None:
+        book = write_aws_cost_fixture(self.root)
+        bill, = book.bill_paths()
+        check = ledger.CostLedger.require_current_report_inputs
+        checks = 0
+
+        def change_bill(source: ledger.CostLedger, inputs: ledger.ReportDayInputs) -> None:
+            nonlocal checks
+            checks += 1
+            with bill.open("a") as stream:
+                _ = stream.write(" ")
+            check(source, inputs)
+
+        with mock.patch.object(ledger.CostLedger, "require_current_report_inputs", new=change_bill):
+            actual = aws_costs.read_saved_costs(AWS_COST_TIME)
+        self.assertEqual(checks, 2)
+        self.assertEqual(actual["days"], aws_costs.read_saved_costs(AWS_COST_TIME)["days"])
+        self.assertEqual(actual["days"][1]["amount_usd"], "12.00")
+
+    def test_builds_reads_all_days_when_the_kept_report_is_unavailable(self) -> None:
+        _ = write_aws_cost_fixture(self.root)
+        with mock.patch.object(ledger.CostLedger, "kept_build_report",
+                               side_effect=ledger.LedgerUnavailable("unavailable")) as kept:
+            actual = aws_costs.read_saved_costs(AWS_COST_TIME)
+        kept.assert_called_once()
+        self.assertEqual(actual["days"], aws_costs.read_saved_costs(AWS_COST_TIME)["days"])
 
     def test_aws_cost_feed_uses_the_same_day_amount_as_the_guard(self) -> None:
         book = write_aws_cost_fixture(self.root)
