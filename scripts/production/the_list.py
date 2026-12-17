@@ -429,6 +429,36 @@ def _append_message(item: ListItem, conversation: list_exchange.Conversation,
     return list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
 
 
+def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
+                          messages: tuple[list_exchange.Message, ...], origin: list_exchange.ConversationOrigin,
+                          cancelled: frozenset[str]) -> None:
+    """Save a verified import without a new update, notice or read mark."""
+    store = item_store(keeper)
+    with store.locked():
+        fields, body = store.read(before.id)
+        current = list_records.read_item(store, before.id, fields, body)
+        if current != before:
+            raise ListError(f"{before.id} changed during the history move.")
+        changed = replace(before, question_history=history)
+        if messages:
+            conversation = list_exchange.Conversation(origin, "", list_exchange.ConversationTurn.NATE, (), cancelled)
+            for message in messages:
+                changed = _append_message(changed, conversation, message, now())
+                assert changed.conversation is not None
+                conversation = changed.conversation
+            turn = conversation.next_turn(end=before.state is ItemState.CLOSED)
+            changed = replace(changed, conversation=replace(conversation, turn=turn), updated=before.updated)
+        if changed == before:
+            return
+        fields["question_history"] = history
+        if changed.conversation is not None:
+            fields["conversation"] = list_exchange.encode_conversation(changed.conversation)
+        checked = list_records.read_item(store, before.id, fields, body)
+        if checked != changed or list_records.unread_answer_ids(checked) != list_records.unread_answer_ids(before):
+            raise ListError(f"{before.id} did not preserve its history or read marks.")
+        _write_projected_list_item(store, before.id, fields, body)
+
+
 def save_message(
     keeper: staff.StaffId, identity: str, *, sender: staff.StaffId | list_exchange.Nate,
     action: list_exchange.ConversationAction, words: str, reply_to: str = "", request: str,
@@ -1096,6 +1126,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
     questions = _legacy_list_questions(item)
     if questions:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
+    if item.question_history:
+        fields["question_history"] = item.question_history
     if item.question_registration:
         fields["question_registration"] = item.question_registration
     if item.conversation is not None:

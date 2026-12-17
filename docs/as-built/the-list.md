@@ -177,6 +177,13 @@ The answer stays visible after **Mark read**. The folded Log keeps the history.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
+The history move uses the same message writer and turn rule.
+It keeps the original read marks and pending send IDs.
+The List item keeps the source evidence in `question_history`.
+This includes delivery records, answer receipts, and log entries with their original times.
+A record without a verified message order stays in the archive if the writer cannot save the item.
+See the history move instructions in `review-links.md`.
+
 Staff and Studio start each new question on a List item.
 The item stores the Q number and the first message together.
 The owner index at `list-question-links/<owner>/Q<number>` contains only the keeper and the List filename.
