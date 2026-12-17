@@ -84,6 +84,34 @@ def list_processes(arguments: Mapping[str, object]) -> str:
     return "\n".join(["PID\tPPID\tUSER\tSTATE\tELAPSED_S\tRSS_KIB\tCOMMAND", *lines])
 
 
+def _process_flocks(pid: int) -> list[str]:
+    """Read held locks from the descriptors when changes between /proc/locks pages hide the process."""
+    folder = PROC / str(pid)
+    try:
+        command = (folder / "comm").read_text(errors="replace").removesuffix("\n")
+        entries = list((folder / "fdinfo").iterdir())
+    except OSError:
+        return []
+    rows: dict[str, str] = {}
+    for entry in entries:
+        try:
+            for line in entry.read_text(errors="replace").splitlines():
+                match line.split():
+                    case ["lock:", _, "FLOCK", "ADVISORY", mode, owner, key, "0", "EOF"] if owner == str(pid):
+                        path = os.readlink(folder / "fd" / entry.name)
+                        # Duplicate descriptors share the same lock.
+                        rows[key] = f"{_raw(command)} {pid} FLOCK {mode} 0 {_raw(path)}"
+                    case _:
+                        continue
+        except OSError:
+            continue
+    return list(rows.values())
+
+
+def _raw(value: str) -> str:
+    return "".join(f"\\x{ord(c):02x}" if c.isspace() or c == "\\" else c for c in value)
+
+
 def list_locks(arguments: Mapping[str, object]) -> str:
     """List the host file locks with lslocks; an optional pid keeps one process."""
     pid = arguments.get("pid")
@@ -92,11 +120,15 @@ def list_locks(arguments: Mapping[str, object]) -> str:
         raise ToolUnavailable("lslocks is not installed")
     command = [program, "--raw", "--noheadings", "--output", ",".join(LOCK_COLUMNS)]
     if pid is not None:
-        command += ["--pid", str(_pid(pid))]
+        pid = _pid(pid)
+        command += ["--pid", str(pid)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=LSLOCKS_TIMEOUT_SECONDS, check=False)
     if result.returncode:
         raise ToolUnavailable(result.stderr.strip() or f"lslocks exited {result.returncode}")
-    return "\n".join([" ".join(LOCK_COLUMNS), *result.stdout.splitlines()])
+    rows = result.stdout.splitlines()
+    if pid is not None and not any(row.split()[2:3] == ["FLOCK"] for row in rows):
+        rows.extend(_process_flocks(pid))
+    return "\n".join([" ".join(LOCK_COLUMNS), *rows])
 
 
 def _pid(value: object) -> int:

@@ -369,6 +369,8 @@ class ListPageFirefoxTests(ListPageFixture):
         _ = review_page.submit(root, urlencode({**fields, "outcome": "answer", "feedback": words}),
                                change_page.DeliveryStatus(root), snapshot=snapshot)
         after = self.render_card_fixture(root, include_counts=False).decode()
+        self.assertIn('data-agent-question="true"', before, "The fixture must start with an open question.")
+        self.assertNotIn('data-agent-question="true"', after, "The answer must close the question before the refresh.")
         self.check_studio_save_with_delayed_refresh(before, after, "answer",
                                                    {"answer": words, "words_saved": True, "detail_closed": True},
                                                    card=card)
