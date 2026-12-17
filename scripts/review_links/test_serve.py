@@ -10849,7 +10849,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual((status, result), (200, {'outcome': 'missing', 'reason': reason,
             'save_fault': 'Save failed at 7:30 AM. ' + review_save_bug.UNSENT, 'alert_pending': True}))
         self.assertEqual(self.save_alerts, [])
-        with patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.root)):
+        with (patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.root)),
+              patch.object(review_save_bug, "datetime", wraps=datetime) as clock):
+            clock.now = Mock(return_value=datetime.now(timezone.utc) + timedelta(hours=1))
             self.server.recover_alerts(True)
             self.server.recover_alerts(True)
         self.assertEqual(len(self.save_alerts), 1)

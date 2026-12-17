@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import ANY, Mock, patch
+from zoneinfo import ZoneInfo
 
 from scripts.alerts import switch
 from scripts.lib import conf, file_lock
@@ -35,7 +36,7 @@ class SaveFaultTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(root), "USER_ZONE": "America/New_York"})))
         _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=10\n")
         _ = self.enterContext(patch.object(record_store, "state_root", return_value=root))
-        _ = write_config_fixture(conf.path("review_links"))
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_retry_seconds=60\n")
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((self.holder,))))
         _ = self.enterContext(patch.object(unrouted_alert, "send_message", self.sender))
 
@@ -145,7 +146,42 @@ class SaveFaultTests(unittest.TestCase):
             faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
         self.assertIsInstance(allowed, Mock)
         allowed.assert_called_with(faults.SAVE_FAULT_ALERT)
+        faults.recover_pending_alerts(now=NOW + timedelta(days=1))
         self.sender.assert_called_once()
+
+    def test_disabled_alert_does_not_return_when_the_switch_opens(self) -> None:
+        with patch.object(switch, "allowed", return_value=False):
+            result = self.report_failure("offline", "a")
+        self.assertEqual(result, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. " + faults.DISABLED,
+                                  "alert_pending": False})
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=1))
+        self.assertEqual(self.report_failure("offline", "a", 1), result)
+        self.sender.assert_not_called()
+        _ = self.report_failure("offline", "b", 2)
+        self.sender.assert_called_once()
+
+    def test_retries_use_the_same_interval_after_each_failure(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_retry_seconds=45\n")
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "a")
+            for count, seconds in enumerate((45, 90, 135, 180, 225, 270), 1):
+                faults.recover_pending_alerts(now=NOW + timedelta(seconds=seconds - 1))
+                self.assertEqual(self.sender.call_count, count)
+                faults.recover_pending_alerts(now=NOW + timedelta(seconds=seconds))
+                self.assertEqual(self.sender.call_count, count + 1)
+
+    def test_success_cancels_the_pending_return_of_a_fault(self) -> None:
+        _ = self.report_failure("offline", "a")
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "b", 1)
+        self.assertIn("fails again", self.alert(2))
+        self.sender.side_effect = None
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW + timedelta(seconds=90))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=3))
+        self.assertEqual(self.sender.call_count, 3)
 
     def test_failed_send_retries_outside_the_lock_and_delivery_starts_the_interval(self) -> None:
         def unavailable(*_args: object, **_kwargs: object) -> None:
@@ -160,8 +196,9 @@ class SaveFaultTests(unittest.TestCase):
         self.assertEqual(first, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. " + faults.UNSENT,
                                  "alert_pending": True})
         self.sender.side_effect = None
+        faults.recover_pending_alerts(now=NOW + timedelta(seconds=119))
+        self.assertEqual(self.sender.call_count, 2)
         faults.recover_pending_alerts(now=NOW + timedelta(minutes=2))
-        faults.recover_pending_alerts(now=NOW + timedelta(minutes=3))
         self.assertEqual(self.sender.call_count, 3)
         self.assertEqual(self.alert(0), self.alert(2))
         _ = self.report_failure("offline", "b", 10)
@@ -240,13 +277,113 @@ class SaveFaultTests(unittest.TestCase):
         self.assertEqual(notice, {"save_fault": "Save failed at Jun 03, 2026, 08:10 EDT. " + faults.MISSING_SENT,
                                   "alert_pending": False})
 
+    def test_absent_snapshot_source_stays_open_until_review_stops_reading_it(self) -> None:
+        source = record_store.state_root() / "missing.md"
+        source.touch()
+        prepared = ((source, self.holder.id),)
+        source.unlink()
+
+        def read(minutes: int) -> None:
+            when = NOW + timedelta(minutes=minutes)
+            def report(label: str, reason: str, error: Exception, path: Path) -> None:
+                faults.file_source_failure(label, reason, error, path, now=when, snapshot=True)
+
+            sources = review_items.ReviewSourceStamps(report)
+            with patch.object(review_items, "state_root", return_value=record_store.state_root()):
+                _ = review_items.efficiency_items(staff.snapshot(), (), zone=ZoneInfo("UTC"), sources=sources,
+                                                  prepared_ledgers=prepared)
+            faults.finish_snapshot(sources.failed_reads, when.timestamp())
+            faults.recover_pending_alerts(now=when + timedelta(seconds=60))
+            self.assertEqual(faults.failed_sources(), {str(source)})
+
+        read(0)
+        read(2)
+        self.sender.assert_called_once()
+        read(10)
+        self.assertEqual(self.sender.call_count, 2)
+        self.assertEqual(self.alert(1), f"Review could not load a file\nPage: Review. Source: {source}. "
+                         + "Stage: read. Error: FileNotFoundError.\nTime: Jun 03, 2026, 08:10 EDT\n"
+                         + "The source could not be read.\n\nThe load is still failing, 1 more since "
+                         + "Jun 03, 2026, 08:00 EDT. Do not make a second List item.")
+        faults.finish_snapshot(set(), (NOW + timedelta(minutes=12)).timestamp())
+        self.assertEqual(faults.failed_sources(), set())
+        self.assertEqual(self.sender.call_count, 3)
+
+    def test_disabled_switch_drops_a_saved_retry(self) -> None:
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "a")
+        self.sender.side_effect = None
+        with patch.object(switch, "allowed", return_value=False):
+            faults.recover_pending_alerts(now=NOW + timedelta(seconds=5))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=2))
+        self.assertEqual(self.report_failure("offline", "a", 2), {
+            "save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. The alert is off.", "alert_pending": False})
+        self.sender.assert_called_once()
+
+    def test_load_reports_the_next_failure_after_the_switch_returns(self) -> None:
+        path = record_store.state_root() / "source.md"
+        path.touch()
+        faults.file_source_failure(str(path), "offline", path=path, now=NOW)
+        faults.source_loaded(str(path), now=NOW)
+        with patch.object(switch, "allowed", return_value=False):
+            faults.file_source_failure(str(path), "offline", path=path, now=NOW)
+            with patch.object(file_lock, "exclusive", side_effect=AssertionError("duplicate write")):
+                faults.file_source_failure(str(path), "offline", path=path, now=NOW)
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=1))
+        self.assertEqual(self.sender.call_count, 2)
+        faults.file_source_failure(str(path), "offline", path=path, now=NOW + timedelta(minutes=2))
+        self.assertEqual(self.sender.call_count, 3)
+        self.assertEqual(self.alert(2), f"Review could not load a file\nPage: Review. Source: {path}. "
+                         + "Stage: read. Error: Read error.\nTime: Jun 03, 2026, 08:02 EDT\n"
+                         + "Check the failed operation on the page.\n\nThe load fails again. Do not make a second List item.")
+
+    def test_save_succeeds_during_the_return_alert(self) -> None:
+        _ = self.report_failure("offline", "a")
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
+
+        def succeed(*_args: object, **_kwargs: object) -> None:
+            self.sender.side_effect = None
+            faults.save_succeeded(faults.SavePage.REVIEW, now=NOW + timedelta(minutes=2))
+
+        self.sender.side_effect = succeed
+        self.assertIsNone(self.report_failure("offline", "b", 1))
+        self.assertEqual(self.alert(2), "Review save failed\nPage: Review. Card: unavailable.\n"
+                         + "Time: Jun 03, 2026, 08:01 EDT\nCheck the failed operation on the page.\n\n"
+                         + "The save fails again. Do not make a second List item.")
+        self.assertEqual(self.alert(3), "Review saves work again since Jun 03, 2026, 08:02 EDT.")
+        _ = self.report_failure("offline", "c", 3)
+        self.assertEqual(self.sender.call_count, 4)
+
+    def test_unreadable_folder_keeps_the_failure_of_its_file(self) -> None:
+        folder = record_store.state_root() / "records"
+        folder.mkdir()
+        path = folder / "item.md"
+        path.touch()
+
+        def report(label: str, reason: str, error: Exception, source: Path) -> None:
+            faults.file_source_failure(label, reason, error, source, snapshot=True, now=NOW)
+
+        with patch.object(review_items, "state_root", return_value=record_store.state_root()):
+            sources = review_items.ReviewSourceStamps(report, recover_failures=True)
+            sources.skipped(path, "", PermissionError("unreadable"))
+            blocked = review_items.ReviewSourceStamps(report, recover_failures=True)
+            with patch.object(Path, "iterdir", side_effect=PermissionError("unreadable")):
+                self.assertEqual(list(blocked.record_files(folder)), [])
+            faults.finish_snapshot(blocked.failed_reads, NOW.timestamp() + 1)
+            self.assertEqual(faults.failed_sources(), {str(folder), str(path)})
+            fresh = review_items.ReviewSourceStamps(report, recover_failures=True)
+            self.assertEqual(list(fresh.record_files(folder)), [path])
+            self.assertEqual(faults.failed_sources(), {str(path)})
+            self.sender.assert_called_once()
+
     def test_old_sources_clear_only_after_a_read_or_removal(self) -> None:
         source = record_store.state_root() / "broken.md"
         source.touch()
         label = f"details: {source}"
-        faults.file_source_failure(label, "unreadable", now=NOW)
+        faults.file_source_failure(label, "unreadable", path=source, now=NOW)
         with patch.object(file_lock, "exclusive", side_effect=AssertionError("duplicate read")):
-            faults.file_source_failure(label, "unreadable", now=NOW)
+            faults.file_source_failure(label, "unreadable", path=source, now=NOW)
         faults.file_source_failure("other", "unreadable", now=NOW)
         later = NOW + timedelta(days=30)
         faults.source_loaded("other", now=later)
