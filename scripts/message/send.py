@@ -1119,7 +1119,7 @@ class DirectorLimitUndeliverable(DirectorBatchUndeliverable):
 
 
 class DirectorBatchLockBusy(Result):
-    """The director group could not take a lock."""
+    """The saved group needs another release attempt."""
 
 
 class DirectorBatchQueueUnreadable(OSError):
@@ -1512,15 +1512,8 @@ def write_key_states(states: KeyStates) -> None:
     review_hold.write_message_keys(STATE, states.records if isinstance(states, review_hold.KeyChanges) else states)
 
 
-def read_key_states(*, require_readable: bool = False) -> dict[str, KeyState]:
-    try:
-        return cast(dict[str, KeyState], json.loads((STATE / "keys.json").read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        if require_readable:
-            raise
-        return {}
+def read_key_states(*, require_readable: bool = False) -> KeyStates:
+    return cast(KeyStates, review_hold.read_message_keys(STATE, require_readable=require_readable))
 
 
 @contextmanager
@@ -2486,37 +2479,36 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
     """Read prior delivery evidence before the next transport attempt."""
     if message.key is None:
         return ClaimGranted()
-    with key_states() as states:
-        state = states.get(message.key, {"last": {}})
-        if "acknowledged" in state:
-            return RepeatAccepted(acknowledged_skip_reason(message.key, state["acknowledged"]))
-        addresses = (message.to, *aliases, *message.producer_repeat_aliases)
-        pending = pending_deliveries(state)
-        if codex_pane_unconfirmed(pending, addresses, at, repeat):
-            return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
-        if repeat is not None and repeat_window_applies(message):
-            if push is not None:
-                addresses = (push_slot(state, push),)
-            for address in dict.fromkeys(addresses):
-                last = state["last"].get(address)
-                attempt = pending.get(address)
-                reservation = attempt.get("postmaster") if attempt is not None else None
-                if last is None or (attempt is not None and attempt["started"] == last
-                        and not (reservation is not None and reservation["stage"] == "resolved"
-                                 and reservation["outcome"] == "delivered")):
-                    continue
-                if expired_review_guard_hold(message, state, address, last, at):
-                    continue
-                if at - datetime.fromisoformat(last) < repeat:
-                    if live:
-                        return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat,
-                                                         push=push))
-                    minutes = repeat.total_seconds() / 60
-                    return RepeatAccepted(
-                        key_window_skip_reason(message.key, USER if push else address, last, minutes),
-                        accepted_wait(state, address, last))
-            if prior := staff_session_delivery(message, state, pending, repeat, at):
-                return prior
+    state = read_key_states().get(message.key, {"last": {}})
+    if "acknowledged" in state:
+        return RepeatAccepted(acknowledged_skip_reason(message.key, state["acknowledged"]))
+    addresses = (message.to, *aliases, *message.producer_repeat_aliases)
+    pending = pending_deliveries(state)
+    if codex_pane_unconfirmed(pending, addresses, at, repeat):
+        return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
+    if repeat is not None and repeat_window_applies(message):
+        if push is not None:
+            addresses = (push_slot(state, push),)
+        for address in dict.fromkeys(addresses):
+            last = state["last"].get(address)
+            attempt = pending.get(address)
+            reservation = attempt.get("postmaster") if attempt is not None else None
+            if last is None or (attempt is not None and attempt["started"] == last
+                    and not (reservation is not None and reservation["stage"] == "resolved"
+                             and reservation["outcome"] == "delivered")):
+                continue
+            if expired_review_guard_hold(message, state, address, last, at):
+                continue
+            if at - datetime.fromisoformat(last) < repeat:
+                if live:
+                    return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat,
+                                                     push=push))
+                minutes = repeat.total_seconds() / 60
+                return RepeatAccepted(
+                    key_window_skip_reason(message.key, USER if push else address, last, minutes),
+                    accepted_wait(state, address, last))
+        if prior := staff_session_delivery(message, state, pending, repeat, at):
+            return prior
     return ClaimGranted()
 
 
@@ -6254,8 +6246,12 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                         cancel.close()
                     try:
                         forwarded = forwarding.result()
-                    except review_hold.DirectorReleaseLockBusy as error:
-                        return DirectorBatchLockBusy("failed", str(error))
+                    except review_hold.DirectorReleaseLockBusy:
+                        # The final frame never started. The next release can reclaim this attempt.
+                        if isinstance(message.direct_relay_claim, DirectRelayClaim):
+                            entry_id = message.direct_relay_claim.entry_id
+                            write_atomic(relay_refusal_path(entry_id), entry_id, new_file_mode=0o600)
+                        raise
                     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                         if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
                             raise
@@ -6263,6 +6259,8 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
         if isinstance(forwarded, unit_lookup.SocketUnavailable):
             return forwarded
         return RelayTransportResponse(*result, target.to, forwarded)
+    except review_hold.DirectorReleaseLockBusy:
+        raise
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
             raise
@@ -7674,6 +7672,7 @@ def switched_off(options: Options) -> Result | None:
 
 
 def send(options: Options) -> Result:
+    review_hold.prepare_message_keys(STATE)
     if (off := switched_off(options)) is not None:
         return off
     once = options.key if options.once_per_key else None
@@ -9152,26 +9151,30 @@ def _pause_delivery(message: Message) -> PauseDelivery:
 def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                            urgent_id: str = "", timer_unit: str = "", report_limit_stdout: bool = False,
                            previous_session: str = "", worker: bool = False) -> Result:
+    review_hold.prepare_message_keys(STATE)
     if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True,
                                              report_limit_stdout=report_limit_stdout)
     if not urgent_id:
-        return try_producer_batch(key, timer_unit=timer_unit, previous_session=previous_session, worker=worker)
-    deadline = time.monotonic() + delivery_timeout()
+        try:
+            return try_producer_batch(key, timer_unit=timer_unit, previous_session=previous_session, worker=worker)
+        except review_hold.DirectorReleaseLockBusy as error:
+            return DirectorBatchLockBusy("kept", str(error))
+    deadline = time.monotonic() + min(1.0, delivery_timeout())
     while True:
         try:
             with review_hold.lock_message_state(STATE, timeout=max(0.0, deadline - time.monotonic())):
                 pass
         except TimeoutError as error:
-            return Result("failed", str(error))
+            return DirectorBatchLockBusy("kept", str(error))
         try:
             return try_producer_batch(key, urgent_id=urgent_id, deadline=deadline)
         except review_hold.DirectorReleaseLockBusy as error:
             # Another sender can take shared state after our check. Retry outside the conversation lock.
             if time.monotonic() >= deadline:
-                return Result("failed", str(error))
+                return DirectorBatchLockBusy("kept", str(error))
         except TimeoutError as error:
-            return Result("failed", str(error))
+            return DirectorBatchLockBusy("kept", str(error))
 
 
 def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "", deadline: float = math.inf,
@@ -9186,7 +9189,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
             try:
                 _ = locks.enter_context(review_hold.pause_lock(identity, timeout=0))
             except TimeoutError as error:
-                return Result("failed", str(error))
+                return DirectorBatchLockBusy("kept", str(error))
         else:
             _ = locks.enter_context(review_hold.pause_lock(identity))
         membership = staff.authority_snapshot()
@@ -9208,7 +9211,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
             except review_hold.DirectorReleaseLockBusy as error:
                 if urgent_id:
                     raise
-                return Result("failed", str(error))
+                return DirectorBatchLockBusy("kept", str(error))
     if timer_unit and review_hold.matches_producer_timer(key, timer_unit):
         return release_legacy_batch_timer(key, timer_unit, membership)
     return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
@@ -9243,7 +9246,7 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
     except review_hold.DirectorReleaseLockBusy as error:
         with review_hold.try_director_release_locks():
             report_overdue_messages(key)
-        result = DirectorBatchLockBusy("failed", str(error))
+        result = DirectorBatchLockBusy("kept", str(error))
     else:
         result = release_producer_batch(key, report_limit_stdout=True)
     if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("pending", "retry", "failed"):
@@ -9702,6 +9705,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                            retired: staff.StaffRow | None = None, schedule: bool = True,
                            report_limit_stdout: bool = False, wait_for_message_state: bool = True) -> Result:
     """Release the group to the director's current conversation."""
+    review_hold.prepare_message_keys(STATE)
     try:
         schedule = schedule and not stopped
         key = review_hold.BatchRecipientKey.director(session)
@@ -9901,7 +9905,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
     except review_hold.DirectorReleaseLockBusy as error:
         with review_hold.try_director_release_locks():
             report_overdue_messages(review_hold.BatchRecipientKey.director(session))
-        return DirectorBatchLockBusy("failed", str(error))
+        return DirectorBatchLockBusy("kept", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
 
@@ -9935,7 +9939,7 @@ def release_director_conversations(conversations: tuple[str, ...], *, schedule: 
     blocked: Result | None = None
     for conversation in conversations:
         attempt = release_director_batch(conversation, schedule=schedule, report_limit_stdout=report_limit_stdout)
-        if attempt.outcome not in ("sent", "queued", "kept", "skipped"):
+        if isinstance(attempt, DirectorBatchLockBusy) or attempt.outcome not in ("sent", "queued", "kept", "skipped"):
             blocked = blocked or attempt
         elif attempt.outcome != "skipped":
             result = attempt
@@ -10029,7 +10033,7 @@ def release_review_files(keys: tuple[review_hold.BatchRecipientKey, ...], select
                                                urgent_id="" if legacy else urgent_id,
                                                timer_unit="" if legacy else timer_unit)
             except review_hold.ReviewFileError as error:
-                if urgent_id and isinstance(error.__cause__, review_hold.DirectorReleaseLockBusy):
+                if isinstance(error.__cause__, review_hold.DirectorReleaseLockBusy):
                     raise error.__cause__
                 review_hold.report_review_error(error)
                 continue
@@ -10163,6 +10167,7 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
 
 def deliver_kept(identity: staff.StaffId) -> int:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
+    review_hold.prepare_message_keys(STATE)
     owner = staff_queue_key(identity)
     with kept_turn(owner) as acquired:
         if not acquired:
@@ -10551,6 +10556,16 @@ class UrgentWait:
     defer: bool = False
     before_delivery: bool = False
 
+    def check_key(self, check: Callable[[], Result | None]) -> Result | None:
+        if not self.defer:
+            try:
+                with review_hold.limit_message_wait(self.deadline):
+                    return check()
+            except review_hold.DirectorReleaseLockBusy:
+                self.defer = True
+        # Check the atomic snapshot before storage. The release checks the claim under the lock.
+        return None
+
 
 class UrgentStateBusy(Exception):
     """The urgent send needs shared state before it can save or deliver the message."""
@@ -10657,7 +10672,14 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 result = release_producer_batch(batch_key, urgent_id=saved.message_id)
             if result.outcome in ("sent", "kept") and not review_hold.producer_message_is_saved(batch_key, saved):
                 return result
-        return kept_for_batch(row.name, kept)
+        handoff = kept_for_batch(row.name, kept)
+        if not is_director and not urgent and not defer:
+            return BatchHandoff("kept", handoff.detail + " unless nate types again")
+        return handoff
+    except review_hold.DirectorReleaseLockBusy as error:
+        if urgent or defer:
+            raise UrgentStateBusy(str(error)) from error
+        raise
     except (OSError, ValueError, staff.StaffRefused) as error:
         if is_director:
             print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
@@ -10695,7 +10717,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if not text.strip() and not options.text_id:
         usage_error("the message is empty")
     urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
-    wait = UrgentWait(time.monotonic() + options.timeout if urgent else math.inf)
+    wait = UrgentWait(time.monotonic() + min(1.0, options.timeout) if urgent else math.inf)
     while True:
         with ExitStack() as attempt:
             wait.before_delivery = False
@@ -10703,12 +10725,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 result = _send_review_text(options, text, membership, attempt, notices, owner, wait)
             except UrgentStateBusy:
                 pass
-            except review_hold.DirectorReleaseLockBusy as error:
-                if not urgent:
-                    raise
+            except review_hold.DirectorReleaseLockBusy:
                 if not wait.before_delivery:
-                    # The relay can already have accepted this message.
-                    return Result("failed", str(error))
+                    raise
             else:
                 _ = delivery_access.enter_context(attempt.pop_all())
                 return result
@@ -10947,15 +10966,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                        and (options.urgent or text.startswith(review_hold.URGENT_PREFIX)))
     urgent_wait.before_delivery = urgent_producer
     deadline = urgent_wait.deadline
-    if urgent_producer and not urgent_wait.defer:
-        try:
-            with review_hold.limit_message_wait(deadline):
-                prior = key_check()
-        except review_hold.DirectorReleaseLockBusy:
-            urgent_wait.defer = True
-            prior = key_check()
-    else:
-        prior = key_check()
+    prior = urgent_wait.check_key(key_check) if urgent_producer else key_check()
     if prior is not None:
         return report(prior)
     if ordinary_delivery and options.kept_entry is None:
@@ -11097,6 +11108,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     message = replace(message, text=text)
             elif pause_delivery is PauseDelivery.CONTINUATION:
                 return Result("skipped", ONCE_ACCEPTED)
+        except review_hold.DirectorReleaseLockBusy:
+            raise
         except (OSError, ValueError) as error:
             return Result("failed", f"pause hold for {destination}: {error}")
     if isinstance(route, (RecipientClosed, RecipientAbsent)):
@@ -11317,6 +11330,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     offsets = relay_transcript_offsets(conversation_recipient(target.recipient).conversation)
                 relay_started = datetime.now(timezone.utc).isoformat()
                 delivered_message, relayed = relay_and_queue(attempt, timeout)
+                if urgent_producer:
+                    conversation_lock.close()
                 receipt = relay_recovery_receipt(delivered_message, options, relayed, relay_started, offsets)
                 completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt)
                 if isinstance(completed, RelayTriesExhausted):
@@ -11414,6 +11429,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
 
     urgent_wait.before_delivery = False
     result = new_message_result if new_message_result is not None else deliver()
+    if urgent_producer:
+        conversation_lock.close()
     if keyed_pause and key is not None and isinstance(director, staff.StaffRow) and result.outcome == "sent":
         record_once(key)
         for source in review_hold.review_file_keys(director.id):
@@ -11557,7 +11574,7 @@ def release_waiting_batches() -> dict[staff.StaffId, float]:
         try:
             if review_hold.wait_for_release_turn(key):
                 result = release_producer_batch(key, worker=True)
-                if result.outcome in ("sent", "queued", "skipped", "kept"):
+                if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("sent", "queued", "skipped", "kept"):
                     continue
             review_hold.renew_release_timer(key)
             report_overdue_messages(key)
@@ -11706,6 +11723,8 @@ def main(argv: list[str]) -> int:
                 previous = argv[3] if len(argv) == 4 else ""
                 result = (release_batch_from_timer(key, argv[2]) if len(argv) == 3
                           else release_producer_batch(key, report_limit_stdout=True, previous_session=previous))
+            except review_hold.DirectorReleaseLockBusy as error:
+                result = DirectorBatchLockBusy("kept", str(error))
             except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                 result = Result("failed", f"producer batch: {error}")
             if not isinstance(result, DirectorLimitUndeliverable):
