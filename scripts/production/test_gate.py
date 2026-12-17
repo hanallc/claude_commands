@@ -10,6 +10,7 @@ from textwrap import dedent
 from typing import cast
 from unittest import mock
 import ast
+import errno
 import importlib.util
 import io
 import json
@@ -135,6 +136,67 @@ def old_root_references(checkout: Path) -> list[tuple[str, str]]:
 
 
 class GateFolderGuardTests(unittest.TestCase):
+    def test_failed_module_rmdir_keeps_the_stage_and_the_original_failure(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        parent = root / "build"
+        parent.mkdir()
+        recovery = gate.GateRecovery(root / "run.json", str(root), os.getpid(), "fixture")
+        rmdir = os.rmdir
+        stages: list[Path] = []
+
+        def write_after_listing(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                                dir_fd: int | None = None) -> None:
+            name = os.fsdecode(path)
+            if name.startswith(".removing-") and not stages:
+                stages.append(suite / name)
+                # The writer still has the module directory as its working directory.
+                _ = writer.communicate(input=b"x", timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(writer.returncode, 0)
+            rmdir(path, dir_fd=dir_fd)
+
+        with (build_folders.use_build_root(parent), redirect_stderr(io.StringIO()) as errors,
+              self.assertRaisesRegex(GateRefused, "original failure"),
+              gate.gate_temporary(recovery, "g", parent) as suite):
+            request = build_folders.BuildFolderSpec(kind="tool", parent=suite, purpose="m0001", suffix_length=0)
+            with (mock.patch.object(os, "rmdir", side_effect=write_after_listing),
+                  gate.module_folder(recovery, request) as module):
+                writer = subprocess.Popen(
+                    [sys.executable, "-IS", "-c", "import os; os.read(0, 1); open('late', 'w').close()"],
+                    cwd=module, stdin=subprocess.PIPE, start_new_session=True)
+                self.addCleanup(writer.wait, timeout=TEST_HANG_GUARD_SECS)
+                self.addCleanup(writer.kill)
+                raise GateRefused("original failure")
+        self.assertEqual(len(stages), 1, errors.getvalue())
+        self.assertIn(str(stages[0]), errors.getvalue())
+        self.assertIn(os.strerror(errno.ENOTEMPTY), errors.getvalue())
+        self.assertTrue((stages[0] / "late").exists())
+        with build_folders.use_build_root(parent):
+            build_folders.sweep_temporary_build_folders(suite)
+        self.assertFalse(stages[0].exists())
+
+    def test_startup_and_stop_failures_keep_the_module_and_suite(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        parent = root / "build"
+        parent.mkdir()
+        recovery = gate.GateRecovery(root / "run.json", str(root), os.getpid(), "fixture")
+        token = gate.ACTIVE_GATE_RECOVERY.set(recovery)
+        self.addCleanup(gate.ACTIVE_GATE_RECOVERY.reset, token)
+        with (build_folders.use_build_root(parent), redirect_stderr(io.StringIO()),
+              gate.gate_temporary(recovery, "g", parent) as suite):
+            request = build_folders.BuildFolderSpec(kind="tool", parent=suite, purpose="m0001", suffix_length=0)
+            with (gate.module_folder(recovery, request) as module,
+                  mock.patch.object(gate, "python_shim", return_value=Path(sys.executable)),
+                  mock.patch.object(subprocess, "Popen", return_value=mock.Mock(pid=12345)),
+                  mock.patch.object(recovery, "add_group", side_effect=OSError("save failed")) as save,
+                  mock.patch.object(gate, "stop_gate_jobs", side_effect=GateRefused("stop failed")) as stop,
+                  self.assertRaisesRegex(GateRefused, "stop failed")):
+                _ = gate.start_gate_job("hooks", Path("test_fixture.py"), (), root, {}, module / "output.log")
+        save.assert_called_once_with(12345)
+        stop.assert_called_once()
+        self.assertEqual(recovery.unsettled_modules, {module})
+        self.assertEqual(recovery.retained_module_parents, {suite})
+        self.assertTrue((module / "output.log").is_file())
+
     def test_retained_fixtures_under_both_parent_names_are_reported(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         current = gate.gate_test_parent(root / "mg-current") / "fixture"

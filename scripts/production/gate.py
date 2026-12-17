@@ -953,6 +953,8 @@ class GateRecovery:
     rollback_source: str = ""
     finished: bool = False
     container_scopes: dict[str, str] = field(default_factory=dict)
+    retained_module_parents: set[Path] = field(default_factory=set)
+    unsettled_modules: set[Path] = field(default_factory=set)
 
     def save(self) -> None:
         write_text_atomic(self.path, json.dumps({
@@ -1271,7 +1273,8 @@ def gate_temporary(recovery: GateRecovery, tool: str, parent: Path) -> Generator
         try:
             with cancellation.defer_cleanup_signals():
                 folder = cleanup.enter_context(build_folders.temporary_build_folder(
-                    request, keep_on_exit=lambda: bool(recovery.container_scopes)))
+                    request, keep_on_exit=lambda: bool(recovery.container_scopes)
+                    or folder in recovery.retained_module_parents))
                 recovery.folders.append(str(folder))
                 recovery.save()
                 journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
@@ -1438,11 +1441,34 @@ def save_measures(path: Path, measures: dict[str, float] | dict[str, list[float]
 
 
 @contextmanager
-def container_module_folder(recovery: GateRecovery, request: build_folders.BuildFolderSpec) -> Generator[Path]:
+def module_folder(recovery: GateRecovery, request: build_folders.BuildFolderSpec) -> Generator[Path]:
+    """Keep a failed module removal for the temporary folder sweep."""
+    cleanup = ExitStack()
+
+    def report(path: Path, error: Exception) -> None:
+        recovery.retained_module_parents.add(path.parent)
+        print(f"gate: module folder cleanup failed at {path}: {error}", file=sys.stderr, flush=True)
+
+    def remove(tree: build_folders.CheckedRemovalTree) -> None:
+        try:
+            tree.remove(repair_access=True)
+        except Exception as error:
+            report(tree.path, error)
+            # Keep the staging lock and identity beside the renamed folder.
+            raise build_folders.RemovalHandedOff(str(tree.path)) from error
+
     root: Path | None = None
-    with build_folders.temporary_build_folder(
-            request, keep_on_exit=lambda: str(root) in recovery.container_scopes.values()) as root:
+    root = cleanup.enter_context(build_folders.temporary_build_folder(
+        request, keep_on_exit=lambda: str(root) in recovery.container_scopes.values()
+        or root in recovery.unsettled_modules,
+        delete=remove))
+    try:
         yield root
+    finally:
+        try:
+            cleanup.close()
+        except Exception as error:
+            report(root, error)
 
 
 def reap_gate_job(job: RunningGateJob, *, block: bool = False) -> None:
@@ -1502,6 +1528,18 @@ def kill_job_group(job: RunningGateJob) -> None:
     # A module can leave children after its leader exits.
     signal_gate_group(job.process.pid, signal.SIGKILL)
     reap_stopped_gate_jobs([job])
+
+
+def stop_module_jobs(jobs: Sequence[RunningGateJob], recovery: GateRecovery | NoGateRecovery) -> None:
+    """Keep each module and its suite folder if the gate cannot confirm that the jobs stopped."""
+    try:
+        stop_gate_jobs(jobs)
+    except BaseException:
+        if isinstance(recovery, GateRecovery):
+            for job in jobs:
+                recovery.unsettled_modules.add(job.log.parent)
+                recovery.retained_module_parents.add(job.log.parent.parent)
+        raise
 
 
 def stop_gate_jobs(jobs: Sequence[RunningGateJob]) -> None:
@@ -1658,7 +1696,7 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                     if prepared is not None:
                         prepared.confirm(process.pid, _gate_program_source(os.getpid()).fileno())
                 except BaseException:
-                    kill_job_group(job)
+                    stop_module_jobs([job], recovery)
                     raise
         except BaseException:
             output.close()
@@ -2948,12 +2986,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         _ = module_folders.callback(folder_cleanup.close)
                         # Each attempt gets a short name in this gate's private folder.
                         module_number += 1
-                        module_folder = build_folders.BuildFolderSpec(
+                        folder_request = build_folders.BuildFolderSpec(
                             kind="tool", parent=temporary, purpose=f"m{module_number:04x}", suffix_length=0)
-                        allocation = (container_module_folder(recovery, module_folder)
-                                      if container and request.kind is GateJobKind.TEST_MODULE
-                                      else build_folders.temporary_build_folder(module_folder))
-                        root = folder_cleanup.enter_context(allocation)
+                        root = folder_cleanup.enter_context(module_folder(recovery, folder_request))
                         log = root / "output.log"
                         job_environment = ({**environment, "TMPDIR": str(root)} if request.kind is GateJobKind.TYPE_CHECK
                                            else test_module_environment(root, environment))
@@ -3011,7 +3046,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         finally:
             # Reap this runner's groups before the gate folder cleanup.
             with cancellation.defer_cleanup_signals():
-                stop_gate_jobs(running)
+                stop_module_jobs(running, recovery)
                 with cancellation.deferred_stops():
                     for job in running:
                         cancellation.check()
