@@ -29,6 +29,7 @@ The staff writer permits one current row per known duty. `staff.duty_holder` fin
 It lists each unknown duty and its holder after the known duties.
 Retirement of a row with unknown duties requires a copy that recognizes those duties.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
+`staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. A duty in `SHOWRUNNER_DUTIES` allows only a showrunner.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
@@ -53,6 +54,7 @@ Review retries if neither recipient can receive the alert.
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
+| `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |

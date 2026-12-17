@@ -499,7 +499,7 @@ class PushTextTests(unittest.TestCase):
     def test_shown_prints_the_template_then_its_first_example_as_sent(self) -> None:
         entry = replace(self.entry(), session=SessionTemplate("{version}"))
         push = push_texts.render_entry(entry, {"version": "1.2"})
-        self.assertEqual(push_texts.shown(entry),
+        self.assertEqual(push_texts.shown(entry, {"version": "1.2"}),
                          "test  Test.\n\nTemplate:\nTitle: Choose {version}\nSession: {version}\nAction: Reply upgrade or wait.\n\n"
                          + "The check passed on {version}.\n\nExample (typical):\nTitle: Choose 1.2\n" + push.phone_message)
 
